@@ -42,13 +42,13 @@ use matrix_sdk_base::{
     StateStoreDataKey, StateStoreDataValue,
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
-        CrossSigningBootstrapRequests, OlmMachine,
+        CrossSigningBootstrapRequests, CrossSigningKeyExport, OlmMachine,
         store::{
             LockableCryptoStore, SecretImportError,
             types::{RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
-            CrossSigningSecrets, SecretsBundle, SignedKey,
+            CrossSigningSecrets, MasterPubkey, SecretsBundle, SignedKey,
             requests::{
                 OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
             },
@@ -339,7 +339,21 @@ pub struct CrossSigningResetHandle {
     signatures_request: UploadSignaturesRequest,
     auth_type: CrossSigningResetAuthType,
     new_identity: Option<SecretsBundle>,
+    /// What the reset replaces, until the new keys are uploaded.
+    old_identity: Mutex<Option<ReplacedIdentity>>,
     is_cancelled: Mutex<bool>,
+}
+
+/// What an identity reset replaces, and puts back if the homeserver doesn't
+/// accept the new identity.
+#[derive(Debug)]
+struct ReplacedIdentity {
+    /// The private cross-signing keys we had, if any.
+    keys: Option<CrossSigningKeyExport>,
+    /// The master key of our identity, if we knew it.
+    master_key: Option<MasterPubkey>,
+    /// Whether we had verified our identity.
+    verified: bool,
 }
 
 impl CrossSigningResetHandle {
@@ -356,6 +370,7 @@ impl CrossSigningResetHandle {
             signatures_request,
             auth_type,
             new_identity: None,
+            old_identity: Mutex::new(None),
             is_cancelled: Mutex::new(false),
         }
     }
@@ -376,7 +391,7 @@ impl CrossSigningResetHandle {
         // Give up after two minutes of polling.
         const TIMEOUT: Duration = Duration::from_mins(2);
 
-        timeout(
+        let result = timeout(
             async {
                 let mut upload_request = self.upload_request.clone();
                 upload_request.auth = auth;
@@ -410,6 +425,12 @@ impl CrossSigningResetHandle {
                     sleep(RETRY_EVERY).await;
                 }
 
+                // The new identity is ours now, the old keys are of no use
+                // anymore. Holding the lock until the new keys are safe makes
+                // a concurrent `cancel()` wait for us.
+                let mut old_identity = self.old_identity.lock().await;
+                old_identity.take();
+
                 self.client.send(self.signatures_request.clone()).await?;
 
                 if let Some(new_identity) = &self.new_identity {
@@ -424,12 +445,42 @@ impl CrossSigningResetHandle {
         .unwrap_or_else(|_| {
             warn!("Timed out waiting for keys/device_signing/upload to succeed.");
             Err(Error::Timeout)
-        })
+        });
+
+        if result.is_err() {
+            self.restore_old_identity().await;
+        }
+
+        result
     }
 
-    /// Cancel the ongoing identity reset process
+    /// Cancel the ongoing identity reset process.
+    ///
+    /// If the new cross-signing keys haven't been uploaded yet, the private
+    /// cross-signing keys we had before the reset are restored.
     pub async fn cancel(&self) {
         *self.is_cancelled.lock().await = true;
+        self.restore_old_identity().await;
+    }
+
+    /// Put the identity we had before the reset back, if the homeserver
+    /// hasn't accepted the new one.
+    ///
+    /// The homeserver still has our old public cross-signing keys, so without
+    /// this the device would be left with private keys that belong to no
+    /// identity, and it would lose its verified status and the ability to
+    /// verify others.
+    async fn restore_old_identity(&self) {
+        let mut old_identity = self.old_identity.lock().await;
+
+        self.client.encryption().restore_identity_after_failed_reset(old_identity.take()).await;
+    }
+}
+
+fn secret_import_error(error: SecretImportError) -> Error {
+    match error {
+        SecretImportError::Store(error) => error.into(),
+        error => Error::UnknownError(Box::new(error)),
     }
 }
 
@@ -1603,9 +1654,19 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
-        let (requests, new_identity) = {
+        let (requests, old_identity, new_identity) = {
             let olm = self.client.olm_machine().await;
             let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            // Remember what we are replacing, it is restored if the homeserver
+            // doesn't accept the new identity, see `restore_identity()`.
+            let identity =
+                olm.get_identity(olm.user_id(), None).await?.and_then(|identity| identity.own());
+            let old_identity = ReplacedIdentity {
+                keys: olm.export_cross_signing_keys().await?,
+                master_key: identity.as_ref().map(|identity| identity.master_key().clone()),
+                verified: identity.is_some_and(|identity| identity.is_verified()),
+            };
 
             let requests = olm.bootstrap_cross_signing(true).await?;
 
@@ -1623,7 +1684,7 @@ impl Encryption {
                 })
             });
 
-            (requests, new_identity)
+            (requests, old_identity, new_identity)
         };
 
         let CrossSigningBootstrapRequests {
@@ -1639,8 +1700,11 @@ impl Encryption {
             user_signing_key: upload_signing_keys_req.user_signing_key.map(|c| c.to_raw()),
         });
 
-        if let Some(req) = upload_keys_req {
-            self.client.send_outgoing_request(req).await?;
+        if let Some(req) = upload_keys_req
+            && let Err(error) = self.client.send_outgoing_request(req).await
+        {
+            self.restore_identity_after_failed_reset(Some(old_identity)).await;
+            return Err(error);
         }
 
         if let Err(error) = self.client.send(upload_signing_keys_req.clone()).await {
@@ -1651,9 +1715,11 @@ impl Encryption {
                     signatures_request: upload_signatures_req,
                     auth_type,
                     new_identity,
+                    old_identity: Mutex::new(Some(old_identity)),
                     is_cancelled: Mutex::new(false),
                 }))
             } else {
+                self.restore_identity_after_failed_reset(Some(old_identity)).await;
                 Err(error.into())
             }
         } else {
@@ -1678,41 +1744,172 @@ impl Encryption {
     /// while the reset waits for authentication, or, if it was sent before
     /// the upload, even after it.
     ///
+    /// The keys are also gone if an earlier attempt to upload them failed and
+    /// the old identity was restored, see `restore_identity()`.
+    ///
     /// Put the keys back if they were removed, and query our own keys again
     /// until the homeserver's answer matches them.
     async fn keep_new_cross_signing_keys(&self, new_identity: &SecretsBundle) -> Result<()> {
         const MAX_ATTEMPTS: usize = 3;
 
         for _ in 0..MAX_ATTEMPTS {
-            let (request_id, request) = {
+            if !self.has_cross_signing_keys(&new_identity.cross_signing).await? {
+                warn!(
+                    "The private cross-signing keys were removed while the new identity \
+                     was being uploaded, restoring them"
+                );
+
                 let olm = self.client.olm_machine().await;
                 let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-                if !olm.cross_signing_status().await.is_complete() {
-                    warn!(
-                        "The private cross-signing keys were removed while the new identity \
-                         was being uploaded, restoring them"
-                    );
+                olm.store()
+                    .import_secrets_bundle(new_identity)
+                    .await
+                    .map_err(secret_import_error)?;
+            }
 
-                    olm.store().import_secrets_bundle(new_identity).await.map_err(|error| {
-                        match error {
-                            SecretImportError::Store(error) => error.into(),
-                            error => Error::UnknownError(Box::new(error)),
-                        }
-                    })?;
-                }
+            self.query_own_keys().await?;
 
-                olm.query_keys_for_users([olm.user_id()])
-            };
-
-            self.client.keys_query(&request_id, request.device_keys).await?;
-
-            if self.cross_signing_status().await.is_some_and(|status| status.is_complete()) {
+            if self.has_cross_signing_keys(&new_identity.cross_signing).await? {
                 return Ok(());
             }
         }
 
         warn!("Couldn't keep the private cross-signing keys of the new identity");
+
+        Ok(())
+    }
+
+    /// Put back the private cross-signing keys we had before an identity
+    /// reset, after the homeserver didn't accept the new identity.
+    ///
+    /// Until the new public keys are uploaded, the homeserver still has the
+    /// public keys of our old identity. The reset replaced our private keys
+    /// and the public identity we store for ourselves, so the device would be
+    /// left with private keys that belong to no identity: it wouldn't be
+    /// verified anymore and couldn't verify others.
+    async fn restore_cross_signing_keys(&self, keys: CrossSigningKeyExport) -> Result<()> {
+        let bundle = match (&keys.master_key, &keys.self_signing_key, &keys.user_signing_key) {
+            (Some(master_key), Some(self_signing_key), Some(user_signing_key)) => {
+                Some(SecretsBundle {
+                    cross_signing: CrossSigningSecrets {
+                        master_key: master_key.clone(),
+                        user_signing_key: user_signing_key.clone(),
+                        self_signing_key: self_signing_key.clone(),
+                    },
+                    backup: None,
+                })
+            }
+            _ => None,
+        };
+
+        if let Some(bundle) = bundle {
+            // With all three keys our public identity can be rebuilt from them
+            // directly, without talking to the homeserver.
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            olm.store().import_secrets_bundle(&bundle).await.map_err(secret_import_error)?;
+        } else {
+            // Otherwise the keys can only be checked against our public
+            // identity as the homeserver has it, so fetch it again first. This
+            // also removes the private keys of the new identity.
+            self.query_own_keys().await?;
+
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            olm.store().import_cross_signing_keys(keys).await.map_err(secret_import_error)?;
+        }
+
+        // Check our identity against the homeserver's, this also updates the
+        // recovery and verification states.
+        self.query_own_keys().await
+    }
+
+    /// Put back the identity we had before an identity reset, after the
+    /// homeserver didn't accept the new one.
+    async fn restore_identity(&self, old_identity: ReplacedIdentity) -> Result<()> {
+        if let Some(keys) = old_identity.keys {
+            self.restore_cross_signing_keys(keys).await?;
+        } else {
+            // We had no private cross-signing keys. Querying our public
+            // identity, which the homeserver still has, removes the private
+            // keys of the new one, since they don't match it, and replaces the
+            // public identity the reset stored for us. Without this we would
+            // take the identity of the reset for ours, and the devices that
+            // are signed by our real identity for unverified.
+            self.query_own_keys().await?;
+        }
+
+        if let Some(master_key) = old_identity.master_key
+            && old_identity.verified
+        {
+            self.verify_own_identity_again(&master_key).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Mark our identity as verified again, if it is still the one with the
+    /// given master key.
+    ///
+    /// The reset replaced the public identity we store for ourselves, together
+    /// with the fact that we had verified it, and we can only tell it apart
+    /// on our own if we have its private master key.
+    async fn verify_own_identity_again(&self, master_key: &MasterPubkey) -> Result<()> {
+        let identity = {
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            olm.get_identity(olm.user_id(), None).await?.and_then(|identity| identity.own())
+        };
+
+        if let Some(identity) = identity
+            && identity.master_key() == master_key
+            && !identity.is_verified()
+        {
+            let request = identity.verify().await?;
+            self.client.send(request).await?;
+        }
+
+        Ok(())
+    }
+
+    async fn restore_identity_after_failed_reset(&self, old_identity: Option<ReplacedIdentity>) {
+        let Some(old_identity) = old_identity else {
+            return;
+        };
+
+        if let Err(error) = self.restore_identity(old_identity).await {
+            warn!(
+                "Couldn't restore our identity after the identity reset didn't go through: {error}"
+            );
+        }
+    }
+
+    /// Do we have exactly the given private cross-signing keys?
+    async fn has_cross_signing_keys(&self, keys: &CrossSigningSecrets) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        Ok(olm.export_cross_signing_keys().await?.is_some_and(|ours| {
+            ours.master_key.as_ref() == Some(&keys.master_key)
+                && ours.self_signing_key.as_ref() == Some(&keys.self_signing_key)
+                && ours.user_signing_key.as_ref() == Some(&keys.user_signing_key)
+        }))
+    }
+
+    /// Query our own device and cross-signing keys.
+    async fn query_own_keys(&self) -> Result<()> {
+        let (request_id, request) = {
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            olm.query_keys_for_users([olm.user_id()])
+        };
+
+        self.client.keys_query(&request_id, request.device_keys).await?;
 
         Ok(())
     }
