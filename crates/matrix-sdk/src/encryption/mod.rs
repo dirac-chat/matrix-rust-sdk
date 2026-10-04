@@ -88,7 +88,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLockReadGuard};
+use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -218,6 +218,36 @@ pub(crate) struct EncryptionData {
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
+
+    /// The identity resets whose new cross-signing keys the homeserver has
+    /// accepted.
+    ///
+    /// A `/keys/query` response is processed under a read lock, a reset is
+    /// added under a write lock, see [`Client::keys_query()`].
+    pub cross_signing_resets: RwLock<CrossSigningResets>,
+}
+
+/// The identity resets whose new cross-signing keys the homeserver has
+/// accepted, see [`Client::keys_query()`].
+#[derive(Debug, Default)]
+pub(crate) struct CrossSigningResets {
+    /// How many there were.
+    count: u64,
+    /// The master keys of the identities they replaced, as far as we knew
+    /// them, unpadded base64.
+    replaced_master_keys: Vec<String>,
+}
+
+impl CrossSigningResets {
+    /// Does the given master key in a `/keys/query` response belong to an
+    /// identity a reset replaced?
+    fn replaced(&self, master_key: &ruma::serde::Raw<ruma::encryption::CrossSigningKey>) -> bool {
+        master_key
+            .get_field::<BTreeMap<String, String>>("keys")
+            .ok()
+            .flatten()
+            .is_some_and(|keys| keys.values().any(|key| self.replaced_master_keys.contains(key)))
+    }
 }
 
 impl EncryptionData {
@@ -229,6 +259,7 @@ impl EncryptionData {
             backup_state: Default::default(),
             recovery_state: Default::default(),
             dehydrated_devices_state: Default::default(),
+            cross_signing_resets: Default::default(),
         }
     }
 
@@ -429,7 +460,9 @@ impl CrossSigningResetHandle {
                 // anymore. Holding the lock until the new keys are safe makes
                 // a concurrent `cancel()` wait for us.
                 let mut old_identity = self.old_identity.lock().await;
-                old_identity.take();
+                let replaced = old_identity.take().and_then(|identity| identity.master_key);
+
+                self.client.encryption().new_cross_signing_keys_uploaded(replaced).await;
 
                 self.client.send(self.signatures_request.clone()).await?;
 
@@ -627,8 +660,38 @@ impl Client {
     ) -> Result<get_keys::v3::Response> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
-        let response = self.send(request).await?;
+        let resets_before = self.inner.e2ee.cross_signing_resets.read().await.count;
+
+        let mut response = self.send(request).await?;
+
+        // If an identity reset uploaded new cross-signing keys while this
+        // request was in flight, the response may still contain our old
+        // identity, and so may a response from a homeserver that doesn't
+        // serve the new keys right away. The `OlmMachine` would take that as
+        // our identity having been rotated and remove the private parts of the
+        // new keys, so leave our own cross-signing keys out; the reset queries
+        // them again itself. Holding the lock until the response is processed
+        // means that a reset either sees the result or counts as having
+        // happened before it.
+        let resets = self.inner.e2ee.cross_signing_resets.read().await;
+
+        if let Some(user_id) = self.user_id()
+            && let Some(master_key) = response.master_keys.get(user_id)
+            && (resets.count != resets_before || resets.replaced(master_key))
+        {
+            debug!(
+                "The /keys/query response may predate an identity reset, \
+                 ignoring our own cross-signing keys in it"
+            );
+
+            response.master_keys.remove(user_id);
+            response.self_signing_keys.remove(user_id);
+            response.user_signing_keys.remove(user_id);
+        }
+
         self.mark_request_as_sent(request_id, &response).await?;
+        drop(resets);
+
         self.encryption().update_state_after_keys_query(&response).await;
 
         Ok(response)
@@ -1655,6 +1718,12 @@ impl Encryption {
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
         let (requests, old_identity, new_identity) = {
+            // No `/keys/query` response is processed while the new identity
+            // is created and exported, see [`Client::keys_query()`]: one that
+            // contains the old identity would remove the new private keys
+            // before we could hold on to them.
+            let _resets = self.client.inner.e2ee.cross_signing_resets.write().await;
+
             let olm = self.client.olm_machine().await;
             let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -1723,6 +1792,8 @@ impl Encryption {
                 Err(error.into())
             }
         } else {
+            self.new_cross_signing_keys_uploaded(old_identity.master_key).await;
+
             self.client.send(upload_signatures_req).await?;
 
             if let Some(new_identity) = &new_identity {
@@ -1741,8 +1812,9 @@ impl Encryption {
     /// such a response, the public keys no longer match its private ones, so
     /// it considers the identity rotated and removes the private keys. This
     /// happens if a key query, e.g. one triggered by the sync, is answered
-    /// while the reset waits for authentication, or, if it was sent before
-    /// the upload, even after it.
+    /// while the reset waits for authentication. Responses to queries that
+    /// were sent before the upload but are processed after it don't contain
+    /// our cross-signing keys anymore, see [`Client::keys_query()`].
     ///
     /// The keys are also gone if an earlier attempt to upload them failed and
     /// the old identity was restored, see `restore_identity()`.
@@ -1750,9 +1822,14 @@ impl Encryption {
     /// Put the keys back if they were removed, and query our own keys again
     /// until the homeserver's answer matches them.
     async fn keep_new_cross_signing_keys(&self, new_identity: &SecretsBundle) -> Result<()> {
-        const MAX_ATTEMPTS: usize = 3;
+        const MAX_ATTEMPTS: u32 = 5;
+        const RETRY_AFTER: Duration = Duration::from_millis(250);
 
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 0..MAX_ATTEMPTS {
+            if attempt > 0 {
+                sleep(RETRY_AFTER * attempt).await;
+            }
+
             if !self.has_cross_signing_keys(&new_identity.cross_signing).await? {
                 warn!(
                     "The private cross-signing keys were removed while the new identity \
@@ -1778,6 +1855,24 @@ impl Encryption {
         warn!("Couldn't keep the private cross-signing keys of the new identity");
 
         Ok(())
+    }
+
+    /// Note that the homeserver has accepted new cross-signing keys of an
+    /// identity reset, which replaced the identity with the given master key.
+    ///
+    /// From now on, `/keys/query` responses to requests that were sent before,
+    /// and responses that contain the replaced identity, are outdated, see
+    /// [`Client::keys_query()`].
+    async fn new_cross_signing_keys_uploaded(&self, replaced: Option<MasterPubkey>) {
+        let mut resets = self.client.inner.e2ee.cross_signing_resets.write().await;
+
+        resets.count += 1;
+        resets.replaced_master_keys.extend(
+            replaced
+                .as_ref()
+                .and_then(|master_key| master_key.get_first_key())
+                .map(|key| key.to_base64()),
+        );
     }
 
     /// Put back the private cross-signing keys we had before an identity
