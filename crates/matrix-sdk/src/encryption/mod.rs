@@ -20,7 +20,7 @@
 use std::{collections::BTreeSet, ops::Deref};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{Cursor, Read, Write},
+    io::{Cursor, Read},
     iter,
     path::{Path, PathBuf},
     str::FromStr,
@@ -1775,22 +1775,59 @@ impl Encryption {
         passphrase: &str,
         predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
     ) -> Result<()> {
+        let export = self.export_room_keys_to_string(passphrase, predicate).await?;
+        tokio::fs::write(path, export).await?;
+
+        Ok(())
+    }
+
+    /// Export E2EE keys that match the given predicate encrypting them with the
+    /// given passphrase, and return the key export instead of saving it to a
+    /// file.
+    ///
+    /// The returned string is the content of a key export file, as
+    /// [`Encryption::export_room_keys`] would write it. Unlike that method,
+    /// this one is also available on WebAssembly targets, where there is no
+    /// file system.
+    ///
+    /// # Arguments
+    ///
+    /// - `passphrase` - The passphrase that will be used to encrypt the
+    ///   exported room keys.
+    ///
+    /// - `predicate` - A closure that will be called for every known
+    ///   `InboundGroupSession`, which represents a room key. If the closure
+    ///   returns `true` the `InboundGroupSession` will be included in the
+    ///   export, if the closure returns `false` it will not be included.
+    ///
+    /// # Panics
+    ///
+    /// On non-WebAssembly targets, this method will panic if it isn't run on a
+    /// Tokio runtime.
+    ///
+    /// This method will panic if it can't get enough randomness from the OS to
+    /// encrypt the exported keys securely.
+    pub async fn export_room_keys_to_string(
+        &self,
+        passphrase: &str,
+        predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
+    ) -> Result<String> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
         let keys = olm.store().export_room_keys(predicate).await?;
         let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
 
-        let encrypt = move || -> Result<()> {
-            let export: String =
-                matrix_sdk_base::crypto::encrypt_room_key_export(&keys, &passphrase, 500_000)?;
-            let mut file = std::fs::File::create(path)?;
-            file.write_all(&export.into_bytes())?;
-            Ok(())
+        let encrypt = move || -> Result<String> {
+            Ok(matrix_sdk_base::crypto::encrypt_room_key_export(&keys, &passphrase, 500_000)?)
         };
 
-        let task = tokio::task::spawn_blocking(encrypt);
-        task.await.expect("Task join error")
+        #[cfg(not(target_family = "wasm"))]
+        let export = tokio::task::spawn_blocking(encrypt).await.expect("Task join error");
+        #[cfg(target_family = "wasm")]
+        let export = encrypt();
+
+        export
     }
 
     /// Import E2EE keys from the given file path.
@@ -1835,17 +1872,50 @@ impl Encryption {
         path: PathBuf,
         passphrase: &str,
     ) -> Result<RoomKeyImportResult, RoomKeyImportError> {
+        let export = tokio::fs::read_to_string(path).await?;
+
+        self.import_room_keys_from_string(export, passphrase).await
+    }
+
+    /// Import E2EE keys from the content of a key export.
+    ///
+    /// This is [`Encryption::import_room_keys`] for a key export that is
+    /// already in memory. Unlike that method, this one is also available on
+    /// WebAssembly targets, where there is no file system.
+    ///
+    /// # Arguments
+    ///
+    /// - `export` - The content of the key export, as
+    ///   [`Encryption::export_room_keys_to_string`] returns it or
+    ///   [`Encryption::export_room_keys`] writes it.
+    /// - `passphrase` - The passphrase that should be used to decrypt the
+    ///   exported room keys.
+    ///
+    /// Returns a tuple of numbers that represent the number of sessions that
+    /// were imported and the total number of sessions that were found in the
+    /// key export.
+    ///
+    /// # Panics
+    ///
+    /// On non-WebAssembly targets, this method will panic if it isn't run on a
+    /// Tokio runtime.
+    pub async fn import_room_keys_from_string(
+        &self,
+        export: String,
+        passphrase: &str,
+    ) -> Result<RoomKeyImportResult, RoomKeyImportError> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(RoomKeyImportError::StoreClosed)?;
         let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
 
         let decrypt = move || {
-            let file = std::fs::File::open(path)?;
-            matrix_sdk_base::crypto::decrypt_room_key_export(file, &passphrase)
+            matrix_sdk_base::crypto::decrypt_room_key_export(export.as_bytes(), &passphrase)
         };
 
-        let task = tokio::task::spawn_blocking(decrypt);
-        let import = task.await.expect("Task join error")?;
+        #[cfg(not(target_family = "wasm"))]
+        let import = tokio::task::spawn_blocking(decrypt).await.expect("Task join error")?;
+        #[cfg(target_family = "wasm")]
+        let import = decrypt()?;
 
         let ret = olm.store().import_exported_room_keys(import, |_, _| {}).await?;
 
