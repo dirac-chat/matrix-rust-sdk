@@ -48,7 +48,7 @@ use matrix_sdk_base::{
             types::{RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
-            SecretsBundle, SignedKey,
+            CrossSigningSecrets, SecretsBundle, SignedKey,
             requests::{
                 OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
             },
@@ -338,6 +338,7 @@ pub struct CrossSigningResetHandle {
     upload_request: UploadSigningKeysRequest,
     signatures_request: UploadSignaturesRequest,
     auth_type: CrossSigningResetAuthType,
+    new_identity: Option<SecretsBundle>,
     is_cancelled: Mutex<bool>,
 }
 
@@ -354,6 +355,7 @@ impl CrossSigningResetHandle {
             upload_request,
             signatures_request,
             auth_type,
+            new_identity: None,
             is_cancelled: Mutex::new(false),
         }
     }
@@ -409,6 +411,10 @@ impl CrossSigningResetHandle {
                 }
 
                 self.client.send(self.signatures_request.clone()).await?;
+
+                if let Some(new_identity) = &self.new_identity {
+                    self.client.encryption().keep_new_cross_signing_keys(new_identity).await?;
+                }
 
                 Ok(())
             },
@@ -1597,14 +1603,34 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let (requests, new_identity) = {
+            let olm = self.client.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+            let requests = olm.bootstrap_cross_signing(true).await?;
+
+            // Hold on to the private parts of the new keys, the `OlmMachine`
+            // might throw them away before they are uploaded, see
+            // `keep_new_cross_signing_keys()`.
+            let new_identity = olm.export_cross_signing_keys().await?.and_then(|keys| {
+                Some(SecretsBundle {
+                    cross_signing: CrossSigningSecrets {
+                        master_key: keys.master_key.clone()?,
+                        user_signing_key: keys.user_signing_key.clone()?,
+                        self_signing_key: keys.self_signing_key.clone()?,
+                    },
+                    backup: None,
+                })
+            });
+
+            (requests, new_identity)
+        };
 
         let CrossSigningBootstrapRequests {
             upload_keys_req,
             upload_signing_keys_req,
             upload_signatures_req,
-        } = olm.bootstrap_cross_signing(true).await?;
+        } = requests;
 
         let upload_signing_keys_req = assign!(UploadSigningKeysRequest::new(), {
             auth: None,
@@ -1619,22 +1645,76 @@ impl Encryption {
 
         if let Err(error) = self.client.send(upload_signing_keys_req.clone()).await {
             if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
-                let client = self.client.clone();
-
-                Ok(Some(CrossSigningResetHandle::new(
-                    client,
-                    upload_signing_keys_req,
-                    upload_signatures_req,
+                Ok(Some(CrossSigningResetHandle {
+                    client: self.client.clone(),
+                    upload_request: upload_signing_keys_req,
+                    signatures_request: upload_signatures_req,
                     auth_type,
-                )))
+                    new_identity,
+                    is_cancelled: Mutex::new(false),
+                }))
             } else {
                 Err(error.into())
             }
         } else {
             self.client.send(upload_signatures_req).await?;
 
+            if let Some(new_identity) = &new_identity {
+                self.keep_new_cross_signing_keys(new_identity).await?;
+            }
+
             Ok(None)
         }
+    }
+
+    /// Make sure that we still have the private parts of the cross-signing
+    /// keys that a reset has just uploaded.
+    ///
+    /// Until the new keys are uploaded, the homeserver answers a `/keys/query`
+    /// for our own user with the old identity. When the `OlmMachine` receives
+    /// such a response, the public keys no longer match its private ones, so
+    /// it considers the identity rotated and removes the private keys. This
+    /// happens if a key query, e.g. one triggered by the sync, is answered
+    /// while the reset waits for authentication, or, if it was sent before
+    /// the upload, even after it.
+    ///
+    /// Put the keys back if they were removed, and query our own keys again
+    /// until the homeserver's answer matches them.
+    async fn keep_new_cross_signing_keys(&self, new_identity: &SecretsBundle) -> Result<()> {
+        const MAX_ATTEMPTS: usize = 3;
+
+        for _ in 0..MAX_ATTEMPTS {
+            let (request_id, request) = {
+                let olm = self.client.olm_machine().await;
+                let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+                if !olm.cross_signing_status().await.is_complete() {
+                    warn!(
+                        "The private cross-signing keys were removed while the new identity \
+                         was being uploaded, restoring them"
+                    );
+
+                    olm.store().import_secrets_bundle(new_identity).await.map_err(|error| {
+                        match error {
+                            SecretImportError::Store(error) => error.into(),
+                            error => Error::UnknownError(Box::new(error)),
+                        }
+                    })?;
+                }
+
+                olm.query_keys_for_users([olm.user_id()])
+            };
+
+            self.client.keys_query(&request_id, request.device_keys).await?;
+
+            if self.cross_signing_status().await.is_some_and(|status| status.is_complete()) {
+                return Ok(());
+            }
+        }
+
+        warn!("Couldn't keep the private cross-signing keys of the new identity");
+
+        Ok(())
     }
 
     /// Query the user's own device keys, if, and only if, we didn't have their
