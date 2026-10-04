@@ -464,11 +464,15 @@ impl CrossSigningResetHandle {
 
                 self.client.encryption().new_cross_signing_keys_uploaded(replaced).await;
 
-                self.client.send(self.signatures_request.clone()).await?;
+                // The homeserver has the new identity, so its keys are kept
+                // even if the signatures can't be uploaded.
+                let signatures = self.client.send(self.signatures_request.clone()).await;
 
                 if let Some(new_identity) = &self.new_identity {
                     self.client.encryption().keep_new_cross_signing_keys(new_identity).await?;
                 }
+
+                signatures?;
 
                 Ok(())
             },
@@ -1794,11 +1798,15 @@ impl Encryption {
         } else {
             self.new_cross_signing_keys_uploaded(old_identity.master_key).await;
 
-            self.client.send(upload_signatures_req).await?;
+            // The homeserver has the new identity, so its keys are kept even
+            // if the signatures can't be uploaded.
+            let signatures = self.client.send(upload_signatures_req).await;
 
             if let Some(new_identity) = &new_identity {
                 self.keep_new_cross_signing_keys(new_identity).await?;
             }
+
+            signatures?;
 
             Ok(None)
         }
