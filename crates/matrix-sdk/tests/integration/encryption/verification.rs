@@ -328,6 +328,74 @@ async fn test_request_read_from_the_history_is_taken_in() {
     assert!(alice.encryption().get_verification_request(&bob_id, "$hello").await.is_none());
 }
 
+// Changed for Dirac: a device asks again for the secrets it misses once
+// another device has signed it, since a request sent before that is refused.
+#[async_test]
+async fn test_secrets_are_asked_for_again_once_signed() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Unverified);
+
+    let secret_requests = || async {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().contains("/sendToDevice/m.secret.request/"))
+            .count()
+    };
+    assert_eq!(secret_requests().await, 0, "an unverified device asks for nothing");
+
+    // The first device signs the second one.
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    let second_seen_by_first =
+        first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap();
+    second_seen_by_first.verify().await.unwrap();
+
+    // The second device sees the signature, and asks with its next requests.
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    let asked = secret_requests().await;
+    assert!(asked > 0, "the signed device asks for the secrets it misses");
+
+    // It asks once, not on every later keys query.
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    assert_eq!(secret_requests().await, asked);
+}
+
 #[async_test]
 async fn test_request_user_identity() {
     let (client, server) = logged_in_client_with_server().await;

@@ -3174,8 +3174,37 @@ impl Encryption {
             let contains_own_device = response.device_keys.contains_key(user_id);
 
             if contains_own_device {
+                // Changed for Dirac: see `request_secrets_once_verified`.
+                let was_unverified =
+                    self.client.inner.verification_state.get() == VerificationState::Unverified;
+
                 self.update_verification_state().await;
+
+                if was_unverified
+                    && self.client.inner.verification_state.get() == VerificationState::Verified
+                {
+                    self.request_secrets_once_verified().await;
+                }
             }
+        }
+    }
+
+    /// Changed for Dirac: ask our other devices again for the secrets we miss,
+    /// now that one of them has signed this device.
+    ///
+    /// A verification asks for them as it finishes, together with its last
+    /// message. The other device trusts this one only once that message has
+    /// arrived, and a request that reaches it before refuses for good. The
+    /// signature that makes this device cross-signed is uploaded after the
+    /// other device trusts it, so a request sent once we see it is served.
+    async fn request_secrets_once_verified(&self) {
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return };
+
+        match olm.query_missing_secrets_from_other_sessions().await {
+            Ok(true) => info!("Asked our other devices again for the secrets we miss"),
+            Ok(false) => {}
+            Err(error) => warn!(?error, "Couldn't ask our other devices for the secrets we miss"),
         }
     }
 
