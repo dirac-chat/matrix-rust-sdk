@@ -755,6 +755,16 @@ impl RefreshTokenError {
         }
     }
 
+    /// Whether both are the outcome of the same refresh: the requests that
+    /// waited on a refresh share its error.
+    pub(crate) fn is_same_refresh(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MatrixAuth(a), Self::MatrixAuth(b)) => Arc::ptr_eq(a, b),
+            (Self::OAuth(a), Self::OAuth(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     /// Whether the homeserver refused the refresh with a 403 and `M_FORBIDDEN`.
     ///
     /// Tuwunel answers so for a refresh token it doesn't know. So may a proxy,

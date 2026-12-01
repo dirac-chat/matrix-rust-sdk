@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 Damir Jelić
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 // Copyright 2022 Famedly GmbH
@@ -18,20 +19,22 @@
 
 #[cfg(feature = "sso-login")]
 use std::future::Future;
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, time::Duration};
 
+use http::StatusCode;
 use matrix_sdk_base::{SessionMeta, store::RoomLoadSettings};
 use ruma::{
     api::{
         OutgoingRequestExt,
         auth_scheme::SendAccessToken,
         client::{
-            account::register,
+            account::{register, whoami},
             session::{
                 get_login_types, login, logout, refresh_token, sso_login, sso_login_with_provider,
             },
             uiaa::{MatrixUserIdentifier, UserIdentifier},
         },
+        error::ErrorKind,
     },
     serde::JsonObject,
 };
@@ -43,6 +46,7 @@ use crate::{
     Client, Error, RefreshTokenError, Result,
     authentication::AuthData,
     client::SessionChange,
+    config::RequestConfig,
     error::{HttpError, HttpResult},
     utils::UrlOrQuery,
 };
@@ -561,7 +565,19 @@ impl MatrixAuth {
                 Ok(())
             }
             Err(error) => {
-                let error = RefreshTokenError::MatrixAuth(error.into());
+                let mut error = RefreshTokenError::MatrixAuth(error.into());
+                // Still under the lock: the requests waiting on this refresh
+                // share the one answer, and no other refresh can change the
+                // access token meanwhile.
+                if error.is_forbidden()
+                    && let Some(rejection) = confirm_unknown_access_token(&self.client).await
+                {
+                    error!(
+                        "Token refresh: the refresh token was refused \
+                         and the access token is unknown: {error}"
+                    );
+                    error = RefreshTokenError::MatrixAuth(rejection.into());
+                }
                 fail!(guard, error);
             }
         }
@@ -897,5 +913,40 @@ impl MatrixSession {
                 refresh_token: refresh_token.clone(),
             },
         })
+    }
+}
+
+/// How long the homeserver gets to answer whether it knows the access token.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Asks the homeserver whether it still knows the access token, after it
+/// refused the refresh token with a 403 and `M_FORBIDDEN`.
+///
+/// Tuwunel refuses a refresh token it doesn't know that way, instead of with
+/// the 401 and `M_UNKNOWN_TOKEN` the spec asks for. So may a proxy, an access
+/// rule or a maintenance gate in front of a homeserver that still knows the
+/// session. The session is over only if the homeserver answers that it
+/// doesn't know the access token, and not because it expired, while the
+/// session still has that token: then that answer is returned. Any other
+/// answer, or none in time, keeps the session. The question is asked once,
+/// without the retries other requests get.
+async fn confirm_unknown_access_token(client: &Client) -> Option<HttpError> {
+    let asked_about = client.access_token()?;
+    let config = RequestConfig::new().disable_retry().timeout(PROBE_TIMEOUT);
+    // Not through `Client::send()`, which would try to refresh again.
+    let error = client
+        .send_inner(whoami::v3::Request::new(), Some(config), Default::default())
+        .await
+        .err()?;
+    if client.access_token().as_deref() != Some(asked_about.as_str()) {
+        debug!("Token refresh: the access token changed while asking about it");
+        return None;
+    }
+    if error.as_client_api_error()?.status_code != StatusCode::UNAUTHORIZED {
+        return None;
+    }
+    match error.client_api_error_kind()? {
+        ErrorKind::UnknownToken(data) if !data.soft_logout => Some(error),
+        _ => None,
     }
 }

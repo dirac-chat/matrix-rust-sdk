@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 Kévin Commaille
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -94,6 +95,10 @@ pub(crate) struct AuthCtx {
     /// persisting updates to the access/refresh tokens.
     pub(crate) session_change_sender: broadcast::Sender<SessionChange>,
 
+    /// The failed refresh whose rejection of the session was last published:
+    /// the requests that waited on the same refresh publish it once.
+    pub(crate) published_rejection: std::sync::Mutex<Option<RefreshTokenError>>,
+
     /// Authentication data to keep in memory.
     pub(crate) auth_data: OnceCell<AuthData>,
 
@@ -123,6 +128,7 @@ impl AuthCtx {
             handle_refresh_tokens,
             refresh_token_lock: Arc::new(AsyncMutex::new(Ok(()))),
             session_change_sender: broadcast::Sender::new(1),
+            published_rejection: Default::default(),
             auth_data: OnceCell::default(),
             tokens: OnceCell::default(),
             reload_session_callback: OnceCell::default(),

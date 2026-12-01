@@ -1,13 +1,18 @@
 // Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
 use assert_matches::assert_matches;
+use futures_util::future::join_all;
 use matrix_sdk::{
     HttpError, RefreshTokenError, SessionChange,
     authentication::{matrix::MatrixSession, oauth::OAuthError},
+    config::RequestConfig,
     executor::spawn,
     store::RoomLoadSettings,
     test_utils::{
@@ -29,7 +34,14 @@ use ruma::{
 };
 use serde_json::json;
 use strass::{assert_let, assert_variant_eq};
-use tokio::sync::{broadcast::error::TryRecvError, mpsc};
+use tokio::{
+    sync::{broadcast::error::TryRecvError, mpsc},
+    time::sleep,
+};
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{header, method, path},
+};
 
 fn session() -> MatrixSession {
     MatrixSession { meta: mock_session_meta(), tokens: mock_session_tokens_with_refresh() }
@@ -403,14 +415,166 @@ async fn test_refresh_token_forbidden_ends_the_session_once_the_access_token_is_
     // The request itself, then the check after the refused refresh.
     server.mock_who_am_i().error_unknown_token(false).expect(2).mount().await;
 
+    // The request fails with the homeserver's answer about the access token.
     let res = client.whoami().await;
-    assert_let!(Err(error) = res);
+    assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(error))) = res);
     assert_let!(Some(ErrorKind::UnknownToken(data)) = error.client_api_error_kind());
     assert!(!data.soft_logout);
 
     assert_let!(Ok(SessionChange::UnknownToken(data)) = changes.try_recv());
     assert!(!data.soft_logout);
     assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+/// `GET /devices` answered with a 401 and `M_UNKNOWN_TOKEN` for the access
+/// token the session starts with, and fine for any other.
+async fn mock_devices_with_unknown_token(server: &MatrixMockServer, soft_logout: bool) {
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/devices"))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "errcode": "M_UNKNOWN_TOKEN",
+            "error": "Unknown access token.",
+            "soft_logout": soft_logout,
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/devices"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "devices": [] })))
+        .mount(server.server())
+        .await;
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_is_confirmed_once_for_the_requests_sharing_the_refresh() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_devices_with_unknown_token(&server, false).await;
+    // Slow, so that every request waits on the one refresh.
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(
+                    json!({ "errcode": "M_FORBIDDEN", "error": "Refresh token is unrecognized." }),
+                )
+                .set_delay(Duration::from_millis(300)),
+        )
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_who_am_i().error_unknown_token(false).expect(1).mount().await;
+
+    let results = join_all((0..3).map(|_| client.devices())).await;
+
+    for result in results {
+        assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(error))) = result);
+        assert_let!(Some(ErrorKind::UnknownToken(_)) = error.client_api_error_kind());
+    }
+    assert_let!(Ok(SessionChange::UnknownToken(data)) = changes.try_recv());
+    assert!(!data.soft_logout);
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_check_cannot_outlast_a_refresh_that_succeeds() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_devices_with_unknown_token(&server, true).await;
+
+    // The first refresh is refused for a passing reason, the next one goes
+    // through, and the homeserver forgets the old access token then.
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let refreshed = Arc::new(AtomicBool::new(false));
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with({
+            let refreshed = refreshed.clone();
+            move |_: &wiremock::Request| {
+                if refreshes.fetch_add(1, Ordering::SeqCst) == 0 {
+                    ResponseTemplate::new(403).set_body_json(
+                        json!({ "errcode": "M_FORBIDDEN", "error": "Try again later." }),
+                    )
+                } else {
+                    refreshed.store(true, Ordering::SeqCst);
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "access_token": "refreshed",
+                        "refresh_token": "refreshed-refresh",
+                    }))
+                }
+            }
+        })
+        .mount()
+        .await;
+    // Asked about the old access token: merely expired, until another
+    // refresh has gone through. It takes a while to answer, so that another
+    // request comes in meanwhile.
+    server
+        .mock_who_am_i()
+        .respond_with(move |_: &wiremock::Request| {
+            ResponseTemplate::new(401)
+                .set_body_json(json!({
+                    "errcode": "M_UNKNOWN_TOKEN",
+                    "error": "Unknown access token.",
+                    "soft_logout": !refreshed.load(Ordering::SeqCst),
+                }))
+                .set_delay(Duration::from_millis(300))
+        })
+        .mount()
+        .await;
+
+    let first = spawn({
+        let client = client.clone();
+        async move { client.devices().await }
+    });
+    sleep(Duration::from_millis(100)).await;
+    let second = client.devices().await;
+    let first = first.await.unwrap();
+
+    // Both waited on the refused refresh, and the session was kept.
+    assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = first);
+    assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = second);
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+
+    // The next request refreshes the tokens and goes through.
+    client.devices().await.unwrap();
+    assert_eq!(changes.try_recv(), Ok(SessionChange::TokensRefreshed));
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_check_is_asked_once() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| {
+            builder.handle_refresh_tokens().request_config(RequestConfig::new().retry_limit(3))
+        })
+        .build()
+        .await;
+    client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    let mut changes = client.subscribe_to_session_changes();
+    mock_devices_with_unknown_token(&server, false).await;
+    mock_refresh_forbidden(&server).await;
+    // A homeserver too busy to answer: no retries, and the session is kept.
+    server
+        .mock_who_am_i()
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Unavailable." })),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    assert_let!(
+        Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = client.devices().await
+    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(client.session_tokens(), Some(session().tokens));
 }
 
 #[async_test]
