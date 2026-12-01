@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -417,6 +418,77 @@ async fn test_backup_resumption() -> TestResult {
 
     assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
     assert!(client.encryption().backups().are_enabled().await);
+
+    Ok(())
+}
+
+/// Changed for Dirac: the server creates the backup version but its answer is
+/// lost, and the app exits; the next start adopts that version with the key it
+/// kept, instead of leaving a version nobody can read.
+#[async_test]
+#[cfg(feature = "sqlite")]
+async fn test_backup_whose_creation_answer_was_lost_is_adopted() -> TestResult {
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempdir()?;
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder
+        .request_config(RequestConfig::new().disable_retry())
+        .sqlite_store(dir.path(), None)
+        .build()
+        .await?;
+    let session = matrix_session_example();
+
+    // The server keeps what it was sent, and the answer never arrives.
+    let created = Arc::new(Mutex::new(None::<Value>));
+    Mock::given(method("POST"))
+        .and(path("_matrix/client/unstable/room_keys/version"))
+        .respond_with({
+            let created = created.clone();
+            move |request: &wiremock::Request| {
+                *created.lock().unwrap() = Some(request.body_json().unwrap());
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Lost" }))
+            }
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    client.restore_session(session.to_owned()).await?;
+    client.encryption().backups().create().await.unwrap_err();
+    assert!(!client.encryption().backups().are_enabled().await);
+    drop(client);
+
+    let body = created.lock().unwrap().clone().expect("the version was sent");
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": body["algorithm"],
+            "auth_data": body["auth_data"],
+            "count": 0,
+            "etag": "1",
+            "version": "7",
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Client::builder()
+        .homeserver_url(server.uri())
+        .server_versions([ruma::api::MatrixVersion::V1_0])
+        .request_config(RequestConfig::new().disable_retry())
+        .sqlite_store(dir.path(), None)
+        .build()
+        .await?;
+    client.restore_session(session).await?;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+
+    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+    assert!(client.encryption().backups().are_enabled().await);
+    let olm = client.olm_machine_for_testing().await;
+    let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await?;
+    assert_eq!(keys.backup_version.as_deref(), Some("7"));
+    assert!(keys.decryption_key.is_some());
 
     Ok(())
 }

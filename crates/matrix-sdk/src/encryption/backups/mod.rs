@@ -54,6 +54,7 @@ use ruma::{
 };
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Span, error, info, instrument, trace, warn};
+use zeroize::Zeroize as _;
 
 pub mod futures;
 pub(crate) mod types;
@@ -144,6 +145,19 @@ impl Backups {
             }
 
             let algorithm = Raw::new(&backup_info)?.cast();
+
+            // Changed for Dirac: the key is kept before the version is
+            // published. Without it, a version the server took but whose
+            // answer was lost would collect room keys from other devices that
+            // nobody could read; with it, the next start adopts that version.
+            let mut pending = decryption_key.to_base64();
+            let saved = olm_machine
+                .store()
+                .set_custom_value(PENDING_BACKUP_KEY, pending.as_bytes().to_vec())
+                .await;
+            pending.zeroize();
+            saved?;
+
             let request = create_backup_version::v3::Request::new(algorithm);
             let response = self.client.send(request).await?;
             let version = response.version;
@@ -160,6 +174,7 @@ impl Backups {
                 .backup_machine()
                 .save_decryption_key(Some(decryption_key), Some(version.to_owned()))
                 .await?;
+            olm_machine.store().remove_custom_value(PENDING_BACKUP_KEY).await?;
 
             // Enable the backup and start the upload of room keys.
             self.enable(olm_machine, backup_key, version).await?;
@@ -985,10 +1000,51 @@ impl Backups {
         Ok(())
     }
 
+    /// Changed for Dirac: adopts the version a creation published if its
+    /// answer was lost, see [`Backups::create()`], and forgets the key kept
+    /// for it otherwise.
+    async fn adopt_pending_backup(&self, olm_machine: &OlmMachine) -> Result<(), Error> {
+        // Looked for first without the lock, so that a start with nothing to
+        // adopt does not wait behind a backup being created.
+        if olm_machine.store().get_custom_value(PENDING_BACKUP_KEY).await?.is_none() {
+            return Ok(());
+        }
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+        let Some(mut pending) = olm_machine.store().get_custom_value(PENDING_BACKUP_KEY).await?
+        else {
+            return Ok(());
+        };
+        let decryption_key = std::str::from_utf8(&pending)
+            .ok()
+            .and_then(|pending| BackupDecryptionKey::from_base64(pending).ok());
+        pending.zeroize();
+
+        if let Some(decryption_key) = decryption_key
+            && let Some(current) = self.get_current_version().await?
+            && let Ok(info) = current.algorithm.deserialize_as::<RoomKeyBackupInfo>()
+            && decryption_key.backup_key_matches(&info)
+        {
+            info!(version = current.version, "Adopting the backup version a lost answer created");
+            let backup_machine = olm_machine.backup_machine();
+            backup_machine.disable_backup().await?;
+            backup_machine.save_decryption_key(Some(decryption_key), Some(current.version)).await?;
+        }
+        olm_machine.store().remove_custom_value(PENDING_BACKUP_KEY).await?;
+
+        Ok(())
+    }
+
     /// Check and re-enable a backup if we have a backup recovery key locally.
     pub(super) async fn maybe_resume_backups(&self) -> Result<(), Error> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        // Changed for Dirac: a backup enabled meanwhile, by a creation that
+        // ran while the client started, has nothing to resume.
+        self.adopt_pending_backup(olm_machine).await?;
+        if self.state() == BackupState::Enabled {
+            return Ok(());
+        }
 
         // Let us first check if we have a stored backup recovery key and a
         // backup version.
@@ -1111,6 +1167,10 @@ impl Backups {
         Ok(())
     }
 }
+
+/// Changed for Dirac: the crypto store's custom value that keeps the key of a
+/// backup version being created until the server's answer is stored.
+const PENDING_BACKUP_KEY: &str = "dirac.pending_backup_key";
 
 /// An error that happened while we were attempting to enable key backups.
 #[derive(Debug, thiserror::Error)]
