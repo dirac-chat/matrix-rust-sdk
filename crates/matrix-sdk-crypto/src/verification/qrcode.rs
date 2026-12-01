@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -90,6 +91,15 @@ pub enum ScanError {
         /// The verification flow id that we instead got.
         found: String,
     },
+    /// Changed for Dirac: the QR code is of a kind that does not fit who
+    /// takes part: one that verifies our own devices in a verification with
+    /// another user, or one that verifies two users between our own devices.
+    #[error("The QR code does not fit who takes part in this verification")]
+    ModeMismatch,
+    /// Changed for Dirac: the two sides did not agree that this side scans
+    /// and the other shows a code.
+    #[error("Scanning a QR code was not agreed on in this verification")]
+    MethodNotAgreed,
 }
 
 /// An Enum describing the state the QrCode verification is in.
@@ -577,6 +587,19 @@ impl QrVerification {
                 expected: flow_id.as_str().to_owned(),
                 found: qr_code.flow_id().to_owned(),
             });
+        }
+
+        // Changed for Dirac: the kinds that verify our own devices are only
+        // for a verification between them, and the one that verifies two
+        // users only for a verification between two users.
+        let between_our_devices = other_user_id == store.account.user_id;
+        let fits = match &qr_code {
+            QrVerificationData::Verification(_) => !between_our_devices,
+            QrVerificationData::SelfVerification(_)
+            | QrVerificationData::SelfVerificationNoMasterKey(_) => between_our_devices,
+        };
+        if !fits {
+            return Err(ScanError::ModeMismatch);
         }
 
         let other_device =

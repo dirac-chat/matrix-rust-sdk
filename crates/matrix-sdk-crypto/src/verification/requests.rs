@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1199,6 +1200,14 @@ async fn scan_qr_code<T: Clone>(
     we_started: bool,
     request_handle: RequestHandle,
 ) -> Result<(RequestState<Transitioned>, QrVerification), ScanError> {
+    // Changed for Dirac: scanning only when both sides agreed that this side
+    // scans and the other shows.
+    if !state.our_methods.contains(&VerificationMethod::QrCodeScanV1)
+        || !state.their_methods.contains(&VerificationMethod::QrCodeShowV1)
+    {
+        return Err(ScanError::MethodNotAgreed);
+    }
+
     let verification = QrVerification::from_scan(
         request_state.store.to_owned(),
         request_state.other_user_id.to_owned(),
@@ -1649,7 +1658,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     #[cfg(feature = "qrcode")]
-    use matrix_sdk_qrcode::QrVerificationData;
+    use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
     use ruma::{
         UserId, event_id, events::key::verification::VerificationMethod, owned_event_id,
@@ -1670,6 +1679,8 @@ mod tests {
             tests::{alice_id, bob_id, setup_stores},
         },
     };
+    #[cfg(feature = "qrcode")]
+    use crate::verification::qrcode::ScanError;
 
     #[async_test]
     async fn test_request_accepting() {
@@ -1945,6 +1956,59 @@ mod tests {
         // than cancelled due to a duplicate verification flow
         assert!(!alice_verification.is_cancelled());
         assert!(alice_verification.reciprocated());
+    }
+
+    /// Changed for Dirac: a code is scanned only when the other side said it
+    /// shows one.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_scanning_needs_the_other_side_to_show() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+
+        // Bob can scan, but does not show a code.
+        let bob_methods = vec![VerificationMethod::QrCodeScanV1];
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(bob_methods));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(
+            &alice_request,
+            alice_device_data,
+            &bob_request,
+            Some(vec![VerificationMethod::QrCodeScanV1, VerificationMethod::QrCodeShowV1]),
+        );
+
+        // Alice shows hers, and is handed a code to scan anyway.
+        let alice_code = alice_request.generate_qr_code().await.unwrap().unwrap();
+        let code = QrVerificationData::from_bytes(alice_code.to_bytes().unwrap()).unwrap();
+        assert_matches!(alice_request.scan_qr_code(code).await, Err(ScanError::MethodNotAgreed));
+    }
+
+    /// Changed for Dirac: a code of the kind that verifies our own devices
+    /// is refused in a verification with another user.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_scanned_code_must_fit_who_takes_part() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let methods = vec![VerificationMethod::QrCodeScanV1, VerificationMethod::QrCodeShowV1];
+
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(methods.clone()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(methods));
+
+        // Bob's code, but claiming to be of the kind between our own devices.
+        let bob_code = bob_request.generate_qr_code().await.unwrap().unwrap();
+        let bob_code = QrVerificationData::from_bytes(bob_code.to_bytes().unwrap()).unwrap();
+        let code = QrVerificationData::SelfVerification(SelfVerificationData::new(
+            bob_code.flow_id().to_owned(),
+            bob_code.first_key(),
+            bob_code.second_key(),
+            bob_code.secret().to_owned(),
+        ));
+        assert_matches!(alice_request.scan_qr_code(code).await, Err(ScanError::ModeMismatch));
+
+        // The code as Bob made it is taken.
+        assert!(alice_request.scan_qr_code(bob_code).await.unwrap().is_some());
     }
 
     #[async_test]
