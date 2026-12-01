@@ -73,6 +73,13 @@ pub enum HttpError {
     #[error(transparent)]
     Reqwest(#[from] ReqwestError),
 
+    /// Error at the HTTP layer, from a transport other than `reqwest`: in a
+    /// browser, an `XMLHttpRequest` that failed, timed out or was aborted.
+    ///
+    /// Like [`Self::Reqwest`], it means that no response came back.
+    #[error("the request failed: {0}")]
+    Transport(String),
+
     /// API response error (deserialization, or a Matrix-specific error).
     // `Box` its inner value to reduce the enum size.
     #[error(transparent)]
@@ -158,7 +165,7 @@ impl HttpError {
             // If it was a plain network error, it's either that we're
             // disconnected from the internet, or that the remote is, so retry a
             // few times.
-            HttpError::Reqwest(_) => RetryKind::NetworkFailure,
+            HttpError::Reqwest(_) | HttpError::Transport(_) => RetryKind::NetworkFailure,
 
             HttpError::Api(error) => match error.as_ref() {
                 FromHttpResponseError::Server(api_error) => RetryKind::from_api_error(api_error),
@@ -1002,6 +1009,16 @@ mod tests {
         assert_matches!(
             RetryKind::from_retry_after(Some(&RetryAfter::DateTime(a_minute_ago))),
             RetryKind::Transient { retry_after: None }
+        );
+    }
+
+    #[test]
+    fn test_retry_kind_of_a_transport_failure() {
+        // A request that got no response from another transport than reqwest
+        // is a network failure too.
+        assert_matches!(
+            HttpError::Transport("the connection was reset".to_owned()).retry_kind(),
+            RetryKind::NetworkFailure
         );
     }
 

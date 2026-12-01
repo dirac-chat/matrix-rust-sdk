@@ -1,3 +1,4 @@
+# Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 [package]
 authors = ["Damir Jelić <poljar@termina.org.uk>"]
 description = "A high level Matrix client-server library."
@@ -188,8 +189,20 @@ wiremock = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 gloo-timers = { workspace = true, features = ["futures"] }
+js-sys.workspace = true
 reqwest = { workspace = true, features = ["gzip", "http2", "rustls-no-provider"] }
 tokio = { workspace = true, features = ["macros"] }
+wasm-bindgen.workspace = true
+wasm-bindgen-futures = "0.4.80"
+web-sys = { workspace = true, features = [
+    "Event",
+    "EventTarget",
+    "ProgressEvent",
+    "XmlHttpRequest",
+    "XmlHttpRequestEventTarget",
+    "XmlHttpRequestResponseType",
+    "XmlHttpRequestUpload",
+] }
 
 [dev-dependencies]
 anyhow.workspace = true

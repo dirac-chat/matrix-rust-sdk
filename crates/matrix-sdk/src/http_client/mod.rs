@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -297,6 +298,26 @@ pub struct TransmissionProgress {
     pub total: usize,
 }
 
+/// Parses the response headers as `XMLHttpRequest.getAllResponseHeaders()`
+/// returns them: one `name: value` per line, lines separated by CRLF. Lines
+/// that are not a valid header are skipped.
+#[cfg(any(target_family = "wasm", test))]
+fn parse_header_lines(lines: &str) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    for line in lines.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if let (Ok(name), Ok(value)) = (
+            http::HeaderName::from_bytes(name.trim().as_bytes()),
+            http::HeaderValue::from_str(value.trim()),
+        ) {
+            headers.append(name, value);
+        }
+    }
+    headers
+}
+
 async fn response_to_http_response(
     mut response: reqwest::Response,
 ) -> Result<http::Response<Bytes>, reqwest::Error> {
@@ -444,6 +465,24 @@ mod tests {
         http_client::RequestConfig,
         test_utils::{set_client_session, test_client_builder_with_server},
     };
+
+    #[test]
+    fn test_parse_header_lines() {
+        let headers = super::parse_header_lines(
+            "content-type: application/json\r\n\
+             set-cookie: a=1\r\n\
+             set-cookie: b=2\r\n\
+             x-spaced:   padded value  \r\n\
+             not a header\r\n\
+             \r\n",
+        );
+
+        assert_eq!(headers.len(), 4);
+        assert_eq!(headers["content-type"], "application/json");
+        assert_eq!(headers.get_all("set-cookie").iter().collect::<Vec<_>>(), ["a=1", "b=2"]);
+        assert_eq!(headers["x-spaced"], "padded value");
+        assert!(super::parse_header_lines("").is_empty());
+    }
 
     #[async_test]
     async fn test_ensure_concurrent_request_limit_is_observed() {

@@ -3534,6 +3534,7 @@ dependencies = [
  "indexmap",
  "insta",
  "itertools 0.15.0",
+ "js-sys",
  "js_int",
  "language-tags",
  "matrix-sdk-base",
@@ -3577,7 +3578,10 @@ dependencies = [
  "urlencoding",
  "uuid",
  "vodozemac",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wasm-bindgen-test",
+ "web-sys",
  "wiremock",
  "zeroize",
 ]
