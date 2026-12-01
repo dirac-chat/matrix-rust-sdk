@@ -538,16 +538,23 @@ pub enum CrossSigningResetAuthType {
 
 impl CrossSigningResetAuthType {
     fn new(error: &HttpError) -> Result<Option<Self>> {
-        if let Some(auth_info) = error.as_uiaa_response() {
-            if let Ok(Some(auth_info)) = OAuthCrossSigningResetInfo::from_auth_info(auth_info) {
-                Ok(Some(CrossSigningResetAuthType::OAuth(auth_info)))
-            } else {
-                Ok(Some(CrossSigningResetAuthType::Uiaa(
-                    UiaaCrossSigningResetInfo::from_auth_info(auth_info),
-                )))
-            }
-        } else {
-            Ok(None)
+        let Some(auth_info) = error.as_uiaa_response() else {
+            return Ok(None);
+        };
+        // A challenge that names the OAuth 2.0 stage is an OAuth 2.0 one: one
+        // that cannot be read is an error, not another kind of challenge.
+        let oauth = OAuthCrossSigningResetInfo::from_auth_info(auth_info)?;
+        let offers_oauth =
+            auth_info.flows.iter().any(|flow| flow.stages.contains(&AuthType::OAuth));
+        match oauth {
+            Some(info) => Ok(Some(CrossSigningResetAuthType::OAuth(info))),
+            None if offers_oauth => Err(serde_json::Error::custom(
+                "the homeserver asks for OAuth 2.0 approval without saying where",
+            )
+            .into()),
+            None => Ok(Some(CrossSigningResetAuthType::Uiaa(
+                UiaaCrossSigningResetInfo::from_auth_info(auth_info)?,
+            ))),
         }
     }
 }
@@ -560,15 +567,29 @@ pub struct UiaaCrossSigningResetInfo {
 }
 
 impl UiaaCrossSigningResetInfo {
-    fn from_auth_info(auth_info: &UiaaInfo) -> Self {
-        UiaaCrossSigningResetInfo { auth_info: auth_info.clone() }
+    /// The session is optional in the specification, and some homeservers
+    /// leave it out. Without one, nothing ties a second stage to the first,
+    /// so a challenge without a session is taken only when it can be answered
+    /// in one go: by a flow of the password stage alone.
+    fn from_auth_info(auth_info: &UiaaInfo) -> Result<Self> {
+        let password_alone =
+            auth_info.flows.iter().any(|flow| flow.stages.as_slice() == [AuthType::Password]);
+        if auth_info.session.is_none() && !password_alone {
+            return Err(serde_json::Error::custom(
+                "UIAA info is missing a session token, and offers no flow of the password stage \
+                 alone",
+            )
+            .into());
+        }
+        Ok(UiaaCrossSigningResetInfo { auth_info: auth_info.clone() })
     }
 
     /// Session key to use to complete the authentication, if the homeserver
     /// gave one.
     ///
     /// The session is optional in the specification: a homeserver may leave
-    /// it out, and the authentication is then sent without one.
+    /// it out when its challenge can be met by the password stage alone, and
+    /// the authentication is then sent without one.
     pub fn session(&self) -> Option<&str> {
         self.auth_info.session.as_deref()
     }

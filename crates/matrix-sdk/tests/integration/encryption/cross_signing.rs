@@ -103,14 +103,22 @@ async fn test_reset_legacy_auth_without_session() {
             .expect("We should have received a reset handle")
     };
 
-    // The password goes back without a session (ruma writes it as `null`,
-    // which homeservers read as no session).
+    // The password goes back without a session. Ruma's `Password` has no
+    // way to leave the member out, so it is there as `null`, which the
+    // specification's optional string allows homeservers to read as absent;
+    // nothing else may be in the answer.
+    let expected_auth = json!({
+        "type": "m.login.password",
+        "identifier": { "type": "m.id.user", "user": user_id },
+        "password": "1234",
+        "session": null,
+    });
     server
         .mock_upload_cross_signing_keys()
-        .respond_with(|request: &Request| {
+        .respond_with(move |request: &Request| {
             let body: Value = request.body_json().expect("The upload should be JSON");
             let auth = &body["auth"];
-            if auth["type"] == "m.login.password" && auth["session"].is_null() {
+            if *auth == expected_auth {
                 ResponseTemplate::new(200).set_body_json(json!({}))
             } else {
                 ResponseTemplate::new(400).set_body_json(json!({
@@ -137,6 +145,63 @@ async fn test_reset_legacy_auth_without_session() {
         client.encryption().cross_signing_status().await.unwrap().is_complete(),
         "After the reset we have the cross-signing available.",
     );
+}
+
+#[async_test]
+async fn test_reset_legacy_auth_without_session_needs_a_password_flow() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    server.mock_upload_keys().ok().mount().await;
+
+    // Without a session, a second stage could not be tied to the first.
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            401,
+            json!({
+                "flows": [{ "stages": ["m.login.recaptcha", "m.login.password"] }],
+                "params": {},
+            }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    client
+        .encryption()
+        .reset_cross_signing()
+        .await
+        .expect_err("A challenge without a session and without a lone password stage is refused");
+}
+
+#[async_test]
+async fn test_reset_with_unreadable_oauth_challenge_fails() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().logged_in_with_oauth().build().await;
+
+    server.mock_upload_keys().ok().mount().await;
+
+    // The OAuth 2.0 stage, without the URL where the reset is approved.
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            401,
+            json!({
+                "session": "oauth_session",
+                "flows": [{ "stages": ["m.oauth"] }],
+                "params": { "m.oauth": {} },
+            }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    client
+        .encryption()
+        .reset_cross_signing()
+        .await
+        .expect_err("An OAuth 2.0 challenge that cannot be read is an error");
 }
 
 #[async_test]
