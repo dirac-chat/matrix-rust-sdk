@@ -1406,6 +1406,16 @@ async fn receive_start<T: Clone>(
                         .verification_cache
                         .get(sender, request_state.flow_id.as_str());
                     match old_verification {
+                        // Changed for Dirac: once a comparison is under way, a
+                        // second start is not a start that crossed ours but a
+                        // conflict; the comparison is cancelled rather than
+                        // swapped for one the user never saw begin.
+                        Some(Verification::SasV1(old)) if old.has_been_accepted() => {
+                            warn!("Received a second start after a comparison was accepted");
+                            let cancel = old.cancel_with_code(CancelCode::UnexpectedMessage);
+                            cancel_conflicting(request_state, cancel);
+                            Ok(None)
+                        }
                         Some(Verification::SasV1(_old)) => {
                             // If there is already a SAS verification, i.e. we
                             // already started one before the other side tried
@@ -1451,8 +1461,12 @@ async fn receive_start<T: Clone>(
                                 // sent/received and, per the spec, it is too
                                 // late to switch to SAS.
                                 warn!(qr_state = ?old.state(), "Invalid transition from QR to SAS");
-                                request_state.verification_cache.insert_sas(new.to_owned());
-                                Ok(Some(state.to_transitioned(request_state, new.into())))
+                                // Changed for Dirac: the QR code is cancelled,
+                                // saying why, and the comparison is not taken
+                                // up.
+                                let cancel = old.cancel_with_code(CancelCode::UnexpectedMessage);
+                                cancel_conflicting(request_state, cancel);
+                                Ok(None)
                             }
                         }
                         None => {
@@ -1496,6 +1510,18 @@ async fn receive_start<T: Clone>(
                 );
 
                 Ok(None)
+            } else if let Some(sas @ Verification::SasV1(_)) =
+                request_state.verification_cache.get(sender, content.flow_id())
+            {
+                // Changed for Dirac: the other side scanned our code, but a
+                // comparison was chosen meanwhile. Both methods cannot run in
+                // one flow, so it ends.
+                warn!("Received a QR code reciprocation while comparing emoji");
+                cancel_conflicting(
+                    request_state,
+                    sas.cancel_with_code(CancelCode::UnexpectedMessage),
+                );
+                Ok(None)
             } else {
                 warn!("Received a QR code reciprocation for an unknown flow");
                 Ok(None)
@@ -1505,6 +1531,17 @@ async fn receive_start<T: Clone>(
             warn!(method = ?m, "Received a key verification start event with an unsupported method");
             Ok(None)
         }
+    }
+}
+
+/// Changed for Dirac: ends a flow whose method was already chosen when a
+/// start for another, or a second start for it, arrived.
+fn cancel_conflicting<T: Clone>(
+    request_state: &RequestState<T>,
+    cancel: Option<OutgoingVerificationRequest>,
+) {
+    if let Some(request) = cancel {
+        request_state.verification_cache.add_request(request.into());
     }
 }
 
@@ -1666,15 +1703,17 @@ mod tests {
     use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
     use ruma::{
-        UserId, event_id, events::key::verification::VerificationMethod, owned_event_id,
-        owned_room_id, room_id, to_device::DeviceIdOrAllDevices,
+        UserId, event_id,
+        events::key::verification::{VerificationMethod, cancel::CancelCode},
+        owned_event_id, owned_room_id, room_id,
+        to_device::DeviceIdOrAllDevices,
     };
     use strass::assert_let;
 
     use super::VerificationRequest;
     use crate::{
         DeviceData, VerificationRequestState,
-        types::requests::OutgoingVerificationRequest,
+        types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest},
         verification::{
             FlowId, Verification, VerificationStore,
             cache::VerificationCache,
@@ -2146,16 +2185,102 @@ mod tests {
         // ... which should mean that her Qr is cancelled
         assert!(alice_qr.is_cancelled());
 
-        // and she should now have a *cancelled* SAS verification
-        assert_let!(
-            VerificationRequestState::Transitioned {
-                verification: Verification::SasV1(alice_sas),
-                other_device_data
-            } = alice_request.state()
+        // Changed for Dirac: the comparison is not taken up, and the whole
+        // request ends, telling Bob that the start came out of order.
+        assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
+        assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
+        assert_eq!(
+            alice_qr.cancel_info().unwrap().cancel_code(),
+            &CancelCode::UnexpectedMessage
         );
+        assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
+        assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
 
-        assert_eq!(bob_device_data, other_device_data);
+    /// Changed for Dirac: a second start once a comparison was accepted is a
+    /// conflict, not a start that crossed ours, and ends the flow.
+    #[async_test]
+    async fn test_second_start_after_sas_was_accepted_cancels() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, None);
+
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+        let alice_sas = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
+        assert!(alice_sas.accept().is_some());
+        assert!(alice_sas.has_been_accepted());
+        for sent in alice_request.verification_cache.outgoing_requests() {
+            alice_request.verification_cache.mark_request_as_sent(sent.request_id());
+        }
+
+        // The same start again, as a confused or hostile device would send it.
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+
         assert!(alice_sas.is_cancelled());
+        assert_eq!(alice_sas.cancel_info().unwrap().cancel_code(), &CancelCode::UnexpectedMessage);
+        let same = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
+        assert_eq!(same.flow_id(), alice_sas.flow_id());
+        assert!(same.is_cancelled(), "the accepted comparison is not swapped for a new one");
+        assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
+        assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
+        assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: a reciprocation of our code that arrives after we
+    /// chose to compare emoji instead ends the flow: both cannot run in it.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_reciprocation_after_choosing_sas_cancels() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(all_methods()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(all_methods()));
+
+        let bob_qr = bob_request.generate_qr_code().await.unwrap().unwrap();
+        let data = QrVerificationData::from_bytes(bob_qr.to_bytes().unwrap()).unwrap();
+        let alice_qr = alice_request.scan_qr_code(data).await.unwrap().unwrap();
+        let reciprocation: OutgoingContent = alice_qr.reciprocate().unwrap().try_into().unwrap();
+        let reciprocation = StartContent::try_from(&reciprocation).unwrap();
+
+        // Bob chose emoji meanwhile.
+        let (bob_sas, _) = bob_request.start_sas().await.unwrap().unwrap();
+        for sent in bob_request.verification_cache.outgoing_requests() {
+            bob_request.verification_cache.mark_request_as_sent(sent.request_id());
+        }
+
+        bob_request.receive_start(alice_id(), &reciprocation).await.unwrap();
+
+        assert!(bob_sas.is_cancelled());
+        assert_eq!(bob_sas.cancel_info().unwrap().cancel_code(), &CancelCode::UnexpectedMessage);
+        assert_let!(VerificationRequestState::Cancelled(info) = bob_request.state());
+        assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
+        assert_cancel_sent(&bob_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: the cancel for the flow is queued to go out.
+    fn assert_cancel_sent(request: &VerificationRequest, code: &CancelCode) {
+        let sent = request.verification_cache.outgoing_requests();
+        let cancel = sent.iter().find_map(|r| match r.request() {
+            AnyOutgoingRequest::ToDeviceRequest(r) => {
+                let content = r.messages.values().flat_map(|m| m.values()).next()?;
+                (r.event_type.to_string() == "m.key.verification.cancel").then(|| {
+                    content.deserialize_as_unchecked::<serde_json::Value>().unwrap()["code"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+            }
+            _ => None,
+        });
+        assert_eq!(cancel.as_deref(), Some(code.as_str()));
     }
 
     /// Build an outgoing Verification request

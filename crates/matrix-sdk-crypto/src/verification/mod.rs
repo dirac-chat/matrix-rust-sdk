@@ -278,6 +278,19 @@ impl Verification {
             Verification::QrV1(v) => v.cancel(),
         }
     }
+
+    /// Changed for Dirac: cancels with the code that says why.
+    #[cfg(feature = "qrcode")]
+    pub(crate) fn cancel_with_code(
+        &self,
+        code: CancelCode,
+    ) -> Option<OutgoingVerificationRequest> {
+        match self {
+            Verification::SasV1(v) => v.cancel_with_code(code),
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(v) => v.cancel_with_code(code),
+        }
+    }
 }
 
 impl From<Sas> for Verification {
