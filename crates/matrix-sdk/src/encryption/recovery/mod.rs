@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -130,6 +131,17 @@ pub struct Recovery {
     pub(super) client: Client,
 }
 
+/// What [`Recovery::create_backup_if_missing`] found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackupCreation {
+    /// It created a backup, which is now enabled.
+    Created,
+    /// This client had a backup enabled already.
+    AlreadyEnabled,
+    /// The homeserver has a backup this client is not connected to.
+    ExistsOnServer,
+}
+
 impl Recovery {
     /// The list of known secrets that are contained in secret storage once
     /// recover is enabled.
@@ -259,16 +271,40 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn enable_backup(&self) -> Result<()> {
-        if !self.client.encryption().backups().fetch_exists_on_server().await? {
-            self.mark_backup_as_enabled().await?;
-
-            self.client.encryption().backups().create().await?;
-            self.client.encryption().backups().maybe_trigger_backup();
-
-            Ok(())
-        } else {
-            Err(RecoveryError::BackupExistsOnServer)
+        match self.create_backup_if_missing().await? {
+            BackupCreation::Created => {
+                self.client.encryption().backups().maybe_trigger_backup();
+                Ok(())
+            }
+            BackupCreation::AlreadyEnabled | BackupCreation::ExistsOnServer => {
+                Err(RecoveryError::BackupExistsOnServer)
+            }
         }
+    }
+
+    /// Creates a backup unless this client has one enabled already or the
+    /// homeserver has one.
+    ///
+    /// The checks and the creation happen under the lock that every change
+    /// to the backup takes, so that two callers at once (the backups enabled
+    /// after login, and recovery being enabled) create one backup version
+    /// between them. Two versions would leave the recovery key holding the
+    /// key of one while the other is the homeserver's latest.
+    pub(super) async fn create_backup_if_missing(&self) -> Result<BackupCreation> {
+        let backups = self.client.encryption().backups();
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+
+        if backups.are_enabled().await {
+            return Ok(BackupCreation::AlreadyEnabled);
+        }
+        if backups.fetch_exists_on_server().await? {
+            return Ok(BackupCreation::ExistsOnServer);
+        }
+
+        self.mark_backup_as_enabled().await?;
+        backups.create_with_lock_held().await?;
+
+        Ok(BackupCreation::Created)
     }
 
     /// Disable recovery completely.

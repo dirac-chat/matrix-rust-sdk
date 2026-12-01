@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,7 +24,7 @@ use matrix_sdk_common::boxed_into_future;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, warn};
 
-use super::{EnableProgress, Recovery, RecoveryError, Result};
+use super::{BackupCreation, EnableProgress, Recovery, RecoveryError, Result};
 use crate::{
     encryption::{
         backups::UploadState,
@@ -99,12 +100,11 @@ impl<'a> IntoFuture for Enable<'a> {
 
         let future = async move {
             if !recovery.client.encryption().backups().are_enabled().await {
-                if recovery.client.encryption().backups().fetch_exists_on_server().await? {
+                progress.set(EnableProgress::CreatingBackup);
+                // Another caller may be creating a backup this very moment:
+                // the one it creates is the one recovery then covers.
+                if recovery.create_backup_if_missing().await? == BackupCreation::ExistsOnServer {
                     return Err(RecoveryError::BackupExistsOnServer);
-                } else {
-                    progress.set(EnableProgress::CreatingBackup);
-                    recovery.mark_backup_as_enabled().await?;
-                    recovery.client.encryption().backups().create().await?;
                 }
             }
 

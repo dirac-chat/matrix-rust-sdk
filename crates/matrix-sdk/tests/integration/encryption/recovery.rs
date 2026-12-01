@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    future::IntoFuture,
+    sync::{Arc, Mutex},
+};
 
 use futures_util::StreamExt;
 use matrix_sdk::{
@@ -567,6 +571,101 @@ async fn test_backups_enabling() {
 
     assert_eq!(recovery.state(), RecoveryState::Disabled);
     assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+
+    server.verify().await
+}
+
+/// Enabling recovery while the backup that is turned on after login is being
+/// created must not create a second backup version: the recovery key would
+/// then open one backup while the homeserver's latest is the other.
+#[async_test]
+async fn test_recovery_enabled_while_backups_are_being_enabled_creates_one_backup() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    let recovery = client.encryption().recovery();
+
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND",
+            "error": "No current backup version"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(format!(
+            r"_matrix/client/r0/user/{user_id}/account_data/(m\.key_backup|m\.org\.matrix\.custom\.backup_disabled|m\.secret_storage\.key\..+|m\.megolm_backup\.v1|m\.cross_signing\..+)"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            r"_matrix/client/r0/user/{user_id}/account_data/(m\.megolm_backup\.v1|m\.cross_signing\..+)"
+        )))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND",
+            "error": "Account data not found"
+        })))
+        .mount(&server)
+        .await;
+
+    let default_key_content = Arc::new(Mutex::new(None));
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "_matrix/client/r0/user/{user_id}/account_data/m.secret_storage.default_key"
+        )))
+        .and({
+            let default_key_content = default_key_content.clone();
+            move |request: &wiremock::Request| {
+                *default_key_content.lock().unwrap() = Some(request.body_json::<Value>().unwrap());
+                true
+            }
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "_matrix/client/r0/user/{user_id}/account_data/m.secret_storage.default_key"
+        )))
+        .respond_with(move |_: &wiremock::Request| match &*default_key_content.lock().unwrap() {
+            Some(content) => ResponseTemplate::new(200).set_body_json(content),
+            None => ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "Account data not found"
+            })),
+        })
+        .mount(&server)
+        .await;
+
+    // The homeserver takes its time to create the backup, so that both
+    // callers have looked for one before the first is created.
+    Mock::given(method("POST"))
+        .and(path("_matrix/client/unstable/room_keys/version"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "version": "1" }))
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .expect(1)
+        .named("room_keys/version POST")
+        .mount(&server)
+        .await;
+
+    let (enabled, backup) = tokio::join!(recovery.enable().into_future(), recovery.enable_backup());
+
+    enabled.expect("We should be able to enable recovery");
+    // Whichever caller came second found the backup the first one created.
+    assert!(
+        matches!(
+            backup,
+            Ok(()) | Err(matrix_sdk::encryption::recovery::RecoveryError::BackupExistsOnServer)
+        ),
+        "{backup:?}"
+    );
+    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+    assert_eq!(recovery.state(), RecoveryState::Enabled);
 
     server.verify().await
 }
