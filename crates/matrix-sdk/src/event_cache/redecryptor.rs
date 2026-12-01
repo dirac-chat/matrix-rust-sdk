@@ -1803,6 +1803,148 @@ mod tests {
         assert!(!request.we_started());
     }
 
+    // Changed for Dirac: what the verification machine answers to an event
+    // decrypted late goes out at once. No sync response carries it, so it
+    // would otherwise wait for the next one, a long poll away.
+    #[async_test]
+    async fn test_reply_to_verification_event_decrypted_late_is_sent() {
+        use ruma::events::{
+            key::verification::VerificationMethod,
+            room::message::{KeyVerificationRequestEventContent, MessageType},
+        };
+
+        let room_id = room_id!("!test:localhost");
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let alice_id = alice.user_id().unwrap();
+        let request_id = event_id!("$request");
+
+        // Alice asks, and Bob reads the request in time and accepts it.
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            KeyVerificationRequestEventContent::new(
+                "Alice asks to verify".to_owned(),
+                vec![VerificationMethod::SasV1],
+                alice.device_id().unwrap().to_owned(),
+                bob.user_id().unwrap().to_owned(),
+            ),
+        ));
+        let (event, room_key) =
+            send_encrypted(&matrix_mock_server, &alice, room_id, request_id, content).await;
+        sync_room_keys(&matrix_mock_server, &bob, &[room_key]).await;
+        sync_room(
+            &matrix_mock_server,
+            &bob,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(event),
+        )
+        .await;
+        let request = bob
+            .encryption()
+            .get_verification_request(alice_id, request_id)
+            .await
+            .expect("Bob knows the request");
+        {
+            let _send = matrix_mock_server
+                .mock_room_send()
+                .expect_any_access_token()
+                .ok(event_id!("$ready"))
+                .mount_as_scoped()
+                .await;
+            let _to_device = matrix_mock_server
+                .mock_send_to_device()
+                .expect_any_access_token()
+                .ok()
+                .mount_as_scoped()
+                .await;
+            request.accept().await.unwrap();
+        }
+        assert!(request.is_ready());
+
+        // Alice starts with a method Bob cannot use, under a new room key.
+        alice.get_room(room_id).unwrap().discard_room_key().await.unwrap();
+        let (start, start_key) = {
+            let (event_receiver, mock) = matrix_mock_server
+                .mock_room_send()
+                .ok_with_capture(event_id!("$start"), alice_id.to_owned());
+            let _send = mock.mock_once().mount_as_scoped().await;
+            let (_to_device, room_key) =
+                matrix_mock_server.mock_capture_put_to_device(alice_id).await;
+            alice
+                .get_room(room_id)
+                .unwrap()
+                .send_raw(
+                    "m.key.verification.start",
+                    json!({
+                        "from_device": alice.device_id().unwrap(),
+                        "method": "m.sas.v1",
+                        "key_agreement_protocols": ["org.example.unknown"],
+                        "hashes": ["sha256"],
+                        "message_authentication_codes": ["hkdf-hmac-sha256.v2"],
+                        "short_authentication_string": ["decimal"],
+                        "m.relates_to": { "rel_type": "m.reference", "event_id": request_id },
+                    }),
+                )
+                .await
+                .unwrap();
+            let start: Raw<AnySyncTimelineEvent> = event_receiver.await.unwrap();
+            (start, timeout(room_key, Duration::from_secs(1)).await.unwrap())
+        };
+
+        let event_cache = bob.event_cache().unwrap();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+        sync_room(
+            &matrix_mock_server,
+            &bob,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(start),
+        )
+        .await;
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                subscriber.recv()
+        );
+
+        // The key arrives without anything else to sync: the start is read
+        // late, Bob refuses it, and his cancellation goes out by itself.
+        let room_sends = || async {
+            matrix_mock_server
+                .server()
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|request| request.url.path().contains(&format!("/rooms/{room_id}/send/")))
+                .count()
+        };
+        let before = room_sends().await;
+        let _send = matrix_mock_server
+            .mock_room_send()
+            .expect_any_access_token()
+            .ok(event_id!("$cancel"))
+            .mount_as_scoped()
+            .await;
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_to_device_event(start_key.deserialize_as().unwrap());
+            })
+            .await;
+        // The sync sends what is queued once it is through, so the redecryptor
+        // must act after it to show anything: wait for its update first.
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                subscriber.recv()
+        );
+        let mut sent = false;
+        for _ in 0..50 {
+            if room_sends().await > before {
+                sent = true;
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sent, "the cancellation is sent without waiting for another sync");
+    }
+
     #[cfg(feature = "experimental-search")]
     #[async_test]
     async fn test_redecrypted_event_is_indexed() {

@@ -1906,11 +1906,23 @@ impl Encryption {
         if !relevant {
             return Ok(());
         }
-        let olm = self.client.olm_machine().await;
-        let Some(olm) = olm.as_ref() else {
-            return Ok(());
-        };
-        olm.receive_verification_event(event).await?;
+        {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else {
+                return Ok(());
+            };
+            olm.receive_verification_event(event).await?;
+        }
+        // No sync response carries what the verification answers to it (the
+        // next step, or the signatures of what it verified), so it would wait
+        // for the next one, a long poll away. Sent aside, so that the event
+        // cache does not wait for the homeserver to read its other events.
+        let client = self.client.clone();
+        spawn(async move {
+            if let Err(error) = client.send_outgoing_verification_requests().await {
+                warn!(?error, "Couldn't send what a verification answers to an event read late");
+            }
+        });
         Ok(())
     }
 
