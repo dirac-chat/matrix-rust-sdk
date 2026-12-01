@@ -247,23 +247,83 @@ pub enum OpenStoreError {
     Media(#[from] IndexeddbMediaStoreError),
 }
 
+/// Told when another connection upgrades a database a store has open.
+type UpgradeListener = std::rc::Rc<dyn Fn(&str)>;
+
+thread_local! {
+    static UPGRADE_LISTENER: std::cell::RefCell<Option<UpgradeListener>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Sets what is told, with the database's name, when a database a store of
+/// this thread has open is upgraded from another connection: most likely a
+/// newer version of the embedding application, running in another tab or
+/// worker.
+///
+/// The store closes its connection either way, so that the upgrade can go
+/// on; it cannot be used after that, and the embedder should stop using
+/// the client it belongs to. A deletion of the database, as on logout, is
+/// not an upgrade and is not reported.
+pub fn set_upgrade_listener(listener: impl Fn(&str) + 'static) {
+    UPGRADE_LISTENER.with(|cell| *cell.borrow_mut() = Some(std::rc::Rc::new(listener)));
+}
+
+/// What a `versionchange` event asks of a connection.
+#[derive(Debug, PartialEq, Eq)]
+enum VersionChange {
+    /// The database is being deleted: its `newVersion` is null.
+    Deletion,
+    /// The database is being upgraded to a new version.
+    Upgrade,
+}
+
+impl VersionChange {
+    fn of(new_version: Option<f64>) -> Self {
+        match new_version {
+            None => VersionChange::Deletion,
+            Some(_) => VersionChange::Upgrade,
+        }
+    }
+}
+
 /// Helper method to close the database when an IndexedDB `versionchange` event
-/// is received, as is the case when tearing down the store on logout. Used to
-/// unblock the database deletion and prevent hanging starts due to leaked
-/// connections: a [`Database`] does not close its connection when it is
-/// dropped, so it would stay open until the JavaScript garbage collector
-/// frees it, and the deletion, and any later open of the same database, would
-/// wait for that.
+/// is received, as is the case when tearing down the store on logout, or when
+/// another connection upgrades it. Used to unblock the database deletion or
+/// upgrade and prevent hanging starts due to leaked connections: a
+/// [`Database`] does not close its connection when it is dropped, so it would
+/// stay open until the JavaScript garbage collector frees it, and the
+/// deletion, and any later open of the same database, would wait for that.
+/// An upgrade is reported to the listener set with [`set_upgrade_listener`].
 fn close_on_version_change(database: &Database) {
     let handler = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        let change = VersionChange::of(
+            event.dyn_ref::<web_sys::IdbVersionChangeEvent>().and_then(|e| e.new_version()),
+        );
         // Avoid capturing `database` into the closure, since this would create
         // a JS <-> WASM reference cycle.
         if let Some(db) = event.target().and_then(|t| t.dyn_into::<web_sys::IdbDatabase>().ok()) {
-            warn!("IndexedDB versionchange on {}: closing connection", db.name());
+            warn!("IndexedDB versionchange ({change:?}) on {}: closing connection", db.name());
             db.close();
+            if change == VersionChange::Upgrade {
+                let listener = UPGRADE_LISTENER.with(|cell| cell.borrow().clone());
+                if let Some(listener) = listener {
+                    listener(&db.name());
+                }
+            }
         }
     });
     database.as_sys().set_onversionchange(Some(handler.as_ref().unchecked_ref()));
     // Hand ownership of the closure to the JS GC
     handler.forget();
+}
+
+#[cfg(test)]
+mod version_change_tests {
+    use super::VersionChange;
+
+    #[test]
+    fn a_change_without_a_new_version_is_a_deletion() {
+        assert_eq!(VersionChange::of(None), VersionChange::Deletion);
+        assert_eq!(VersionChange::of(Some(2.0)), VersionChange::Upgrade);
+    }
 }
