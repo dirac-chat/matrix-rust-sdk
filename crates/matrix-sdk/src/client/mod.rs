@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 Damir Jelić
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 // Copyright 2022 Famedly GmbH
@@ -249,6 +250,11 @@ pub(crate) struct ClientLocks {
     /// default secret storage keys.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) open_secret_store_lock: Mutex<()>,
+
+    /// Changed for Dirac: lock ensuring that a single change of the recovery
+    /// key is made, kept, dropped or settled at a time.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) recovery_key_change_lock: Mutex<()>,
 
     /// Lock ensuring that we're only storing a single secret at a time.
     ///

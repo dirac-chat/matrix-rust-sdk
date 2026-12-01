@@ -93,6 +93,7 @@
 
 use futures_core::{Future, Stream};
 use futures_util::StreamExt as _;
+use matrix_sdk_base::crypto::secret_storage::SecretStorageKey;
 use ruma::{
     api::client::keys::get_keys,
     events::{
@@ -118,12 +119,16 @@ use crate::{
 
 pub mod futures;
 mod types;
-pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result};
+pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result, StagedKey};
 use self::{
     futures::{Enable, RecoverAndReset, Reset},
-    types::{BackupDisabledContent, SecretStorageDisabledContent},
+    types::{BackupDisabledContent, KeyChange, SecretStorageDisabledContent},
 };
 use crate::encryption::{AuthData, CrossSigningResetAuthType, CrossSigningResetHandle};
+
+/// Changed for Dirac: the crypto store's custom value that records a change
+/// of recovery key in progress.
+const KEY_CHANGE: &str = "dirac.recovery_key_change";
 
 /// The recovery manager for the [`Client`].
 #[derive(Debug)]
@@ -426,6 +431,145 @@ impl Recovery {
     #[instrument(skip_all)]
     pub fn recover_and_reset<'a>(&'a self, old_key: &'a str) -> RecoverAndReset<'a> {
         RecoverAndReset::new(self, old_key)
+    }
+
+    /// Changed for Dirac: makes a new recovery key and stores every secret
+    /// under it, beside the key in use, which stays the default one and keeps
+    /// working.
+    ///
+    /// The new key replaces the old one only once [`Recovery::confirm_key()`]
+    /// is called, after the user saved it; [`Recovery::abandon_key()`] drops
+    /// it. The change is recorded in the crypto store before anything is
+    /// uploaded, and [`Recovery::resume_key_change()`] finishes or drops one
+    /// that an exit interrupted.
+    #[instrument(skip_all)]
+    pub async fn stage_key(&self, passphrase: Option<&str>) -> Result<StagedKey> {
+        let _guard = self.client.locks().recovery_key_change_lock.lock().await;
+        self.resume_key_change_locked().await?;
+
+        let secret_storage = self.client.encryption().secret_storage();
+        let old = match secret_storage.fetch_default_key_id().await? {
+            Some(raw) => raw.deserialize().map_err(crate::Error::from)?.key_id,
+            None => return Err(SecretStorageError::MissingKeyInfo { key_id: None }.into()),
+        };
+        let key = match passphrase {
+            Some(passphrase) => SecretStorageKey::new_from_passphrase(passphrase),
+            None => SecretStorageKey::new(),
+        };
+        let change = KeyChange { old, new: key.key_id().to_owned() };
+        self.save_key_change(Some(&change)).await?;
+
+        let store = secret_storage.create_secret_store().with_key(&key).staged().await?;
+
+        Ok(StagedKey { key_id: change.new, recovery_key: store.secret_storage_key() })
+    }
+
+    /// Changed for Dirac: makes the key [`Recovery::stage_key()`] made the
+    /// default one, and then removes the old key's copies of the secrets and
+    /// its description, so that the old key stops working.
+    #[instrument(skip_all)]
+    pub async fn confirm_key(&self, key_id: &str) -> Result<()> {
+        let _guard = self.client.locks().recovery_key_change_lock.lock().await;
+        let change = self.key_change(key_id).await?;
+
+        self.client.encryption().secret_storage().make_default(&change.new).await?;
+        self.finish_key_change(&change).await
+    }
+
+    /// Changed for Dirac: drops the key [`Recovery::stage_key()`] made: its
+    /// copies of the secrets and its description. The key in use stays.
+    #[instrument(skip_all)]
+    pub async fn abandon_key(&self, key_id: &str) -> Result<()> {
+        let _guard = self.client.locks().recovery_key_change_lock.lock().await;
+        let change = self.key_change(key_id).await?;
+        self.settle_key_change(change).await
+    }
+
+    /// Changed for Dirac: finishes a change of recovery key whose new key was
+    /// made the default one already, or drops one whose key wasn't, when an
+    /// exit interrupted it. Call it when the client starts.
+    #[instrument(skip_all)]
+    pub async fn resume_key_change(&self) -> Result<()> {
+        let _guard = self.client.locks().recovery_key_change_lock.lock().await;
+        self.resume_key_change_locked().await
+    }
+
+    async fn resume_key_change_locked(&self) -> Result<()> {
+        match self.load_key_change().await? {
+            Some(change) => {
+                info!(old = change.old, new = change.new, "Settling an interrupted key change");
+                self.settle_key_change(change).await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Finishes the change if the server holds its key as the default one,
+    /// and drops it otherwise.
+    async fn settle_key_change(&self, change: KeyChange) -> Result<()> {
+        let default = match self.client.encryption().secret_storage().fetch_default_key_id().await?
+        {
+            Some(raw) => raw.deserialize().ok().map(|content| content.key_id),
+            None => None,
+        };
+        if default.as_deref() == Some(change.new.as_str()) {
+            return self.finish_key_change(&change).await;
+        }
+
+        // Copies under the new key are removed only where the old key still
+        // holds the secret.
+        self.client
+            .encryption()
+            .secret_storage()
+            .retire_key(&change.new, Self::KNOWN_SECRETS, Some(&change.old))
+            .await?;
+        self.save_key_change(None).await?;
+        self.update_recovery_state().await?;
+
+        Ok(())
+    }
+
+    async fn finish_key_change(&self, change: &KeyChange) -> Result<()> {
+        self.client
+            .encryption()
+            .secret_storage()
+            .retire_key(&change.old, Self::KNOWN_SECRETS, Some(&change.new))
+            .await?;
+        self.save_key_change(None).await?;
+        self.update_recovery_state().await?;
+
+        Ok(())
+    }
+
+    /// The change in progress, if it brings the key with the given ID.
+    async fn key_change(&self, key_id: &str) -> Result<KeyChange> {
+        match self.load_key_change().await? {
+            Some(change) if change.new == key_id => Ok(change),
+            _ => Err(RecoveryError::NoKeyChange),
+        }
+    }
+
+    async fn load_key_change(&self) -> Result<Option<KeyChange>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        let value = olm.store().get_custom_value(KEY_CHANGE).await.map_err(crate::Error::from)?;
+        Ok(value.and_then(|value| serde_json::from_slice(&value).ok()))
+    }
+
+    async fn save_key_change(&self, change: Option<&KeyChange>) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        let store = olm.store();
+        match change {
+            Some(change) => {
+                let value = serde_json::to_vec(change).map_err(crate::Error::from)?;
+                store.set_custom_value(KEY_CHANGE, value).await
+            }
+            None => store.remove_custom_value(KEY_CHANGE).await,
+        }
+        .map_err(crate::Error::from)?;
+
+        Ok(())
     }
 
     /// Completely reset the current user's crypto identity. This method will go

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -72,6 +73,7 @@ use ruma::{
         secret::request::SecretName,
         secret_storage::{
             default_key::SecretStorageDefaultKeyEventContent, key::SecretStorageKeyEventContent,
+            secret::SecretEventContent,
         },
     },
     serde::Raw,
@@ -336,7 +338,56 @@ impl SecretStorage {
     /// # anyhow::Ok(()) };
     /// ```
     pub fn create_secret_store(&self) -> CreateStore<'_> {
-        CreateStore { secret_storage: self, key: KeyOrPassphrase::None }
+        CreateStore { secret_storage: self, key: KeyOrPassphrase::None, staged: false }
+    }
+
+    /// Changed for Dirac: makes the key with the given ID the default one,
+    /// the key that [`SecretStorage::open_secret_store()`] opens.
+    pub async fn make_default(&self, key_id: &str) -> Result<()> {
+        let content = SecretStorageDefaultKeyEventContent::new(key_id.to_owned());
+        self.client.account().set_account_data(content).await?;
+
+        Ok(())
+    }
+
+    /// Changed for Dirac: removes the copies of the given secrets stored
+    /// under the key with the given ID, and then the key's description.
+    ///
+    /// A copy is removed only where the secret is also stored under
+    /// `keep_key_id`, if given, so that no secret is left without a key.
+    /// Account data can't be deleted, so the description is replaced with
+    /// an empty one.
+    pub async fn retire_key(
+        &self,
+        key_id: &str,
+        secrets: &[SecretName],
+        keep_key_id: Option<&str>,
+    ) -> Result<()> {
+        let _guard = self.client.locks().store_secret_lock.lock().await;
+
+        for secret_name in secrets {
+            let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
+            let Some(raw) = self.client.account().fetch_account_data(event_type.clone()).await?
+            else {
+                continue;
+            };
+            let Ok(mut content) = raw.deserialize_as_unchecked::<SecretEventContent>() else {
+                continue;
+            };
+            if keep_key_id.is_some_and(|keep| !content.encrypted.contains_key(keep)) {
+                continue;
+            }
+            if content.encrypted.remove(key_id).is_some() {
+                let content = Raw::from_json(to_raw_value(&content)?);
+                self.client.account().set_account_data_raw(event_type, content).await?;
+            }
+        }
+
+        let event_type = GlobalAccountDataEventType::SecretStorageKey(key_id.to_owned());
+        let empty = Raw::from_json(to_raw_value(&serde_json::json!({}))?);
+        self.client.account().set_account_data_raw(event_type, empty).await?;
+
+        Ok(())
     }
 
     /// Run a network request to find if secret storage is set up for this user.

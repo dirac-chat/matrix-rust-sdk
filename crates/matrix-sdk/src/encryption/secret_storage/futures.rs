@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -32,9 +33,22 @@ pub(crate) enum KeyOrPassphrase<'a> {
 pub struct CreateStore<'a> {
     pub(super) secret_storage: &'a SecretStorage,
     pub(super) key: KeyOrPassphrase<'a>,
+    /// Changed for Dirac: whether the new key is left beside the default one
+    /// rather than made the default.
+    pub(super) staged: bool,
 }
 
 impl<'a> CreateStore<'a> {
+    /// Changed for Dirac: upload the new key's description and every secret
+    /// under it, but leave the default key as it is, so that the key in use
+    /// keeps working until [`SecretStorage::make_default()`] switches to the
+    /// new one.
+    pub fn staged(mut self) -> Self {
+        self.staged = true;
+
+        self
+    }
+
     /// Set the passphrase for the new [`SecretStore`].
     ///
     /// See the documentation for the [`SecretStorage::create_secret_store()`]
@@ -64,7 +78,7 @@ impl<'a> IntoFuture for CreateStore<'a> {
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { secret_storage, key } = self;
+        let Self { secret_storage, key, staged } = self;
 
         Box::pin(async move {
             // Prevent multiple simultaneous calls to this method.
@@ -86,6 +100,10 @@ impl<'a> IntoFuture for CreateStore<'a> {
 
             let store = SecretStore { client: secret_storage.client.to_owned(), key: new_key };
             store.export_secrets().await?;
+
+            if staged {
+                return Ok(store);
+            }
 
             let default_key_content =
                 SecretStorageDefaultKeyEventContent::new(store.key.key_id().to_owned());

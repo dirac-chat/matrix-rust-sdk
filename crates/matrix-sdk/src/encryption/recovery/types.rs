@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,6 +45,43 @@ pub enum RecoveryError {
     /// Error in the secret storage subsystem.
     #[error(transparent)]
     SecretStorage(#[from] crate::encryption::secret_storage::SecretStorageError),
+
+    /// Changed for Dirac: no change of the recovery key with this key ID is
+    /// waiting to be kept or dropped.
+    #[error("No change of the recovery key is waiting")]
+    NoKeyChange,
+}
+
+/// Changed for Dirac: a new recovery key stored beside the one in use, see
+/// [`Recovery::stage_key()`].
+///
+/// [`Recovery::stage_key()`]: super::Recovery::stage_key
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct StagedKey {
+    /// The ID of the new key, which [`Recovery::confirm_key()`] and
+    /// [`Recovery::abandon_key()`] take.
+    ///
+    /// [`Recovery::confirm_key()`]: super::Recovery::confirm_key
+    /// [`Recovery::abandon_key()`]: super::Recovery::abandon_key
+    pub key_id: String,
+    /// The new recovery key, to show to the user.
+    pub recovery_key: String,
+}
+
+impl std::fmt::Debug for StagedKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StagedKey").field("key_id", &self.key_id).finish_non_exhaustive()
+    }
+}
+
+/// Changed for Dirac: the change of recovery key in progress, as the crypto
+/// store keeps it.
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct KeyChange {
+    /// The key in use before the change.
+    pub old: String,
+    /// The key the change brings.
+    pub new: String,
 }
 
 /// Enum describing the states the [`Recovery::enable()`] method can be in.

@@ -26,7 +26,7 @@ use matrix_sdk::{
     encryption::{
         BackupDownloadStrategy, CrossSigningResetAuthType,
         backups::BackupState,
-        recovery::{EnableProgress, RecoveryState},
+        recovery::{EnableProgress, RecoveryError, RecoveryState},
     },
     test_utils::{
         client::mock_session_tokens, no_retry_test_client_with_server,
@@ -35,7 +35,8 @@ use matrix_sdk::{
 };
 use matrix_sdk_base::SessionMeta;
 use matrix_sdk_test::async_test;
-use ruma::{UserId, owned_device_id, user_id};
+use assert_matches::assert_matches;
+use ruma::{UserId, events::secret::request::SecretName, owned_device_id, user_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strass::assert_let;
@@ -660,7 +661,7 @@ async fn test_recovery_enabled_while_backups_are_being_enabled_creates_one_backu
     assert!(
         matches!(
             backup,
-            Ok(()) | Err(matrix_sdk::encryption::recovery::RecoveryError::BackupExistsOnServer)
+            Ok(()) | Err(RecoveryError::BackupExistsOnServer)
         ),
         "{backup:?}"
     );
@@ -1525,4 +1526,187 @@ async fn test_reset_identity_cancelled() {
     assert_eq!(client.encryption().recovery().state(), RecoveryState::Enabled);
 
     server.verify().await;
+}
+
+/// Changed for Dirac: the account data of a test account, kept by the mock
+/// homeserver, so that a test reads back what it wrote.
+#[derive(Clone, Default)]
+struct AccountData {
+    events: Arc<Mutex<std::collections::HashMap<String, Value>>>,
+    /// How many more writes of an event type are stored but answered with a
+    /// server error, as if the answer was lost on the way back.
+    lost_answers: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+}
+
+impl AccountData {
+    async fn mount(&self, user_id: &UserId, server: &wiremock::MockServer) {
+        let prefix = format!("/_matrix/client/r0/user/{user_id}/account_data/");
+        let events = self.events.clone();
+        let get_prefix = prefix.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(format!("^{prefix}.+$")))
+            .respond_with(move |request: &wiremock::Request| {
+                let event_type = request.url.path().trim_start_matches(&get_prefix).to_owned();
+                match events.lock().unwrap().get(&event_type) {
+                    Some(content) => ResponseTemplate::new(200).set_body_json(content),
+                    None => ResponseTemplate::new(404).set_body_json(json!({
+                        "errcode": "M_NOT_FOUND",
+                        "error": "Account data not found"
+                    })),
+                }
+            })
+            .with_priority(1)
+            .mount(server)
+            .await;
+
+        let events = self.events.clone();
+        let lost_answers = self.lost_answers.clone();
+        Mock::given(method("PUT"))
+            .and(path_regex(format!("^{prefix}.+$")))
+            .respond_with(move |request: &wiremock::Request| {
+                let event_type = request.url.path().trim_start_matches(&prefix).to_owned();
+                let content: Value = request.body_json().unwrap();
+                events.lock().unwrap().insert(event_type.clone(), content);
+                let mut lost_answers = lost_answers.lock().unwrap();
+                match lost_answers.get_mut(&event_type) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        ResponseTemplate::new(500).set_body_json(json!({
+                            "errcode": "M_UNKNOWN",
+                            "error": "The answer was lost"
+                        }))
+                    }
+                    _ => ResponseTemplate::new(200).set_body_json(json!({})),
+                }
+            })
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+
+    fn get(&self, event_type: &str) -> Option<Value> {
+        self.events.lock().unwrap().get(event_type).cloned()
+    }
+
+    fn default_key(&self) -> String {
+        self.get("m.secret_storage.default_key").unwrap()["key"].as_str().unwrap().to_owned()
+    }
+
+    /// The IDs of the keys the master key is stored under.
+    fn master_key_copies(&self) -> Vec<String> {
+        let mut copies: Vec<String> = self.get("m.cross_signing.master").unwrap()["encrypted"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        copies.sort();
+        copies
+    }
+
+    fn lose_the_answer_to(&self, event_type: &str) {
+        self.lost_answers.lock().unwrap().insert(event_type.to_owned(), 1);
+    }
+}
+
+/// Changed for Dirac: an account with recovery set up under a first key,
+/// whose ID and recovery key it returns.
+async fn recovery_with_a_first_key() -> (Client, wiremock::MockServer, AccountData, String, String)
+{
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    let account_data = AccountData::default();
+    account_data.mount(user_id, &server).await;
+
+    let store = client.encryption().secret_storage().create_secret_store().await.unwrap();
+    let old_id = account_data.default_key();
+    (client, server, account_data, old_id, store.secret_storage_key())
+}
+
+/// Changed for Dirac: the key in use keeps working while a new one is shown,
+/// and stops once the new one is kept.
+#[async_test]
+async fn test_staged_recovery_key_replaces_the_old_one_only_once_kept() {
+    let (client, _server, account_data, old_id, old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+    let secret_storage = client.encryption().secret_storage();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    assert_eq!(account_data.default_key(), old_id);
+    let mut both = vec![old_id.clone(), staged.key_id.clone()];
+    both.sort();
+    assert_eq!(account_data.master_key_copies(), both);
+    let old_store = secret_storage.open_secret_store(&old_key).await.unwrap();
+    assert!(old_store.get_secret(SecretName::CrossSigningMasterKey).await.unwrap().is_some());
+    assert!(secret_storage.open_secret_store(&staged.recovery_key).await.is_err());
+
+    recovery.confirm_key(&staged.key_id).await.unwrap();
+
+    assert_eq!(account_data.default_key(), staged.key_id);
+    assert_eq!(account_data.master_key_copies(), vec![staged.key_id.clone()]);
+    assert_eq!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
+    let new_store = secret_storage.open_secret_store(&staged.recovery_key).await.unwrap();
+    assert!(new_store.get_secret(SecretName::CrossSigningMasterKey).await.unwrap().is_some());
+    assert!(secret_storage.open_secret_store(&old_key).await.is_err());
+    assert_matches!(recovery.confirm_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
+}
+
+/// Changed for Dirac: a new key the user did not keep is dropped, and the
+/// old one goes on working.
+#[async_test]
+async fn test_staged_recovery_key_that_is_dropped_leaves_the_old_one() {
+    let (client, _server, account_data, old_id, old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    let staged = recovery.stage_key(Some(" a passphrase with spaces ")).await.unwrap();
+    recovery.abandon_key(&staged.key_id).await.unwrap();
+
+    assert_eq!(account_data.default_key(), old_id);
+    assert_eq!(account_data.master_key_copies(), vec![old_id]);
+    assert_eq!(
+        account_data.get(&format!("m.secret_storage.key.{}", staged.key_id)),
+        Some(json!({}))
+    );
+    client.encryption().secret_storage().open_secret_store(&old_key).await.unwrap();
+}
+
+/// Changed for Dirac: a change that an exit interrupted before the new key
+/// became the default one is dropped when the client starts again.
+#[async_test]
+async fn test_interrupted_key_change_before_the_switch_is_dropped() {
+    let (client, _server, account_data, old_id, old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    let _staged = recovery.stage_key(None).await.unwrap();
+    // The app exits; at the next start:
+    recovery.resume_key_change().await.unwrap();
+
+    assert_eq!(account_data.default_key(), old_id);
+    assert_eq!(account_data.master_key_copies(), vec![old_id]);
+    client.encryption().secret_storage().open_secret_store(&old_key).await.unwrap();
+}
+
+/// Changed for Dirac: the server took the new default key but the answer was
+/// lost, and the app exited between the two writes; the change is finished
+/// when the client starts again, never rolled back under the user's new key.
+#[async_test]
+async fn test_key_change_whose_switch_was_answered_late_is_finished() {
+    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+    let secret_storage = client.encryption().secret_storage();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    account_data.lose_the_answer_to("m.secret_storage.default_key");
+    recovery.confirm_key(&staged.key_id).await.unwrap_err();
+    assert_eq!(account_data.default_key(), staged.key_id);
+    let mut both = vec![old_id.clone(), staged.key_id.clone()];
+    both.sort();
+    assert_eq!(account_data.master_key_copies(), both, "the old copies are still there");
+
+    // The app exits; at the next start:
+    recovery.resume_key_change().await.unwrap();
+
+    assert_eq!(account_data.master_key_copies(), vec![staged.key_id.clone()]);
+    assert_eq!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
+    secret_storage.open_secret_store(&staged.recovery_key).await.unwrap();
 }
