@@ -1,3 +1,5 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+
 use std::assert_matches;
 
 use futures_util::FutureExt;
@@ -7,7 +9,10 @@ use matrix_sdk::{
     test_utils::{logged_in_client_with_server, mocks::MatrixMockServer},
 };
 use matrix_sdk_test::async_test;
-use ruma::{owned_device_id, owned_user_id, user_id};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, events::AnySyncMessageLikeEvent, owned_device_id, owned_user_id,
+    room_id, user_id,
+};
 use serde_json::json;
 use wiremock::{
     Mock, ResponseTemplate,
@@ -254,6 +259,73 @@ async fn test_unchecked_mutual_verification() {
         .expect("alice sees bob's device");
     assert!(alice_bob_device.is_verified());
     assert!(alice_bob_device.is_verified_with_cross_signing());
+}
+
+// Changed for Dirac: a request read from the room's history is taken in.
+#[async_test]
+async fn test_request_read_from_the_history_is_taken_in() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+
+    let alice_id = owned_user_id!("@alice:example.org");
+    let alice = server
+        .client_builder_for_crypto_end_to_end(&alice_id, &owned_device_id!("4L1C3"))
+        .build()
+        .await;
+    let bob_id = owned_user_id!("@bob:example.org");
+    let bob_device_id = owned_device_id!("B0B0B0B0B");
+    let bob = server.client_builder_for_crypto_end_to_end(&bob_id, &bob_device_id).build().await;
+    bootstrap_cross_signing(&alice).await;
+    bootstrap_cross_signing(&bob).await;
+    server.mock_sync().ok_and_run(&alice, |_builder| {}).await;
+    server.mock_sync().ok_and_run(&bob, |_builder| {}).await;
+    {
+        let olm = alice.olm_machine_for_testing().await;
+        olm.as_ref().unwrap().update_tracked_users([bob_id.as_ref()]).await.unwrap();
+    }
+    server.mock_sync().ok_and_run(&alice, |_builder| {}).await;
+    assert!(alice.encryption().get_device(&bob_id, &bob_device_id).await.unwrap().is_some());
+
+    // Bob asked in the room before Alice joined it, so no sync brought it.
+    let event_id = "$request_before_the_join";
+    let request: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.room.message",
+        "event_id": event_id,
+        "sender": bob_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": {
+            "msgtype": "m.key.verification.request",
+            "body": "Bob is asking to verify your key",
+            "from_device": bob_device_id,
+            "methods": ["m.sas.v1"],
+            "to": alice_id,
+        },
+    }))
+    .unwrap();
+    let room_id = room_id!("!direct:example.org");
+    assert!(alice.encryption().get_verification_request(&bob_id, event_id).await.is_none());
+
+    alice.encryption().receive_room_verification_event(room_id, &request).await.unwrap();
+
+    let taken = alice
+        .encryption()
+        .get_verification_request(&bob_id, event_id)
+        .await
+        .expect("the request read from the history is known");
+    assert_eq!(taken.room_id(), Some(room_id));
+    assert!(!taken.we_started());
+
+    // A message that is not a request is not one.
+    let message: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.room.message",
+        "event_id": "$hello",
+        "sender": bob_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": { "msgtype": "m.text", "body": "hello" },
+    }))
+    .unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &message).await.unwrap();
+    assert!(alice.encryption().get_verification_request(&bob_id, "$hello").await.is_none());
 }
 
 #[async_test]

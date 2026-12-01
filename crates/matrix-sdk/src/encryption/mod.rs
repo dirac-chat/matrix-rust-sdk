@@ -63,7 +63,8 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
+    UserId,
     api::{
         client::{
             keys::{get_keys, upload_keys, upload_signing_keys},
@@ -79,9 +80,13 @@ use ruma::{
         error::{ErrorBody, StandardErrorBody},
     },
     assign,
-    events::room::{
-        MediaSource, ThumbnailInfo,
-        member::{MembershipChange, OriginalSyncRoomMemberEvent},
+    events::{
+        AnySyncMessageLikeEvent, SyncMessageLikeEvent,
+        room::{
+            MediaSource, ThumbnailInfo,
+            member::{MembershipChange, OriginalSyncRoomMemberEvent},
+            message::MessageType,
+        },
     },
 };
 #[cfg(feature = "experimental-send-custom-to-device")]
@@ -1843,6 +1848,49 @@ impl Encryption {
 
         olm.get_verification_request(user_id, flow_id)
             .map(|r| VerificationRequest { inner: r, client: self.client.clone() })
+    }
+
+    // Changed for Dirac: an entry for verification events that no sync
+    // brings, so that a request sent to the user before they joined the room
+    // can still be answered.
+    /// Take in a verification event of a room that was read from its history
+    /// rather than received in a sync.
+    ///
+    /// The sync gives a room that was just joined only its latest events, so
+    /// a verification request that another user sent to the room before the
+    /// user joined it never reaches the verification machine. An application
+    /// that reads the room's recent history after a join can hand such an
+    /// event over here, and then find the request with
+    /// [`Encryption::get_verification_request`]. Events that are not about
+    /// verification are ignored, and so is a request that is too old, as in
+    /// a sync.
+    pub async fn receive_room_verification_event(
+        &self,
+        room_id: &RoomId,
+        event: &AnySyncMessageLikeEvent,
+    ) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else {
+            return Ok(());
+        };
+        let relevant = match event {
+            AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(original)) => {
+                matches!(original.content.msgtype, MessageType::VerificationRequest(_))
+            }
+            AnySyncMessageLikeEvent::KeyVerificationReady(_)
+            | AnySyncMessageLikeEvent::KeyVerificationStart(_)
+            | AnySyncMessageLikeEvent::KeyVerificationCancel(_)
+            | AnySyncMessageLikeEvent::KeyVerificationAccept(_)
+            | AnySyncMessageLikeEvent::KeyVerificationKey(_)
+            | AnySyncMessageLikeEvent::KeyVerificationMac(_)
+            | AnySyncMessageLikeEvent::KeyVerificationDone(_) => true,
+            _ => false,
+        };
+        if relevant {
+            olm.receive_verification_event(&event.clone().into_full_event(room_id.to_owned()))
+                .await?;
+        }
+        Ok(())
     }
 
     /// Get a specific device of a user.
