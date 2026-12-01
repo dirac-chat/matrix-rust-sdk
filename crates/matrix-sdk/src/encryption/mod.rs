@@ -2223,6 +2223,47 @@ impl Encryption {
         export
     }
 
+    /// Export E2EE keys that match the given predicate, like
+    /// [`Encryption::export_room_keys_to_string`], with a key derivation of
+    /// the caller's.
+    ///
+    /// On WebAssembly, [`Encryption::export_room_keys_to_string`] runs its
+    /// 500,000 rounds of PBKDF2 on the thread that runs the client, which
+    /// stalls everything else the client does for seconds. A caller with the
+    /// platform's own PBKDF2 at hand, such as WebCrypto's, which does not
+    /// occupy the thread, gives it here.
+    ///
+    /// # Arguments
+    ///
+    /// - `derive` - Given a new random salt and the number of rounds, returns
+    ///   the 64 bytes that PBKDF2 with HMAC-SHA-512 makes of the passphrase
+    ///   with them, as [`encrypt_room_key_export_with`] describes.
+    ///
+    /// - `predicate` - As for [`Encryption::export_room_keys_to_string`].
+    ///
+    /// [`encrypt_room_key_export_with`]: matrix_sdk_base::crypto::encrypt_room_key_export_with
+    pub async fn export_room_keys_to_string_with<D, F>(
+        &self,
+        derive: D,
+        predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
+    ) -> Result<String>
+    where
+        D: FnOnce(Vec<u8>, u32) -> F,
+        F: Future<Output = Result<Vec<u8>, String>>,
+    {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        let keys = olm.store().export_room_keys(predicate).await?;
+
+        matrix_sdk_base::crypto::encrypt_room_key_export_with(&keys, 500_000, derive)
+            .await
+            .map_err(|error| match error {
+                KeyExportError::Json(error) => Error::SerdeJson(error),
+                error => Error::UnknownError(Box::new(error)),
+            })
+    }
+
     /// Import E2EE keys from the given file path.
     ///
     /// # Arguments
@@ -2309,6 +2350,43 @@ impl Encryption {
         let import = tokio::task::spawn_blocking(decrypt).await.expect("Task join error")?;
         #[cfg(target_family = "wasm")]
         let import = decrypt()?;
+
+        let ret = olm.store().import_exported_room_keys(import, |_, _| {}).await?;
+
+        self.backups().maybe_trigger_backup();
+
+        Ok(ret)
+    }
+
+    /// Import E2EE keys from the content of a key export, like
+    /// [`Encryption::import_room_keys_from_string`], with a key derivation of
+    /// the caller's.
+    ///
+    /// See [`Encryption::export_room_keys_to_string_with`] for why.
+    ///
+    /// # Arguments
+    ///
+    /// - `export` - The content of the key export.
+    /// - `derive` - Given the salt and the number of rounds the export names,
+    ///   returns the 64 bytes that PBKDF2 with HMAC-SHA-512 makes of the
+    ///   passphrase with them, as [`decrypt_room_key_export_with`] describes.
+    ///
+    /// [`decrypt_room_key_export_with`]: matrix_sdk_base::crypto::decrypt_room_key_export_with
+    pub async fn import_room_keys_from_string_with<D, F>(
+        &self,
+        export: String,
+        derive: D,
+    ) -> Result<RoomKeyImportResult, RoomKeyImportError>
+    where
+        D: FnOnce(Vec<u8>, u32) -> F,
+        F: Future<Output = Result<Vec<u8>, String>>,
+    {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(RoomKeyImportError::StoreClosed)?;
+
+        let import =
+            matrix_sdk_base::crypto::decrypt_room_key_export_with(export.as_bytes(), derive)
+                .await?;
 
         let ret = olm.store().import_exported_room_keys(import, |_, _| {}).await?;
 
@@ -3268,6 +3346,78 @@ mod tests {
                 },
             }
         })
+    }
+
+    #[async_test]
+    async fn test_room_keys_travel_with_a_derivation_of_the_callers() {
+        // A key export the crypto crate's tests use, made with the passphrase
+        // "1234".
+    const TEST_EXPORT: &str = "\
+        -----BEGIN MEGOLM SESSION DATA-----\n\
+        Af7mGhlzQ+eGvHu93u0YXd3D/+vYMs3E7gQqOhuCtkvGAAAAASH7pEdWvFyAP1JUisAcpEo\n\
+        Xke2Q7Kr9hVl/SCc6jXBNeJCZcrUbUV4D/tRQIl3E9L4fOk928YI1J+3z96qiH0uE7hpsCI\n\
+        CkHKwjPU+0XTzFdIk1X8H7sZ+MD/2Sg/q3y8rtUjz7uEj4GUTnb+9SCOTVmJsRfqgUpM1CU\n\
+        bDLytHf1JkohY4tWEgpsCc67xdzgodjr12qYrfg/zNm3LGpxlrffJknw4rk5QFTj4kMbqbD\n\
+        ZZgDTni+HxRTDGge2J620lMOiznvXX+H09Rwruqx5aJvvaaKd86jWRpiO2oSFqHn4u5ONl9\n\
+        41uzm62Sj0eIm6ZbA9NQs87jQw4LxsejhZVL+NdjIg80zVSBTWhTdo0DTnbFSNP4ReOiz0U\n\
+        XosOF8A5T8Vdx2nvA0GXltfcHKVKQYh/LJAkNQ7P9UYL4ae/5TtQZkhB1KxCLTRWqADCl53\n\
+        uBMGpG53EMgY6G6K2DEIOkcv7sdXQF5WpemiSWZqJRWj+cjfs9BpCTbkp/rszWFl2TniWpR\n\
+        RqIbT2jORlN4rTvdtF0F4z1pqP4qWyR3sLNTkXm9CFRzWADNG0RDZKxbCoo6RPvtaCTfaHo\n\
+        SwfvzBS6CjfAG+FOugpV48o7+XetaUUPZ6/tZSPhCdeV8eP9q5r0QwWeXFogzoNzWt4HYx9\n\
+        MdXxzD+f0mtg5gzehrrEEARwI2bCvPpHxlt/Na9oW/GBpkjwR1LSKgg4CtpRyWngPjdEKpZ\n\
+        GYW19pdjg0qdXNk/eqZsQTsNWVo6A\n\
+        -----END MEGOLM SESSION DATA-----\
+    ";
+
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let encryption = client.encryption();
+
+        // The spec's derivation, done by the caller, counting its calls.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let derive = |passphrase: &'static str| {
+            let calls = &calls;
+            move |salt: Vec<u8>, rounds: u32| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let mut expanded = vec![0u8; 64];
+                pbkdf2::pbkdf2::<hmac::Hmac<sha2::Sha512>>(
+                    passphrase.as_bytes(),
+                    &salt,
+                    rounds,
+                    &mut expanded,
+                )
+                .unwrap();
+                async move { Ok(expanded) }
+            }
+        };
+
+        let imported = encryption
+            .import_room_keys_from_string_with(TEST_EXPORT.to_owned(), derive("1234"))
+            .await
+            .unwrap();
+        assert!(imported.imported_count > 0);
+        assert_eq!(imported.imported_count, imported.total_count);
+
+        // An export made with the derivation opens with the passphrase alone,
+        // and holds the keys the device has.
+        let export =
+            encryption.export_room_keys_to_string_with(derive("kettle"), |_| true).await.unwrap();
+        let again = encryption.import_room_keys_from_string(export, "kettle").await.unwrap();
+        assert_eq!((again.imported_count, again.total_count), (0, imported.total_count));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // A derivation that fails says so.
+        let failed = encryption
+            .import_room_keys_from_string_with(TEST_EXPORT.to_owned(), |_, _| async {
+                Err("no derivation".to_owned())
+            })
+            .await;
+        assert_matches::assert_matches!(
+            failed,
+            Err(crate::error::RoomKeyImportError::Export(
+                super::KeyExportError::KeyDerivation(_)
+            ))
+        );
     }
 
     // The following three tests test that we can detect whether the user has

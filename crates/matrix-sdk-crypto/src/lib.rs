@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 // Copyright 2024 Damir Jelić
 //
@@ -92,7 +93,8 @@ pub use error::{
 };
 pub use file_encryption::{
     AttachmentDecryptor, AttachmentEncryptor, DecryptorError, KeyExportError, MediaEncryptionInfo,
-    decrypt_room_key_export, encrypt_room_key_export,
+    decrypt_room_key_export, decrypt_room_key_export_with, encrypt_room_key_export,
+    encrypt_room_key_export_with,
 };
 pub use gossiping::{GossipRequest, GossippedSecret};
 pub use identities::{

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -132,9 +133,18 @@ impl AesHmacSha2Key {
                  HMAC being able to be initialized with any input size",
             );
 
-        let (aes_key, mac_key) = Self::split_keys(&expanded_keys);
+        let key = Self::from_expanded_passphrase(&expanded_keys);
 
         expanded_keys.zeroize();
+
+        key
+    }
+
+    /// Create a [`AesHmacSha2Key`] from the 64 bytes that
+    /// [`AesHmacSha2Key::from_passphrase`] expands a passphrase into, when
+    /// something else did the expansion.
+    pub(crate) fn from_expanded_passphrase(expanded_keys: &[u8; KEY_SIZE * 2]) -> Self {
+        let (aes_key, mac_key) = Self::split_keys(expanded_keys);
 
         Self { aes_key, mac_key }
     }

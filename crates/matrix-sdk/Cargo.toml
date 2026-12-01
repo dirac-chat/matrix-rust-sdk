@@ -210,10 +210,12 @@ assert-json-diff.workspace = true
 assert_matches.workspace = true
 dirs = "7.0.0"
 futures-executor.workspace = true
+hmac.workspace = true
 insta.workspace = true
 matrix-sdk-base = { workspace = true, features = ["testing"] }
 matrix-sdk-test.workspace = true
 matrix-sdk-test-utils.workspace = true
+pbkdf2.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls"] }
