@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -303,8 +304,11 @@ impl RoomListService {
     /// using the [`SyncService`](crate::sync_service::SyncService) instead.
     #[doc(hidden)]
     pub fn sync(&self) -> impl Stream<Item = Result<(), Error>> + '_ {
+        // Listen for a stop from now on, not from the first poll: a stop asked
+        // for in between would otherwise be lost.
+        let sync = self.sliding_sync.sync();
+
         stream! {
-            let sync = self.sliding_sync.sync();
             let mut sync = pin!(sync);
 
             // This is a state machine implementation. Things happen in this

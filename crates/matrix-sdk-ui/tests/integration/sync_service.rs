@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -464,4 +465,31 @@ async fn test_sync_service_offline_mode_restarting() {
 
     assert_next_matches_with_timeout!(states, 2000, State::Running);
     assert_next_matches_with_timeout!(states, 2000, State::Offline);
+}
+
+#[async_test]
+async fn test_sync_service_stop_right_after_start() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let _guard = setup_mocking_sliding_sync_server(
+        &server,
+        Arc::new(Mutex::new(0)),
+        Arc::new(Mutex::new(0)),
+    )
+    .await;
+
+    let sync_service = SyncService::builder(client).build().await.unwrap();
+    let mut states = sync_service.state();
+
+    // Stop before either sync loop had the chance to run.
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    matrix_sdk::timeout::timeout(sync_service.stop(), Duration::from_secs(5))
+        .await
+        .expect("the stop was lost before the sync loops started");
+
+    assert_next_matches!(states, State::Idle);
+    assert!(!sync_service.is_supervisor_running().await);
+    assert!(sync_service.try_get_encryption_sync_permit().is_some());
 }

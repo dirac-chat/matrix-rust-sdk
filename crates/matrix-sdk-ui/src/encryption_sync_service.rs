@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -231,12 +232,14 @@ impl EncryptionSyncService {
         &self,
         permit: OwnedMutexGuard<EncryptionSyncPermit>,
     ) -> impl Stream<Item = Result<(), Error>> + '_ {
+        // Listen for a stop from now on, not from the first poll: a stop asked
+        // for in between would otherwise be lost.
+        let sync = self.sliding_sync.sync();
+
         stream!({
             // Move the permit into the stream, so that it's held for as long as
             // the stream is alive.
             let _permit = permit;
-
-            let sync = self.sliding_sync.sync();
 
             let mut sync = pin!(sync);
 
