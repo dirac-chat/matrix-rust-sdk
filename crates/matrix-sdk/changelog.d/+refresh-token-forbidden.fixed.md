@@ -1,3 +1,6 @@
 A homeserver that refuses a refresh token with a 403 and `M_FORBIDDEN`, as
-Tuwunel does for a token it doesn't know, signs the user out again:
-`SessionChange::UnknownToken` is broadcast, as for a 401 and `M_UNKNOWN_TOKEN`.
+Tuwunel does for a token it doesn't know, signs the user out again once
+`GET /account/whoami` confirms that the access token is unknown too (a 401 and
+`M_UNKNOWN_TOKEN` without `soft_logout`): `SessionChange::UnknownToken` is
+broadcast and the request fails with that answer. Any other answer, as from a
+proxy or an access rule in front of the homeserver, keeps the session.

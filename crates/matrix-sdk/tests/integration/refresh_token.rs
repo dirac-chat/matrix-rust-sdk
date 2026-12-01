@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -363,6 +364,106 @@ async fn test_refresh_token_transient_failure_is_not_a_logout() {
 
     // The refresh never reached a verdict, so the session is not over.
     assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+/// A client with a session that can be refreshed, and its session changes.
+async fn refreshing_client(
+    server: &MatrixMockServer,
+) -> (matrix_sdk::Client, tokio::sync::broadcast::Receiver<SessionChange>) {
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    let changes = client.subscribe_to_session_changes();
+    (client, changes)
+}
+
+/// Tuwunel's answer to a refresh token it doesn't know.
+async fn mock_refresh_forbidden(server: &MatrixMockServer) {
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with_code_and_json(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "Refresh token is unrecognized." }),
+        )
+        .expect(1)
+        .named("`POST /refresh` forbidden")
+        .mount()
+        .await;
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_ends_the_session_once_the_access_token_is_unknown() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_refresh_forbidden(&server).await;
+    // The request itself, then the check after the refused refresh.
+    server.mock_who_am_i().error_unknown_token(false).expect(2).mount().await;
+
+    let res = client.whoami().await;
+    assert_let!(Err(error) = res);
+    assert_let!(Some(ErrorKind::UnknownToken(data)) = error.client_api_error_kind());
+    assert!(!data.soft_logout);
+
+    assert_let!(Ok(SessionChange::UnknownToken(data)) = changes.try_recv());
+    assert!(!data.soft_logout);
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_keeps_the_session_of_an_expired_access_token() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_refresh_forbidden(&server).await;
+    server.mock_who_am_i().error_unknown_token(true).expect(2).mount().await;
+
+    assert_let!(
+        Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = client.whoami().await
+    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(client.session_tokens(), Some(session().tokens));
+}
+
+#[async_test]
+async fn test_refresh_token_forbidden_keeps_the_session_of_a_known_access_token() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_refresh_forbidden(&server).await;
+    server.mock_who_am_i().error_unknown_token(false).mock_once().with_priority(1).mount().await;
+    server.mock_who_am_i().ok().expect(1).mount().await;
+
+    assert_let!(
+        Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = client.whoami().await
+    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(client.session_tokens(), Some(session().tokens));
+}
+
+#[async_test]
+async fn test_refresh_token_refused_otherwise_keeps_the_session() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with_code_and_json(
+            403,
+            json!({ "errcode": "M_USER_SUSPENDED", "error": "This account is suspended." }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+    // Only the request itself: an answer other than `M_FORBIDDEN` is not
+    // checked any further.
+    server.mock_who_am_i().error_unknown_token(false).expect(1).mount().await;
+
+    assert_let!(
+        Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(_))) = client.whoami().await
+    );
+    assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(client.session_tokens(), Some(session().tokens));
 }
 
 #[async_test]

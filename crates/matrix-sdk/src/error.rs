@@ -737,13 +737,11 @@ impl RefreshTokenError {
             Self::RefreshTokenRequired => Some(UnknownTokenErrorData::default()),
 
             Self::MatrixAuth(error) => {
-                match (error.as_client_api_error()?.status_code, error.client_api_error_kind()?) {
-                    (StatusCode::UNAUTHORIZED, ErrorKind::UnknownToken(data)) => Some(data.clone()),
-                    // Some homeservers, such as Tuwunel, refuse a refresh token
-                    // they don't know with `M_FORBIDDEN` instead.
-                    (StatusCode::FORBIDDEN, ErrorKind::Forbidden) => {
-                        Some(UnknownTokenErrorData::default())
-                    }
+                if error.as_client_api_error()?.status_code != StatusCode::UNAUTHORIZED {
+                    return None;
+                }
+                match error.client_api_error_kind()? {
+                    ErrorKind::UnknownToken(data) => Some(data.clone()),
                     _ => None,
                 }
             }
@@ -755,6 +753,19 @@ impl RefreshTokenError {
             )
             .then(UnknownTokenErrorData::default),
         }
+    }
+
+    /// Whether the homeserver refused the refresh with a 403 and `M_FORBIDDEN`.
+    ///
+    /// Tuwunel answers so for a refresh token it doesn't know. So may a proxy,
+    /// an access rule or a maintenance gate in front of a homeserver that
+    /// still knows the session, so on its own it doesn't end the session.
+    pub(crate) fn is_forbidden(&self) -> bool {
+        let Self::MatrixAuth(error) = self else {
+            return false;
+        };
+        error.as_client_api_error().is_some_and(|error| error.status_code == StatusCode::FORBIDDEN)
+            && matches!(error.client_api_error_kind(), Some(ErrorKind::Forbidden))
     }
 }
 
@@ -904,13 +915,14 @@ mod tests {
             Some(data) => assert!(data.soft_logout)
         );
 
-        // Tuwunel's answer to a refresh token it doesn't know.
+        // Tuwunel's answer to a refresh token it doesn't know is not enough on
+        // its own: something in front of the homeserver may answer the same.
         assert_matches!(
             rejection(
                 StatusCode::FORBIDDEN,
                 r#"{"errcode": "M_FORBIDDEN", "error": "Refresh token is unrecognized."}"#,
             ),
-            Some(data) => assert!(!data.soft_logout)
+            None
         );
 
         assert_matches!(
@@ -925,6 +937,30 @@ mod tests {
             rejection(StatusCode::FORBIDDEN, r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "No"}"#),
             None
         );
+    }
+
+    #[test]
+    fn test_forbidden_refresh() {
+        let forbidden = |status_code, body| {
+            let HttpError::RefreshToken(error) = refresh_failure(status_code, body) else {
+                unreachable!("refresh_failure() makes a refresh error");
+            };
+            error.is_forbidden()
+        };
+
+        assert!(forbidden(
+            StatusCode::FORBIDDEN,
+            r#"{"errcode": "M_FORBIDDEN", "error": "Refresh token is unrecognized."}"#,
+        ));
+        assert!(!forbidden(
+            StatusCode::UNAUTHORIZED,
+            r#"{"errcode": "M_UNKNOWN_TOKEN", "error": "Unknown refresh token"}"#,
+        ));
+        assert!(!forbidden(
+            StatusCode::FORBIDDEN,
+            r#"{"errcode": "M_USER_SUSPENDED", "error": "Suspended"}"#,
+        ));
+        assert!(!forbidden(StatusCode::FORBIDDEN, "<html>Forbidden</html>"));
     }
 
     #[test]

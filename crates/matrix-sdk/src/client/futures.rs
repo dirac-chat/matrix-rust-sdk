@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,8 +22,8 @@ use js_int::UInt;
 use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm, boxed_into_future};
 use ruma::api::{
     OutgoingRequest,
-    client::media,
-    error::{ErrorKind, FromHttpResponseError},
+    client::{account::whoami, media},
+    error::{ErrorKind, FromHttpResponseError, UnknownTokenErrorData},
     path_builder::PathBuilder,
 };
 use tracing::{error, trace};
@@ -133,6 +134,15 @@ where
                             // The refresh was denied, signal to sign out the
                             // user.
                             client.broadcast_unknown_token(&rejection);
+                        } else if refresh_error.is_forbidden()
+                            && let Some((error, rejection)) = unknown_access_token(client).await
+                        {
+                            error!(
+                                "Token refresh: the refresh token was refused \
+                                 and the access token is unknown: {refresh_error}"
+                            );
+                            client.broadcast_unknown_token(&rejection);
+                            return Err(error);
                         } else {
                             trace!("Token refresh: the refresh request itself failed.");
                         }
@@ -143,6 +153,34 @@ where
                 trace!("Token refresh: Refresh succeeded, retrying request.");
                 Ok(RetryRequest::Yes)
             }
+        }
+
+        /// Asks the homeserver whether it still knows the access token, after
+        /// it refused the refresh token with a 403 and `M_FORBIDDEN`.
+        ///
+        /// Tuwunel refuses a refresh token it doesn't know that way, instead of
+        /// with the 401 and `M_UNKNOWN_TOKEN` the spec asks for. So may a
+        /// proxy, an access rule or a maintenance gate in front of a homeserver
+        /// that still knows the session. The session is over only if the
+        /// homeserver also answers that it doesn't know the access token, and
+        /// not because it expired: then the error of that answer is returned.
+        /// Any other answer keeps the session.
+        async fn unknown_access_token(
+            client: &Client,
+        ) -> Option<(HttpError, UnknownTokenErrorData)> {
+            // Not through `Client::send()`, which would try to refresh again.
+            let error = client
+                .send_inner(whoami::v3::Request::new(), None, Default::default())
+                .await
+                .err()?;
+            if error.as_client_api_error()?.status_code != http::StatusCode::UNAUTHORIZED {
+                return None;
+            }
+            let data = match error.client_api_error_kind()? {
+                ErrorKind::UnknownToken(data) if !data.soft_logout => data.clone(),
+                _ => return None,
+            };
+            Some((error, data))
         }
 
         let Self { client, request, config, send_progress } = self;
