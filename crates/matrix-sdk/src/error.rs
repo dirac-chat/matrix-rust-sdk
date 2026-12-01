@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -736,11 +737,13 @@ impl RefreshTokenError {
             Self::RefreshTokenRequired => Some(UnknownTokenErrorData::default()),
 
             Self::MatrixAuth(error) => {
-                if error.as_client_api_error()?.status_code != StatusCode::UNAUTHORIZED {
-                    return None;
-                }
-                match error.client_api_error_kind()? {
-                    ErrorKind::UnknownToken(data) => Some(data.clone()),
+                match (error.as_client_api_error()?.status_code, error.client_api_error_kind()?) {
+                    (StatusCode::UNAUTHORIZED, ErrorKind::UnknownToken(data)) => Some(data.clone()),
+                    // Some homeservers, such as Tuwunel, refuse a refresh token
+                    // they don't know with `M_FORBIDDEN` instead.
+                    (StatusCode::FORBIDDEN, ErrorKind::Forbidden) => {
+                        Some(UnknownTokenErrorData::default())
+                    }
                     _ => None,
                 }
             }
@@ -881,6 +884,46 @@ mod tests {
             RetryKind::Transient { retry_after: Some(delay) } => {
                 assert_eq!(delay, Duration::from_secs(2));
             }
+        );
+    }
+
+    #[test]
+    fn test_session_rejection_of_a_failed_refresh() {
+        let rejection = |status_code, body| {
+            let HttpError::RefreshToken(error) = refresh_failure(status_code, body) else {
+                unreachable!("refresh_failure() makes a refresh error");
+            };
+            error.session_rejection()
+        };
+
+        assert_matches!(
+            rejection(
+                StatusCode::UNAUTHORIZED,
+                r#"{"errcode": "M_UNKNOWN_TOKEN", "error": "Token is not active", "soft_logout": true}"#,
+            ),
+            Some(data) => assert!(data.soft_logout)
+        );
+
+        // Tuwunel's answer to a refresh token it doesn't know.
+        assert_matches!(
+            rejection(
+                StatusCode::FORBIDDEN,
+                r#"{"errcode": "M_FORBIDDEN", "error": "Refresh token is unrecognized."}"#,
+            ),
+            Some(data) => assert!(!data.soft_logout)
+        );
+
+        assert_matches!(
+            rejection(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests"}"#,
+            ),
+            None
+        );
+        assert_matches!(rejection(StatusCode::BAD_GATEWAY, ""), None);
+        assert_matches!(
+            rejection(StatusCode::FORBIDDEN, r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "No"}"#),
+            None
         );
     }
 
