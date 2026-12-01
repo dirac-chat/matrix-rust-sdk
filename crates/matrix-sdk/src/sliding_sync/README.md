@@ -41,7 +41,7 @@ of Sliding Sync, and must be provided when getting a builder:
 # let client = Client::new(homeserver).await?;
 let sliding_sync_builder = client
     .sliding_sync("main-sync")?
-    .version(Version::Native);
+    .version(Version::Unstable);
 
 # anyhow::Ok(())
 # };
@@ -68,10 +68,10 @@ are **inclusive**) like so:
 
 ```rust
 # use matrix_sdk::sliding_sync::{SlidingSyncList, SlidingSyncMode};
-use ruma::{api::client::sync::sync_events::v5 as http, assign};
+use ruma::{api::client::sync::sync_events::msc4186 as http, assign};
 
 let list_builder = SlidingSyncList::builder("main_list")
-    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=9))
+    .sync_mode(SlidingSyncMode::new_selective().range(0..=9))
     .filters(Some(assign!(
         http::request::ListFilters::default(), { is_invite: Some(true)}
     )));
@@ -209,7 +209,8 @@ sure to look at both for all subscribed objects.
 In full, this typically looks like this:
 
 ```rust,no_run
-# use futures_util::{pin_mut, StreamExt};
+# use std::pin::pin;
+# use futures_util::StreamExt;
 # use matrix_sdk::Client;
 # use tracing::{error, info};
 # use url::Url;
@@ -225,7 +226,7 @@ let sliding_sync = client
 let stream = sliding_sync.sync();
 
 // continuously poll for updates
-pin_mut!(stream);
+let mut stream = pin!(stream);
 
 loop {
     let update = match stream.next().await {
@@ -320,11 +321,11 @@ whenever a new set of timeline items is received by the server.
 
 ```rust,no_run
 use matrix_sdk::{Client, sliding_sync::{SlidingSyncList, SlidingSyncMode, Version}};
-use ruma::{api::client::sync::sync_events::v5 as http, assign, events::StateEventType};
+use ruma::{api::client::sync::sync_events::msc4186 as http, assign, events::StateEventType};
 use tracing::{warn, error, info, debug};
-use futures_util::{pin_mut, StreamExt};
+use futures_util::StreamExt;
 use url::Url;
-use std::future::ready;
+use std::{future::ready, pin::pin};
 # async {
 # let homeserver = Url::parse("http://example.com")?;
 # let client = Client::new(homeserver).await?;
@@ -332,13 +333,13 @@ let full_sync_list_name = "full-sync".to_owned();
 let active_list_name = "active-list".to_owned();
 let sliding_sync_builder = client
     .sliding_sync("main-sync")?
-    .version(Version::Native)
+    .version(Version::Unstable)
     .with_account_data_extension(
         assign!(http::request::AccountData::default(), { enabled: Some(true) }),
     ) // we enable the account-data extension
-    .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true) })) // and the e2ee extension
+    .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true })) // and the e2ee extension
     .with_to_device_extension(
-        assign!(http::request::ToDevice::default(), { enabled: Some(true) }),
+        assign!(http::request::ToDevice::default(), { enabled: true }),
     ); // and the to-device extension
 
 let full_sync_list = SlidingSyncList::builder(&full_sync_list_name)
@@ -348,7 +349,7 @@ let full_sync_list = SlidingSyncList::builder(&full_sync_list_name)
      ]); // only want to know if the room is encrypted
 
 let active_list = SlidingSyncList::builder(&active_list_name) // the active window
-    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=9))  // sync up the specific range only, first 10 items
+    .sync_mode(SlidingSyncMode::new_selective().range(0..=9))  // sync up the specific range only, first 10 items
     .timeline_limit(5u32) // add the last 5 timeline items for room preview and faster timeline loading
     .required_state(vec![ // we want to know immediately:
         (StateEventType::RoomEncryption, "".to_owned()), // is it encrypted
@@ -368,7 +369,7 @@ tokio::spawn(async move {
     let (_rooms, rooms_stream) = client.rooms_stream();
     // do something with `_rooms`
 
-    pin_mut!(rooms_stream);
+    let mut rooms_stream = pin!(rooms_stream);
     while let Some(_room) = rooms_stream.next().await {
         info!("a room has been updated");
     }
@@ -377,7 +378,7 @@ tokio::spawn(async move {
 let stream = sliding_sync.sync();
 
 // continuously poll for updates
-pin_mut!(stream);
+let mut stream = pin!(stream);
 loop {
     let update = match stream.next().await {
         Some(Ok(u)) => {

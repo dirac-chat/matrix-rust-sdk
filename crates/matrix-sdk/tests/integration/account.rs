@@ -11,64 +11,35 @@ use ruma::{
     mxc_uri,
     profile::{ProfileFieldName, ProfileFieldValue},
 };
-use serde_json::json;
 use strass::assert_let;
-use wiremock::{
-    Mock, Request, ResponseTemplate,
-    matchers::{method, path},
-};
-
-use crate::logged_in_client_with_server;
 
 #[async_test]
 async fn test_account_deactivation() {
-    #[derive(serde::Deserialize)]
-    struct Parameters {
-        pub id_server: Option<String>,
-        pub erase: Option<bool>,
-    }
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
 
-    let (client, server) = logged_in_client_with_server().await;
+    // Check with an identity server.
+    let id_server = "FirstIdentityServer";
+    server
+        .mock_deactivate_account(Some(id_server), false)
+        .ok_with_success()
+        .mock_once()
+        .named("deactivate account with ID server")
+        .mount()
+        .await;
 
-    {
-        let _scope = Mock::given(method("POST"))
-            .and(path("/_matrix/client/r0/account/deactivate"))
-            .respond_with(|req: &Request| {
-                let params: Parameters = req.body_json().unwrap();
-                assert_eq!(params.id_server, Some("FirstIdentityServer".to_owned()));
-                assert_eq!(params.erase, None);
+    client.account().deactivate(Some(id_server), None, false).await.unwrap();
 
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "id_server_unbind_result": "success"
-                }))
-            })
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
+    // Check with the erase parameter.
+    server
+        .mock_deactivate_account(None, true)
+        .ok_with_success()
+        .mock_once()
+        .named("deactivate account with erase")
+        .mount()
+        .await;
 
-        assert!(
-            client.account().deactivate(Some("FirstIdentityServer"), None, false).await.is_ok()
-        );
-    }
-
-    {
-        let _scope = Mock::given(method("POST"))
-            .and(path("/_matrix/client/r0/account/deactivate"))
-            .respond_with(|req: &Request| {
-                let params: Parameters = req.body_json().unwrap();
-                assert_eq!(params.id_server, None);
-                assert_eq!(params.erase, Some(true));
-
-                ResponseTemplate::new(200).set_body_json(json!({
-                    "id_server_unbind_result": "success"
-                }))
-            })
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-
-        assert!(client.account().deactivate(None, None, true).await.is_ok());
-    }
+    client.account().deactivate(None, None, true).await.unwrap();
 }
 
 #[async_test]
@@ -260,10 +231,8 @@ async fn test_fetch_removed_avatar_url() {
 
     server
         .mock_get_profile_field(user_id, ProfileFieldName::AvatarUrl)
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            // This is what Synapse returns after calling Account::set_avatar_url(None).
-            json!({"avatar_url":null}),
-        ))
+        // This is what Synapse returns after calling Account::set_avatar_url(None).
+        .ok_with_value(Some(serde_json::Value::Null))
         .mock_once()
         .named("get avatar_url")
         .mount()
@@ -593,4 +562,101 @@ async fn test_fetch_user_profile_call_without_ts() {
     assert_eq!(profile.get_static::<Status>().unwrap(), None);
     let call = profile.get_static::<Call>().unwrap().unwrap();
     assert_eq!(call.call_joined_ts, None);
+}
+
+#[async_test]
+async fn test_set_image_pack_enabled_globally() {
+    use std::collections::BTreeMap;
+
+    use ruma::{
+        RoomId,
+        events::{
+            GlobalAccountDataEventType,
+            image_pack::rooms::{ImagePackRoomsEventContent, RoomImagePackMeta},
+        },
+        room_id,
+    };
+    use serde_json::json;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().unwrap();
+    let event_type = GlobalAccountDataEventType::ImagePackRooms;
+    let room_id = room_id!("!room:localhost");
+    let other_room_id = room_id!("!other:localhost");
+
+    let enabled = |rooms: &[(&RoomId, &[&str])]| {
+        ImagePackRoomsEventContent::new(
+            rooms
+                .iter()
+                .map(|(room_id, state_keys)| {
+                    let packs = state_keys
+                        .iter()
+                        .map(|state_key| ((*state_key).to_owned(), RoomImagePackMeta::new()))
+                        .collect::<BTreeMap<_, _>>();
+                    ((*room_id).to_owned(), packs)
+                })
+                .collect(),
+        )
+    };
+
+    // Without any enabled packs yet, enabling one creates the account data.
+    {
+        let _get = server
+            .mock_get_global_account_data(user_id, &event_type)
+            .respond_with_code_and_json(404, json!({ "errcode": "M_NOT_FOUND", "error": "" }))
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+        let _set = server
+            .mock_set_global_account_data(user_id, &event_type)
+            .expect_account_data(enabled(&[(room_id, &["pack"])]))
+            .ok()
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+
+        client.account().set_image_pack_enabled_globally(room_id, "pack", true).await.unwrap();
+    }
+
+    // Enabling another pack keeps the ones already enabled.
+    {
+        let _get = server
+            .mock_get_global_account_data(user_id, &event_type)
+            .ok(enabled(&[(room_id, &["pack"]), (other_room_id, &["other"])]))
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+        let _set = server
+            .mock_set_global_account_data(user_id, &event_type)
+            .expect_account_data(enabled(&[
+                (room_id, &["pack", "second"]),
+                (other_room_id, &["other"]),
+            ]))
+            .ok()
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+
+        client.account().set_image_pack_enabled_globally(room_id, "second", true).await.unwrap();
+    }
+
+    // Disabling the last enabled pack of a room removes the room.
+    {
+        let _get = server
+            .mock_get_global_account_data(user_id, &event_type)
+            .ok(enabled(&[(room_id, &["pack"]), (other_room_id, &["other"])]))
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+        let _set = server
+            .mock_set_global_account_data(user_id, &event_type)
+            .expect_account_data(enabled(&[(other_room_id, &["other"])]))
+            .ok()
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+
+        client.account().set_image_pack_enabled_globally(room_id, "pack", false).await.unwrap();
+    }
 }

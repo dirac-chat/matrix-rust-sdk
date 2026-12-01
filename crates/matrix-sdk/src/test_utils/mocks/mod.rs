@@ -19,6 +19,7 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
     sync::{Arc, Mutex, atomic::AtomicU32},
 };
 
@@ -29,19 +30,21 @@ use matrix_sdk_base::deserialized_responses::TimelineEvent;
 use matrix_sdk_base::recent_emojis::RecentEmojisContent;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, LeftRoomBuilder,
-    SyncResponseBuilder, event_factory::EventFactory, test_json,
+    SyncResponseBuilder, TestAuthToken, TestDevice, User, event_factory::EventFactory, test_json,
 };
 use percent_encoding::{AsciiSet, CONTROLS};
 use ruma::{
     DeviceId, EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedDeviceId, OwnedEventId,
-    OwnedOneTimeKeyId, OwnedRoomId, OwnedUserId, RoomId, ServerName, UserId,
+    OwnedOneTimeKeyId, OwnedRoomId, OwnedUserId, RoomId, RoomOrAliasId, ServerName, UserId,
     api::{
         client::{
             discovery::get_capabilities::v3::Capabilities,
             receipt::create_receipt::v3::ReceiptType,
+            retention::{RoomIdOrAllRooms, get_retention_configuration::msc1763::RetentionLimits},
             room::Visibility,
-            sync::sync_events::v5,
-            threads::get_thread_subscriptions_changes::unstable::{
+            session::login::v3::{DiscoveryInfo, HomeserverInfo, IdentityServerInfo},
+            sync::sync_events::msc4186,
+            threads::get_thread_subscriptions_changes::msc4308::{
                 ThreadSubscription, ThreadUnsubscription,
             },
             uiaa,
@@ -52,14 +55,20 @@ use ruma::{
     directory::PublicRoomsChunk,
     encryption::{CrossSigningKey, DeviceKeys, OneTimeKey},
     events::{
-        AnyStateEvent, AnySyncTimelineEvent, AnyTimelineEvent, GlobalAccountDataEventType,
-        MessageLikeEventType, RoomAccountDataEventType, StateEventType, receipt::ReceiptThread,
-        room::member::RoomMemberEvent,
+        AnyGlobalAccountDataEventContent, AnyStateEvent, AnySyncTimelineEvent, AnyTimelineEvent,
+        GlobalAccountDataEventType, MessageLikeEventType, RoomAccountDataEventType, StateEventType,
+        receipt::ReceiptThread,
+        room::{
+            member::{MembershipState, RoomMemberEvent},
+            retention::RoomRetentionEventContent,
+        },
+        tag::TagName,
     },
     media::Method,
+    presence::PresenceState,
     profile::{ProfileFieldName, ProfileFieldValue},
     push::RuleKind,
-    serde::Raw,
+    serde::{JsonObject, Raw},
     time::Duration,
 };
 use serde::{Deserialize, Serialize};
@@ -78,7 +87,9 @@ pub mod encryption;
 pub mod oauth;
 
 use super::client::MockClientBuilder;
-use crate::{Client, OwnedServerName, Room, SlidingSyncBuilder, room::IncludeRelations};
+use crate::{
+    Client, OwnedServerName, Room, SlidingSyncBuilder, room::IncludeRelations, sync::SyncResponse,
+};
 
 /// Structure used to store the crypto keys uploaded to the server. They will be
 /// served back to clients when requested.
@@ -300,8 +311,16 @@ impl MatrixMockServer {
     ///     .await;
     /// # anyhow::Ok(()) });
     /// ```
-    pub async fn sync_joined_room(&self, client: &Client, room_id: &RoomId) -> Room {
+    pub async fn sync_joined_room(&self, client: &Client, room_id: impl Into<OwnedRoomId>) -> Room {
         self.sync_room(client, JoinedRoomBuilder::new(room_id)).await
+    }
+
+    /// Overrides the sync/ endpoint with knowledge that the room with the
+    /// default room ID
+    /// ([`TestRoom::Default`][matrix_sdk_test::TestRoom::Default])
+    /// exists in the joined state, runs a sync and returns the given room.
+    pub async fn sync_default_joined_room(&self, client: &Client) -> Room {
+        self.sync_room(client, JoinedRoomBuilder::default()).await
     }
 
     /// Verify that the previous mocks expected number of requests match
@@ -410,10 +429,38 @@ impl MatrixMockServer {
     /// );
     /// # anyhow::Ok(()) });
     /// ```
-    pub fn mock_room_join(&self, room_id: &RoomId) -> MockEndpoint<'_, JoinRoomEndpoint> {
+    pub fn mock_room_join(
+        &self,
+        room_id: impl Into<OwnedRoomId>,
+    ) -> MockEndpoint<'_, JoinRoomEndpoint> {
+        let room_id = room_id.into();
         let mock = Mock::given(method("POST"))
-            .and(path_regex(format!("^/_matrix/client/v3/rooms/{room_id}/join")));
-        self.mock_endpoint(mock, JoinRoomEndpoint { room_id: room_id.to_owned() })
+            .and(path(format!("/_matrix/client/v3/rooms/{room_id}/join")));
+        self.mock_endpoint(mock, JoinRoomEndpoint { room_id })
+    }
+
+    /// Creates a prebuilt mock for joining a room by ID or alias.
+    pub fn mock_room_join_by_id_or_alias<'a>(
+        &self,
+        room_id_or_alias: impl Into<&'a RoomOrAliasId>,
+    ) -> MockEndpoint<'_, JoinRoomByIdOrAliasEndpoint> {
+        let mock = Mock::given(method("POST")).and(path_regex(format!(
+            "^/_matrix/client/v3/join/{}$",
+            percent_encoded_path(room_id_or_alias.into().as_str())
+        )));
+        self.mock_endpoint(mock, JoinRoomByIdOrAliasEndpoint)
+    }
+
+    /// Creates a prebuilt mock for knocking on a room.
+    pub fn mock_room_knock<'b>(
+        &self,
+        room_or_alias_id: impl Into<&'b RoomOrAliasId>,
+    ) -> MockEndpoint<'_, RoomKnockEndpoint> {
+        let mock = Mock::given(method("POST")).and(path(format!(
+            "/_matrix/client/v3/knock/{}",
+            percent_encoded_path(room_or_alias_id.into().as_str())
+        )));
+        self.mock_endpoint(mock, RoomKnockEndpoint)
     }
 
     /// Creates a prebuilt mock for sending an event in a room.
@@ -456,7 +503,7 @@ impl MatrixMockServer {
     pub fn mock_room_send(&self) -> MockEndpoint<'_, RoomSendEndpoint> {
         let mock = Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/v3/rooms/.*/send/.*".to_owned()));
-        self.mock_endpoint(mock, RoomSendEndpoint)
+        self.mock_endpoint(mock, RoomSendEndpoint::default())
     }
 
     /// Creates a prebuilt mock for sending a state event in a room.
@@ -631,6 +678,18 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, RoomMessagesEndpoint).expect_default_access_token()
     }
 
+    /// Create a prebuild mock for getting a state event.
+    pub fn mock_get_room_state_event(
+        &self,
+        event_type: &StateEventType,
+        state_key: impl fmt::Display,
+    ) -> MockEndpoint<'_, RoomStateEventEndpoint> {
+        let mock = Mock::given(method("GET")).and(path_regex(format!(
+            "^/_matrix/client/v3/rooms/.*/state/{event_type}/{state_key}$"
+        )));
+        self.mock_endpoint(mock, RoomStateEventEndpoint).expect_default_access_token()
+    }
+
     /// Create a prebuilt mock for uploading media.
     pub fn mock_upload(&self) -> MockEndpoint<'_, UploadEndpoint> {
         let mock = Mock::given(method("POST")).and(path("/_matrix/media/v3/upload"));
@@ -741,7 +800,13 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, RemoveRoomAliasEndpoint)
     }
 
-    /// Create a prebuilt mock for listing public rooms.
+    /// Create a prebuilt mock for listing all public rooms.
+    pub fn mock_get_all_public_rooms(&self) -> MockEndpoint<'_, PublicRoomsEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/publicRooms"));
+        self.mock_endpoint(mock, PublicRoomsEndpoint)
+    }
+
+    /// Create a prebuilt mock for listing filtered public rooms.
     ///
     /// # Examples
     ///
@@ -767,7 +832,7 @@ impl MatrixMockServer {
     ///     guest_can_join: true,
     /// }.into()];
     ///
-    /// mock_server.mock_public_rooms().ok(chunk, None, None, Some(20)).mock_once().mount().await;
+    /// mock_server.mock_get_filtered_public_rooms().ok(chunk, None, None, Some(20)).mock_once().mount().await;
     /// let mut room_directory_search = RoomDirectorySearch::new(client);
     ///
     /// room_directory_search.search(Some("some-alias".to_owned()), 100, None)
@@ -779,8 +844,8 @@ impl MatrixMockServer {
     /// assert_eq!(results.get(0).unwrap().room_id, room_id.to_owned());
     /// # });
     /// ```
-    pub fn mock_public_rooms(&self) -> MockEndpoint<'_, PublicRoomsEndpoint> {
-        let mock = Mock::given(method("POST")).and(path_regex(r"/_matrix/client/v3/publicRooms"));
+    pub fn mock_get_filtered_public_rooms(&self) -> MockEndpoint<'_, PublicRoomsEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/publicRooms"));
         self.mock_endpoint(mock, PublicRoomsEndpoint)
     }
 
@@ -1095,6 +1160,34 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, BanUserEndpoint)
     }
 
+    /// Creates a prebuilt mock for unbanning a user from a room.
+    pub fn mock_unban_user(&self) -> MockEndpoint<'_, UnbanUserEndpoint> {
+        let mock =
+            Mock::given(method("POST")).and(path_regex(r"^/_matrix/client/v3/rooms/.*/unban$"));
+        self.mock_endpoint(mock, UnbanUserEndpoint)
+    }
+
+    /// Creates a prebuilt mock for updating the typing notice in a room.
+    pub fn mock_update_typing(&self) -> MockEndpoint<'_, UpdateTypingEndpoint> {
+        let mock =
+            Mock::given(method("PUT")).and(path_regex(r"^/_matrix/client/v3/rooms/.*/typing/.*"));
+        self.mock_endpoint(mock, UpdateTypingEndpoint)
+    }
+
+    /// Creates a prebuilt mock for reporting an event in a room.
+    pub fn mock_report_room_event(&self) -> MockEndpoint<'_, ReportRoomEventEndpoint> {
+        let mock =
+            Mock::given(method("POST")).and(path_regex(r"^/_matrix/client/v3/rooms/.*/report/.*"));
+        self.mock_endpoint(mock, ReportRoomEventEndpoint)
+    }
+
+    /// Creates a prebuilt mock for reporting a room.
+    pub fn mock_report_room(&self) -> MockEndpoint<'_, ReportRoomEndpoint> {
+        let mock =
+            Mock::given(method("POST")).and(path_regex(r"^/_matrix/client/v3/rooms/.*/report$"));
+        self.mock_endpoint(mock, ReportRoomEndpoint)
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -1119,11 +1212,10 @@ impl MatrixMockServer {
     /// Creates a prebuilt mock for the endpoint used to get information about
     /// the owner of the given access token.
     ///
-    /// If no access token is provided, the access token to match is `"1234"`,
-    /// which matches the default value in the mock data.
+    /// If no access token is provided, the access token to match is
+    /// [`TestAuthToken::AccessDefault`].
     pub fn mock_who_am_i(&self) -> MockEndpoint<'_, WhoAmIEndpoint> {
-        let mock =
-            Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/v3/account/whoami"));
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/account/whoami"));
         self.mock_endpoint(mock, WhoAmIEndpoint).expect_default_access_token()
     }
 
@@ -1482,10 +1574,38 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, MediaConfigEndpoint)
     }
 
+    /// Create a prebuilt mock for the endpoint used to get the supported legacy
+    /// login types.
+    pub fn mock_get_login_types(&self) -> MockEndpoint<'_, GetLoginTypesEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/login"));
+        self.mock_endpoint(mock, GetLoginTypesEndpoint)
+    }
+
     /// Create a prebuilt mock for the endpoint used to log into a session.
     pub fn mock_login(&self) -> MockEndpoint<'_, LoginEndpoint> {
         let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/login"));
         self.mock_endpoint(mock, LoginEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to register a new account.
+    pub fn mock_register(&self) -> MockEndpoint<'_, RegisterEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/register"));
+        self.mock_endpoint(mock, RegisterEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to refresh an access token,
+    /// expecting the given refresh token, if any.
+    pub fn mock_refresh<'b>(
+        &self,
+        refresh_token: Option<impl Into<&'b str>>,
+    ) -> MockEndpoint<'_, RefreshEndpoint> {
+        let mut mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/refresh"));
+
+        if let Some(refresh_token) = refresh_token {
+            mock = mock.and(body_json(json!({ "refresh_token": refresh_token.into() })));
+        }
+
+        self.mock_endpoint(mock, RefreshEndpoint)
     }
 
     /// Create a prebuilt mock for the endpoint used to list the devices of a
@@ -1501,12 +1621,21 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, GetDeviceEndpoint).expect_default_access_token()
     }
 
+    /// Create a prebuilt mock for the endpoint used to delete several devices.
+    pub fn mock_delete_devices(&self) -> MockEndpoint<'_, DeleteDevicesEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/delete_devices"));
+        self.mock_endpoint(mock, DeleteDevicesEndpoint).expect_default_access_token()
+    }
+
     /// Create a prebuilt mock for the endpoint used to search in the user
     /// directory.
     pub fn mock_user_directory(&self) -> MockEndpoint<'_, UserDirectoryEndpoint> {
         let mock = Mock::given(method("POST"))
             .and(path("/_matrix/client/v3/user_directory/search"))
-            .and(body_json(&*test_json::search_users::SEARCH_USERS_REQUEST));
+            .and(body_json(json!({
+                "search_term": "test",
+                "limit": 50
+            })));
         self.mock_endpoint(mock, UserDirectoryEndpoint).expect_default_access_token()
     }
 
@@ -1725,6 +1854,21 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, SetSpaceParentEndpoint).expect_default_access_token()
     }
 
+    /// Create a prebuilt mock for the endpoint used to set a tag on a room.
+    pub fn mock_set_tag(&self, tag: &TagName) -> MockEndpoint<'_, SetTagEndpoint> {
+        let mock = Mock::given(method("PUT"))
+            .and(path_regex(format!("^/_matrix/client/v3/user/.*/rooms/.*/tags/{tag}$")));
+        self.mock_endpoint(mock, SetTagEndpoint).expect_default_access_token()
+    }
+
+    /// Create a prebuilt mock for the endpoint used to remove a tag from a
+    /// room.
+    pub fn mock_delete_tag(&self, tag: &TagName) -> MockEndpoint<'_, DeleteTagEndpoint> {
+        let mock = Mock::given(method("DELETE"))
+            .and(path_regex(format!("^/_matrix/client/v3/user/.*/rooms/.*/tags/{tag}$")));
+        self.mock_endpoint(mock, DeleteTagEndpoint).expect_default_access_token()
+    }
+
     /// Create a prebuilt mock for the endpoint used to get a profile field.
     pub fn mock_get_profile_field(
         &self,
@@ -1765,6 +1909,14 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, GetProfileEndpoint)
     }
 
+    /// Create a prebuilt mock for the endpoint used to query the profiles of
+    /// multiple users (MSC4536).
+    pub fn mock_query_profiles(&self) -> MockEndpoint<'_, QueryProfilesEndpoint> {
+        let mock = Mock::given(method("POST"))
+            .and(path("/_matrix/client/unstable/org.matrix.msc4536/profile/query"));
+        self.mock_endpoint(mock, QueryProfilesEndpoint).expect_default_access_token()
+    }
+
     /// Create a prebuilt mock for the endpoint used to get the capabilities of
     /// the homeserver.
     pub fn mock_get_homeserver_capabilities(
@@ -1772,6 +1924,143 @@ impl MatrixMockServer {
     ) -> MockEndpoint<'_, GetHomeserverCapabilitiesEndpoint> {
         let mock = Mock::given(method("GET")).and(path("/_matrix/client/v3/capabilities"));
         self.mock_endpoint(mock, GetHomeserverCapabilitiesEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to get the message
+    /// retention configuration of the homeserver
+    /// ([MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use std::{collections::BTreeMap, time::Duration};
+    ///
+    /// use matrix_sdk::{
+    ///     ruma::{
+    ///         api::client::retention::{
+    ///             RoomIdOrAllRooms,
+    ///             get_retention_configuration::msc1763::{
+    ///                 LifetimeLimits, RetentionLimits,
+    ///             },
+    ///         },
+    ///         events::room::retention::RoomRetentionEventContent,
+    ///     },
+    ///     test_utils::mocks::MatrixMockServer,
+    /// };
+    ///
+    /// let mock_server = MatrixMockServer::new().await;
+    /// let client = mock_server.client_builder().build().await;
+    ///
+    /// let one_day = Duration::from_secs(24 * 60 * 60);
+    ///
+    /// mock_server
+    ///     .mock_get_retention_configuration()
+    ///     .ok(
+    ///         BTreeMap::from([(
+    ///             RoomIdOrAllRooms::AllRooms,
+    ///             RoomRetentionEventContent::new().at_most(one_day).unwrap(),
+    ///         )]),
+    ///         RetentionLimits::new(
+    ///             None,
+    ///             LifetimeLimits::from_range(..=one_day * 7),
+    ///         ),
+    ///     )
+    ///     .mock_once()
+    ///     .mount()
+    ///     .await;
+    ///
+    /// let config = client.fetch_retention_configuration().await?.unwrap();
+    /// assert_eq!(config.policies.len(), 1);
+    /// assert_eq!(config.limits.max_lifetime.unwrap().max(), Some(one_day * 7));
+    /// # anyhow::Ok(()) });
+    /// ```
+    pub fn mock_get_retention_configuration(
+        &self,
+    ) -> MockEndpoint<'_, GetRetentionConfigurationEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path("/_matrix/client/unstable/org.matrix.msc1763/retention/configuration"));
+        self.mock_endpoint(mock, GetRetentionConfigurationEndpoint).expect_default_access_token()
+    }
+
+    /// Create a prebuilt mock for the endpoint used to deactivate an account
+    /// with the given parameters.
+    pub fn mock_deactivate_account(
+        &self,
+        id_server: Option<&str>,
+        erase: bool,
+    ) -> MockEndpoint<'_, DeactivateAccountEndpoint> {
+        let mut body = JsonObject::new();
+        if let Some(id_server) = id_server {
+            body.insert("id_server".to_owned(), id_server.into());
+        }
+        if erase {
+            body.insert("erase".to_owned(), erase.into());
+        }
+
+        let mock = Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/account/deactivate"))
+            .and(body_json(body));
+        self.mock_endpoint(mock, DeactivateAccountEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to update the presence of a
+    /// user.
+    pub fn mock_update_presence(
+        &self,
+        presence: &PresenceState,
+        status_msg: Option<&str>,
+    ) -> MockEndpoint<'_, UpdatePresenceEndpoint> {
+        let mut body = JsonObject::new();
+        body.insert("presence".to_owned(), presence.as_str().into());
+        if let Some(status_msg) = status_msg {
+            body.insert("status_msg".to_owned(), status_msg.into());
+        }
+
+        let mock = Mock::given(method("PUT"))
+            .and(path_regex("^/_matrix/client/v3/presence/.*/status$"))
+            .and(body_json(body));
+        self.mock_endpoint(mock, UpdatePresenceEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to get the presence of a
+    /// user.
+    pub fn mock_get_presence(&self, user_id: &UserId) -> MockEndpoint<'_, GetPresenceEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path(format!("/_matrix/client/v3/presence/{user_id}/status")));
+        self.mock_endpoint(mock, GetPresenceEndpoint)
+    }
+
+    /// Create a prebuilt mock for the endpoint used to discover the MatrixRTC
+    /// transports.
+    pub fn mock_get_rtc_transports(&self) -> MockEndpoint<'_, GetRtcTransportsEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path("/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"));
+        self.mock_endpoint(mock, GetRtcTransportsEndpoint)
+    }
+
+    /// Creates a prebuilt mock for getting global account data.
+    pub fn mock_get_global_account_data(
+        &self,
+        user_id: &UserId,
+        account_data_type: &GlobalAccountDataEventType,
+    ) -> MockEndpoint<'_, GetGlobalAccountDataEndpoint> {
+        let mock = Mock::given(method("GET")).and(path(format!(
+            "/_matrix/client/v3/user/{user_id}/account_data/{account_data_type}"
+        )));
+        self.mock_endpoint(mock, GetGlobalAccountDataEndpoint).expect_default_access_token()
+    }
+
+    /// Creates a prebuilt mock for setting global account data.
+    pub fn mock_set_global_account_data(
+        &self,
+        user_id: &UserId,
+        account_data_type: &GlobalAccountDataEventType,
+    ) -> MockEndpoint<'_, SetGlobalAccountDataEndpoint> {
+        let mock = Mock::given(method("PUT")).and(path(format!(
+            "/_matrix/client/v3/user/{user_id}/account_data/{account_data_type}"
+        )));
+        self.mock_endpoint(mock, SetGlobalAccountDataEndpoint).expect_default_access_token()
     }
 }
 
@@ -1957,12 +2246,19 @@ pub struct MockEndpoint<'a, T> {
     server: &'a MockServer,
     mock: MockBuilder,
     endpoint: T,
+    delay: Option<Duration>,
     expected_access_token: ExpectedAccessToken,
 }
 
 impl<'a, T> MockEndpoint<'a, T> {
     fn new(server: &'a MockServer, mock: MockBuilder, endpoint: T) -> Self {
-        Self { server, mock, endpoint, expected_access_token: ExpectedAccessToken::Ignore }
+        Self {
+            server,
+            mock,
+            endpoint,
+            expected_access_token: ExpectedAccessToken::Ignore,
+            delay: None,
+        }
     }
 
     /// Expect authentication with the default access token on this endpoint.
@@ -1972,8 +2268,8 @@ impl<'a, T> MockEndpoint<'a, T> {
     }
 
     /// Expect authentication with the given access token on this endpoint.
-    pub fn expect_access_token(mut self, access_token: &'static str) -> Self {
-        self.expected_access_token = ExpectedAccessToken::Custom(access_token);
+    pub fn expect_access_token(mut self, access_token: impl Into<&'static str>) -> Self {
+        self.expected_access_token = ExpectedAccessToken::Custom(access_token.into());
         self
     }
 
@@ -2012,9 +2308,25 @@ impl<'a, T> MockEndpoint<'a, T> {
         self
     }
 
+    /// Ensures that the body of the request is a superset of the provided
+    /// `body` parameter.
+    pub fn body_matches_partial_json(self, body: impl Serialize) -> Self {
+        Self { mock: self.mock.and(body_partial_json(body)), ..self }
+    }
+
+    /// Ensures that the body of the request is the exact provided `body`
+    /// parameter.
+    pub fn body_json(self, body: impl Serialize) -> Self {
+        Self { mock: self.mock.and(body_json(body)), ..self }
+    }
+
     /// Specify how to respond to a query (viz., like
     /// [`MockBuilder::respond_with`] does), when other predefined responses
     /// aren't sufficient.
+    ///
+    /// If a delay has been specified with [`Self::with_delay`], it is applied
+    /// to the [`ResponseTemplate`] obtained by responding to the request,
+    /// overriding a preexisting one, if any.
     ///
     /// # Examples
     ///
@@ -2053,9 +2365,32 @@ impl<'a, T> MockEndpoint<'a, T> {
     ///     .expect_err("The sending of the event should fail");
     /// # anyhow::Ok(()) });
     /// ```
-    pub fn respond_with<R: Respond + 'static>(self, func: R) -> MatrixMock<'a> {
-        let mock = self.mock.and(self.expected_access_token).respond_with(func);
+    pub fn respond_with<R: Respond + 'static>(mut self, responder: R) -> MatrixMock<'a> {
+        let delay = self.delay.take();
+        let mock =
+            self.mock.and(self.expected_access_token).respond_with(move |request: &Request| {
+                let mut response_template = responder.respond(request);
+                if let Some(delay) = delay {
+                    response_template = response_template.set_delay(delay);
+                }
+                response_template
+            });
         MatrixMock { mock, server: self.server }
+    }
+
+    /// For responses making use of [`ResponseTemplate`], add an additional
+    /// delay before sending the response, to simulate server-side latency.
+    ///
+    /// Note: this will only work with [`MockEndpoint`]'s generic methods, or
+    /// with specific implementations that take into account this delay when
+    /// constructing the final mock.
+    ///
+    /// In particular, this will NOT work by default when using
+    /// `Self::respond_with` with a custom function; in this case, the
+    /// implementer must take the delay into account manually.
+    pub fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = Some(delay);
+        self
     }
 
     /// Returns a send endpoint that emulates a transient failure, i.e responds
@@ -2093,6 +2428,12 @@ impl<'a, T> MockEndpoint<'a, T> {
         self.respond_with(ResponseTemplate::new(500))
     }
 
+    /// Returns an HTTP response with the given HTTP status code and JSON object
+    /// as the body.
+    pub fn respond_with_code_and_json<B: Serialize>(self, code: u16, json: B) -> MatrixMock<'a> {
+        self.respond_with(ResponseTemplate::new(code).set_body_json(json))
+    }
+
     /// Returns a mocked endpoint that emulates an unimplemented endpoint, i.e
     /// responds with a 404 HTTP status code and an `M_UNRECOGNIZED` Matrix
     /// error code.
@@ -2103,33 +2444,57 @@ impl<'a, T> MockEndpoint<'a, T> {
     /// This can be useful to check if an endpoint is called, even if it is not
     /// implemented by the server.
     pub fn error_unrecognized(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "errcode": "M_UNRECOGNIZED",
-            "error": "Unrecognized request",
-        })))
+        self.respond_with_code_and_json(
+            404,
+            json!({
+                "errcode": "M_UNRECOGNIZED",
+                "error": "Unrecognized request",
+            }),
+        )
     }
 
     /// Returns a mocked endpoint that emulates an unknown token error, i.e
     /// responds with a 401 HTTP status code and an `M_UNKNOWN_TOKEN` Matrix
     /// error code.
     pub fn error_unknown_token(self, soft_logout: bool) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "errcode": "M_UNKNOWN_TOKEN",
-            "error": "Unrecognized access token",
-            "soft_logout": soft_logout,
-        })))
+        self.respond_with_code_and_json(
+            401,
+            json!({
+                "errcode": "M_UNKNOWN_TOKEN",
+                "error": "Unrecognized access token",
+                "soft_logout": soft_logout,
+            }),
+        )
     }
 
-    /// Internal helper to return an `{ event_id }` JSON struct along with a 200
-    /// ok response.
-    fn ok_with_event_id(self, event_id: OwnedEventId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": event_id })))
+    /// Returns a mocked endpoint that emulates a rate-limited error.
+    ///
+    /// It responds with a 429 HTTP status code and an `M_LIMIT_EXCEEDED` Matrix
+    /// error code.
+    pub fn error_rate_limited(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            429,
+            json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 2000
+            }),
+        )
     }
 
-    /// Internal helper to return a 200 OK response with an empty JSON object in
-    /// the body.
-    fn ok_empty_json(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+    /// Returns a 200 OK response with the given JSON object as the body.
+    pub fn ok_json<B: Serialize>(self, json: B) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(200, json)
+    }
+
+    /// Returns an `{ event_id }` JSON struct along with a 200 ok response.
+    pub fn ok_with_event_id(self, event_id: OwnedEventId) -> MatrixMock<'a> {
+        self.ok_json(json!({ "event_id": event_id }))
+    }
+
+    /// Returns a 200 OK response with an empty JSON object in the body.
+    pub fn ok_empty_json(self) -> MatrixMock<'a> {
+        self.ok_json(json!({}))
     }
 
     /// Returns an endpoint that emulates a permanent failure error (e.g. event
@@ -2164,11 +2529,33 @@ impl<'a, T> MockEndpoint<'a, T> {
     /// # anyhow::Ok(()) });
     /// ```
     pub fn error_too_large(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(413).set_body_json(json!({
-            // From https://spec.matrix.org/v1.10/client-server-api/#standard-error-response
-            "errcode": "M_TOO_LARGE",
-            "error": "Request body too large",
-        })))
+        self.respond_with_code_and_json(
+            413,
+            json!({
+                // From https://spec.matrix.org/v1.10/client-server-api/#standard-error-response
+                "errcode": "M_TOO_LARGE",
+                "error": "Request body too large",
+            }),
+        )
+    }
+
+    /// Returns a mocked endpoint that emulates a User-Interactive
+    /// Authentication with a password stage.
+    pub fn error_uiaa_password(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            401,
+            json!({
+                "flows": [
+                    {
+                        "stages": [
+                            "m.login.password"
+                        ]
+                    }
+                ],
+                "params": {},
+                "session": "oFIJVvtEOCKmRUTYKTYIIPHL"
+            }),
+        )
     }
 }
 
@@ -2207,7 +2594,8 @@ impl wiremock::Match for ExpectedAccessToken {
     fn matches(&self, request: &Request) -> bool {
         match self {
             Self::Ignore => true,
-            Self::Default => Self::access_token(request) == Some("1234"),
+            Self::Default => Self::access_token(request)
+                .is_some_and(|token| token == TestAuthToken::AccessDefault),
             Self::Custom(token) => Self::access_token(request) == Some(token),
             Self::Any => Self::access_token(request).is_some(),
             Self::Missing => request.headers.get(&http::header::AUTHORIZATION).is_none(),
@@ -2216,9 +2604,22 @@ impl wiremock::Match for ExpectedAccessToken {
 }
 
 /// A prebuilt mock for sending a message like event in a room.
-pub struct RoomSendEndpoint;
+#[derive(Default)]
+pub struct RoomSendEndpoint {
+    room_id: Option<OwnedRoomId>,
+    event_type: Option<MessageLikeEventType>,
+}
 
 impl<'a> MockEndpoint<'a, RoomSendEndpoint> {
+    fn generate_path_regexp(&self) -> String {
+        let RoomSendEndpoint { room_id, event_type } = &self.endpoint;
+        format!(
+            r"^/_matrix/client/v3/rooms/{}/send/{}/",
+            room_id.as_ref().map_or_else(|| ".*".to_owned(), |r| regex::escape(r.as_str())),
+            event_type.as_ref().map_or_else(|| ".*".to_owned(), |t| regex::escape(&t.to_string())),
+        )
+    }
+
     /// Ensures that the request marks the event as sticky (MSC4354) for
     /// exactly `duration`.
     pub fn with_sticky_duration(self, duration: Duration) -> Self {
@@ -2239,54 +2640,11 @@ impl<'a> MockEndpoint<'a, RoomSendEndpoint> {
         }
     }
 
-    /// Ensures that the body of the request is a superset of the provided
-    /// `body` parameter.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio_test::block_on(async {
-    /// use matrix_sdk::{
-    ///     ruma::{room_id, event_id, events::room::message::RoomMessageEventContent},
-    ///     test_utils::mocks::MatrixMockServer
-    /// };
-    /// use serde_json::json;
-    ///
-    /// let mock_server = MatrixMockServer::new().await;
-    /// let client = mock_server.client_builder().build().await;
-    ///
-    /// mock_server.mock_room_state_encryption().plain().mount().await;
-    ///
-    /// let room = mock_server
-    ///     .sync_joined_room(&client, room_id!("!room_id:localhost"))
-    ///     .await;
-    ///
-    /// let event_id = event_id!("$some_id");
-    /// mock_server
-    ///     .mock_room_send()
-    ///     .body_matches_partial_json(json!({
-    ///         "body": "Hello world",
-    ///     }))
-    ///     .ok(event_id)
-    ///     .expect(1)
-    ///     .mount()
-    ///     .await;
-    ///
-    /// let content = RoomMessageEventContent::text_plain("Hello world");
-    /// let result = room.send(content).await?;
-    ///
-    /// assert_eq!(
-    ///     event_id,
-    ///     result.response.event_id,
-    ///     "The event ID we mocked should match the one we received when we sent the event"
-    /// );
-    /// # anyhow::Ok(()) });
-    /// ```
-    pub fn body_matches_partial_json(self, body: Value) -> Self {
-        Self { mock: self.mock.and(body_partial_json(body)), ..self }
-    }
-
     /// Ensures that the send endpoint request uses a specific event type.
+    ///
+    /// Important note: this should be called at most once, at the risk of
+    /// confusing the path matching. The function will panic, if called
+    /// multiple times.
     ///
     /// # Examples
     ///
@@ -2328,15 +2686,79 @@ impl<'a> MockEndpoint<'a, RoomSendEndpoint> {
     /// );
     /// # anyhow::Ok(()) });
     /// ```
-    pub fn for_type(self, event_type: MessageLikeEventType) -> Self {
-        Self {
-            // Note: we already defined a path when constructing the mock
-            // builder, but this one ought to be more specialized.
-            mock: self
-                .mock
-                .and(path_regex(format!(r"^/_matrix/client/v3/rooms/.*/send/{event_type}",))),
-            ..self
-        }
+    pub fn for_type(mut self, event_type: MessageLikeEventType) -> Self {
+        assert!(self.endpoint.event_type.is_none(), "you've called for_type() multiple times");
+        self.endpoint.event_type = Some(event_type);
+        // Note: we may have already defined a path, but this one ought to be
+        // more specialized (unless for_room/for_type were called multiple
+        // times).
+        let path = self.generate_path_regexp();
+        Self { mock: self.mock.and(path_regex(path)), ..self }
+    }
+
+    /// Ensures that the send endpoint request targets a specific room.
+    ///
+    /// This composes with [`Self::for_type`], in any order.
+    ///
+    /// Important note: this should be called at most once, at the risk of
+    /// confusing the path matching. The function will panic, if called
+    /// multiple times.
+    ///
+    /// # Examples
+    ///
+    /// see also [`MatrixMockServer::mock_room_send`] for more context.
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use matrix_sdk::{ruma::{room_id, event_id}, test_utils::mocks::MatrixMockServer};
+    /// use serde_json::json;
+    ///
+    /// let mock_server = MatrixMockServer::new().await;
+    /// let client = mock_server.client_builder().build().await;
+    ///
+    /// mock_server.mock_room_state_encryption().plain().mount().await;
+    ///
+    /// let room_id = room_id!("!room_id:localhost");
+    /// let room = mock_server.sync_joined_room(&client, room_id).await;
+    /// let other_room = mock_server
+    ///     .sync_joined_room(&client, room_id!("!other_room_id:localhost"))
+    ///     .await;
+    ///
+    /// let event_id = event_id!("$some_id");
+    /// mock_server
+    ///     .mock_room_send()
+    ///     .for_type("m.room.message".into())
+    ///     .for_room(room_id)
+    ///     .ok(event_id)
+    ///     .expect(1)
+    ///     .mount()
+    ///     .await;
+    ///
+    /// let response_not_mocked = other_room.send_raw("m.room.message", json!({ "body": "Hello world" })).await;
+    /// // Sending to another room should not be mocked by the server.
+    /// assert!(response_not_mocked.is_err());
+    ///
+    /// let response_not_mocked = room.send_raw("m.room.reaction", json!({ "body": "Hello world" })).await;
+    /// // The `m.room.reaction` event type should not be mocked by the server.
+    /// assert!(response_not_mocked.is_err());
+    ///
+    /// let result = room.send_raw("m.room.message", json!({ "body": "Hello world" })).await?;
+    /// // The `m.room.message` event type in this room should be mocked by the server.
+    /// assert_eq!(
+    ///     event_id,
+    ///     result.response.event_id,
+    ///     "The event ID we mocked should match the one we received when we sent the event"
+    /// );
+    /// # anyhow::Ok(()) });
+    /// ```
+    pub fn for_room(mut self, room_id: impl Into<OwnedRoomId>) -> Self {
+        assert!(self.endpoint.room_id.is_none(), "you've called for_room() multiple times");
+        self.endpoint.room_id = Some(room_id.into());
+        // Note: we may have already defined a path, but this one ought to be
+        // more specialized (unless for_room/for_type were called multiple
+        // times).
+        let path = self.generate_path_regexp();
+        Self { mock: self.mock.and(path_regex(path)), ..self }
     }
 
     /// Ensures the event was sent as a delayed event.
@@ -2386,7 +2808,7 @@ impl<'a> MockEndpoint<'a, RoomSendEndpoint> {
     /// // A non delayed event should not be mocked by the server.
     /// assert!(response_not_mocked.is_err());
     ///
-    /// let r = delayed_message_event::unstable::Request::new(
+    /// let r = delayed_message_event::msc4140::Request::new(
     ///     room.room_id().to_owned(),
     ///     TransactionId::new(),
     ///     DelayParameters::Timeout { timeout: Duration::from_millis(500) },
@@ -2446,63 +2868,6 @@ impl<'a> MockEndpoint<'a, RoomSendEndpoint> {
     /// ```
     pub fn ok(self, returned_event_id: impl Into<OwnedEventId>) -> MatrixMock<'a> {
         self.ok_with_event_id(returned_event_id.into())
-    }
-
-    /// Returns a send endpoint that emulates success after a delay, i.e. the
-    /// event has been sent with the given event id, but the response is delayed
-    /// by the given duration.
-    ///
-    /// This is useful for testing ordering guarantees when multiple events are
-    /// in-flight simultaneously.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio_test::block_on(async {
-    /// use std::time::Duration;
-    ///
-    /// use matrix_sdk::{
-    ///     ruma::{event_id, room_id},
-    ///     test_utils::mocks::MatrixMockServer,
-    /// };
-    /// use serde_json::json;
-    ///
-    /// let mock_server = MatrixMockServer::new().await;
-    /// let client = mock_server.client_builder().build().await;
-    ///
-    /// mock_server.mock_room_state_encryption().plain().mount().await;
-    ///
-    /// let room = mock_server
-    ///     .sync_joined_room(&client, room_id!("!room_id:localhost"))
-    ///     .await;
-    ///
-    /// mock_server
-    ///     .mock_room_send()
-    ///     .ok_with_delay(event_id!("$some_id"), Duration::from_millis(100))
-    ///     .mock_once()
-    ///     .mount()
-    ///     .await;
-    ///
-    /// let result = room.send_raw("m.room.message", json!({ "body": "Hello world" })).await?;
-    ///
-    /// assert_eq!(
-    ///     event_id!("$some_id"),
-    ///     result.response.event_id,
-    ///     "The event ID we mocked should match the one we received when we sent the event"
-    /// );
-    /// # anyhow::Ok(()) });
-    /// ```
-    pub fn ok_with_delay(
-        self,
-        returned_event_id: impl Into<OwnedEventId>,
-        delay: Duration,
-    ) -> MatrixMock<'a> {
-        let event_id = returned_event_id.into();
-        self.respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "event_id": event_id }))
-                .set_delay(delay),
-        )
     }
 
     /// Returns a send endpoint that emulates success, i.e. the event has been
@@ -2619,61 +2984,6 @@ impl<'a> MockEndpoint<'a, RoomSendStateEndpoint> {
         )
     }
 
-    /// Ensures that the body of the request is a superset of the provided
-    /// `body` parameter.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # tokio_test::block_on(async {
-    /// use matrix_sdk::{
-    ///     ruma::{
-    ///         room_id, event_id,
-    ///         events::room::power_levels::RoomPowerLevelsEventContent,
-    ///         room_version_rules::AuthorizationRules
-    ///     },
-    ///     test_utils::mocks::MatrixMockServer
-    /// };
-    /// use serde_json::json;
-    ///
-    /// let mock_server = MatrixMockServer::new().await;
-    /// let client = mock_server.client_builder().build().await;
-    ///
-    /// mock_server.mock_room_state_encryption().plain().mount().await;
-    ///
-    /// let room = mock_server
-    ///     .sync_joined_room(&client, room_id!("!room_id:localhost"))
-    ///     .await;
-    ///
-    /// let event_id = event_id!("$some_id");
-    /// mock_server
-    ///     .mock_room_send_state()
-    ///     .body_matches_partial_json(json!({
-    ///         "redact": 51,
-    ///     }))
-    ///     .ok(event_id)
-    ///     .expect(1)
-    ///     .mount()
-    ///     .await;
-    ///
-    /// let mut content = RoomPowerLevelsEventContent::new(&AuthorizationRules::V1);
-    /// // Update the power level to a non default value.
-    /// // Otherwise it will be skipped from serialization.
-    /// content.redact = 51.into();
-    ///
-    /// let response = room.send_state_event(content).await?;
-    ///
-    /// assert_eq!(
-    ///     event_id,
-    ///     response.event_id,
-    ///     "The event ID we mocked should match the one we received when we sent the event"
-    /// );
-    /// # anyhow::Ok(()) });
-    /// ```
-    pub fn body_matches_partial_json(self, body: Value) -> Self {
-        Self { mock: self.mock.and(body_partial_json(body)), ..self }
-    }
-
     /// Ensures that the send endpoint request uses a specific event type.
     ///
     /// Note: works with _any_ room.
@@ -2779,7 +3089,7 @@ impl<'a> MockEndpoint<'a, RoomSendStateEndpoint> {
     /// // A non delayed event should not be mocked by the server.
     /// assert!(response_not_mocked.is_err());
     ///
-    /// let r = delayed_state_event::unstable::Request::new(
+    /// let r = delayed_state_event::msc4140::Request::new(
     ///     room.room_id().to_owned(),
     ///     "".to_owned(),
     ///     DelayParameters::Timeout { timeout: Duration::from_millis(500) },
@@ -2934,13 +3244,12 @@ impl<'a> MockEndpoint<'a, SyncEndpoint> {
     /// Mocks the sync endpoint, using the given function to generate the
     /// response.
     pub fn ok<F: FnOnce(&mut SyncResponseBuilder)>(self, func: F) -> MatrixMock<'a> {
-        let json_response = {
+        let response = {
             let mut builder = self.endpoint.sync_response_builder.lock().unwrap();
             func(&mut builder);
             builder.build_json_sync_response()
         };
-
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json_response))
+        self.ok_json(response)
     }
 
     /// Temporarily mocks the sync with the given endpoint and runs a client
@@ -2974,9 +3283,21 @@ impl<'a> MockEndpoint<'a, SyncEndpoint> {
     /// # anyhow::Ok(()) });
     /// ```
     pub async fn ok_and_run<F: FnOnce(&mut SyncResponseBuilder)>(self, client: &Client, func: F) {
+        self.ok_and_run_with_response(client, func).await;
+    }
+
+    /// Temporarily mocks the sync with the given endpoint, runs a client
+    /// sync with it and returns the response.
+    ///
+    /// After calling this function, the sync endpoint isn't mocked anymore.
+    pub async fn ok_and_run_with_response<F: FnOnce(&mut SyncResponseBuilder)>(
+        self,
+        client: &Client,
+        func: F,
+    ) -> SyncResponse {
         let _scope = self.ok(func).mount_as_scoped().await;
 
-        let _response = client.sync_once(Default::default()).await.unwrap();
+        client.sync_once(Default::default()).await.unwrap()
     }
 }
 
@@ -3008,10 +3329,7 @@ impl<'a> MockEndpoint<'a, EncryptionStateEndpoint> {
     /// # anyhow::Ok(()) });
     /// ```
     pub fn encrypted(self) -> MatrixMock<'a> {
-        self.respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(EventFactory::new().room_encryption().into_content()),
-        )
+        self.ok_json(EventFactory::new().room_encryption().into_content())
     }
 
     /// Marks the room as encrypted, opting into experimental state event
@@ -3040,9 +3358,7 @@ impl<'a> MockEndpoint<'a, EncryptionStateEndpoint> {
     /// ```
     #[cfg(feature = "experimental-encrypted-state-events")]
     pub fn state_encrypted(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(
-            EventFactory::new().room_encryption_with_state_encryption().into_content(),
-        ))
+        self.ok_json(EventFactory::new().room_encryption_with_state_encryption().into_content())
     }
 
     /// Marks the room as not encrypted.
@@ -3069,7 +3385,7 @@ impl<'a> MockEndpoint<'a, EncryptionStateEndpoint> {
     /// # anyhow::Ok(()) });
     /// ```
     pub fn plain(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(&*test_json::NOT_FOUND))
+        self.respond_with_code_and_json(404, &*test_json::NOT_FOUND)
     }
 }
 
@@ -3087,6 +3403,59 @@ impl<'a> MockEndpoint<'a, SetEncryptionStateEndpoint> {
 pub struct RoomRedactEndpoint;
 
 impl<'a> MockEndpoint<'a, RoomRedactEndpoint> {
+    /// Only match a request that contains a specific `event_id` in its path.
+    ///
+    /// Without this, the mock would match the redaction of any event.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # tokio_test::block_on(async {
+    /// use matrix_sdk::{
+    ///     ruma::{event_id, room_id},
+    ///     test_utils::mocks::MatrixMockServer,
+    /// };
+    ///
+    /// let mock_server = MatrixMockServer::new().await;
+    /// let client = mock_server.client_builder().build().await;
+    ///
+    /// let redacted = event_id!("$redacted");
+    /// let other = event_id!("$other");
+    ///
+    /// // This mock only answers redactions of `other`, so it's never hit.
+    /// mock_server
+    ///     .mock_room_redact()
+    ///     .match_event_id(other)
+    ///     .ok(event_id!("$other_redaction"))
+    ///     .never()
+    ///     .mount()
+    ///     .await;
+    /// mock_server
+    ///     .mock_room_redact()
+    ///     .match_event_id(redacted)
+    ///     .ok(event_id!("$redaction"))
+    ///     .mock_once()
+    ///     .mount()
+    ///     .await;
+    ///
+    /// let room = mock_server
+    ///     .sync_joined_room(&client, room_id!("!room_id:localhost"))
+    ///     .await;
+    ///
+    /// let response = room.redact(redacted, None, None).await?;
+    /// assert_eq!(response.event_id, event_id!("$redaction"));
+    /// # anyhow::Ok(()) });
+    /// ```
+    pub fn match_event_id(self, event_id: &EventId) -> Self {
+        Self {
+            mock: self.mock.and(path_regex(format!(
+                r"^/_matrix/client/v3/rooms/.*/redact/{}/",
+                regex::escape(event_id.as_str())
+            ))),
+            ..self
+        }
+    }
+
     /// Returns a redact endpoint that emulates success, i.e. the redaction
     /// event has been sent with the given event id.
     pub fn ok(self, returned_event_id: impl Into<OwnedEventId>) -> MatrixMock<'a> {
@@ -3115,37 +3484,23 @@ impl<'a> MockEndpoint<'a, RoomEventEndpoint> {
 
     /// Returns a redact endpoint that emulates success, i.e. the redaction
     /// event has been sent with the given event id.
-    pub fn ok(self, event: TimelineEvent) -> MatrixMock<'a> {
+    pub fn ok(mut self, event: TimelineEvent) -> MatrixMock<'a> {
         let event_path = if self.endpoint.match_event_id {
             let event_id = event.event_id().expect("an event id is required");
-            // The event id should begin with `$`, which would be taken as the
-            // end of the regex so we need to escape it
-            event_id.as_str().replace("$", "\\$")
+            regex::escape(event_id.as_str())
         } else {
             // Event is at the end, so no need to add anything.
             "".to_owned()
         };
 
-        let room_path = self.endpoint.room.map_or_else(|| ".*".to_owned(), |room| room.to_string());
+        let room_path =
+            self.endpoint.room.take().map_or_else(|| ".*".to_owned(), |room| room.to_string());
 
-        let mock = self
+        self.mock = self
             .mock
-            .and(path_regex(format!(r"^/_matrix/client/v3/rooms/{room_path}/event/{event_path}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(event.into_raw().json()));
-        MatrixMock { server: self.server, mock }
-    }
+            .and(path_regex(format!(r"^/_matrix/client/v3/rooms/{room_path}/event/{event_path}")));
 
-    /// Returns a room event endpoint mock with a custom [`ResponseTemplate`].
-    ///
-    /// The path restriction is applied automatically. This is useful when you
-    /// need to configure specific response properties like delays.
-    pub fn ok_with_template(self, template: ResponseTemplate) -> MatrixMock<'a> {
-        let room_path = self.endpoint.room.map_or_else(|| ".*".to_owned(), |room| room.to_string());
-        let mock = self
-            .mock
-            .and(path_regex(format!(r"^/_matrix/client/v3/rooms/{room_path}/event/")))
-            .respond_with(template);
-        MatrixMock { server: self.server, mock }
+        self.ok_json(event.into_raw().json())
     }
 }
 
@@ -3224,7 +3579,7 @@ impl<'a> MockEndpoint<'a, RoomEventContextEndpoint> {
     }
 
     /// Returns an endpoint that emulates a successful response.
-    pub fn ok(self, response: RoomContextResponseTemplate) -> MatrixMock<'a> {
+    pub fn ok(mut self, response: RoomContextResponseTemplate) -> MatrixMock<'a> {
         let event_path = if self.endpoint.match_event_id {
             let event_id = response.event.event_id().expect("an event id is required");
             // The event id should begin with `$`, which would be taken as the
@@ -3235,20 +3590,21 @@ impl<'a> MockEndpoint<'a, RoomEventContextEndpoint> {
             "".to_owned()
         };
 
-        let room_path = self.endpoint.room.map_or_else(|| ".*".to_owned(), |room| room.to_string());
+        let room_path =
+            self.endpoint.room.take().map_or_else(|| ".*".to_owned(), |room| room.to_string());
 
-        let mock = self
-            .mock
-            .and(path_regex(format!(r"^/_matrix/client/v3/rooms/{room_path}/context/{event_path}")))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.mock = self.mock.and(path_regex(format!(
+            r"^/_matrix/client/v3/rooms/{room_path}/context/{event_path}"
+        )));
+
+        self.ok_json(json!({
                 "event": response.event.into_raw().json(),
                 "events_before": response.events_before.into_iter().map(|event| event.into_raw().json().to_owned()).collect::<Vec<_>>(),
                 "events_after": response.events_after.into_iter().map(|event| event.into_raw().json().to_owned()).collect::<Vec<_>>(),
                 "end": response.end,
                 "start": response.start,
                 "state": response.state_events,
-            })));
-        MatrixMock { server: self.server, mock }
+            }))
     }
 }
 
@@ -3273,18 +3629,12 @@ impl<'a> MockEndpoint<'a, RoomMessagesEndpoint> {
     /// Note: pass `chunk` in the correct order: topological for forward
     /// pagination, reverse topological for backwards pagination.
     pub fn ok(self, response: RoomMessagesResponseTemplate) -> MatrixMock<'a> {
-        let mut template = ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "start": response.start,
             "end": response.end,
             "chunk": response.chunk,
             "state": response.state,
-        }));
-
-        if let Some(delay) = response.delay {
-            template = template.set_delay(delay);
-        }
-
-        self.respond_with(template)
+        }))
     }
 }
 
@@ -3299,8 +3649,6 @@ pub struct RoomMessagesResponseTemplate {
     pub chunk: Vec<Raw<AnyTimelineEvent>>,
     /// The set of state events returned by this query.
     pub state: Vec<Raw<AnyStateEvent>>,
-    /// Optional delay to respond to the query.
-    pub delay: Option<Duration>,
 }
 
 impl RoomMessagesResponseTemplate {
@@ -3315,12 +3663,6 @@ impl RoomMessagesResponseTemplate {
         self.end = Some(token.into());
         self
     }
-
-    /// Respond with a given delay to the query.
-    pub fn with_delay(mut self, delay: Duration) -> Self {
-        self.delay = Some(delay);
-        self
-    }
 }
 
 impl Default for RoomMessagesResponseTemplate {
@@ -3330,8 +3672,29 @@ impl Default for RoomMessagesResponseTemplate {
             end: Default::default(),
             chunk: Default::default(),
             state: Default::default(),
-            delay: None,
         }
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/v3/rooms/{roomId}/state/{eventType}/{stateKey}`.
+pub struct RoomStateEventEndpoint;
+
+impl<'a> MockEndpoint<'a, RoomStateEventEndpoint> {
+    /// Returns a successful response with the given state event.
+    pub fn ok(self, event: impl Into<Raw<AnyStateEvent>>) -> MatrixMock<'a> {
+        self.ok_json(event.into())
+    }
+
+    /// Returns an error response for a missing state event.
+    pub fn error_not_found(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            404,
+            json!({
+              "errcode": "M_NOT_FOUND",
+              "error": "State event not found."
+            }),
+        )
     }
 }
 
@@ -3396,9 +3759,9 @@ impl<'a> MockEndpoint<'a, UploadEndpoint> {
     /// uploaded to the media server and can be accessed using the given event
     /// has been sent with the given [`MxcUri`].
     pub fn ok(self, mxc_id: &MxcUri) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "content_uri": mxc_id
-        })))
+        }))
     }
 }
 
@@ -3421,18 +3784,21 @@ impl<'a> MockEndpoint<'a, ResolveRoomAliasEndpoint> {
 
     /// Returns a data endpoint with a resolved room alias.
     pub fn ok(self, room_id: &str, servers: Vec<String>) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "room_id": room_id,
             "servers": servers,
-        })))
+        }))
     }
 
     /// Returns a data endpoint for a room alias that does not exit.
     pub fn not_found(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(json!({
-          "errcode": "M_NOT_FOUND",
-          "error": "Room alias not found."
-        })))
+        self.respond_with_code_and_json(
+            404,
+            json!({
+              "errcode": "M_NOT_FOUND",
+              "error": "Room alias not found."
+            }),
+        )
     }
 }
 
@@ -3442,7 +3808,7 @@ pub struct CreateRoomAliasEndpoint;
 impl<'a> MockEndpoint<'a, CreateRoomAliasEndpoint> {
     /// Returns a data endpoint for creating a room alias.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3452,7 +3818,7 @@ pub struct RemoveRoomAliasEndpoint;
 impl<'a> MockEndpoint<'a, RemoveRoomAliasEndpoint> {
     /// Returns a data endpoint for removing a room alias.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3468,12 +3834,12 @@ impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
         prev_batch: Option<String>,
         total_room_count_estimate: Option<u64>,
     ) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "chunk": chunk,
             "next_batch": next_batch,
             "prev_batch": prev_batch,
             "total_room_count_estimate": total_room_count_estimate,
-        })))
+        }))
     }
 
     /// Returns a data endpoint for paginating the public room list with several
@@ -3505,6 +3871,11 @@ impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
             }))
         })
     }
+
+    /// Returns an endpoint with a default successful response.
+    pub fn ok_default(self) -> MatrixMock<'a> {
+        self.ok_json(&*test_json::PUBLIC_ROOMS)
+    }
 }
 
 /// A prebuilt mock for getting the room's visibility in the room directory.
@@ -3513,9 +3884,9 @@ pub struct GetRoomVisibilityEndpoint;
 impl<'a> MockEndpoint<'a, GetRoomVisibilityEndpoint> {
     /// Returns an endpoint that get the room's public visibility.
     pub fn ok(self, visibility: Visibility) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "visibility": visibility,
-        })))
+        }))
     }
 }
 
@@ -3525,7 +3896,7 @@ pub struct SetRoomVisibilityEndpoint;
 impl<'a> MockEndpoint<'a, SetRoomVisibilityEndpoint> {
     /// Returns an endpoint that updates the room's visibility.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3536,7 +3907,7 @@ pub struct RoomKeysVersionEndpoint;
 impl<'a> MockEndpoint<'a, RoomKeysVersionEndpoint> {
     /// Returns an endpoint that says there is a single room keys backup
     pub fn exists(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
             "auth_data": {
                 "public_key": "abcdefg",
@@ -3545,12 +3916,12 @@ impl<'a> MockEndpoint<'a, RoomKeysVersionEndpoint> {
             "count": 42,
             "etag": "anopaquestring",
             "version": "1",
-        })))
+        }))
     }
 
     /// Returns an endpoint that says there is a single room keys backup
     pub fn exists_with_key(self, public_key: &str) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
             "auth_data": {
                 "public_key": public_key,
@@ -3559,24 +3930,23 @@ impl<'a> MockEndpoint<'a, RoomKeysVersionEndpoint> {
             "count": 42,
             "etag": "anopaquestring",
             "version": "1",
-        })))
+        }))
     }
 
     /// Returns an endpoint that says there is no room keys backup
     pub fn none(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "errcode": "M_NOT_FOUND",
-            "error": "No current backup version"
-        })))
+        self.respond_with_code_and_json(
+            404,
+            json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "No current backup version"
+            }),
+        )
     }
 
     /// Returns an endpoint that 429 errors when we get it
     pub fn error429(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(429).set_body_json(json!({
-            "errcode": "M_LIMIT_EXCEEDED",
-            "error": "Too many requests",
-            "retry_after_ms": 2000
-        })))
+        self.error_rate_limited()
     }
 
     /// Returns an endpoint that 404 errors when we get it
@@ -3591,9 +3961,9 @@ pub struct AddRoomKeysVersionEndpoint;
 impl<'a> MockEndpoint<'a, AddRoomKeysVersionEndpoint> {
     /// Returns an endpoint that may be used to add room key backups
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
           "version": "1"
-        })))
+        }))
         .named("POST for the backup creation")
     }
 }
@@ -3605,8 +3975,7 @@ pub struct DeleteRoomKeysVersionEndpoint;
 impl<'a> MockEndpoint<'a, DeleteRoomKeysVersionEndpoint> {
     /// Returns an endpoint that allows deleting room key backups
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-            .named("DELETE for the backup deletion")
+        self.ok_json(json!({})).named("DELETE for the backup deletion")
     }
 }
 
@@ -3617,7 +3986,7 @@ pub struct SendToDeviceEndpoint;
 impl<'a> MockEndpoint<'a, SendToDeviceEndpoint> {
     /// Returns a successful response with default data.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3627,9 +3996,9 @@ pub struct GetRoomMembersEndpoint;
 impl<'a> MockEndpoint<'a, GetRoomMembersEndpoint> {
     /// Returns a successful get members request with a list of members.
     pub fn ok(self, members: Vec<Raw<RoomMemberEvent>>) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "chunk": members,
-        })))
+        }))
     }
 }
 
@@ -3639,7 +4008,7 @@ pub struct InviteUserByIdEndpoint;
 impl<'a> MockEndpoint<'a, InviteUserByIdEndpoint> {
     /// Returns a successful invite user by id request.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3649,7 +4018,7 @@ pub struct KickUserEndpoint;
 impl<'a> MockEndpoint<'a, KickUserEndpoint> {
     /// Returns a successful kick user request.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3659,7 +4028,56 @@ pub struct BanUserEndpoint;
 impl<'a> MockEndpoint<'a, BanUserEndpoint> {
     /// Returns a successful ban user request.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `POST /_matrix/client/v3/rooms/{roomId}/unban`
+/// request.
+pub struct UnbanUserEndpoint;
+
+impl<'a> MockEndpoint<'a, UnbanUserEndpoint> {
+    /// Returns a successful unban user request.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `PUT
+/// /_matrix/client/v3/rooms/{roomId}/typing/{userId}` request.
+pub struct UpdateTypingEndpoint;
+
+impl<'a> MockEndpoint<'a, UpdateTypingEndpoint> {
+    /// Returns a successful typing update request.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `POST
+/// /_matrix/client/v3/rooms/{roomId}/report/{eventId} ` request.
+pub struct ReportRoomEventEndpoint;
+
+impl<'a> MockEndpoint<'a, ReportRoomEventEndpoint> {
+    /// Returns a successful typing update request.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `POST /_matrix/client/v3/rooms/{roomId}/report`
+/// request.
+pub struct ReportRoomEndpoint;
+
+impl<'a> MockEndpoint<'a, ReportRoomEndpoint> {
+    /// Look for the given reason in the body.
+    pub fn with_reason(self, reason: &str) -> Self {
+        Self { mock: self.mock.and(body_partial_json(json!({ "reason": reason }))), ..self }
+    }
+
+    /// Returns a successful room report request.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
     }
 }
 
@@ -3692,10 +4110,10 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
     pub fn ok(mut self) -> MatrixMock<'a> {
         let features = std::mem::take(&mut self.endpoint.features);
         let versions = std::mem::take(&mut self.endpoint.versions);
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "unstable_features": features,
             "versions": versions
-        })))
+        }))
     }
 
     /// Set the supported flag for the given unstable feature in the response of
@@ -3725,6 +4143,12 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
         self.with_feature("org.matrix.msc4262", true)
     }
 
+    /// Indicate that querying multiple profiles (MSC4536) is supported by this
+    /// homeserver.
+    pub fn with_query_profiles(self) -> Self {
+        self.with_feature("org.matrix.msc4536", true)
+    }
+
     /// Indicate that sticky events (MSC4354) are supported by this homeserver.
     pub fn with_sticky_events(self) -> Self {
         self.with_feature("org.matrix.msc4354", true)
@@ -3741,16 +4165,48 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
 pub struct RoomSummaryEndpoint;
 
 impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
+    /// Returns a successful response with some default data and the given
+    /// custom fields for the given room id.
+    ///
+    /// The custom fields may override the default data.
+    fn ok_with_custom_fields<'b>(
+        self,
+        room_id: impl Into<&'b RoomId>,
+        fields: Vec<(String, Value)>,
+    ) -> MatrixMock<'a> {
+        let mut body = as_variant!(
+            json!({
+                "room_id": room_id.into(),
+                "guest_can_join": true,
+                "num_joined_members": 1,
+                "world_readable": true,
+                "join_rule": "public",
+            }),
+            Value::Object
+        )
+        .unwrap();
+        body.extend(fields);
+
+        self.ok_json(body)
+    }
+
     /// Returns a successful response with some default data for the given room
     /// id.
-    pub fn ok(self, room_id: &RoomId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "room_id": room_id,
-            "guest_can_join": true,
-            "num_joined_members": 1,
-            "world_readable": true,
-            "join_rule": "public",
-        })))
+    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
+        self.ok_with_custom_fields(room_id, vec![])
+    }
+
+    /// Returns a successful response with some default data and the given
+    /// membership for the given room id.
+    pub fn ok_with_membership<'b>(
+        self,
+        room_id: impl Into<&'b RoomId>,
+        membership: MembershipState,
+    ) -> MatrixMock<'a> {
+        self.ok_with_custom_fields(
+            room_id,
+            vec![("membership".to_owned(), membership.as_str().into())],
+        )
     }
 }
 
@@ -3774,17 +4230,33 @@ impl<'a> MockEndpoint<'a, SetRoomPinnedEventsEndpoint> {
 pub struct WhoAmIEndpoint;
 
 impl<'a> MockEndpoint<'a, WhoAmIEndpoint> {
-    /// Returns a successful response with the default device ID.
+    /// Returns a successful response with the default user ID and device ID.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.ok_with_device_id(device_id!("D3V1C31D"))
+        self.ok_with_ids(User::Alice, device_id!("D3V1C31D"))
     }
 
-    /// Returns a successful response with the given device ID.
+    /// Returns a successful response with the given user ID, and the default
+    /// device ID.
+    pub fn ok_with_user_id<'b>(self, user_id: impl Into<&'b UserId>) -> MatrixMock<'a> {
+        self.ok_with_ids(user_id, device_id!("D3V1C31D"))
+    }
+
+    /// Returns a successful response with the given device ID, and the default
+    /// user ID.
     pub fn ok_with_device_id(self, device_id: &DeviceId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "user_id": "@joe:example.org",
+        self.ok_with_ids(User::Alice, device_id)
+    }
+
+    /// Returns a successful response with the given user ID and device ID.
+    fn ok_with_ids<'b>(
+        self,
+        user_id: impl Into<&'b UserId>,
+        device_id: &DeviceId,
+    ) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "user_id": user_id.into(),
             "device_id": device_id,
-        })))
+        }))
     }
 }
 
@@ -3795,22 +4267,22 @@ impl<'a> MockEndpoint<'a, UploadKeysEndpoint> {
     /// Returns a successful response with counts of 10 curve25519 keys and 20
     /// signed curve25519 keys.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "one_time_key_counts": {
                 "curve25519": 10,
                 "signed_curve25519": 20,
             },
-        })))
+        }))
     }
 
     /// Returns a successful response with the given number of signed curve25519
     /// one-time keys.
     pub fn ok_with_signed_curve_key_count(self, n: u32) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "one_time_key_counts": {
                 "signed_curve25519": n,
             },
-        })))
+        }))
     }
 }
 
@@ -3820,7 +4292,7 @@ pub struct QueryKeysEndpoint;
 impl<'a> MockEndpoint<'a, QueryKeysEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3836,17 +4308,17 @@ impl<'a> MockEndpoint<'a, WellKnownEndpoint> {
 
     /// Returns a successful response with the given homeserver URL.
     pub fn ok_with_homeserver_url(self, homeserver_url: &str) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "m.homeserver": {
                 "base_url": homeserver_url,
             },
             "m.rtc_foci": [
                 {
-                    "type": "livekit",
-                    "livekit_service_url": "https://livekit.example.com",
+                    "type": "m.livekit",
+                    "url": "wss://livekit.example.com",
                 },
             ],
-        })))
+        }))
     }
 
     /// Returns a 404 error response.
@@ -3861,57 +4333,48 @@ pub struct UploadCrossSigningKeysEndpoint;
 impl<'a> MockEndpoint<'a, UploadCrossSigningKeysEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 
     /// Returns an error response with a UIAA stage that failed to authenticate
     /// because of an invalid password.
     pub fn uiaa_invalid_password(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "errcode": "M_FORBIDDEN",
-            "error": "Invalid password",
-            "flows": [
-                {
-                    "stages": [
-                        "m.login.password"
-                    ]
-                }
-            ],
-            "params": {},
-            "session": "oFIJVvtEOCKmRUTYKTYIIPHL"
-        })))
-    }
-
-    /// Returns an error response with a UIAA stage.
-    pub fn uiaa(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "flows": [
-                {
-                    "stages": [
-                        "m.login.password"
-                    ]
-                }
-            ],
-            "params": {},
-            "session": "oFIJVvtEOCKmRUTYKTYIIPHL"
-        })))
+        self.respond_with_code_and_json(
+            401,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "Invalid password",
+                "flows": [
+                    {
+                        "stages": [
+                            "m.login.password"
+                        ]
+                    }
+                ],
+                "params": {},
+                "session": "oFIJVvtEOCKmRUTYKTYIIPHL"
+            }),
+        )
     }
 
     /// Returns an error response with an unstable OAuth 2.0 UIAA stage.
     pub fn uiaa_unstable_oauth(self) -> MatrixMock<'a> {
         let server_uri = self.server.uri();
-        self.respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "session": "dummy",
-            "flows": [{
-                "stages": [ "org.matrix.cross_signing_reset" ]
-            }],
-            "params": {
-                "org.matrix.cross_signing_reset": {
-                    "url": format!("{server_uri}/account/?action=org.matrix.cross_signing_reset"),
-                }
-            },
-            "msg": "To reset your end-to-end encryption cross-signing identity, you first need to approve it and then try again."
-        })))
+        self.respond_with_code_and_json(
+            401,
+            json!({
+                "session": "dummy",
+                "flows": [{
+                    "stages": [ "org.matrix.cross_signing_reset" ]
+                }],
+                "params": {
+                    "org.matrix.cross_signing_reset": {
+                        "url": format!("{server_uri}/account/?action=org.matrix.cross_signing_reset"),
+                    }
+                },
+                "msg": "To reset your end-to-end encryption cross-signing identity, you first need to approve it and then try again."
+            }),
+        )
     }
 
     /// Returns an error response with a stable OAuth 2.0 UIAA stage with the
@@ -3946,7 +4409,7 @@ impl<'a> MockEndpoint<'a, UploadCrossSigningKeysEndpoint> {
             json_object.extend(extra_json);
         }
 
-        self.respond_with(ResponseTemplate::new(401).set_body_json(json))
+        self.respond_with_code_and_json(401, json)
     }
 }
 
@@ -3956,7 +4419,7 @@ pub struct UploadCrossSigningSignaturesEndpoint;
 impl<'a> MockEndpoint<'a, UploadCrossSigningSignaturesEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -3968,19 +4431,22 @@ pub struct GetDehydratedDeviceEndpoint;
 impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
     /// Returns a successful response carrying the given dehydrated device.
     pub fn ok(self, device_id: &DeviceId, device_data: Value) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "device_id": device_id,
             "device_data": device_data,
-        })))
+        }))
     }
 
     /// Returns a 404 response with `M_NOT_FOUND`, signalling that no device is
     /// currently dehydrated for the user.
     pub fn not_found(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "errcode": "M_NOT_FOUND",
-            "error": "No dehydrated device found",
-        })))
+        self.respond_with_code_and_json(
+            404,
+            json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "No dehydrated device found",
+            }),
+        )
     }
 }
 
@@ -3992,9 +4458,9 @@ pub struct PutDehydratedDeviceEndpoint;
 impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the supplied device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "device_id": device_id,
-        })))
+        }))
     }
 
     /// Returns a successful response, computing the response body from the
@@ -4020,17 +4486,20 @@ pub struct DeleteDehydratedDeviceEndpoint;
 impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the deleted device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "device_id": device_id,
-        })))
+        }))
     }
 
     /// Returns a 404 with `M_NOT_FOUND`.
     pub fn not_found(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "errcode": "M_NOT_FOUND",
-            "error": "No dehydrated device to delete",
-        })))
+        self.respond_with_code_and_json(
+            404,
+            json!({
+                "errcode": "M_NOT_FOUND",
+                "error": "No dehydrated device to delete",
+            }),
+        )
     }
 }
 
@@ -4044,10 +4513,10 @@ impl<'a> MockEndpoint<'a, DehydratedDeviceEventsEndpoint> {
     /// Returns a successful response with the supplied events array and an
     /// optional pagination cursor.
     pub fn ok(self, events: Vec<Value>, next_batch: Option<&str>) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "events": events,
             "next_batch": next_batch,
-        })))
+        }))
     }
 
     /// Constrain the mock to only match requests whose `next_batch` body field
@@ -4072,18 +4541,21 @@ pub struct RoomLeaveEndpoint;
 impl<'a> MockEndpoint<'a, RoomLeaveEndpoint> {
     /// Returns a successful response with some default data for the given room
     /// id.
-    pub fn ok(self, room_id: &RoomId) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "room_id": room_id,
-        })))
+    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "room_id": room_id.into(),
+        }))
     }
 
     /// Returns a `M_FORBIDDEN` response.
     pub fn forbidden(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(403).set_body_json(json!({
-            "errcode": "M_FORBIDDEN",
-            "error": "sowwy",
-        })))
+        self.respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "sowwy",
+            }),
+        )
     }
 }
 
@@ -4094,7 +4566,7 @@ impl<'a> MockEndpoint<'a, RoomForgetEndpoint> {
     /// Returns a successful response with some default data for the given room
     /// id.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4104,7 +4576,7 @@ pub struct LogoutEndpoint;
 impl<'a> MockEndpoint<'a, LogoutEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4124,10 +4596,10 @@ impl<'a> MockEndpoint<'a, RoomThreadsEndpoint> {
         chunk: Vec<Raw<AnyTimelineEvent>>,
         next_batch: Option<String>,
     ) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "chunk": chunk,
             "next_batch": next_batch
-        })))
+        }))
     }
 }
 
@@ -4191,12 +4663,12 @@ impl<'a> MockEndpoint<'a, RoomRelationsEndpoint> {
             }
         }
 
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "chunk": response.chunk,
             "next_batch": response.next_batch,
             "prev_batch": response.prev_batch,
             "recursion_depth": response.recursion_depth,
-        })))
+        }))
     }
 }
 
@@ -4221,13 +4693,10 @@ pub struct GetRecentEmojisEndpoint;
 impl<'a> MockEndpoint<'a, GetRecentEmojisEndpoint> {
     /// Returns a mock for a successful fetch of the recently used emojis in the
     /// account data.
-    pub fn ok(self, user_id: &UserId, emojis: Vec<(String, UInt)>) -> MatrixMock<'a> {
-        let mock =
-            global_account_data_mock_builder(self.mock, user_id, "io.element.recent_emoji".into())
-                .respond_with(
-                    ResponseTemplate::new(200).set_body_json(json!({ "recent_emoji": emojis })),
-                );
-        MatrixMock { server: self.server, mock }
+    pub fn ok(mut self, user_id: &UserId, emojis: Vec<(String, UInt)>) -> MatrixMock<'a> {
+        self.mock =
+            global_account_data_mock_builder(self.mock, user_id, "io.element.recent_emoji".into());
+        self.ok_json(json!({ "recent_emoji": emojis }))
     }
 }
 
@@ -4262,11 +4731,10 @@ impl<'a> MockEndpoint<'a, UpdateRecentEmojisEndpoint> {
     /// Returns a mock for a successful update of the recent emojis account data
     /// event. The request body contents should match the provided emoji list.
     #[cfg(feature = "experimental-element-recent-emojis")]
-    pub fn ok(self, user_id: &UserId) -> MatrixMock<'a> {
-        let mock =
-            global_account_data_mock_builder(self.mock, user_id, "io.element.recent_emoji".into())
-                .respond_with(ResponseTemplate::new(200).set_body_json(()));
-        MatrixMock { server: self.server, mock }
+    pub fn ok(mut self, user_id: &UserId) -> MatrixMock<'a> {
+        self.mock =
+            global_account_data_mock_builder(self.mock, user_id, "io.element.recent_emoji".into());
+        self.respond_with(ResponseTemplate::new(200).set_body_json(()))
     }
 }
 
@@ -4280,16 +4748,15 @@ pub struct GetDefaultSecretStorageKeyEndpoint;
 #[cfg(feature = "e2e-encryption")]
 impl<'a> MockEndpoint<'a, GetDefaultSecretStorageKeyEndpoint> {
     /// Returns a mock for a successful fetch of the default secret storage key.
-    pub fn ok(self, user_id: &UserId, key_id: &str) -> MatrixMock<'a> {
-        let mock = global_account_data_mock_builder(
+    pub fn ok(mut self, user_id: &UserId, key_id: &str) -> MatrixMock<'a> {
+        self.mock = global_account_data_mock_builder(
             self.mock,
             user_id,
             GlobalAccountDataEventType::SecretStorageDefaultKey,
-        )
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        );
+        self.ok_json(json!({
             "key": key_id
-        })));
-        MatrixMock { server: self.server, mock }
+        }))
     }
 }
 
@@ -4303,19 +4770,18 @@ pub struct GetSecretStorageKeyEndpoint;
 impl<'a> MockEndpoint<'a, GetSecretStorageKeyEndpoint> {
     /// Returns a mock for a successful fetch of the secret storage key
     pub fn ok(
-        self,
+        mut self,
         user_id: &UserId,
         secret_storage_key_event_content: &ruma::events::secret_storage::key::SecretStorageKeyEventContent,
     ) -> MatrixMock<'a> {
-        let mock = global_account_data_mock_builder(
+        self.mock = global_account_data_mock_builder(
             self.mock,
             user_id,
             GlobalAccountDataEventType::SecretStorageKey(
                 secret_storage_key_event_content.key_id.clone(),
             ),
-        )
-        .respond_with(ResponseTemplate::new(200).set_body_json(secret_storage_key_event_content));
-        MatrixMock { server: self.server, mock }
+        );
+        self.ok_json(secret_storage_key_event_content)
     }
 }
 
@@ -4328,14 +4794,13 @@ pub struct GetMasterSigningKeyEndpoint;
 #[cfg(feature = "e2e-encryption")]
 impl<'a> MockEndpoint<'a, GetMasterSigningKeyEndpoint> {
     /// Returns a mock for a successful fetch of the master signing key
-    pub fn ok<B: Serialize>(self, user_id: &UserId, key_json: B) -> MatrixMock<'a> {
-        let mock = global_account_data_mock_builder(
+    pub fn ok<B: Serialize>(mut self, user_id: &UserId, key_json: B) -> MatrixMock<'a> {
+        self.mock = global_account_data_mock_builder(
             self.mock,
             user_id,
             GlobalAccountDataEventType::from("m.cross_signing.master".to_owned()),
-        )
-        .respond_with(ResponseTemplate::new(200).set_body_json(key_json));
-        MatrixMock { server: self.server, mock }
+        );
+        self.ok_json(key_json)
     }
 }
 
@@ -4393,19 +4858,7 @@ pub struct ReceiptEndpoint;
 impl<'a> MockEndpoint<'a, ReceiptEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-    }
-
-    /// Ensures that the body of the request is a superset of the provided
-    /// `body` parameter.
-    pub fn body_matches_partial_json(self, body: Value) -> Self {
-        Self { mock: self.mock.and(body_partial_json(body)), ..self }
-    }
-
-    /// Ensures that the body of the request is the exact provided `body`
-    /// parameter.
-    pub fn body_json(self, body: Value) -> Self {
-        Self { mock: self.mock.and(body_json(body)), ..self }
+        self.ok_empty_json()
     }
 
     /// Ensures that the request matches a specific receipt thread.
@@ -4437,7 +4890,7 @@ pub struct ReadMarkersEndpoint;
 impl<'a> MockEndpoint<'a, ReadMarkersEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4448,7 +4901,7 @@ pub struct RoomAccountDataEndpoint;
 impl<'a> MockEndpoint<'a, RoomAccountDataEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4458,16 +4911,16 @@ pub struct AuthenticatedMediaConfigEndpoint;
 impl<'a> MockEndpoint<'a, AuthenticatedMediaConfigEndpoint> {
     /// Returns a successful response with the provided max upload size.
     pub fn ok(self, max_upload_size: UInt) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "m.upload.size": max_upload_size,
-        })))
+        }))
     }
 
     /// Returns a successful response with a maxed out max upload size.
     pub fn ok_default(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "m.upload.size": UInt::MAX,
-        })))
+        }))
     }
 }
 
@@ -4477,9 +4930,25 @@ pub struct MediaConfigEndpoint;
 impl<'a> MockEndpoint<'a, MediaConfigEndpoint> {
     /// Returns a successful response with the provided max upload size.
     pub fn ok(self, max_upload_size: UInt) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "m.upload.size": max_upload_size,
-        })))
+        }))
+    }
+}
+
+/// A prebuilt mock for the `GET /_matrix/client/v3/login` endpoint.
+pub struct GetLoginTypesEndpoint;
+
+impl<'a> MockEndpoint<'a, GetLoginTypesEndpoint> {
+    /// Returns a successful response supporting password and SSO login.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "flows": [
+                { "type": "m.login.password" },
+                { "type": "m.login.sso" },
+                { "type": "m.login.token" },
+            ],
+        }))
     }
 }
 
@@ -4489,7 +4958,7 @@ pub struct LoginEndpoint;
 impl<'a> MockEndpoint<'a, LoginEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::LOGIN))
+        self.ok_with(LoginResponseTemplate200::with_default_fields())
     }
 
     /// Returns a given response on POST /login requests
@@ -4549,54 +5018,32 @@ impl<'a> MockEndpoint<'a, LoginEndpoint> {
     /// }
     /// ```
     pub fn ok_with(self, response: LoginResponseTemplate200) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": response.access_token,
-            "device_id": response.device_id,
-            "user_id": response.user_id,
-            "expires_in": response.expires_in.map(|duration| { duration.as_millis() }),
-            "refresh_token": response.refresh_token,
-            "well_known": response.well_known.map(|vals| {
-                json!({
-                    "m.homeserver": {
-                        "base_url": vals.homeserver_url
-                    },
-                    "m.identity_server": vals.identity_url.map(|url| {
-                        json!({
-                            "base_url": url
-                        })
-                    })
-                })
+        self.ok_json(response)
+    }
+
+    /// Returns a `M_FORBIDDEN` error response.
+    pub fn error_forbidden(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "Invalid password",
             }),
-        })))
+        )
     }
-
-    /// Ensures that the body of the request is a superset of the provided
-    /// `body` parameter.
-    pub fn body_matches_partial_json(self, body: Value) -> Self {
-        Self { mock: self.mock.and(body_partial_json(body)), ..self }
-    }
-}
-
-#[derive(Default)]
-struct LoginResponseWellKnown {
-    /// Required if well_known is used: The base URL for the homeserver for
-    /// client-server connections.
-    homeserver_url: String,
-
-    /// Required if well_known and m.identity_server are used: The base URL for
-    /// the identity server for client-server connections.
-    identity_url: Option<String>,
 }
 
 /// A response to a [`LoginEndpoint`] query with status code 200.
-#[derive(Default)]
+#[derive(Default, Serialize)]
 pub struct LoginResponseTemplate200 {
     /// Required: An access token for the account. This access token can then be
     /// used to authorize other requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
     access_token: Option<String>,
 
     /// Required: ID of the logged-in device. Will be the same as the
     /// corresponding parameter in the request, if one was specified.
+    #[serde(skip_serializing_if = "Option::is_none")]
     device_id: Option<OwnedDeviceId>,
 
     /// The lifetime of the access token, in milliseconds. Once the access token
@@ -4604,30 +5051,49 @@ pub struct LoginResponseTemplate200 {
     /// refresh token. If no refresh token is provided, the client will need to
     /// re-log in to obtain a new access token. If not given, the client can
     /// assume that the access token will not expire.
+    #[serde(
+        rename = "expires_in_ms",
+        with = "ruma::serde::duration::opt_ms",
+        skip_serializing_if = "Option::is_none"
+    )]
     expires_in: Option<Duration>,
 
     /// A refresh token for the account. This token can be used to obtain a new
     /// access token when it expires by calling the /refresh endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
     refresh_token: Option<String>,
 
     /// Required: The fully-qualified Matrix ID for the account.
+    #[serde(skip_serializing_if = "Option::is_none")]
     user_id: Option<OwnedUserId>,
 
     /// Optional client configuration provided by the server.
-    well_known: Option<LoginResponseWellKnown>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    well_known: Option<DiscoveryInfo>,
 }
 
 impl LoginResponseTemplate200 {
-    /// Constructor for empty response
-    pub fn new<T1: Into<OwnedDeviceId>, T2: Into<OwnedUserId>>(
-        access_token: &str,
-        device_id: T1,
-        user_id: T2,
+    /// Constructor for a response with the given minimal expected fields.
+    pub fn new(
+        access_token: impl Into<String>,
+        device_id: impl Into<OwnedDeviceId>,
+        user_id: impl Into<OwnedUserId>,
     ) -> Self {
         Self {
-            access_token: Some(access_token.to_owned()),
+            access_token: Some(access_token.into()),
             device_id: Some(device_id.into()),
             user_id: Some(user_id.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Constructor for a response with default values for the minimal expected
+    /// fields.
+    pub fn with_default_fields() -> Self {
+        Self {
+            access_token: Some(TestAuthToken::AccessDefault.into()),
+            device_id: Some(TestDevice::Default.into()),
+            user_id: Some(User::Default.into()),
             ..Default::default()
         }
     }
@@ -4639,16 +5105,85 @@ impl LoginResponseTemplate200 {
     }
 
     /// sets refresh_token
-    pub fn refresh_token(mut self, value: &str) -> Self {
-        self.refresh_token = Some(value.to_owned());
+    pub fn refresh_token(mut self, value: impl Into<String>) -> Self {
+        self.refresh_token = Some(value.into());
         self
     }
 
     /// sets well_known which takes a homeserver_url and an optional
     /// identity_url
     pub fn well_known(mut self, homeserver_url: String, identity_url: Option<String>) -> Self {
-        self.well_known = Some(LoginResponseWellKnown { homeserver_url, identity_url });
+        let mut well_known = DiscoveryInfo::new(HomeserverInfo::new(homeserver_url));
+        well_known.identity_server = identity_url.map(IdentityServerInfo::new);
+        self.well_known = Some(well_known);
         self
+    }
+}
+
+/// A prebuilt mock for the `POST /_matrix/client/v3/register` endpoint.
+pub struct RegisterEndpoint;
+
+impl<'a> MockEndpoint<'a, RegisterEndpoint> {
+    /// Returns a successful default response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": TestAuthToken::AccessDefault,
+            "device_id": TestDevice::Default,
+            "user_id": User::Default,
+        }))
+    }
+
+    /// Returns a successful default response including a refresh token.
+    pub fn ok_with_refresh_token(self) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": TestAuthToken::AccessDefault,
+            "device_id": TestDevice::Default,
+            "user_id": User::Default,
+            "refresh_token": TestAuthToken::RefreshDefault,
+        }))
+    }
+
+    /// Returns a `M_FORBIDDEN` error response.
+    pub fn error_forbidden(self) -> MatrixMock<'a> {
+        self.respond_with_code_and_json(
+            403,
+            json!({
+                "errcode": "M_FORBIDDEN",
+                "error": "Invalid password",
+            }),
+        )
+    }
+}
+
+/// A prebuilt mock for the `POST /_matrix/client/v3/refresh` endpoint.
+pub struct RefreshEndpoint;
+
+impl<'a> MockEndpoint<'a, RefreshEndpoint> {
+    /// Returns a successful default response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_with_both_tokens(TestAuthToken::AccessAlt1, TestAuthToken::RefreshAlt1)
+    }
+
+    /// Returns a successful default response including both an access token and
+    /// a refresh token.
+    pub fn ok_with_both_tokens<'b, 'c>(
+        self,
+        access_token: impl Into<&'b str>,
+        refresh_token: impl Into<&'c str>,
+    ) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": access_token.into(),
+            "refresh_token": refresh_token.into(),
+            "expires_in_ms": 432_000_000,
+        }))
+    }
+
+    /// Returns a successful default response including only an access token.
+    pub fn ok_with_access_token<'b>(self, access_token: impl Into<&'b str>) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "access_token": access_token.into(),
+            "expires_in_ms": 432_000_000,
+        }))
     }
 }
 
@@ -4658,7 +5193,24 @@ pub struct DevicesEndpoint;
 impl<'a> MockEndpoint<'a, DevicesEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::DEVICES))
+        self.ok_json(json!({
+            "devices": [
+                {
+                    "device_id": "BNYQQWUMXO",
+                    "display_name": "Client 1",
+                    "last_seen_ip": "-",
+                    "last_seen_ts": 1596117733037u64,
+                    "user_id": "@example:localhost"
+                },
+                {
+                    "device_id": "LEBKSEUSNR",
+                    "display_name": "Client 2",
+                    "last_seen_ip": "-",
+                    "last_seen_ts": 1599057006985u64,
+                    "user_id": "@example:localhost"
+                }
+            ]
+        }))
     }
 }
 
@@ -4668,7 +5220,22 @@ pub struct GetDeviceEndpoint;
 impl<'a> MockEndpoint<'a, GetDeviceEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::DEVICE))
+        self.ok_json(json!({
+            "device_id": "QBUAZIFURK",
+            "display_name": "android",
+            "last_seen_ip": "1.2.3.4",
+            "last_seen_ts": 1474491775024u64
+        }))
+    }
+}
+
+/// A prebuilt mock for the `POST /_matrix/client/v3/delete_devices` endpoint.
+pub struct DeleteDevicesEndpoint;
+
+impl<'a> MockEndpoint<'a, DeleteDevicesEndpoint> {
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
     }
 }
 
@@ -4678,10 +5245,16 @@ pub struct UserDirectoryEndpoint;
 impl<'a> MockEndpoint<'a, UserDirectoryEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(&*test_json::search_users::SEARCH_USERS_RESPONSE),
-        )
+        self.ok_json(json!({
+            "limited": false,
+            "results": [
+                {
+                    "user_id": "@test:example.me",
+                    "display_name": "Test",
+                    "avatar_url": "mxc://example.me/someid"
+                }
+            ]
+        }))
     }
 }
 
@@ -4691,9 +5264,7 @@ pub struct CreateRoomEndpoint;
 impl<'a> MockEndpoint<'a, CreateRoomEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(
-            ResponseTemplate::new(200).set_body_json(json!({ "room_id": "!room:example.org"})),
-        )
+        self.ok_json(json!({ "room_id": "!room:example.org"}))
     }
 }
 
@@ -4702,11 +5273,8 @@ pub struct UpgradeRoomEndpoint;
 
 impl<'a> MockEndpoint<'a, UpgradeRoomEndpoint> {
     /// Returns a successful response with desired replacement_room ID.
-    pub fn ok_with(self, new_room_id: &RoomId) -> MatrixMock<'a> {
-        self.respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "replacement_room": new_room_id.as_str()})),
-        )
+    pub fn ok_with<'b>(self, new_room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
+        self.ok_json(json!({ "replacement_room": new_room_id.into() }))
     }
 }
 
@@ -4716,9 +5284,9 @@ pub struct MediaAllocateEndpoint;
 impl<'a> MockEndpoint<'a, MediaAllocateEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
           "content_uri": "mxc://example.com/AQwafuaFswefuhsfAFAgsw"
-        })))
+        }))
     }
 }
 
@@ -4729,7 +5297,7 @@ pub struct MediaAllocatedUploadEndpoint;
 impl<'a> MockEndpoint<'a, MediaAllocatedUploadEndpoint> {
     /// Returns a successful response.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4768,7 +5336,7 @@ pub struct MediaPreviewEndpoint;
 impl<'a> MockEndpoint<'a, MediaPreviewEndpoint> {
     /// Returns a successful response with OpenGraph-like data for the URL.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "og:title": "Matrix Blog Post",
             "og:description": "This is a really cool blog post from matrix.org",
             "og:image": "mxc://example.com/ascERGshawAWawugaAcauga",
@@ -4776,7 +5344,7 @@ impl<'a> MockEndpoint<'a, MediaPreviewEndpoint> {
             "og:image:height": 48,
             "og:image:width": 48,
             "matrix:image:size": 102_400,
-        })))
+        }))
     }
 
     /// Returns a successful but empty response.
@@ -4784,7 +5352,7 @@ impl<'a> MockEndpoint<'a, MediaPreviewEndpoint> {
     /// Homeservers legitimately return an empty object when they could not
     /// extract any metadata from the URL.
     pub fn ok_empty(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4794,7 +5362,7 @@ pub struct AuthedMediaPreviewEndpoint;
 impl<'a> MockEndpoint<'a, AuthedMediaPreviewEndpoint> {
     /// Returns a successful response with OpenGraph-like data for the URL.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "og:title": "Matrix Blog Post",
             "og:description": "This is a really cool blog post from matrix.org",
             "og:image": "mxc://example.com/ascERGshawAWawugaAcauga",
@@ -4802,7 +5370,7 @@ impl<'a> MockEndpoint<'a, AuthedMediaPreviewEndpoint> {
             "og:image:height": 48,
             "og:image:width": 48,
             "matrix:image:size": 102_400,
-        })))
+        }))
     }
 
     /// Returns a successful but empty response.
@@ -4810,7 +5378,7 @@ impl<'a> MockEndpoint<'a, AuthedMediaPreviewEndpoint> {
     /// Homeservers legitimately return an empty object when they could not
     /// extract any metadata from the URL.
     pub fn ok_empty(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        self.ok_empty_json()
     }
 }
 
@@ -4860,9 +5428,34 @@ impl<'a> MockEndpoint<'a, JoinRoomEndpoint> {
     pub fn ok(self) -> MatrixMock<'a> {
         let room_id = self.endpoint.room_id.to_owned();
 
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "room_id": room_id,
-        })))
+        }))
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/v3/join/{roomIdOrAlias}` requests.
+pub struct JoinRoomByIdOrAliasEndpoint;
+
+impl<'a> MockEndpoint<'a, JoinRoomByIdOrAliasEndpoint> {
+    /// Returns a successful response using the given [`RoomId`].
+    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "room_id": room_id.into(),
+        }))
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/v3/knock/{roomIdOrAlias}`
+/// requests.
+pub struct RoomKnockEndpoint;
+
+impl<'a> MockEndpoint<'a, RoomKnockEndpoint> {
+    /// Returns a successful response using the given [`RoomId`].
+    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "room_id": room_id.into(),
+        }))
     }
 }
 
@@ -4913,14 +5506,14 @@ impl<'a> MockEndpoint<'a, RoomGetThreadSubscriptionEndpoint> {
     /// Returns a successful response for the given thread subscription.
     pub fn ok(mut self, automatic: bool) -> MatrixMock<'a> {
         self.mock = self.mock.and(path_regex(self.endpoint.matchers.endpoint_regexp_uri()));
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "automatic": automatic
-        })))
+        }))
     }
 
     /// Match the request parameter against a specific room id.
-    pub fn match_room_id(mut self, room_id: OwnedRoomId) -> Self {
-        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id);
+    pub fn match_room_id(mut self, room_id: impl Into<OwnedRoomId>) -> Self {
+        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id.into());
         self
     }
     /// Match the request parameter against a specific thread root event id.
@@ -4950,15 +5543,18 @@ impl<'a> MockEndpoint<'a, RoomPutThreadSubscriptionEndpoint> {
     /// the automatic subscription.
     pub fn conflicting_unsubscription(mut self) -> MatrixMock<'a> {
         self.mock = self.mock.and(path_regex(self.endpoint.matchers.endpoint_regexp_uri()));
-        self.respond_with(ResponseTemplate::new(409).set_body_json(json!({
-            "errcode": "IO.ELEMENT.MSC4306.M_CONFLICTING_UNSUBSCRIPTION",
-            "error": "the user unsubscribed after the subscription event id"
-        })))
+        self.respond_with_code_and_json(
+            409,
+            json!({
+                "errcode": "IO.ELEMENT.MSC4306.M_CONFLICTING_UNSUBSCRIPTION",
+                "error": "the user unsubscribed after the subscription event id"
+            }),
+        )
     }
 
     /// Match the request parameter against a specific room id.
-    pub fn match_room_id(mut self, room_id: OwnedRoomId) -> Self {
-        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id);
+    pub fn match_room_id(mut self, room_id: impl Into<OwnedRoomId>) -> Self {
+        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id.into());
         self
     }
     /// Match the request parameter against a specific thread root event id.
@@ -4991,8 +5587,8 @@ impl<'a> MockEndpoint<'a, RoomDeleteThreadSubscriptionEndpoint> {
     }
 
     /// Match the request parameter against a specific room id.
-    pub fn match_room_id(mut self, room_id: OwnedRoomId) -> Self {
-        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id);
+    pub fn match_room_id(mut self, room_id: impl Into<OwnedRoomId>) -> Self {
+        self.endpoint.matchers = self.endpoint.matchers.match_room_id(room_id.into());
         self
     }
     /// Match the request parameter against a specific thread root event id.
@@ -5058,13 +5654,13 @@ impl<'a> MockEndpoint<'a, FederationVersionEndpoint> {
                 "version": version
             }
         });
-        self.respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+        self.ok_json(response_body)
     }
 
     /// Returns a successful response with empty/missing server information.
     pub fn ok_empty(self) -> MatrixMock<'a> {
         let response_body = json!({});
-        self.respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+        self.ok_json(response_body)
     }
 }
 
@@ -5075,8 +5671,6 @@ pub struct GetThreadSubscriptionsEndpoint {
     subscribed: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, ThreadSubscription>>,
     /// New thread unsubscriptions per (room id, thread root event id).
     unsubscribed: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, ThreadUnsubscription>>,
-    /// Optional delay to respond to the query.
-    delay: Option<Duration>,
 }
 
 impl<'a> MockEndpoint<'a, GetThreadSubscriptionsEndpoint> {
@@ -5102,16 +5696,11 @@ impl<'a> MockEndpoint<'a, GetThreadSubscriptionsEndpoint> {
         self
     }
 
-    /// Respond with a given delay to the query.
-    pub fn with_delay(mut self, delay: Duration) -> Self {
-        self.endpoint.delay = Some(delay);
-        self
-    }
-
     /// Match the `from` query parameter to a given value.
     pub fn match_from(self, from: &str) -> Self {
         Self { mock: self.mock.and(query_param("from", from)), ..self }
     }
+
     /// Match the `to` query parameter to a given value.
     pub fn match_to(self, to: &str) -> Self {
         Self { mock: self.mock.and(query_param("to", to)), ..self }
@@ -5120,19 +5709,12 @@ impl<'a> MockEndpoint<'a, GetThreadSubscriptionsEndpoint> {
     /// Returns a successful response with the given thread subscriptions, and
     /// "end" parameter to be used in the next query.
     pub fn ok(self, end: Option<String>) -> MatrixMock<'a> {
-        let response_body = json!({
+        let response = json!({
             "subscribed": self.endpoint.subscribed,
             "unsubscribed": self.endpoint.unsubscribed,
             "end": end,
         });
-
-        let mut template = ResponseTemplate::new(200).set_body_json(response_body);
-
-        if let Some(delay) = self.endpoint.delay {
-            template = template.set_delay(delay);
-        }
-
-        self.respond_with(template)
+        self.ok_json(response)
     }
 }
 
@@ -5156,9 +5738,9 @@ impl<'a> MockEndpoint<'a, GetHierarchyEndpoint> {
             })
             .collect::<Vec<_>>();
 
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "rooms": rooms,
-        })))
+        }))
     }
 
     /// Returns a successful response containing the given room IDs and children
@@ -5195,16 +5777,16 @@ impl<'a> MockEndpoint<'a, GetHierarchyEndpoint> {
             })
             .collect::<Vec<_>>();
 
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "rooms": rooms,
-        })))
+        }))
     }
 
     /// Returns a successful response with an empty list of rooms.
     pub fn ok(self) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "rooms": []
-        })))
+        }))
     }
 }
 
@@ -5242,21 +5824,43 @@ impl<'a> MockEndpoint<'a, SetSpaceParentEndpoint> {
     }
 }
 
+/// A prebuilt mock for `PUT
+/// /_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}`.
+pub struct SetTagEndpoint;
+
+impl<'a> MockEndpoint<'a, SetTagEndpoint> {
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `DELETE
+/// /_matrix/client/v3/user/{userId}/rooms/{roomId}/tags/{tag}`.
+pub struct DeleteTagEndpoint;
+
+impl<'a> MockEndpoint<'a, DeleteTagEndpoint> {
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
 /// A prebuilt mock for running simplified sliding sync.
 pub struct SlidingSyncEndpoint;
 
 impl<'a> MockEndpoint<'a, SlidingSyncEndpoint> {
     /// Mocks the sliding sync endpoint with the given response.
-    pub fn ok(self, response: v5::Response) -> MatrixMock<'a> {
+    pub fn ok(self, response: msc4186::Response) -> MatrixMock<'a> {
         // A bit silly that we need to destructure all the fields ourselves, but
         // Response isn't serializable :'(
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "txn_id": response.txn_id,
             "pos": response.pos,
             "lists": response.lists,
             "rooms": response.rooms,
             "extensions": response.extensions,
-        })))
+        }))
     }
 
     /// Temporarily mocks the sync with the given endpoint and runs a client
@@ -5267,7 +5871,7 @@ impl<'a> MockEndpoint<'a, SlidingSyncEndpoint> {
         self,
         client: &Client,
         on_builder: F,
-        response: v5::Response,
+        response: msc4186::Response,
     ) {
         let _scope = self.ok(response).mount_as_scoped().await;
 
@@ -5288,9 +5892,9 @@ impl<'a> MockEndpoint<'a, GetProfileFieldEndpoint> {
     pub fn ok_with_value(self, value: Option<Value>) -> MatrixMock<'a> {
         if let Some(value) = value {
             let field = self.endpoint.field.to_string();
-            self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            self.ok_json(json!({
                 field: value,
-            })))
+            }))
         } else {
             self.ok_empty_json()
         }
@@ -5334,7 +5938,36 @@ impl<'a> MockEndpoint<'a, GetProfileEndpoint> {
             .iter()
             .map(|field| (field.field_name(), field.value()))
             .collect::<BTreeMap<_, _>>();
-        self.respond_with(ResponseTemplate::new(200).set_body_json(profile))
+        self.ok_json(profile)
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/*/profile/query` (MSC4536).
+pub struct QueryProfilesEndpoint;
+
+impl<'a> MockEndpoint<'a, QueryProfilesEndpoint> {
+    /// Expect the request to query exactly the given users, in that order.
+    pub fn expect_users(mut self, users: &[OwnedUserId]) -> Self {
+        self.mock = self.mock.and(body_json(json!({ "users": users })));
+        self
+    }
+
+    /// Returns a successful response containing the given profiles.
+    pub fn ok_with_profiles(
+        self,
+        profiles: Vec<(OwnedUserId, Vec<ProfileFieldValue>)>,
+    ) -> MatrixMock<'a> {
+        let profiles = profiles
+            .into_iter()
+            .map(|(user_id, fields)| {
+                let profile = fields
+                    .iter()
+                    .map(|field| (field.field_name(), field.value()))
+                    .collect::<BTreeMap<_, _>>();
+                (user_id, json!(profile))
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.ok_json(profiles)
     }
 }
 
@@ -5344,8 +5977,112 @@ pub struct GetHomeserverCapabilitiesEndpoint;
 impl<'a> MockEndpoint<'a, GetHomeserverCapabilitiesEndpoint> {
     /// Returns a successful empty response.
     pub fn ok_with_capabilities(self, capabilities: Capabilities) -> MatrixMock<'a> {
-        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        self.ok_json(json!({
             "capabilities": capabilities,
+        }))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/org.matrix.msc1763/retention/configuration`.
+pub struct GetRetentionConfigurationEndpoint;
+
+impl<'a> MockEndpoint<'a, GetRetentionConfigurationEndpoint> {
+    /// Returns a successful response without any policies or limits.
+    pub fn ok_empty(self) -> MatrixMock<'a> {
+        self.ok(BTreeMap::new(), RetentionLimits::default())
+    }
+
+    /// Returns a successful response with the given policies and limits.
+    ///
+    /// `policies` maps a room ID (or all rooms) to its retention policy, and
+    /// `limits` are the limits to apply to the policies defined in
+    /// `m.room.retention` state events.
+    pub fn ok(
+        self,
+        policies: BTreeMap<RoomIdOrAllRooms, RoomRetentionEventContent>,
+        limits: RetentionLimits,
+    ) -> MatrixMock<'a> {
+        self.ok_json(json!({
+            "policies": policies,
+            "limits": limits,
+        }))
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/*/account/deactivate`.
+pub struct DeactivateAccountEndpoint;
+
+impl<'a> MockEndpoint<'a, DeactivateAccountEndpoint> {
+    /// Returns a successful response with a successful 3PID unbind.
+    pub fn ok_with_success(self) -> MatrixMock<'a> {
+        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id_server_unbind_result": "success",
         })))
+    }
+}
+
+/// A prebuilt mock for `PUT /_matrix/client/v3/presence/{userId}/status`.
+pub struct UpdatePresenceEndpoint;
+
+impl<'a> MockEndpoint<'a, UpdatePresenceEndpoint> {
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `GET /_matrix/client/v3/presence/{userId}/status`.
+pub struct GetPresenceEndpoint;
+
+impl<'a> MockEndpoint<'a, GetPresenceEndpoint> {
+    /// Returns a successful response with the given presence state.
+    pub fn ok(self, presence: &PresenceState) -> MatrixMock<'a> {
+        self.ok_json(json!({ "presence": presence.as_str() }))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+pub struct GetRtcTransportsEndpoint;
+
+impl<'a> MockEndpoint<'a, GetRtcTransportsEndpoint> {
+    /// Returns a successful response with a single `m.livekit` transport.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rtc_transports": [
+                { "type": "m.livekit", "url": "wss://livekit.example.com" }
+            ]
+        })))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/v3/user/{userId}/account_data/{type}`.
+pub struct GetGlobalAccountDataEndpoint;
+
+impl<'a> MockEndpoint<'a, GetGlobalAccountDataEndpoint> {
+    /// Returns a successful response with the given account data.
+    pub fn ok(self, account_data: impl Into<AnyGlobalAccountDataEventContent>) -> MatrixMock<'a> {
+        self.ok_json(account_data.into())
+    }
+}
+
+/// A prebuilt mock for `PUT
+/// /_matrix/client/v3/user/{userId}/account_data/{type}`.
+pub struct SetGlobalAccountDataEndpoint;
+
+impl<'a> MockEndpoint<'a, SetGlobalAccountDataEndpoint> {
+    /// Expect the request body to contain the given account data.
+    pub fn expect_account_data(
+        self,
+        account_data: impl Into<AnyGlobalAccountDataEventContent>,
+    ) -> Self {
+        self.body_json(account_data.into())
+    }
+
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
     }
 }

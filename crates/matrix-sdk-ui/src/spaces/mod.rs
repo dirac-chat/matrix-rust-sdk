@@ -29,12 +29,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
+    iter,
+    pin::pin,
     sync::Arc,
 };
 
 use eyeball_im::{ObservableVector, VectorSubscriberBatchedStream};
-use futures_util::{future::join_all, pin_mut};
+use futures_util::future::join_all;
 use imbl::Vector;
 use itertools::Itertools;
 use matrix_sdk::{
@@ -44,7 +46,7 @@ use matrix_sdk::{
 use ruma::{
     OwnedRoomId, RoomId, SpaceChildOrder,
     events::{
-        self, StateEventType, SyncStateEvent,
+        self, StateEventType, StaticEventContent, SyncStateEvent,
         space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
     },
 };
@@ -166,7 +168,7 @@ impl SpaceService {
                 let all_room_updates_receiver = client.subscribe_to_all_room_updates();
 
                 async move {
-                    pin_mut!(all_room_updates_receiver);
+                    let mut all_room_updates_receiver = pin!(all_room_updates_receiver);
 
                     loop {
                         match all_room_updates_receiver.recv().await {
@@ -400,23 +402,23 @@ impl SpaceService {
             return HashSet::new();
         }
 
-        let mut queue = VecDeque::from([child_id.to_owned()]);
-        let mut visited = HashSet::from([child_id.to_owned()]);
-        let mut roots = HashSet::new();
-        while let Some(current) = queue.pop_front() {
-            let parents = graph.parents_of(&current);
-            if parents.is_empty() {
-                // A node without parents must be a joined space.
-                roots.insert(current);
-                continue;
-            }
-            for parent in parents {
-                if visited.insert(parent.to_owned()) {
-                    queue.push_back(parent.to_owned());
-                }
-            }
-        }
-        roots
+        // A node without parents must be a joined space.
+        iter::once(child_id.to_owned())
+            .chain(graph.ancestors_of(child_id))
+            .filter(|id| graph.parents_of(id).is_empty())
+            .collect()
+    }
+
+    /// Returns the room IDs of all the joined spaces that the given child
+    /// room/space descends from, by walking the space graph upwards.
+    ///
+    /// The closest ancestors come first: the direct parents, then their
+    /// parents, and so on.
+    ///
+    /// Note: Unlike [`Self::top_level_joined_spaces()`], this method does not
+    /// recompute the space graph nor notify subscribers about changes.
+    pub async fn joined_ancestors_of(&self, child_id: &RoomId) -> Vec<OwnedRoomId> {
+        self.space_state.lock().await.graph.ancestors_of(child_id)
     }
 
     /// Returns the corresponding `SpaceRoom` for the given room ID, or `None`
@@ -492,7 +494,11 @@ impl SpaceService {
             // state resolution so behaves quite differently from e.g. sending
             // an empty form of that state events".
             space_room
-                .send_state_event_raw("m.space.child", child_id.as_str(), serde_json::json!({}))
+                .send_state_event_raw(
+                    SpaceChildEventContent::TYPE,
+                    child_id.as_str(),
+                    serde_json::json!({}),
+                )
                 .await
                 .map_err(Error::UpdateRelationship)?;
         } else {
@@ -512,7 +518,7 @@ impl SpaceService {
                 // Same as the comment above.
                 child_room
                     .send_state_event_raw(
-                        "m.space.parent",
+                        SpaceParentEventContent::TYPE,
                         space_id.as_str(),
                         serde_json::json!({}),
                     )
@@ -786,10 +792,10 @@ pub struct SpaceFilter {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::pin::pin;
 
     use eyeball_im::VectorDiff;
-    use futures_util::{StreamExt, pin_mut};
+    use futures_util::StreamExt;
     use matrix_sdk::{room::ParentSpace, test_utils::mocks::MatrixMockServer};
     use matrix_sdk_test::{
         JoinedRoomBuilder, LeftRoomBuilder, async_test, event_factory::EventFactory,
@@ -934,7 +940,7 @@ mod tests {
 
         let (initial_values, joined_spaces_subscriber) =
             space_service.subscribe_to_top_level_joined_spaces().await;
-        pin_mut!(joined_spaces_subscriber);
+        let mut joined_spaces_subscriber = pin!(joined_spaces_subscriber);
         assert_pending!(joined_spaces_subscriber);
 
         assert_eq!(
@@ -1141,7 +1147,7 @@ mod tests {
 
         let (initial_values, space_filters_subscriber) =
             space_service.subscribe_to_space_filters().await;
-        pin_mut!(space_filters_subscriber);
+        let mut space_filters_subscriber = pin!(space_filters_subscriber);
         assert_pending!(space_filters_subscriber);
 
         assert_eq!(initial_values, filters.into());
@@ -1571,6 +1577,79 @@ mod tests {
         assert_eq!(ancestors_of_1, ancestors_of_2);
         let root = ancestors_of_1.iter().next().unwrap();
         assert!([space_id_1, space_id_2].contains(&&**root));
+    }
+
+    #[async_test]
+    async fn test_joined_ancestors_of() {
+        // Given a room in two spaces, one of which is in a top-level space that
+        // also contains the other one.
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let user_id = client.user_id().unwrap();
+        let factory = EventFactory::new();
+
+        server.mock_room_state_encryption().plain().mount().await;
+
+        let top_level_space_id = room_id!("!top_level_space:example.org");
+        let middle_space_id = room_id!("!middle_space:example.org");
+        let other_space_id = room_id!("!other_space:example.org");
+        let leaf_room_id = room_id!("!leaf_room:example.org");
+
+        add_space_rooms(
+            vec![
+                MockSpaceRoomParameters {
+                    room_id: top_level_space_id,
+                    order: None,
+                    parents: vec![],
+                    children: vec![middle_space_id, other_space_id],
+                    power_level: None,
+                },
+                MockSpaceRoomParameters {
+                    room_id: middle_space_id,
+                    order: None,
+                    parents: vec![top_level_space_id],
+                    children: vec![leaf_room_id],
+                    power_level: None,
+                },
+                MockSpaceRoomParameters {
+                    room_id: other_space_id,
+                    order: None,
+                    parents: vec![top_level_space_id],
+                    children: vec![leaf_room_id],
+                    power_level: None,
+                },
+            ],
+            &client,
+            &server,
+            &factory,
+            user_id,
+        )
+        .await;
+
+        let space_service = SpaceService::new(client.clone()).await;
+
+        // Then the room's ancestors come closest first, with the top-level
+        // space only once even though both of its parents lead to it.
+        assert_eq!(
+            space_service.joined_ancestors_of(leaf_room_id).await,
+            [middle_space_id.to_owned(), other_space_id.to_owned(), top_level_space_id.to_owned()]
+        );
+
+        // And a subspace only has the spaces above it.
+        assert_eq!(
+            space_service.joined_ancestors_of(middle_space_id).await,
+            [top_level_space_id.to_owned()]
+        );
+
+        // And a top-level space or a room the graph doesn't know about has
+        // none.
+        assert!(space_service.joined_ancestors_of(top_level_space_id).await.is_empty());
+        assert!(
+            space_service
+                .joined_ancestors_of(room_id!("!unknown_room:example.org"))
+                .await
+                .is_empty()
+        );
     }
 
     #[async_test]
@@ -2004,7 +2083,7 @@ mod tests {
 
         let (initial_values, joined_spaces_subscriber) =
             space_service.subscribe_to_top_level_joined_spaces().await;
-        pin_mut!(joined_spaces_subscriber);
+        let mut joined_spaces_subscriber = pin!(joined_spaces_subscriber);
         assert_pending!(joined_spaces_subscriber);
 
         assert_eq!(
@@ -2120,15 +2199,14 @@ mod tests {
                 );
             }
 
-            let mut power_levels = if let Some(power_level) = parameters.power_level {
-                BTreeMap::from([(user_id.to_owned(), power_level.into())])
+            let power_levels = if let Some(power_level) = parameters.power_level {
+                [(user_id, power_level)]
             } else {
-                BTreeMap::from([(user_id.to_owned(), 100.into())])
+                [(user_id, 100)]
             };
 
-            builder = builder.add_state_event(
-                factory.power_levels(&mut power_levels).state_key("").sender(user_id),
-            );
+            builder = builder
+                .add_state_event(factory.power_levels().set_users(power_levels).sender(user_id));
 
             server.sync_room(client, builder).await;
         }

@@ -18,7 +18,7 @@ use matrix_sdk_ui::{
 };
 use ruma::{
     RoomVersionId,
-    api::client::sync::sync_events::v5::{Response, response},
+    api::client::sync::sync_events::msc4186::{Response, response},
     assign, event_id,
     events::{Mentions, TimelineEventType, room::member::MembershipState},
     mxc_uri, owned_user_id, room_id, uint, user_id,
@@ -41,7 +41,7 @@ async fn test_notification_client_with_context() {
     let client = server.client_builder().build().await;
 
     let sender = user_id!("@user:example.org");
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let f = EventFactory::new().room(room_id).sender(sender);
 
     let content = "Hello world!";
@@ -90,11 +90,71 @@ async fn test_notification_client_with_context() {
     });
     assert_eq!(item.sender_display_name.as_deref(), Some(sender_display_name));
     assert_eq!(item.sender_avatar_url, Some(sender_avatar_url.to_string()));
+    // Without any power levels, the default ones allow anyone to send messages.
+    assert!(item.can_send_message);
+}
+
+#[async_test]
+async fn test_notification_client_can_send_message_follows_power_levels() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let sender = user_id!("@user:example.org");
+    let room_id = room_id!("!r0");
+    let f = EventFactory::new().room(room_id).sender(sender);
+
+    let event_id = event_id!("$example_event_id");
+    let event = f.text_msg("Hello world!").event_id(event_id).server_ts(152049794).into_event();
+
+    // The room requires a power level of 50 to send `m.room.message` events,
+    // and the current user only has the default power level of 0.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.create(sender, RoomVersionId::V1))
+                .add_state_event(
+                    f.power_levels()
+                        .set_users([(sender.to_owned(), 100)])
+                        .set_events([(TimelineEventType::RoomMessage, 50)]),
+                )
+                .add_timeline_event(event.raw().clone()),
+        )
+        .await;
+
+    let dummy_sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+    let process_setup =
+        NotificationProcessSetup::SingleProcess { sync_service: dummy_sync_service };
+    let notification_client = NotificationClient::new(client, process_setup).await.unwrap();
+
+    server
+        .mock_room_event_context()
+        .ok(RoomContextResponseTemplate::new(event))
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let item = notification_client.get_notification_with_context(room_id, event_id).await.unwrap();
+
+    assert_let!(NotificationStatus::Event(item) = item);
+    assert!(!item.can_send_message);
 }
 
 #[async_test]
 async fn test_subscribed_threads_get_notifications() {
     let server = MatrixMockServer::new().await;
+
+    let sender = user_id!("@user:example.org");
+    let room_id = room_id!("!r0");
+    let f = EventFactory::new().room(room_id).sender(sender);
+
+    // Make sure to advertise support for thread subscriptions.
+    server.mock_versions().with_thread_subscriptions().ok().mount().await;
+
+    // First, mock an empty sync so the room is known.
+    server.mock_room_state_encryption().plain().mount().await;
+
     let client = server
         .client_builder()
         .no_server_versions()
@@ -103,16 +163,6 @@ async fn test_subscribed_threads_get_notifications() {
         })
         .build()
         .await;
-
-    let sender = user_id!("@user:example.org");
-    let room_id = room_id!("!a98sd12bjh:example.org");
-    let f = EventFactory::new().room(room_id).sender(sender);
-
-    // Make sure to advertise support for thread subscriptions.
-    server.mock_versions().with_thread_subscriptions().ok().mount().await;
-
-    // First, mock an empty sync so the room is known.
-    server.mock_room_state_encryption().plain().mount().await;
 
     // To have access to the push rules context, we must know the own's member
     // event.
@@ -200,6 +250,17 @@ async fn test_subscribed_threads_get_notifications() {
 #[async_test]
 async fn test_unsubscribed_threads_get_notifications() {
     let server = MatrixMockServer::new().await;
+
+    let sender = user_id!("@user:example.org");
+    let room_id = room_id!("!r0");
+    let f = EventFactory::new().room(room_id).sender(sender);
+
+    // Make sure to advertise support for thread subscriptions.
+    server.mock_versions().with_thread_subscriptions().ok().mount().await;
+
+    // First, mock an empty sync so the room is known.
+    server.mock_room_state_encryption().plain().mount().await;
+
     let client = server
         .client_builder()
         .no_server_versions()
@@ -208,16 +269,6 @@ async fn test_unsubscribed_threads_get_notifications() {
         })
         .build()
         .await;
-
-    let sender = user_id!("@user:example.org");
-    let room_id = room_id!("!a98sd12bjh:example.org");
-    let f = EventFactory::new().room(room_id).sender(sender);
-
-    // Make sure to advertise support for thread subscriptions.
-    server.mock_versions().with_thread_subscriptions().ok().mount().await;
-
-    // First, mock an empty sync so the room is known.
-    server.mock_room_state_encryption().plain().mount().await;
 
     // To have access to the push rules context, we must know the own's member
     // event.
@@ -335,7 +386,7 @@ async fn test_unsubscribed_threads_get_notifications() {
 
 #[async_test]
 async fn test_notification_client_sliding_sync() {
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -364,8 +415,7 @@ async fn test_notification_client_sliding_sync() {
         .membership(MembershipState::Join)
         .into_raw_sync();
 
-    let power_levels_event =
-        event_factory.power_levels(&mut BTreeMap::new()).sender(sender).into_raw_sync();
+    let power_levels_event = event_factory.power_levels().sender(sender).into_raw_sync();
 
     let room_avatar_event =
         event_factory.room_avatar().sender(sender).url(room_avatar_url).into_raw_sync();
@@ -395,7 +445,7 @@ async fn test_notification_client_sliding_sync() {
                 "txn_id": partial_request.txn_id,
                 "pos": pos_as_str,
                 "rooms": {
-                    "!a98sd12bjh:example.org": {
+                    "!r0": {
                         "name": room_name,
                         "initial": true,
 
@@ -437,6 +487,7 @@ async fn test_notification_client_sliding_sync() {
     let process_setup =
         NotificationProcessSetup::SingleProcess { sync_service: dummy_sync_service };
     let notification_client = NotificationClient::new(client, process_setup).await.unwrap();
+
     let mut result = notification_client
         .get_notifications_with_sliding_sync(&[NotificationItemsRequest {
             room_id: room_id.to_owned(),
@@ -474,7 +525,7 @@ async fn test_notification_client_sliding_sync() {
                 }
             },
             "room_subscriptions": {
-                "!a98sd12bjh:example.org": {
+                "!r0": {
                     "required_state": [
                         ["m.room.encryption", ""],
                         ["m.room.member", "$LAZY"],
@@ -526,8 +577,8 @@ async fn test_notification_client_sliding_sync() {
 
 #[async_test]
 async fn test_notification_client_sliding_sync_invites() {
-    let room_id = room_id!("!a98sd12bjh:example.org");
-    let room_id2 = room_id!("!a98sd12bjh2:example.org");
+    let room_id = room_id!("!r0");
+    let room_id2 = room_id!("!r1");
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -567,8 +618,7 @@ async fn test_notification_client_sliding_sync_invites() {
         .event_id(invite_event_id)
         .into_raw_sync();
 
-    let power_levels_event =
-        event_factory1.power_levels(&mut BTreeMap::new()).sender(sender).into_raw_sync();
+    let power_levels_event = event_factory1.power_levels().sender(sender).into_raw_sync();
 
     let event_json =
         event_factory1.text_msg("Hello world!").event_id(event_id).sender(sender).into_raw_sync();
@@ -673,7 +723,7 @@ async fn test_notification_client_sliding_sync_invites() {
 
 #[async_test]
 async fn test_notification_client_sliding_sync_invites_with_event_id() {
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let room_id2 = room_id!("!a98sd12bjh2:example.org");
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
@@ -714,8 +764,7 @@ async fn test_notification_client_sliding_sync_invites_with_event_id() {
         .event_id(invite_event_id)
         .into_raw_sync();
 
-    let power_levels_event =
-        event_factory1.power_levels(&mut BTreeMap::new()).sender(sender).into_raw_sync();
+    let power_levels_event = event_factory1.power_levels().sender(sender).into_raw_sync();
 
     let event_json =
         event_factory1.text_msg("Hello world!").event_id(event_id).sender(sender).into_raw_sync();
@@ -819,7 +868,7 @@ async fn test_notification_client_sliding_sync_invites_with_event_id() {
 
 #[async_test]
 async fn test_notification_client_mixed() {
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
@@ -845,8 +894,7 @@ async fn test_notification_client_mixed() {
         .membership(MembershipState::Join)
         .into_raw_sync_state();
 
-    let power_levels_event =
-        event_factory.power_levels(&mut BTreeMap::new()).sender(sender).into_raw_sync();
+    let power_levels_event = event_factory.power_levels().sender(sender).into_raw_sync();
 
     let event_json =
         event_factory.text_msg("Hello world!").event_id(event_id).sender(sender).into_raw_sync();
@@ -1013,7 +1061,7 @@ async fn test_notification_client_sliding_sync_filters_out_events_from_ignored_u
     let sender = user_id!("@user:example.org");
     let my_user_id = client.user_id().unwrap().to_owned();
 
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let room_name = "The Maltese Falcon";
     let sender_display_name = "John Mastodon";
     let event_id = event_id!("$example_event_id");
@@ -1039,8 +1087,7 @@ async fn test_notification_client_sliding_sync_filters_out_events_from_ignored_u
         .membership(MembershipState::Join)
         .into_raw_sync();
 
-    let power_levels_event =
-        event_factory.sender(sender).power_levels(&mut BTreeMap::new()).into_raw_sync();
+    let power_levels_event = event_factory.sender(sender).power_levels().into_raw_sync();
 
     let pos = Mutex::new(0);
     Mock::given(SlidingSyncMatcher)
@@ -1117,7 +1164,7 @@ async fn test_notification_client_context_filters_out_events_from_ignored_users(
     let client = server.client_builder().build().await;
 
     let sender = user_id!("@user:example.org");
-    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room_id = room_id!("!r0");
     let event_id = event_id!("$example_event_id");
 
     server.sync_joined_room(&client, room_id).await;

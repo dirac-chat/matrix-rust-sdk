@@ -22,7 +22,7 @@ use std::{collections::BTreeSet, ops::Deref};
 use std::{
     collections::{BTreeMap, HashSet},
     io::{Cursor, Read},
-    iter,
+    iter, mem,
     path::{Path, PathBuf},
     str::FromStr,
     sync::Arc,
@@ -43,13 +43,13 @@ use matrix_sdk_base::{
     StateStoreDataKey, StateStoreDataValue,
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
-        CrossSigningBootstrapRequests, CrossSigningKeyExport, OlmMachine,
+        CrossSigningBootstrapRequests, OlmMachine, UncommittedCrossSigningReset,
         store::{
             LockableCryptoStore, SecretImportError,
             types::{RoomKeyBundleInfo, RoomKeyInfo},
         },
         types::{
-            CrossSigningSecrets, MasterPubkey, SecretsBundle, SignedKey,
+            SecretsBundle, SignedKey,
             requests::{
                 OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
             },
@@ -63,15 +63,15 @@ use ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, TransactionId, UserId,
     api::{
         client::{
-            keys::{
-                get_keys, upload_keys, upload_signatures::v3::Request as UploadSignaturesRequest,
-                upload_signing_keys::v3::Request as UploadSigningKeysRequest,
-            },
+            keys::{get_keys, upload_keys, upload_signing_keys},
             message::send_message_event,
             to_device::send_event_to_device::v3::{
                 Request as RumaToDeviceRequest, Response as ToDeviceResponse,
             },
-            uiaa::{AuthData, AuthType, OAuthParams, UiaaInfo},
+            uiaa::{
+                AuthData, AuthType, OAuth as OAuthData, OAuthParams, Password, UiaaInfo,
+                UserIdentifier,
+            },
         },
         error::{ErrorBody, StandardErrorBody},
     },
@@ -89,7 +89,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, RwLock, RwLockReadGuard};
+use tokio::sync::{Mutex, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, instrument, warn};
 use url::Url;
@@ -219,36 +219,6 @@ pub(crate) struct EncryptionData {
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
-
-    /// The identity resets whose new cross-signing keys the homeserver has
-    /// accepted.
-    ///
-    /// A `/keys/query` response is processed under a read lock, a reset is
-    /// added under a write lock, see [`Client::keys_query()`].
-    pub cross_signing_resets: RwLock<CrossSigningResets>,
-}
-
-/// The identity resets whose new cross-signing keys the homeserver has
-/// accepted, see [`Client::keys_query()`].
-#[derive(Debug, Default)]
-pub(crate) struct CrossSigningResets {
-    /// How many there were.
-    count: u64,
-    /// The master keys of the identities they replaced, as far as we knew
-    /// them, unpadded base64.
-    replaced_master_keys: Vec<String>,
-}
-
-impl CrossSigningResets {
-    /// Does the given master key in a `/keys/query` response belong to an
-    /// identity a reset replaced?
-    fn replaced(&self, master_key: &ruma::serde::Raw<ruma::encryption::CrossSigningKey>) -> bool {
-        master_key
-            .get_field::<BTreeMap<String, String>>("keys")
-            .ok()
-            .flatten()
-            .is_some_and(|keys| keys.values().any(|key| self.replaced_master_keys.contains(key)))
-    }
 }
 
 impl EncryptionData {
@@ -260,7 +230,6 @@ impl EncryptionData {
             backup_state: Default::default(),
             recovery_state: Default::default(),
             dehydrated_devices_state: Default::default(),
-            cross_signing_resets: Default::default(),
         }
     }
 
@@ -361,50 +330,29 @@ pub enum VerificationState {
 /// of authentication the user needs to complete before the upload might be
 /// continued.
 ///
+/// Not to be confused with [`UncommittedCrossSigningReset`], the internal
+/// struct used by the [`OlmMachine`] to track the cross-signing reset process
+/// this struct is a wrapper around.
+///
 /// More info can be found in the [spec].
 ///
 /// [spec]: https://spec.matrix.org/v1.11/client-server-api/#post_matrixclientv3keysdevice_signingupload
 #[derive(Debug)]
 pub struct CrossSigningResetHandle {
     client: Client,
-    upload_request: UploadSigningKeysRequest,
-    signatures_request: UploadSignaturesRequest,
+    inner: Mutex<Option<UncommittedCrossSigningReset>>,
     auth_type: CrossSigningResetAuthType,
-    new_identity: Option<SecretsBundle>,
-    /// What the reset replaces, until the new keys are uploaded.
-    old_identity: Mutex<Option<ReplacedIdentity>>,
     is_cancelled: Mutex<bool>,
-}
-
-/// What an identity reset replaces, and puts back if the homeserver doesn't
-/// accept the new identity.
-#[derive(Debug)]
-struct ReplacedIdentity {
-    /// The private cross-signing keys we had, if any.
-    keys: Option<CrossSigningKeyExport>,
-    /// The master key of our identity, if we knew it.
-    master_key: Option<MasterPubkey>,
-    /// Whether we had verified our identity.
-    verified: bool,
 }
 
 impl CrossSigningResetHandle {
     /// Set up a new `CrossSigningResetHandle`.
-    pub fn new(
+    pub(crate) fn new(
         client: Client,
-        upload_request: UploadSigningKeysRequest,
-        signatures_request: UploadSignaturesRequest,
+        inner: UncommittedCrossSigningReset,
         auth_type: CrossSigningResetAuthType,
     ) -> Self {
-        Self {
-            client,
-            upload_request,
-            signatures_request,
-            auth_type,
-            new_identity: None,
-            old_identity: Mutex::new(None),
-            is_cancelled: Mutex::new(false),
-        }
+        Self { client, inner: Mutex::new(Some(inner)), auth_type, is_cancelled: Mutex::new(false) }
     }
 
     /// Get the [`CrossSigningResetAuthType`] this cross-signing reset process
@@ -416,25 +364,46 @@ impl CrossSigningResetHandle {
     /// Continue the cross-signing reset by either waiting for the
     /// authentication to be done on the side of the OAuth 2.0 server or by
     /// providing additional [`AuthData`] the homeserver requires.
-    pub async fn auth(&self, auth: Option<AuthData>) -> Result<()> {
+    ///
+    /// Returns `true` if this call completed the reset. Returns `false` if the
+    /// reset was cancelled or if a concurrent call completed it instead, in
+    /// which case no new identity was uploaded by this call.
+    pub async fn auth(&self, auth: AuthData) -> Result<bool> {
         // Poll to see whether the reset has been authorized twice per second.
         const RETRY_EVERY: Duration = Duration::from_millis(500);
 
         // Give up after two minutes of polling.
         const TIMEOUT: Duration = Duration::from_mins(2);
 
-        let result = timeout(
-            async {
-                let mut upload_request = self.upload_request.clone();
-                upload_request.auth = auth;
+        // If someone else has already completed the cross-signing reset before
+        // we've even started, then we have nothing to do.
+        if *self.is_cancelled.lock().await || self.inner.lock().await.is_none() {
+            return Ok(false);
+        }
 
+        let mut upload_signing_keys_req: upload_signing_keys::v3::Request = {
+            let inner = self.inner.lock().await;
+            // Make sure that we don't continue with the reset if someone else
+            // has already completed it.
+            let Some(handle) = inner.as_ref() else {
+                return Ok(false);
+            };
+            handle.upload_signing_keys_req().into()
+        };
+        upload_signing_keys_req.auth = Some(auth);
+
+        let signing_keys_uploaded = timeout(
+            async {
                 debug!(
                     "Repeatedly PUTting to keys/device_signing/upload until it works \
                     or we hit a permanent failure."
                 );
-                while let Err(e) = self.client.send(upload_request.clone()).await {
-                    if *self.is_cancelled.lock().await {
-                        return Ok(());
+                while let Err(e) = self.client.send(upload_signing_keys_req.clone()).await {
+                    // If the cross-signing reset has been cancelled or if
+                    // someone else has already completed
+                    // it, then we have nothing to do.
+                    if *self.is_cancelled.lock().await || self.inner.lock().await.is_none() {
+                        return Ok(false);
                     }
 
                     match e.as_uiaa_response() {
@@ -457,25 +426,7 @@ impl CrossSigningResetHandle {
                     sleep(RETRY_EVERY).await;
                 }
 
-                // The new identity is ours now, the old keys are of no use
-                // anymore. Holding the lock until the new keys are safe makes
-                // a concurrent `cancel()` wait for us.
-                let mut old_identity = self.old_identity.lock().await;
-                let replaced = old_identity.take().and_then(|identity| identity.master_key);
-
-                self.client.encryption().new_cross_signing_keys_uploaded(replaced).await;
-
-                // The homeserver has the new identity, so its keys are kept
-                // even if the signatures can't be uploaded.
-                let signatures = self.client.send(self.signatures_request.clone()).await;
-
-                if let Some(new_identity) = &self.new_identity {
-                    self.client.encryption().keep_new_cross_signing_keys(new_identity).await?;
-                }
-
-                signatures?;
-
-                Ok(())
+                Ok(true)
             },
             TIMEOUT,
         )
@@ -483,42 +434,48 @@ impl CrossSigningResetHandle {
         .unwrap_or_else(|_| {
             warn!("Timed out waiting for keys/device_signing/upload to succeed.");
             Err(Error::Timeout)
-        });
+        })?;
 
-        if result.is_err() {
-            self.restore_old_identity().await;
+        // We must not continue with the reset if the signing keys weren't
+        // uploaded, since would leave the client and the server in an
+        // inconsistent state.
+        if !signing_keys_uploaded {
+            return Ok(false);
         }
 
-        result
+        // Make sure that we don't continue with the reset if someone else has
+        // already completed it.
+        let mut guard = self.inner.lock().await;
+        let Some(handle) = mem::take(&mut *guard) else {
+            return Ok(false);
+        };
+
+        let upload_signatures_req = handle.commit().await?;
+
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        // Upload the signatures before any device keys. A failed device keys
+        // upload is retried after the next sync, while a failed signatures
+        // upload would not be retried.
+        self.client.send(upload_signatures_req).await?;
+
+        if let Some((_, request)) = olm.upload_device_keys().await? {
+            self.client.send_outgoing_request(request.into()).await?;
+        }
+
+        // Query our own device keys since we just updated them.
+        self.client.encryption().query_own_keys(olm).await;
+
+        // We've already replaced `guard` with `None` above, so we don't need to
+        // tidy that up now.
+
+        Ok(true)
     }
 
-    /// Cancel the ongoing identity reset process.
-    ///
-    /// If the new cross-signing keys haven't been uploaded yet, the private
-    /// cross-signing keys we had before the reset are restored.
+    /// Cancel the ongoing identity reset process
     pub async fn cancel(&self) {
         *self.is_cancelled.lock().await = true;
-        self.restore_old_identity().await;
-    }
-
-    /// Put the identity we had before the reset back, if the homeserver
-    /// hasn't accepted the new one.
-    ///
-    /// The homeserver still has our old public cross-signing keys, so without
-    /// this the device would be left with private keys that belong to no
-    /// identity, and it would lose its verified status and the ability to
-    /// verify others.
-    async fn restore_old_identity(&self) {
-        let mut old_identity = self.old_identity.lock().await;
-
-        self.client.encryption().restore_identity_after_failed_reset(old_identity.take()).await;
-    }
-}
-
-fn secret_import_error(error: SecretImportError) -> Error {
-    match error {
-        SecretImportError::Store(error) => error.into(),
-        error => Error::UnknownError(Box::new(error)),
     }
 }
 
@@ -527,7 +484,7 @@ fn secret_import_error(error: SecretImportError) -> Error {
 #[derive(Debug, Clone)]
 pub enum CrossSigningResetAuthType {
     /// The homeserver requires user-interactive authentication.
-    Uiaa(UiaaInfo),
+    Uiaa(UiaaCrossSigningResetInfo),
     /// OAuth 2.0 is used for authentication and the user needs to open a URL to
     /// approve the upload of cross-signing keys.
     OAuth(OAuthCrossSigningResetInfo),
@@ -539,11 +496,52 @@ impl CrossSigningResetAuthType {
             if let Ok(Some(auth_info)) = OAuthCrossSigningResetInfo::from_auth_info(auth_info) {
                 Ok(Some(CrossSigningResetAuthType::OAuth(auth_info)))
             } else {
-                Ok(Some(CrossSigningResetAuthType::Uiaa(auth_info.clone())))
+                Ok(Some(CrossSigningResetAuthType::Uiaa(
+                    UiaaCrossSigningResetInfo::from_auth_info(auth_info)?,
+                )))
             }
         } else {
             Ok(None)
         }
+    }
+}
+
+/// User-interactive authentication specific information about the required
+/// authentication for the upload of cross-signing keys.
+#[derive(Debug, Clone)]
+pub struct UiaaCrossSigningResetInfo {
+    auth_info: UiaaInfo,
+}
+
+impl UiaaCrossSigningResetInfo {
+    fn from_auth_info(auth_info: &UiaaInfo) -> Result<Self> {
+        if auth_info.session.is_none() {
+            return Err(serde_json::Error::custom("UIAA info is missing a session token").into());
+        }
+
+        Ok(UiaaCrossSigningResetInfo { auth_info: auth_info.clone() })
+    }
+
+    /// Session key to use to complete the authentication.
+    pub fn session(&self) -> &str {
+        self.auth_info.session.as_deref().expect("The session is checked in from_auth_info")
+    }
+
+    /// The full UIAA info, containing the flows the homeserver supports, their
+    /// parameters and the stages that were already completed.
+    pub fn auth_info(&self) -> &UiaaInfo {
+        &self.auth_info
+    }
+
+    /// Create `m.login.password` UIAA [`AuthData`] to continue this reset
+    /// session.
+    ///
+    /// Only use this if the homeserver offers the `m.login.password` stage,
+    /// see [`UiaaCrossSigningResetInfo::auth_info`] for the available flows.
+    pub fn as_password_auth_data(&self, identifier: UserIdentifier, password: String) -> AuthData {
+        AuthData::Password(assign!(Password::new(identifier, password), {
+            session: Some(self.session().to_owned()),
+        }))
     }
 }
 
@@ -555,7 +553,7 @@ pub struct OAuthCrossSigningResetInfo {
     pub approval_url: Url,
 
     /// Session key to use to complete the authentication.
-    pub session: Option<String>,
+    pub session: String,
 }
 
 impl OAuthCrossSigningResetInfo {
@@ -566,8 +564,17 @@ impl OAuthCrossSigningResetInfo {
 
         Ok(Some(OAuthCrossSigningResetInfo {
             approval_url: parameters.url.as_str().try_into()?,
-            session: auth_info.session.clone(),
+            session: auth_info
+                .session
+                .as_ref()
+                .ok_or_else(|| serde_json::Error::custom("UIAA info is missing a session token"))?
+                .to_owned(),
         }))
+    }
+
+    /// Create UIAA [`AuthData`] to continue this reset session.
+    pub fn as_auth_data(&self) -> AuthData {
+        AuthData::OAuth(assign!(OAuthData::new(), { session: Some(self.session.clone()) }))
     }
 }
 
@@ -665,38 +672,8 @@ impl Client {
     ) -> Result<get_keys::v3::Response> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
-        let resets_before = self.inner.e2ee.cross_signing_resets.read().await.count;
-
-        let mut response = self.send(request).await?;
-
-        // If an identity reset uploaded new cross-signing keys while this
-        // request was in flight, the response may still contain our old
-        // identity, and so may a response from a homeserver that doesn't
-        // serve the new keys right away. The `OlmMachine` would take that as
-        // our identity having been rotated and remove the private parts of the
-        // new keys, so leave our own cross-signing keys out; the reset queries
-        // them again itself. Holding the lock until the response is processed
-        // means that a reset either sees the result or counts as having
-        // happened before it.
-        let resets = self.inner.e2ee.cross_signing_resets.read().await;
-
-        if let Some(user_id) = self.user_id()
-            && let Some(master_key) = response.master_keys.get(user_id)
-            && (resets.count != resets_before || resets.replaced(master_key))
-        {
-            debug!(
-                "The /keys/query response may predate an identity reset, \
-                 ignoring our own cross-signing keys in it"
-            );
-
-            response.master_keys.remove(user_id);
-            response.self_signing_keys.remove(user_id);
-            response.user_signing_keys.remove(user_id);
-        }
-
+        let response = self.send(request).await?;
         self.mark_request_as_sent(request_id, &response).await?;
-        drop(resets);
-
         self.encryption().update_state_after_keys_query(&response).await;
 
         Ok(response)
@@ -1251,27 +1228,20 @@ impl Encryption {
         Some(machine.cross_signing_status().await)
     }
 
-    /// Does the user have other devices that the current device can verify
-    /// against?
+    /// Does the user have devices, other than the current one, that the
+    /// current device can verify against?
     ///
-    /// The device must be signed by the user's cross-signing key, must have an
-    /// identity, and must not be a dehydrated device.
+    /// The device must be signed by the user's cross-signing key, must support
+    /// Olm (have a Curve25519 key), and must not be a dehydrated device.
     pub async fn has_devices_to_verify_against(&self) -> Result<bool> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-        let user_id = olm_machine.user_id();
 
         self.ensure_initial_key_query().await?;
 
-        let devices = self.get_user_devices(user_id).await?;
+        let devices = olm_machine.get_user_devices(olm_machine.user_id(), None).await?;
 
-        let ret = devices.devices().any(|device| {
-            device.is_cross_signed_by_owner()
-                && device.curve25519_key().is_some()
-                && !device.is_dehydrated()
-        });
-
-        Ok(ret)
+        Ok(devices.has_other_devices_to_verify_against())
     }
 
     /// Get all the tracked users we know about
@@ -1543,14 +1513,15 @@ impl Encryption {
     /// ```no_run
     /// # use matrix_sdk::Client;
     /// # use ruma::{device_id, user_id};
-    /// # use futures_util::{pin_mut, StreamExt};
+    /// # use std::pin::pin;
+    /// # use futures_util::StreamExt;
     /// # let client: Client = unimplemented!();
     /// # async {
     /// let devices_stream = client.encryption().devices_stream().await?;
     /// let user_id = client
     ///     .user_id()
     ///     .expect("We should know our user id after we have logged in");
-    /// pin_mut!(devices_stream);
+    /// let mut devices_stream = pin!(devices_stream);
     ///
     /// for device_updates in devices_stream.next().await {
     ///     if let Some(user_devices) = device_updates.new.get(user_id) {
@@ -1585,12 +1556,13 @@ impl Encryption {
     /// ```no_run
     /// # use matrix_sdk::Client;
     /// # use ruma::{device_id, user_id};
-    /// # use futures_util::{pin_mut, StreamExt};
+    /// # use std::pin::pin;
+    /// # use futures_util::StreamExt;
     /// # let client: Client = unimplemented!();
     /// # async {
     /// let identities_stream =
     ///     client.encryption().user_identities_stream().await?;
-    /// pin_mut!(identities_stream);
+    /// let mut identities_stream = pin!(identities_stream);
     ///
     /// for identity_updates in identities_stream.next().await {
     ///     for (_, identity) in identity_updates.new {
@@ -1665,18 +1637,16 @@ impl Encryption {
             upload_signatures_req,
         } = olm.bootstrap_cross_signing(false).await?;
 
-        let upload_signing_keys_req = assign!(UploadSigningKeysRequest::new(), {
-            auth: auth_data,
-            master_key: upload_signing_keys_req.master_key.map(|c| c.to_raw()),
-            self_signing_key: upload_signing_keys_req.self_signing_key.map(|c| c.to_raw()),
-            user_signing_key: upload_signing_keys_req.user_signing_key.map(|c| c.to_raw()),
-        });
+        let mut upload_signing_keys_req: upload_signing_keys::v3::Request =
+            upload_signing_keys_req.into();
+        upload_signing_keys_req.auth = auth_data;
 
         if let Some(req) = upload_keys_req {
             self.client.send_outgoing_request(req).await?;
         }
-        self.client.send(upload_signing_keys_req).await?;
+        self.client.send::<upload_signing_keys::v3::Request>(upload_signing_keys_req).await?;
         self.client.send(upload_signatures_req).await?;
+        self.query_own_keys(olm).await;
 
         Ok(())
     }
@@ -1686,7 +1656,7 @@ impl Encryption {
     /// # Example
     ///
     /// ```no_run
-    /// use matrix_sdk::{ruma::api::client::uiaa, encryption::CrossSigningResetAuthType};
+    /// use matrix_sdk::encryption::CrossSigningResetAuthType;
     ///
     /// # async {
     /// # let homeserver = url::Url::parse("http://example.com")?;
@@ -1697,325 +1667,73 @@ impl Encryption {
     /// if let Some(handle) = encryption.reset_cross_signing().await? {
     ///     match handle.auth_type() {
     ///         CrossSigningResetAuthType::Uiaa(uiaa) => {
-    ///             use matrix_sdk::ruma::api::client::uiaa;
-    ///
     ///             let password = "1234".to_owned();
-    ///             let mut password = uiaa::Password::new(user_id, password);
-    ///             password.session = uiaa.session;
     ///
-    ///             handle.auth(Some(uiaa::AuthData::Password(password))).await?;
+    ///             handle.auth(uiaa.as_password_auth_data(user_id, password)).await?;
     ///         }
-    ///         CrossSigningResetAuthType::OAuth(o) => {
+    ///         CrossSigningResetAuthType::OAuth(oauth) => {
     ///             println!(
     ///                 "To reset your end-to-end encryption cross-signing identity, \
     ///                 you first need to approve it at {}",
-    ///                 o.approval_url
+    ///                 oauth.approval_url
     ///             );
     ///
-    ///             let mut oauth = uiaa::OAuth::new();
-    ///             oauth.session = o.session;
-    ///
-    ///             handle.auth(Some(uiaa::AuthData::OAuth(oauth))).await?;
+    ///             handle.auth(oauth.as_auth_data()).await?;
     ///         }
     ///     }
     /// }
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
-        let (requests, old_identity, new_identity) = {
-            // No `/keys/query` response is processed while the new identity
-            // is created and exported, see [`Client::keys_query()`]: one that
-            // contains the old identity would remove the new private keys
-            // before we could hold on to them.
-            let _resets = self.client.inner.e2ee.cross_signing_resets.write().await;
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-            let olm = self.client.olm_machine().await;
-            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let handle = olm.reset_cross_signing().await?;
 
-            // Remember what we are replacing, it is restored if the homeserver
-            // doesn't accept the new identity, see `restore_identity()`.
-            let identity =
-                olm.get_identity(olm.user_id(), None).await?.and_then(|identity| identity.own());
-            let old_identity = ReplacedIdentity {
-                keys: olm.export_cross_signing_keys().await?,
-                master_key: identity.as_ref().map(|identity| identity.master_key().clone()),
-                verified: identity.is_some_and(|identity| identity.is_verified()),
-            };
-
-            let requests = olm.bootstrap_cross_signing(true).await?;
-
-            // Hold on to the private parts of the new keys, the `OlmMachine`
-            // might throw them away before they are uploaded, see
-            // `keep_new_cross_signing_keys()`.
-            let new_identity = olm.export_cross_signing_keys().await?.and_then(|keys| {
-                Some(SecretsBundle {
-                    cross_signing: CrossSigningSecrets {
-                        master_key: keys.master_key.clone()?,
-                        user_signing_key: keys.user_signing_key.clone()?,
-                        self_signing_key: keys.self_signing_key.clone()?,
-                    },
-                    backup: None,
-                })
-            });
-
-            (requests, old_identity, new_identity)
-        };
-
-        let CrossSigningBootstrapRequests {
-            upload_keys_req,
-            upload_signing_keys_req,
-            upload_signatures_req,
-        } = requests;
-
-        let upload_signing_keys_req = assign!(UploadSigningKeysRequest::new(), {
-            auth: None,
-            master_key: upload_signing_keys_req.master_key.map(|c| c.to_raw()),
-            self_signing_key: upload_signing_keys_req.self_signing_key.map(|c| c.to_raw()),
-            user_signing_key: upload_signing_keys_req.user_signing_key.map(|c| c.to_raw()),
-        });
-
-        if let Some(req) = upload_keys_req
-            && let Err(error) = self.client.send_outgoing_request(req).await
+        // Upload the signing keys first, since if the user bails out of the
+        // reset flow, we don't want to have overwritten our identity in
+        // the store.
+        if let Err(error) = self
+            .client
+            .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
+            .await
         {
-            self.restore_identity_after_failed_reset(Some(old_identity)).await;
-            return Err(error);
-        }
-
-        if let Err(error) = self.client.send(upload_signing_keys_req.clone()).await {
             if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
-                Ok(Some(CrossSigningResetHandle {
-                    client: self.client.clone(),
-                    upload_request: upload_signing_keys_req,
-                    signatures_request: upload_signatures_req,
-                    auth_type,
-                    new_identity,
-                    old_identity: Mutex::new(Some(old_identity)),
-                    is_cancelled: Mutex::new(false),
-                }))
+                let client = self.client.clone();
+
+                Ok(Some(CrossSigningResetHandle::new(client, handle, auth_type)))
             } else {
-                self.restore_identity_after_failed_reset(Some(old_identity)).await;
                 Err(error.into())
             }
         } else {
-            self.new_cross_signing_keys_uploaded(old_identity.master_key).await;
+            // Once the signing keys are uploaded, we can commit the reset and
+            // upload the signatures, followed by any pending device keys. The
+            // signatures go first, since a failed device keys upload is retried
+            // after the next sync, while a failed signatures upload is not.
+            let upload_signatures_req = handle.commit().await?;
+            self.client.send(upload_signatures_req).await?;
 
-            // The homeserver has the new identity, so its keys are kept even
-            // if the signatures can't be uploaded.
-            let signatures = self.client.send(upload_signatures_req).await;
-
-            if let Some(new_identity) = &new_identity {
-                self.keep_new_cross_signing_keys(new_identity).await?;
+            if let Some((_, request)) = olm.upload_device_keys().await? {
+                self.client.send_outgoing_request(request.into()).await?;
             }
-
-            signatures?;
+            self.query_own_keys(olm).await;
 
             Ok(None)
         }
     }
 
-    /// Make sure that we still have the private parts of the cross-signing
-    /// keys that a reset has just uploaded.
+    /// Query the user's own device keys, so that the signatures we just
+    /// uploaded for our own device are reflected locally.
     ///
-    /// Until the new keys are uploaded, the homeserver answers a `/keys/query`
-    /// for our own user with the old identity. When the `OlmMachine` receives
-    /// such a response, the public keys no longer match its private ones, so
-    /// it considers the identity rotated and removes the private keys. This
-    /// happens if a key query, e.g. one triggered by the sync, is answered
-    /// while the reset waits for authentication. Responses to queries that
-    /// were sent before the upload but are processed after it don't contain
-    /// our cross-signing keys anymore, see [`Client::keys_query()`].
-    ///
-    /// The keys are also gone if an earlier attempt to upload them failed and
-    /// the old identity was restored, see `restore_identity()`.
-    ///
-    /// Put the keys back if they were removed, and query our own keys again
-    /// until the homeserver's answer matches them.
-    async fn keep_new_cross_signing_keys(&self, new_identity: &SecretsBundle) -> Result<()> {
-        const MAX_ATTEMPTS: u32 = 5;
-        const RETRY_AFTER: Duration = Duration::from_millis(250);
-
-        for attempt in 0..MAX_ATTEMPTS {
-            if attempt > 0 {
-                sleep(RETRY_AFTER * attempt).await;
-            }
-
-            if !self.has_cross_signing_keys(&new_identity.cross_signing).await? {
-                warn!(
-                    "The private cross-signing keys were removed while the new identity \
-                     was being uploaded, restoring them"
-                );
-
-                let olm = self.client.olm_machine().await;
-                let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-                olm.store()
-                    .import_secrets_bundle(new_identity)
-                    .await
-                    .map_err(secret_import_error)?;
-            }
-
-            self.query_own_keys().await?;
-
-            if self.has_cross_signing_keys(&new_identity.cross_signing).await? {
-                return Ok(());
-            }
-        }
-
-        warn!("Couldn't keep the private cross-signing keys of the new identity");
-
-        Ok(())
-    }
-
-    /// Note that the homeserver has accepted new cross-signing keys of an
-    /// identity reset, which replaced the identity with the given master key.
-    ///
-    /// From now on, `/keys/query` responses to requests that were sent before,
-    /// and responses that contain the replaced identity, are outdated, see
-    /// [`Client::keys_query()`].
-    async fn new_cross_signing_keys_uploaded(&self, replaced: Option<MasterPubkey>) {
-        let mut resets = self.client.inner.e2ee.cross_signing_resets.write().await;
-
-        resets.count += 1;
-        resets.replaced_master_keys.extend(
-            replaced
-                .as_ref()
-                .and_then(|master_key| master_key.get_first_key())
-                .map(|key| key.to_base64()),
-        );
-    }
-
-    /// Put back the private cross-signing keys we had before an identity
-    /// reset, after the homeserver didn't accept the new identity.
-    ///
-    /// Until the new public keys are uploaded, the homeserver still has the
-    /// public keys of our old identity. The reset replaced our private keys
-    /// and the public identity we store for ourselves, so the device would be
-    /// left with private keys that belong to no identity: it wouldn't be
-    /// verified anymore and couldn't verify others.
-    async fn restore_cross_signing_keys(&self, keys: CrossSigningKeyExport) -> Result<()> {
-        let bundle = match (&keys.master_key, &keys.self_signing_key, &keys.user_signing_key) {
-            (Some(master_key), Some(self_signing_key), Some(user_signing_key)) => {
-                Some(SecretsBundle {
-                    cross_signing: CrossSigningSecrets {
-                        master_key: master_key.clone(),
-                        user_signing_key: user_signing_key.clone(),
-                        self_signing_key: self_signing_key.clone(),
-                    },
-                    backup: None,
-                })
-            }
-            _ => None,
-        };
-
-        if let Some(bundle) = bundle {
-            // With all three keys our public identity can be rebuilt from them
-            // directly, without talking to the homeserver.
-            let olm = self.client.olm_machine().await;
-            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-            olm.store().import_secrets_bundle(&bundle).await.map_err(secret_import_error)?;
-        } else {
-            // Otherwise the keys can only be checked against our public
-            // identity as the homeserver has it, so fetch it again first. This
-            // also removes the private keys of the new identity.
-            self.query_own_keys().await?;
-
-            let olm = self.client.olm_machine().await;
-            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-            olm.store().import_cross_signing_keys(keys).await.map_err(secret_import_error)?;
-        }
-
-        // Check our identity against the homeserver's, this also updates the
-        // recovery and verification states.
-        self.query_own_keys().await
-    }
-
-    /// Put back the identity we had before an identity reset, after the
-    /// homeserver didn't accept the new one.
-    async fn restore_identity(&self, old_identity: ReplacedIdentity) -> Result<()> {
-        if let Some(keys) = old_identity.keys {
-            self.restore_cross_signing_keys(keys).await?;
-        } else {
-            // We had no private cross-signing keys. Querying our public
-            // identity, which the homeserver still has, removes the private
-            // keys of the new one, since they don't match it, and replaces the
-            // public identity the reset stored for us. Without this we would
-            // take the identity of the reset for ours, and the devices that
-            // are signed by our real identity for unverified.
-            self.query_own_keys().await?;
-        }
-
-        if let Some(master_key) = old_identity.master_key
-            && old_identity.verified
-        {
-            self.verify_own_identity_again(&master_key).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Mark our identity as verified again, if it is still the one with the
-    /// given master key.
-    ///
-    /// The reset replaced the public identity we store for ourselves, together
-    /// with the fact that we had verified it, and we can only tell it apart
-    /// on our own if we have its private master key.
-    async fn verify_own_identity_again(&self, master_key: &MasterPubkey) -> Result<()> {
-        let identity = {
-            let olm = self.client.olm_machine().await;
-            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-            olm.get_identity(olm.user_id(), None).await?.and_then(|identity| identity.own())
-        };
-
-        if let Some(identity) = identity
-            && identity.master_key() == master_key
-            && !identity.is_verified()
-        {
-            let request = identity.verify().await?;
-            self.client.send(request).await?;
-        }
-
-        Ok(())
-    }
-
-    async fn restore_identity_after_failed_reset(&self, old_identity: Option<ReplacedIdentity>) {
-        let Some(old_identity) = old_identity else {
-            return;
-        };
-
-        if let Err(error) = self.restore_identity(old_identity).await {
+    /// This is best-effort: the signatures are already uploaded, so if this
+    /// fails a later sync will pick them up.
+    async fn query_own_keys(&self, olm: &OlmMachine) {
+        let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
+        if let Err(error) = self.client.keys_query(&request_id, request.device_keys).await {
             warn!(
-                "Couldn't restore our identity after the identity reset didn't go through: {error}"
+                "Couldn't query our own keys after uploading cross-signing signatures: {error:?}"
             );
         }
-    }
-
-    /// Do we have exactly the given private cross-signing keys?
-    async fn has_cross_signing_keys(&self, keys: &CrossSigningSecrets) -> Result<bool> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        Ok(olm.export_cross_signing_keys().await?.is_some_and(|ours| {
-            ours.master_key.as_ref() == Some(&keys.master_key)
-                && ours.self_signing_key.as_ref() == Some(&keys.self_signing_key)
-                && ours.user_signing_key.as_ref() == Some(&keys.user_signing_key)
-        }))
-    }
-
-    /// Query our own device and cross-signing keys.
-    async fn query_own_keys(&self) -> Result<()> {
-        let (request_id, request) = {
-            let olm = self.client.olm_machine().await;
-            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-            olm.query_keys_for_users([olm.user_id()])
-        };
-
-        self.client.keys_query(&request_id, request.device_keys).await?;
-
-        Ok(())
     }
 
     /// Query the user's own device keys, if, and only if, we didn't have their
@@ -2686,6 +2404,11 @@ impl Encryption {
 
                     if is_verified {
                         self.client.inner.verification_state.set(VerificationState::Verified);
+                    } else if matches!(self.get_user_identity(device.user_id()).await, Ok(None)) {
+                        // We don't know our own identity yet, so we can't tell
+                        // whether we're verified; it'll be updated after the
+                        // next keys query.
+                        self.client.inner.verification_state.set(VerificationState::Unknown);
                     } else {
                         self.client.inner.verification_state.set(VerificationState::Unverified);
                     }
@@ -2717,11 +2440,11 @@ impl Encryption {
     /// event.
     ///
     /// This handler listens for changes to the room membership, and discards
-    /// the current room key if the event is a `leave` event.
+    /// the current room key if the event is not a `join` or `invite` event.
     ///
     /// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
     fn setup_room_membership_session_discard_handler(&self) {
-        let client = WeakClient::from_client(&self.client);
+        let client = self.client.downgrade();
         self.client.add_event_handler(|ev: OriginalSyncRoomMemberEvent, room: Room| async move {
             let Some(client) = client.get() else {
                 // The main client has been dropped.
@@ -2744,12 +2467,12 @@ impl Encryption {
                 MembershipChange::KnockAccepted |
                 MembershipChange::InvitationAccepted |
                 MembershipChange::ProfileChanged { .. }
-            ) || ev.sender == user_id {
-                // We can ignore events that did not remove us, and those that we sent.
+            ) || ev.state_key == user_id {
+                // We can ignore events that did not remove the user, and those that involve us.
                 return;
             }
 
-            debug!(room_id = ?room.room_id(), member_id = ?ev.sender, "Discarding session as a user left the room");
+            debug!(room_id = ?room.room_id(), member_id = ?ev.state_key, "Discarding session as a user left the room");
 
             // Attempt to discard the current room key. This won't do anything
             // if we don't have one, but that's fine since we will create a new
@@ -2913,7 +2636,7 @@ mod tests {
                     .add_state_event(
                         f.member(user_id!("@example:localhost")).display_name("example"),
                     )
-                    .add_state_event(f.default_power_levels())
+                    .add_state_event(f.power_levels())
                     .add_state_event(f.room_encryption()),
             )
             .build_sync_response();
@@ -3148,9 +2871,9 @@ mod tests {
         set_client_session(&client).await;
 
         // Then we can get an updated value without waiting for any network
-        // requests
+        // requests, which stays unknown as we don't know our own identity yet
         assert!(keys_requested.load(Ordering::SeqCst).not());
-        assert_next_matches_with_timeout!(verification_state, VerificationState::Unverified);
+        assert_next_matches_with_timeout!(verification_state, VerificationState::Unknown);
     }
 
     #[test]

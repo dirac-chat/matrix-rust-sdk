@@ -44,6 +44,12 @@ enum SwiftCommand {
         #[clap(long)]
         tier3_targets: bool,
 
+        /// Skip building and use the libraries already present in the target
+        /// directory, such as ones built for each target on separate machines
+        /// and copied back in place.
+        #[clap(long)]
+        prebuilt: bool,
+
         /// Move the generated xcframework and swift sources into the given
         /// components-folder
         #[clap(long)]
@@ -69,12 +75,6 @@ enum SwiftCommand {
         /// default values provided by the Rust and Xcode toolchains.
         #[clap(long)]
         watchos_deployment_target: Option<String>,
-
-        /// Build the targets one by one instead of passing all of them to cargo
-        /// in one go, which makes it hang on lesser devices like plain Apple
-        /// Silicon M1s
-        #[clap(long)]
-        sequentially: bool,
     },
 }
 
@@ -90,23 +90,23 @@ impl SwiftArgs {
                 profile,
                 target: targets,
                 tier3_targets,
+                prebuilt,
                 components_path,
                 macos_deployment_target,
                 ios_deployment_target,
                 watchos_deployment_target,
-                sequentially,
             } => {
                 // The dev profile seems to cause crashes on some platforms so
                 // we default to reldbg
                 // (https://github.com/matrix-org/matrix-rust-sdk/issues/4009)
                 let profile =
-                    profile.as_deref().unwrap_or(if release { "small-release" } else { "reldbg" });
+                    profile.as_deref().unwrap_or(if release { STRIPPED_PROFILE } else { "reldbg" });
                 build_xcframework(
                     profile,
                     targets,
                     tier3_targets,
+                    prebuilt,
                     components_path,
-                    sequentially,
                     macos_deployment_target.as_deref(),
                     ios_deployment_target.as_deref(),
                     watchos_deployment_target.as_deref(),
@@ -167,11 +167,28 @@ impl Platform {
     }
 }
 
-/// The base name of the FFI library.
-const FFI_LIBRARY_NAME: &str = "libmatrix_sdk_ffi.a";
+/// The profile used for release builds, whose static library gets its debug
+/// info stripped.
+const STRIPPED_PROFILE: &str = "small-release-stripped";
 
-/// The features enabled for the FFI library.
-const FFI_FEATURES: &str = "sentry";
+fn ffi_library_name() -> String {
+    let ffi_crate_cleaned = ffi_crate().replace("-", "_");
+    format!("lib{ffi_crate_cleaned}.a")
+}
+
+fn ffi_crate() -> String {
+    workspace::xtask_metadata()
+        .expect("parsing workspace.metadata.xtask in Cargo.toml failed")
+        .ffi_crate
+        .unwrap_or_else(|| "matrix-sdk-ffi".to_string())
+}
+
+fn ffi_features() -> String {
+    workspace::xtask_metadata()
+        .expect("parsing workspace.metadata.xtask in Cargo.toml failed")
+        .swift_features
+        .unwrap_or_else(|| "sentry".to_string())
+}
 
 /// Symbols the library keeps to itself, as `ld -unexported_symbols_list`
 /// patterns.
@@ -246,22 +263,27 @@ const TARGETS: &[Target] = &[
 
 fn build_library() -> Result<()> {
     println!("Running debug library build.");
+    let ffi_library_name = ffi_library_name();
+    let ffi_features = ffi_features();
+    let ffi_crate = ffi_crate();
+    let cleaned_crate_name = ffi_crate.replace('-', "_");
 
     let root_directory = workspace::root_path()?;
     let target_directory = workspace::target_path()?;
-    let ffi_directory = root_directory.join("bindings/apple/generated/matrix_sdk_ffi");
+    let ffi_directory =
+        root_directory.join(format!("bindings/apple/generated/{cleaned_crate_name}"));
     let lib_output_dir = target_directory.join("debug");
 
     create_dir_all(ffi_directory.as_path())?;
 
     let sh = sh();
-    cmd!(sh, "rustup run stable cargo build -p matrix-sdk-ffi --features {FFI_FEATURES}").run()?;
+    cmd!(sh, "rustup run stable cargo build -p {ffi_crate} --features {ffi_features}").run()?;
 
-    rename(lib_output_dir.join(FFI_LIBRARY_NAME), ffi_directory.join(FFI_LIBRARY_NAME))?;
+    rename(lib_output_dir.join(&ffi_library_name), ffi_directory.join(&ffi_library_name))?;
     let swift_directory = root_directory.join("bindings/apple/generated/swift");
     create_dir_all(swift_directory.as_path())?;
 
-    generate_uniffi(&ffi_directory.join(FFI_LIBRARY_NAME), &ffi_directory)?;
+    generate_uniffi(&ffi_directory.join(ffi_library_name), &ffi_directory)?;
 
     let module_map_file = ffi_directory.join("module.modulemap");
     if module_map_file.exists() {
@@ -284,13 +306,12 @@ fn generate_uniffi(library_path: &Utf8Path, ffi_directory: &Utf8Path) -> Result<
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_xcframework(
     profile: &str,
     targets: Option<Vec<String>>,
     tier3_targets: bool,
+    prebuilt: bool,
     components_path: Option<Utf8PathBuf>,
-    sequentially: bool,
     macos_deployment_target: Option<&str>,
     ios_deployment_target: Option<&str>,
     watchos_deployment_target: Option<&str>,
@@ -323,14 +344,17 @@ fn build_xcframework(
         TARGETS.iter().filter(|target| target.status == TargetStatus::TopTier).collect()
     };
 
-    let platform_build_paths = build_targets(
-        targets,
-        profile,
-        sequentially,
-        macos_deployment_target,
-        ios_deployment_target,
-        watchos_deployment_target,
-    )?;
+    let platform_build_paths = if prebuilt {
+        prebuilt_targets(targets, profile)?
+    } else {
+        build_targets(
+            targets,
+            profile,
+            macos_deployment_target,
+            ios_deployment_target,
+            watchos_deployment_target,
+        )?
+    };
     let libs = lipo_platform_libraries(&platform_build_paths, &generated_dir)?;
 
     println!("-- Generating uniffi files");
@@ -398,12 +422,13 @@ fn build_xcframework(
 fn build_targets(
     targets: Vec<&Target>,
     profile: &str,
-    sequentially: bool,
     macos_deployment_target: Option<&str>,
     ios_deployment_target: Option<&str>,
     watchos_deployment_target: Option<&str>,
 ) -> Result<HashMap<Platform, Vec<Utf8PathBuf>>> {
     let sh = sh();
+
+    let crate_name = ffi_crate();
 
     // Note: `push_env` stores environment variables and returns a RAII guard
     // that will restore the environment variable to its previous value when
@@ -418,45 +443,20 @@ fn build_targets(
     let _env_guard5 =
         watchos_deployment_target.map(|target| sh.push_env("WATCHOS_DEPLOYMENT_TARGET", target));
 
-    if sequentially {
-        for target in &targets {
-            let triple = target.triple;
+    // `cargo build` would also produce the `lib` crate type, which silently
+    // disables the profile's LTO. `cargo rustc` restricts the output to the
+    // static library, but only accepts one target per invocation.
+    let ffi_features = ffi_features();
+    for target in &targets {
+        let triple = target.triple;
 
-            println!("-- Building for {}", target.description);
-            if target.status == TargetStatus::TopTier {
-                cmd!(sh, "rustup run stable cargo build -p matrix-sdk-ffi --target {triple} --profile {profile} --features {FFI_FEATURES}")
-                    .run()?;
-            } else {
-                cmd!(sh, "rustup run nightly cargo build -p matrix-sdk-ffi -Zbuild-std --target {triple} --profile {profile} --features {FFI_FEATURES}")
-                    .run()?;
-            }
-        }
-    } else {
-        let (stable_targets, tier3_targets): (Vec<&Target>, Vec<&Target>) =
-            targets.iter().partition(|t| t.status == TargetStatus::TopTier);
-
-        if !stable_targets.is_empty() {
-            let triples = stable_targets.iter().map(|target| target.triple).collect::<Vec<_>>();
-            let mut cmd = cmd!(sh, "rustup run stable cargo build -p matrix-sdk-ffi");
-            for triple in &triples {
-                cmd = cmd.arg("--target").arg(triple);
-            }
-            cmd = cmd.arg("--profile").arg(profile).arg("--features").arg(FFI_FEATURES);
-
-            println!("-- Building for {} targets", triples.len());
-            cmd.run()?;
-        }
-
-        if !tier3_targets.is_empty() {
-            let triples = tier3_targets.iter().map(|target| target.triple).collect::<Vec<_>>();
-            let mut cmd = cmd!(sh, "rustup run nightly cargo build -p matrix-sdk-ffi -Zbuild-std");
-            for triple in &triples {
-                cmd = cmd.arg("--target").arg(triple);
-            }
-            cmd = cmd.arg("--profile").arg(profile).arg("--features").arg(FFI_FEATURES);
-
-            println!("-- Building for {} targets with nightly -Zbuild-std", triples.len());
-            cmd.run()?;
+        println!("-- Building for {}", target.description);
+        if target.status == TargetStatus::TopTier {
+            cmd!(sh, "rustup run stable cargo rustc -p {crate_name} --crate-type staticlib --target {triple} --profile {profile} --features {ffi_features}")
+                .run()?;
+        } else {
+            cmd!(sh, "rustup run nightly cargo rustc -p {crate_name} --crate-type staticlib -Zbuild-std --target {triple} --profile {profile} --features {ffi_features}")
+                .run()?;
         }
     }
 
@@ -465,11 +465,29 @@ fn build_targets(
     let mut platform_build_paths = HashMap::new();
     for target in targets {
         let path = build_path_for_target(target, profile)?;
-        localize_private_symbols(&path, target)?;
+        let strip_debug_info = profile == STRIPPED_PROFILE;
+        localize_private_symbols(&path, target, strip_debug_info)?;
         let paths = platform_build_paths.entry(target.platform.clone()).or_insert_with(Vec::new);
         paths.push(path);
     }
 
+    Ok(platform_build_paths)
+}
+
+/// The libraries previously built by [`build_targets`] for the specified
+/// targets and profile.
+fn prebuilt_targets(
+    targets: Vec<&Target>,
+    profile: &str,
+) -> Result<HashMap<Platform, Vec<Utf8PathBuf>>> {
+    let mut platform_build_paths = HashMap::new();
+    for target in targets {
+        let path = build_path_for_target(target, profile)?;
+        if !path.exists() {
+            return Err(format!("no prebuilt library for {} at {path}", target.description).into());
+        }
+        platform_build_paths.entry(target.platform.clone()).or_insert_with(Vec::new).push(path);
+    }
     Ok(platform_build_paths)
 }
 
@@ -480,13 +498,24 @@ fn build_targets(
 /// object, binding their references, and the unexported list turns the matching
 /// definitions into local symbols. That object and the untouched rest of the
 /// archive are wrapped back up under the original name.
-fn localize_private_symbols(library: &Utf8Path, target: &Target) -> Result<()> {
+///
+/// `ld -r` doesn't carry the merged objects' DWARF over, only a debug map
+/// pointing at them. With `strip_debug_info` set, that debug map is left out of
+/// the merged object, as Cargo's `strip = "debuginfo"` never reaches a static
+/// library since nothing links it. Otherwise the extracted objects are kept so
+/// that `dsymutil` and debuggers can still find the debug info on this machine.
+fn localize_private_symbols(
+    library: &Utf8Path,
+    target: &Target,
+    strip_debug_info: bool,
+) -> Result<()> {
     let sh = sh();
+    let crate_name = ffi_crate();
     let directory = library.parent().expect("the library lives in a directory");
     let symbols_list = directory.join("private_symbols.txt");
-    let merged_object = directory.join("libmatrix_sdk_ffi_merged.o");
+    let merged_object = directory.join(format!("lib{crate_name}_merged.o"));
     let objects_directory = directory.join("objects");
-    let remainder = directory.join("libmatrix_sdk_ffi_remainder.a");
+    let remainder = directory.join(format!("lib{crate_name}_remainder.a"));
 
     std::fs::write(&symbols_list, PRIVATE_SYMBOL_PATTERNS.join("\n") + "\n")?;
 
@@ -531,7 +560,10 @@ fn localize_private_symbols(library: &Utf8Path, target: &Target) -> Result<()> {
         members.len(),
         all_members.lines().count()
     );
-    cmd!(sh, "ld -r -unexported_symbols_list {symbols_list} -o {merged_object}")
+    // Drop the debug map while merging rather than stripping the library
+    // afterwards as `strip` corrupts aws-lc's assembly objects.
+    let strip_flag = strip_debug_info.then_some("-S");
+    cmd!(sh, "ld -r -unexported_symbols_list {symbols_list} {strip_flag...} -o {merged_object}")
         .args(&objects)
         .quiet()
         .run()?;
@@ -539,8 +571,10 @@ fn localize_private_symbols(library: &Utf8Path, target: &Target) -> Result<()> {
     // Plenty of the objects carry no symbols; that's not worth a warning each.
     cmd!(sh, "libtool -static -no_warning_for_no_symbols -o {library} {merged_object} {remainder}")
         .run()?;
+    if strip_debug_info {
+        remove_dir_all(&objects_directory)?;
+    }
 
-    remove_dir_all(&objects_directory)?;
     remove_file(merged_object)?;
     remove_file(remainder)?;
     remove_file(symbols_list)?;
@@ -591,7 +625,10 @@ fn build_path_for_target(target: &Target, profile: &str) -> Result<Utf8PathBuf> 
     // The builtin dev profile has its files stored under target/debug, all
     // other targets have matching directory names
     let profile_dir_name = if profile == "dev" { "debug" } else { profile };
-    Ok(workspace::target_path()?.join(target.triple).join(profile_dir_name).join(FFI_LIBRARY_NAME))
+    Ok(workspace::target_path()?
+        .join(target.triple)
+        .join(profile_dir_name)
+        .join(ffi_library_name()))
 }
 
 /// Lipo's together the libraries for each platform into a single library.
@@ -612,7 +649,7 @@ fn lipo_platform_libraries(
         let output_folder = generated_dir.join("lipo").join(platform.lib_folder_name());
         create_dir_all(&output_folder)?;
 
-        let output_path = output_folder.join(FFI_LIBRARY_NAME);
+        let output_path = output_folder.join(ffi_library_name());
         let mut cmd = cmd!(sh, "lipo -create");
         for path in paths {
             cmd = cmd.arg(path);

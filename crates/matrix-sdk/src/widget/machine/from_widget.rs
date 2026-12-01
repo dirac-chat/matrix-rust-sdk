@@ -15,12 +15,14 @@
 use std::collections::BTreeMap;
 
 use as_variant::as_variant;
+#[cfg(feature = "unstable-msc4354")]
+use ruma::api::client::delayed_events::send_delayed_event;
 use ruma::{
     OwnedEventId, OwnedRoomId,
     api::{
         client::{
             delayed_events::{delayed_message_event, delayed_state_event, update_delayed_event},
-            rtc::RtcTransport,
+            rtc::{self, RtcTransport},
         },
         error::{ErrorBody, StandardErrorBody},
     },
@@ -38,7 +40,10 @@ use crate::{
     Error, HttpError, RumaApiError,
     widget::{
         StateKeySelector,
-        machine::driver_req::{DownloadFileRequest, FromMatrixDriverResponse},
+        machine::driver_req::{
+            DownloadFileRequest, FromMatrixDriverResponse, RtcLivekitDelegateDelayedLeaveRequest,
+            RtcLivekitGetTokenRequest,
+        },
     },
 };
 
@@ -59,6 +64,10 @@ pub(super) enum FromWidgetRequest {
     DownloadFile(DownloadFileRequest),
     #[serde(rename = "org.matrix.msc4515.get_rtc_transports")]
     GetRtcTransports {},
+    #[serde(rename = "org.matrix.msc4533.rtc_livekit_get_token")]
+    RtcLivekitGetToken(RtcLivekitGetTokenRequest),
+    #[serde(rename = "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave")]
+    RtcLivekitDelegateDelayedLeave(RtcLivekitDelegateDelayedLeaveRequest),
 }
 
 /// The full response a client sends to a [`FromWidgetRequest`] in case of an
@@ -158,6 +167,7 @@ impl SupportedApiVersionsResponse {
                 ApiVersion::MSC3819,
                 ApiVersion::MSC4039,
                 ApiVersion::MSC4515,
+                ApiVersion::MSC4533,
             ],
         }
     }
@@ -212,6 +222,11 @@ pub(super) enum ApiVersion {
     /// Supports discovering the RTC transports advertised by the homeserver.
     #[serde(rename = "org.matrix.msc4515")]
     MSC4515,
+
+    /// Supports the LiveKit client-server endpoints: obtaining a LiveKit SFU
+    /// token and delegating a delayed leave event to the homeserver.
+    #[serde(rename = "org.matrix.msc4533")]
+    MSC4533,
 }
 
 #[derive(Deserialize, Debug)]
@@ -248,14 +263,21 @@ impl SendEventResponse {
     }
 }
 
-impl From<delayed_message_event::unstable::Response> for SendEventResponse {
-    fn from(val: delayed_message_event::unstable::Response) -> Self {
+impl From<delayed_message_event::msc4140::Response> for SendEventResponse {
+    fn from(val: delayed_message_event::msc4140::Response) -> Self {
         SendEventResponse { room_id: None, event_id: None, delay_id: Some(val.delay_id) }
     }
 }
 
-impl From<delayed_state_event::unstable::Response> for SendEventResponse {
-    fn from(val: delayed_state_event::unstable::Response) -> Self {
+impl From<delayed_state_event::msc4140::Response> for SendEventResponse {
+    fn from(val: delayed_state_event::msc4140::Response) -> Self {
+        SendEventResponse { room_id: None, event_id: None, delay_id: Some(val.delay_id) }
+    }
+}
+
+#[cfg(feature = "unstable-msc4354")]
+impl From<send_delayed_event::msc4140::Response> for SendEventResponse {
+    fn from(val: send_delayed_event::msc4140::Response) -> Self {
         SendEventResponse { room_id: None, event_id: None, delay_id: Some(val.delay_id) }
     }
 }
@@ -268,8 +290,8 @@ impl From<delayed_state_event::unstable::Response> for SendEventResponse {
 /// as json.
 #[derive(Serialize, Debug)]
 pub(crate) struct UpdateDelayedEventResponse {}
-impl From<update_delayed_event::unstable_v1::Response> for UpdateDelayedEventResponse {
-    fn from(_: update_delayed_event::unstable_v1::Response) -> Self {
+impl From<update_delayed_event::msc4140_v1::Response> for UpdateDelayedEventResponse {
+    fn from(_: update_delayed_event::msc4140_v1::Response) -> Self {
         Self {}
     }
 }
@@ -339,6 +361,67 @@ impl FromMatrixDriverResponse for RtcTransportsResponse {
             MatrixDriverResponse::RtcTransportsReceived(rtc_transports) => {
                 Some(Self { rtc_transports })
             }
+            _ => {
+                error!("bug in MatrixDriver, received wrong event response");
+                None
+            }
+        }
+    }
+}
+
+/// Response for a `rtc_livekit_get_token` request.
+///
+/// [Specification].
+///
+/// [Specification]: https://github.com/matrix-org/matrix-spec-proposals/pull/4533
+#[derive(Serialize, Debug)]
+pub(crate) struct RtcLivekitGetTokenResponse {
+    /// The JWT to authenticate against the LiveKit SFU with.
+    pub(crate) jwt: String,
+}
+
+impl From<rtc::livekit::get_token::v1::Response> for RtcLivekitGetTokenResponse {
+    fn from(response: rtc::livekit::get_token::v1::Response) -> Self {
+        Self { jwt: response.jwt }
+    }
+}
+
+impl FromMatrixDriverResponse for RtcLivekitGetTokenResponse {
+    fn from_response(matrix_driver_response: MatrixDriverResponse) -> Option<Self> {
+        match matrix_driver_response {
+            MatrixDriverResponse::RtcLivekitTokenReceived(response) => Some(response),
+            _ => {
+                error!("bug in MatrixDriver, received wrong event response");
+                None
+            }
+        }
+    }
+}
+
+/// Response for a `rtc_livekit_delegate_delayed_leave` request.
+///
+/// This is intentionally an empty braced struct (not a unit struct), so that
+/// it serializes to `{}` instead of `null` when returned to the widget as
+/// JSON.
+///
+/// [Specification].
+///
+/// [Specification]: https://github.com/matrix-org/matrix-spec-proposals/pull/4533
+#[derive(Serialize, Debug)]
+pub(crate) struct RtcLivekitDelegateDelayedLeaveResponse {}
+
+impl From<rtc::livekit::delegate_delayed_leave::v1::Response>
+    for RtcLivekitDelegateDelayedLeaveResponse
+{
+    fn from(_: rtc::livekit::delegate_delayed_leave::v1::Response) -> Self {
+        Self {}
+    }
+}
+
+impl FromMatrixDriverResponse for RtcLivekitDelegateDelayedLeaveResponse {
+    fn from_response(matrix_driver_response: MatrixDriverResponse) -> Option<Self> {
+        match matrix_driver_response {
+            MatrixDriverResponse::RtcLivekitDelayedLeaveDelegated(response) => Some(response),
             _ => {
                 error!("bug in MatrixDriver, received wrong event response");
                 None

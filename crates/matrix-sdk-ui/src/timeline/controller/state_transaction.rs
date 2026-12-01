@@ -28,7 +28,6 @@ use tracing::{debug, instrument, trace, warn};
 use super::{
     super::{
         TimelineItem,
-        controller::ObservableItemsTransactionEntry,
         date_dividers::DateDividerAdjuster,
         event_handler::{Flow, TimelineEventContext, TimelineEventHandler, TimelineItemPosition},
         event_item::{RemoteEventOrigin, TimelineItemContent},
@@ -39,7 +38,7 @@ use super::{
     metadata::EventMeta,
 };
 use crate::timeline::{
-    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineUniqueId, VirtualTimelineItem,
+    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineUniqueId,
     controller::TimelineFocusKind,
     event_handler::{FailedToParseEvent, RemovedItem, TimelineAction},
 };
@@ -381,7 +380,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                         // FIXME: This branch is a complete hackjob.
                         //
                         // The reason being is that this branch is here to
-                        // handle UTD -> Decrypted event remplacements for
+                        // handle UTD -> Decrypted event replacements for
                         // focused timelines. But this transition should
                         // naturally happen the same way it happens for
                         // unfocused timelines.
@@ -400,12 +399,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                         // items.
                         //
                         // This hackjob continues in the
-                        // `handle_remote_aggregation()` method as we can't just
-                        // handle any `TimelineAction::AddItem` due to:
-                        // https://github.com/matrix-org/matrix-rust-sdk/pull/4645
-                        //
-                        // Doing so breaks the
-                        // `test_new_pinned_events_are_not_added_on_sync` test.
+                        // `handle_remote_aggregation()`.
                         //
                         // Relevant issue:
                         // https://github.com/matrix-org/matrix-rust-sdk/issues/5954.
@@ -1057,39 +1051,8 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
     }
 
     pub(super) fn clear(&mut self) {
-        // By first checking if there are any local echoes first, we do a bit
-        // more work in case some are found, but it should be worth it because
-        // there will often not be any, and only emitting a single
-        // `VectorDiff::Clear` should be much more efficient to process for
-        // subscribers.
         if self.items.has_local() {
-            // Remove all remote events and virtual items that aren't date
-            // dividers.
-            self.items.for_each(|entry| {
-                if entry.is_remote_event()
-                    || entry.as_virtual().is_some_and(|vitem| match vitem {
-                        VirtualTimelineItem::DateDivider(_) => false,
-                        VirtualTimelineItem::ReadMarker | VirtualTimelineItem::TimelineStart => {
-                            true
-                        }
-                    })
-                {
-                    ObservableItemsTransactionEntry::remove_timeline_index_and_remote_event(entry);
-                }
-            });
-
-            // Remove adjacent date dividers.
-            let mut idx = 0;
-            while idx < self.items.len() {
-                if self.items[idx].is_date_divider()
-                    && self.items.get(idx + 1).is_none_or(|item| item.is_date_divider())
-                {
-                    self.items.remove(idx);
-                    // don't increment idx because all elements have shifted
-                } else {
-                    idx += 1;
-                }
-            }
+            self.items.clear_remotes_only();
         } else {
             self.items.clear();
         }
@@ -1102,11 +1065,11 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
     #[instrument(skip_all)]
     pub(super) fn set_fully_read_event(&mut self, fully_read_event_id: OwnedEventId) {
         // A similar event has been handled already. We can ignore it.
-        if self.meta.fully_read_event.as_ref().is_some_and(|id| *id == fully_read_event_id) {
+        if self.meta.raw_fully_read_event.as_ref().is_some_and(|id| *id == fully_read_event_id) {
             return;
         }
 
-        self.meta.fully_read_event = Some(fully_read_event_id);
+        self.meta.raw_fully_read_event = Some(fully_read_event_id);
         self.meta.update_read_marker(&mut self.items);
     }
 
@@ -1125,10 +1088,17 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 .update(count, matches!(self.focus, TimelineFocusKind::Live { .. }));
         }
 
+        let fully_read_event_id =
+            self.meta.resolve_fully_read_event_id(self.items.all_remote_events());
+        let fully_read_event_id_observable = self.meta.fully_read_event_id.clone();
+
         // Replace the pointer to the previous meta with the new one.
         *self.previous_meta = self.meta;
 
         self.items.commit();
+
+        // Publish after the items, so subscribers see them first.
+        fully_read_event_id_observable.set_if_not_eq(fully_read_event_id);
     }
 
     /// Add or update a remote event in the
@@ -1280,8 +1250,7 @@ mod tests {
 
         let _ = server.sync_joined_room(&client, room_id).await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
         // Given a timeline with clashing receipts
         let mut items = create_items_with_receipts(vec![
@@ -1320,8 +1289,7 @@ mod tests {
 
         let _ = server.sync_joined_room(&client, room_id).await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
         // Given a timeline with receipts, but no clashes (users are different)
         let mut items = create_items_with_receipts(vec![
@@ -1360,8 +1328,7 @@ mod tests {
 
         let _ = server.sync_joined_room(&client, room_id).await;
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
         // Given a timeline with receipts, but no clashes (users are different)
         let mut items = create_items_with_receipts(vec![

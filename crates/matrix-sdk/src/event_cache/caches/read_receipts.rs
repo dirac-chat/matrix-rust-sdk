@@ -100,9 +100,7 @@
 //! [`ThreadEventCache`]: super::thread::ThreadEventCache
 
 use std::{
-    borrow::Borrow,
-    collections::HashSet,
-    hash::Hash,
+    collections::{BTreeMap, HashSet},
     ops::{ControlFlow, Deref, DerefMut, Not},
 };
 
@@ -119,7 +117,9 @@ use ruma::{
     EventId, OwnedEventId, OwnedUserId, RoomId, UserId,
     events::{
         AnySyncTimelineEvent, MessageLikeEventType,
-        receipt::{Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts},
+        receipt::{
+            Receipt, ReceiptEventContent, ReceiptThread, ReceiptType, Receipts, UserReceipts,
+        },
         relation::RelationType,
     },
     serde::Raw,
@@ -164,32 +164,17 @@ fn paginate_for_read_receipt(
     }
 }
 
-/// The receipt event ids the unread counts are still chasing, i.e. those whose
-/// target event hasn't been found in the linked chunk yet.
-pub(super) fn unresolved_receipt_targets(read_receipts: &ReadReceipts) -> HashSet<&EventId> {
-    read_receipts
-        .pending
-        .iter()
-        .map(|event_id| &**event_id)
-        .chain(read_receipts.latest_active.as_ref().map(|receipt| &*receipt.event_id))
-        .collect()
-}
-
-/// Whether `events` contains the target of one of `targets`.
-pub(super) fn contains_a_receipt_target<T>(events: &[TimelineEvent], targets: &HashSet<T>) -> bool
-where
-    T: Borrow<EventId> + Eq + Hash,
-{
-    events.iter().any(|event| event.event_id().is_some_and(|id| targets.contains(id)))
-}
-
 /// A stop predicate that fires as soon as a batch loads any of `targets`. With
 /// no targets it never fires, so the request runs to its batch cap.
 fn stop_on_event_ids(
     targets: HashSet<OwnedEventId>,
 ) -> impl FnMut(&BackPaginationOutcome) -> ControlFlow<()> + Send + 'static {
     move |outcome| {
-        if contains_a_receipt_target(&outcome.events, &targets) {
+        if outcome
+            .events
+            .iter()
+            .any(|event| event.event_id().is_some_and(|id| targets.contains(id)))
+        {
             ControlFlow::Break(())
         } else {
             ControlFlow::Continue(())
@@ -207,6 +192,9 @@ trait ReadReceiptsExt {
 
     /// Try to find the event to which the receipt attaches to, and if found,
     /// will update the notification count in the room.
+    ///
+    /// `events` must be iterated from the most recent to the least recent
+    /// event.
     fn find_and_process_events<'a>(
         &mut self,
         receipt_event_id: &EventId,
@@ -223,6 +211,13 @@ impl ReadReceiptsExt for ReadReceipts {
     fn process_event(&mut self, event: &TimelineEvent, user_id: &UserId) {
         if marks_as_unread(event.raw(), user_id) {
             self.num_unread += 1;
+        }
+
+        // A redacted event keeps the push actions it had when it arrived (e.g.
+        // a "notify" for an undecryptable event), but once redacted
+        // there's nothing left to be notified about.
+        if is_redacted(event.raw()) {
+            return;
         }
 
         let mut has_notify = false;
@@ -253,6 +248,9 @@ impl ReadReceiptsExt for ReadReceipts {
 
     /// Try to find the event to which the receipt attaches to, and if found,
     /// will update the notification count in the room.
+    ///
+    /// `events` must be iterated from the most recent to the least recent
+    /// event, so that only the events after the receipt are visited.
     #[instrument(skip_all)]
     fn find_and_process_events<'a>(
         &mut self,
@@ -260,28 +258,32 @@ impl ReadReceiptsExt for ReadReceipts {
         user_id: &UserId,
         events: impl Iterator<Item = &'a TimelineEvent>,
     ) -> bool {
-        let mut counting_receipts = false;
+        // Keep the previous counts, in case the receipt event isn't found.
+        let (num_unread, num_notifications, num_mentions) =
+            (self.num_unread, self.num_notifications, self.num_mentions);
+
+        self.reset();
 
         for event in events {
             // Sliding sync sometimes sends the same event multiple times, so it
             // can be at the beginning and end of a batch, for instance. In that
-            // case, just reset every time we see the event matching the
-            // receipt.
+            // case, only the events after the most recent occurrence of the
+            // event matching the receipt must be counted: since we're iterating
+            // backwards, it's the first one we see.
             if event.event_id() == Some(receipt_event_id) {
-                // Bingo! Switch over to the counting state, after resetting the
-                // previous counts.
-                trace!("Found the event the receipt was referring to! Starting to count.");
-                self.reset();
-                counting_receipts = true;
-                continue;
+                trace!("Found the event the receipt was referring to! Stopping the count.");
+                return true;
             }
 
-            if counting_receipts {
-                self.process_event(event, user_id);
-            }
+            self.process_event(event, user_id);
         }
 
-        counting_receipts
+        // The receipt event hasn't been found: restore the previous counts.
+        self.num_unread = num_unread;
+        self.num_notifications = num_notifications;
+        self.num_mentions = num_mentions;
+
+        false
     }
 }
 
@@ -622,12 +624,14 @@ pub(crate) async fn compute_unread_counts<T>(
         read_receipts.latest_active = Some(LatestReadReceipt { event_id: event_id.clone() });
 
         // The event for the receipt is in the linked chunk, so we'll find it
-        // and can count safely from here.
+        // and can count safely from here. Iterate backwards, so that only the
+        // events after the receipt are visited, instead of the whole linked
+        // chunk.
         read_receipts.find_and_process_events(
             &event_id,
             user_id,
             linked_chunk
-                .events()
+                .revents()
                 .filter_map(|(_pos, event)| event_filter.filter(event).then_some(event)),
         );
 
@@ -639,8 +643,13 @@ pub(crate) async fn compute_unread_counts<T>(
     // even found the latest active receipt! Hand it the receipt event ids we're
     // chasing so the backfill can stop as soon as one of them is loaded.
     if let Some(back_pagination_queue) = back_pagination_queue {
-        let targets =
-            unresolved_receipt_targets(read_receipts).into_iter().map(ToOwned::to_owned).collect();
+        let targets = read_receipts
+            .pending
+            .iter()
+            .cloned()
+            .chain(read_receipts.latest_active.as_ref().map(|receipt| receipt.event_id.clone()))
+            .collect::<HashSet<_>>();
+
         paginate_for_read_receipt(back_pagination_queue, event_filter.room_id(), targets);
     }
 
@@ -701,21 +710,30 @@ fn marks_as_unread(event: &Raw<AnySyncTimelineEvent>, user_id: &UserId) -> bool 
     }
 
     // Filter out redacted events.
-    #[derive(serde::Deserialize)]
-    struct UnsignedContent {
-        redacted_because: Option<Raw<AnySyncTimelineEvent>>,
-    }
-
-    // Filter out redactions.
-    if let Ok(Some(UnsignedContent { redacted_because: Some(_redaction) })) =
-        event.get_field::<UnsignedContent>("unsigned")
-    {
+    if is_redacted(event) {
         tracing::trace!("not interesting because redacted");
         return false;
     }
 
     true
 }
+
+/// Has the event been redacted?
+fn is_redacted(event: &Raw<AnySyncTimelineEvent>) -> bool {
+    #[derive(serde::Deserialize)]
+    struct UnsignedContent {
+        redacted_because: Option<Raw<AnySyncTimelineEvent>>,
+    }
+
+    matches!(
+        event.get_field::<UnsignedContent>("unsigned"),
+        Ok(Some(UnsignedContent { redacted_because: Some(_) }))
+    )
+}
+
+/// An inline read receipt, as a tuple.
+pub(super) type ReadReceiptTuple<'a> =
+    (&'a OwnedEventId, (&'a ReceiptType, (&'a UserId, &'a Receipt)));
 
 /// A type representing `Option<ReceiptEventContent>`.
 ///
@@ -729,6 +747,7 @@ impl MaybeReceiptEventContent {
         Self(None)
     }
 
+    #[cfg(test)]
     pub fn into_inner(self) -> Option<ReceiptEventContent> {
         self.0
     }
@@ -748,14 +767,38 @@ impl DerefMut for MaybeReceiptEventContent {
     }
 }
 
-impl FromIterator<(OwnedEventId, Receipts)> for MaybeReceiptEventContent {
+impl<'a> FromIterator<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
     fn from_iter<T>(iterator: T) -> Self
     where
-        T: IntoIterator<Item = (OwnedEventId, Receipts)>,
+        T: IntoIterator<Item = ReadReceiptTuple<'a>>,
     {
+        let mut default = Self(None);
+
         let mut iterator = iterator.into_iter().peekable();
 
-        Self(if iterator.peek().is_some() { Some(iterator.collect()) } else { None })
+        if iterator.peek().is_some() {
+            default.extend(iterator);
+        }
+
+        default
+    }
+}
+
+impl<'a> Extend<ReadReceiptTuple<'a>> for MaybeReceiptEventContent {
+    fn extend<I>(&mut self, iterator: I)
+    where
+        I: IntoIterator<Item = ReadReceiptTuple<'a>>,
+    {
+        let receipt_event_content =
+            self.get_or_insert_with(|| ReceiptEventContent(BTreeMap::new()));
+
+        for (event_id, (receipt_type, (user_id, receipt))) in iterator {
+            let receipts: &mut Receipts =
+                receipt_event_content.entry(event_id.clone()).or_default();
+            let user_receipts: &mut UserReceipts =
+                receipts.entry(receipt_type.clone()).or_default();
+            user_receipts.insert(user_id.to_owned(), receipt.clone());
+        }
     }
 }
 
@@ -765,11 +808,11 @@ mod tests {
 
     use matrix_sdk_base::{read_receipts::ReadReceipts, store::MemoryStore};
     use matrix_sdk_common::{deserialized_responses::TimelineEvent, ring_buffer::RingBuffer};
-    use matrix_sdk_test::{ALICE, event_factory::EventFactory};
+    use matrix_sdk_test::{User, event_factory::EventFactory};
     use ruma::{
         EventId, MilliSecondsSinceUnixEpoch, RoomId, UserId, event_id,
         events::{
-            receipt::{Receipt, ReceiptThread, ReceiptType, UserReceipts},
+            receipt::{Receipt, ReceiptThread, ReceiptType},
             room::{member::MembershipState, message::MessageType},
         },
         owned_event_id,
@@ -778,8 +821,8 @@ mod tests {
     };
 
     use super::{
-        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, Receipts,
-        RoomReadReceiptEventFilter, marks_as_unread, select_best_receipt, stop_on_event_ids,
+        EventFilter, MaybeReceiptEventContent, ReadReceiptsExt as _, RoomReadReceiptEventFilter,
+        marks_as_unread, select_best_receipt, stop_on_event_ids,
     };
     use crate::event_cache::caches::{
         event_linked_chunk::EventLinkedChunk, pagination::BackPaginationOutcome,
@@ -791,10 +834,10 @@ mod tests {
     fn test_stop_on_event_ids() {
         use std::collections::HashSet;
 
-        use matrix_sdk_test::BOB;
+        use matrix_sdk_test::User;
 
         let room = room_id!("!omelette:fromage.fr");
-        let f = EventFactory::new().room(room).sender(*BOB);
+        let f = EventFactory::new().room(room).sender(User::Bob);
         let outcome = BackPaginationOutcome {
             reached_start: false,
             events: vec![
@@ -897,6 +940,27 @@ mod tests {
     }
 
     #[test]
+    fn test_redacted_event_does_not_count_as_notification() {
+        use ruma::events::room::message::RedactedRoomMessageEventContent;
+
+        let user_id = user_id!("@alice:example.org");
+        let other_user_id = user_id!("@bob:example.org");
+
+        // An event that notified when it arrived (e.g. because it was
+        // undecryptable) and was redacted since: it keeps its push actions.
+        let mut event = EventFactory::new()
+            .redacted(other_user_id, RedactedRoomMessageEventContent::new())
+            .event_id(event_id!("$ida"))
+            .into_event();
+        event.set_push_actions(vec![Action::Notify]);
+
+        let mut receipts = ReadReceipts::default();
+        receipts.process_event(&event, user_id);
+        assert_eq!(receipts.num_unread, 0);
+        assert_eq!(receipts.num_notifications, 0, "redacted event counted as a notification");
+    }
+
+    #[test]
     fn test_count_unread_and_mentions() {
         fn make_event(user_id: &UserId, push_actions: Vec<Action>) -> TimelineEvent {
             let mut ev = EventFactory::new()
@@ -974,7 +1038,7 @@ mod tests {
         // When provided with no events, we report not finding the event to
         // which the receipt relates.
         let mut receipts = ReadReceipts::default();
-        assert!(receipts.find_and_process_events(ev0, user_id, [].iter()).not());
+        assert!(receipts.find_and_process_events(ev0, user_id, [].iter().rev()).not());
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -997,7 +1061,7 @@ mod tests {
         };
         assert!(
             receipts
-                .find_and_process_events(ev0, user_id, [make_event(event_id!("$1"))].iter())
+                .find_and_process_events(ev0, user_id, [make_event(event_id!("$1"))].iter().rev())
                 .not()
         );
         assert_eq!(receipts.num_unread, 42);
@@ -1013,7 +1077,7 @@ mod tests {
             num_mentions: 37,
             ..Default::default()
         };
-        assert!(receipts.find_and_process_events(ev0, user_id, [make_event(ev0)].iter()));
+        assert!(receipts.find_and_process_events(ev0, user_id, [make_event(ev0)].iter().rev()));
         assert_eq!(receipts.num_unread, 0);
         assert_eq!(receipts.num_notifications, 0);
         assert_eq!(receipts.num_mentions, 0);
@@ -1036,7 +1100,8 @@ mod tests {
                         make_event(event_id!("$2")),
                         make_event(event_id!("$3"))
                     ]
-                    .iter(),
+                    .iter()
+                    .rev(),
                 )
                 .not()
         );
@@ -1062,7 +1127,8 @@ mod tests {
                     make_event(event_id!("$2")),
                     make_event(event_id!("$3"))
                 ]
-                .iter(),
+                .iter()
+                .rev(),
             )
         );
         assert_eq!(receipts.num_unread, 2);
@@ -1088,7 +1154,8 @@ mod tests {
                     make_event(event_id!("$2")),
                     make_event(event_id!("$3"))
                 ]
-                .iter(),
+                .iter()
+                .rev(),
             )
         );
         assert_eq!(receipts.num_unread, 2);
@@ -1164,7 +1231,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_noop() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
 
         // Create a non-empty linked chunk, with no messages sent by the current
         // user.
@@ -1208,7 +1275,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_implicit() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
         let own_user_id = user_id!("@not_alice:example.org");
 
         // Create a non-empty linked chunk, with one message sent by the current
@@ -1251,7 +1318,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_active_receipt() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
 
         // Create a non-empty linked chunk, with no messages sent by the current
         // user.
@@ -1295,7 +1362,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_new_receipt_event() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
         let own_user_id = user_id!("@not_alice:example.org");
 
         // Create a non-empty linked chunk, with no messages sent by the current
@@ -1345,7 +1412,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_stashes_pending_receipts() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
         let own_user_id = user_id!("@not_alice:example.org");
 
         // Create a non-empty linked chunk, with no messages sent by the current
@@ -1396,7 +1463,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_matched_pending_receipt() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
         let own_user_id = user_id!("@not_alice:example.org");
 
         // Create a non-empty linked chunk, with no messages sent by the current
@@ -1443,7 +1510,7 @@ mod tests {
     #[test]
     fn test_select_best_receipt_mixed() {
         let room_id = room_id!("!roomid:example.org");
-        let f = EventFactory::new().room(room_id).sender(*ALICE);
+        let f = EventFactory::new().room(room_id).sender(User::Alice);
         let own_user_id = user_id!("@not_alice:example.org");
 
         // Create a non-empty linked chunk, with one message sent by the current
@@ -1509,14 +1576,11 @@ mod tests {
     #[test]
     fn test_maybe_receipt_event_content_from_iterator() {
         let maybe: MaybeReceiptEventContent = vec![(
-            event_id!("$ev").to_owned(),
-            Receipts::from([(
-                ReceiptType::Read,
-                UserReceipts::from([(
-                    user_id!("@ali:ce").to_owned(),
-                    Receipt::new(MilliSecondsSinceUnixEpoch::now()),
-                )]),
-            )]),
+            &event_id!("$ev").to_owned(),
+            (
+                &ReceiptType::Read,
+                (user_id!("@ali:ce"), &Receipt::new(MilliSecondsSinceUnixEpoch::now())),
+            ),
         )]
         .into_iter()
         .collect();

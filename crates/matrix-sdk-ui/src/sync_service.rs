@@ -24,13 +24,12 @@
 //! sync, if that is not desirable, the offline support for the [`SyncService`]
 //! may be enabled using the [`SyncServiceBuilder::with_offline_mode`] setting.
 
-use std::{sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
 use eyeball::{SharedObservable, Subscriber};
 use futures_util::{
     StreamExt as _,
     future::{Either, select},
-    pin_mut,
 };
 use matrix_sdk::{
     Client,
@@ -51,6 +50,8 @@ use crate::{
         self, DEFAULT_CONNECTION_ID, DEFAULT_LIST_TIMELINE_LIMIT, RoomListService,
     },
 };
+
+const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_secs(1);
 
 /// Current state of the application.
 ///
@@ -193,7 +194,10 @@ impl SyncTaskSupervisor {
                 //
                 // Let's set a retry limit so network failures are retried as
                 // well.
-                let request_config = RequestConfig::default().retry_limit(5);
+                //
+                // We only use /versions to check whether the server is
+                // reachable, we can skip authentication for this.
+                let request_config = RequestConfig::default().retry_limit(5).skip_auth();
 
                 // We're in an infinite loop, but our request sending already
                 // has an exponential backoff set up. This will kick in for any
@@ -206,13 +210,13 @@ impl SyncTaskSupervisor {
                 // in the Error case.
                 match client.fetch_server_versions(Some(request_config)).await {
                     Ok(_) => break,
-                    Err(_) => sleep(Duration::from_millis(100)).await,
+                    Err(_) => sleep(OFFLINE_MODE_SLEEP_TIME).await,
                 }
             }
         };
 
-        pin_mut!(wait_for_termination_report);
-        pin_mut!(wait_to_be_online);
+        let wait_for_termination_report = pin!(wait_for_termination_report);
+        let wait_to_be_online = pin!(wait_to_be_online);
 
         let maybe_termination_report = select(wait_for_termination_report, wait_to_be_online).await;
 
@@ -318,8 +322,10 @@ impl SyncTaskSupervisor {
                     error!("when awaiting encryption sync: {err:#}");
                 }
 
+                let has_unknown_token = report.has_unknown_token();
+
                 if let Some(error) = report.error {
-                    if offline_mode {
+                    if offline_mode & !has_unknown_token {
                         state.set(State::Offline);
 
                         let client = room_list_service.client();
@@ -386,7 +392,7 @@ impl SyncTaskSupervisor {
         sync_permit_guard: OwnedMutexGuard<EncryptionSyncPermit>,
     ) {
         let encryption_sync_stream = encryption_sync.sync(sync_permit_guard);
-        pin_mut!(encryption_sync_stream);
+        let mut encryption_sync_stream = pin!(encryption_sync_stream);
 
         let termination_report = loop {
             match encryption_sync_stream.next().await {
@@ -422,7 +428,7 @@ impl SyncTaskSupervisor {
         sender: Sender<TerminationReport>,
     ) {
         let room_list_stream = room_list_service.sync();
-        pin_mut!(room_list_stream);
+        let mut room_list_stream = pin!(room_list_stream);
 
         let termination_report = loop {
             match room_list_stream.next().await {
@@ -643,7 +649,8 @@ impl SyncService {
         match inner.state.get() {
             // If we're already running, there's nothing to do.
             State::Running => {}
-            // If we're in the offline mode, first stop the service and then start it again.
+            // If we're in the offline mode, first stop the service and then
+            // start it again.
             State::Offline => {
                 inner
                     .restart(self.room_list_service.clone(), self.encryption_sync_permit.clone())
@@ -758,6 +765,23 @@ impl TerminationReport {
             }
             _ => false,
         }
+    }
+
+    /// Check whether the termination is due to an unknown access token without
+    /// a soft logout.
+    fn has_unknown_token(&self) -> bool {
+        let (Some(Error::RoomList(room_list_service::Error::SlidingSync(error)))
+        | Some(Error::EncryptionSync(encryption_sync_service::Error::SlidingSync(error)))) =
+            &self.error
+        else {
+            return false;
+        };
+
+        matches!(
+            error.client_api_error_kind(),
+            Some(ruma::api::error::ErrorKind::UnknownToken(data))
+                if !data.soft_logout
+        )
     }
 }
 

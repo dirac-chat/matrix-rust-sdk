@@ -12,15 +12,16 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, fs, path::PathBuf, pin::pin, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, pin::pin, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use futures_util::{StreamExt, pin_mut};
+use futures_util::StreamExt;
 use matrix_sdk::{
     ComposerDraft as SdkComposerDraft, ComposerDraftType as SdkComposerDraftType,
     DraftAttachment as SdkDraftAttachment, DraftAttachmentContent, DraftThumbnail, EncryptionState,
     PredecessorRoom as SdkPredecessorRoom, RoomHeroWithProfile as SdkRoomHeroWithProfile,
     RoomMemberships, RoomState, SuccessorRoom as SdkSuccessorRoom,
+    config::RequestConfig,
     deserialized_responses::{RawAnySyncOrStrippedState, TimelineEvent as SdkTimelineEvent},
     encryption::LocalTrust,
     room::{
@@ -45,6 +46,7 @@ use ruma::{
             MediaSource as RumaMediaSource, avatar::ImageInfo as RumaAvatarImageInfo,
             history_visibility::HistoryVisibility as RumaHistoryVisibility,
             join_rules::JoinRule as RumaJoinRule, message::RoomMessageEventContentWithoutRelation,
+            retention::RoomRetentionEventContent,
         },
     },
 };
@@ -79,10 +81,13 @@ use crate::{
     utils::{AsyncRuntimeDropped, u64_to_uint},
 };
 
+mod delayed_events;
+mod image_packs;
+mod message_like_events;
 mod power_levels;
 pub mod room_info;
 #[cfg(feature = "unstable-msc4354")]
-mod sticky_events;
+pub mod sticky_events;
 
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum Membership {
@@ -435,6 +440,29 @@ impl Room {
         })))
     }
 
+    /// Subscribe to changes of the effective message retention policy of this
+    /// room ([MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)).
+    ///
+    /// The listener is first called with the current effective retention
+    /// policy, then whenever it changes, either because the cached homeserver
+    /// retention configuration was updated or because the room's
+    /// `m.room.retention` state event changed.
+    ///
+    /// This never makes a request to the homeserver. The policy is `None` while
+    /// the homeserver's retention configuration was never fetched.
+    pub fn subscribe_to_effective_retention(
+        &self,
+        listener: Box<dyn EffectiveRetentionListener>,
+    ) -> Arc<TaskHandle> {
+        let stream = self.inner.subscribe_to_effective_retention();
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            let mut stream = pin!(stream);
+            while let Some(retention) = stream.next().await {
+                listener.call(retention.map(Into::into));
+            }
+        })))
+    }
+
     pub async fn set_is_favourite(
         &self,
         is_favourite: bool,
@@ -461,11 +489,16 @@ impl Room {
     ///
     /// * `content` - The content of the event to send encoded as JSON string.
     ///
+    /// * `request_config_override` - Overrides the client's request config for
+    ///   this request. Fields that are not set keep the client's values.
+    ///
     /// Returns the event ID of the newly sent event.
+    #[uniffi::method(default(request_config_override = None))]
     pub async fn send_raw(
         &self,
         event_type: String,
         content: String,
+        request_config_override: Option<RequestConfigOverride>,
     ) -> Result<String, ClientError> {
         let content_json: serde_json::Value =
             serde_json::from_str(&content).map_err(|e| ClientError::Generic {
@@ -473,7 +506,13 @@ impl Room {
                 details: Some(format!("{e:?}")),
             })?;
 
-        let response = self.inner.send_raw(&event_type, content_json).await?;
+        let mut request = self.inner.send_raw(&event_type, content_json);
+        if let Some(request_config_override) = request_config_override {
+            request = request.with_request_config(
+                request_config_override.apply_to(self.inner.client().request_config()),
+            );
+        }
+        let response = request.await?;
 
         Ok(response.response.event_id.to_string())
     }
@@ -490,12 +529,17 @@ impl Room {
     ///
     /// - `content` - The content of the state event encoded as a JSON string.
     ///
+    /// - `request_config_override` - Overrides the client's request config for
+    ///   this request. Fields that are not set keep the client's values.
+    ///
     /// Returns the event ID of the newly created state event.
+    #[uniffi::method(default(request_config_override = None))]
     pub async fn send_state_event_raw(
         &self,
         event_type: String,
         state_key: String,
         content: String,
+        request_config_override: Option<RequestConfigOverride>,
     ) -> Result<String, ClientError> {
         let content_json: serde_json::Value =
             serde_json::from_str(&content).map_err(|e| ClientError::Generic {
@@ -503,8 +547,13 @@ impl Room {
                 details: Some(format!("{e:?}")),
             })?;
 
-        let response =
-            self.inner.send_state_event_raw(&event_type, &state_key, content_json).await?;
+        let mut request = self.inner.send_state_event_raw(&event_type, &state_key, content_json);
+        if let Some(request_config_override) = request_config_override {
+            request = request.with_request_config(
+                request_config_override.apply_to(self.inner.client().request_config()),
+            );
+        }
+        let response = request.await?;
 
         Ok(response.event_id.to_string())
     }
@@ -551,7 +600,7 @@ impl Room {
         let snapshots = self.inner.subscribe_to_state_events(event_type);
 
         Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(snapshots);
+            let mut snapshots = pin!(snapshots);
 
             while let Some(snapshot) = snapshots.next().await {
                 match snapshot {
@@ -835,7 +884,8 @@ impl Room {
     /// [`Timeline`] they belong to, e.g. marking a thread as read from its root
     /// and latest event ids. Note that this won't check whether sending the
     /// receipt is necessary or valid (i.e. it can move a receipt backwards);
-    /// prefer [`Timeline::send_single_receipt`] when a timeline is available.
+    /// prefer [`crate::Timeline::send_read_receipt`] when a timeline is
+    /// available.
     pub async fn send_single_receipt(
         &self,
         receipt_type: ReceiptType,
@@ -923,6 +973,19 @@ impl Room {
     pub async fn matrix_to_event_permalink(&self, event_id: String) -> Result<String, ClientError> {
         let event_id = EventId::parse(event_id)?;
         Ok(self.inner.matrix_to_event_permalink(event_id).await?.to_string())
+    }
+
+    /// Get a `matrix:` URI permalink to this room.
+    ///
+    /// If `join` is true, the URI will contain the `action=join` parameter.
+    pub async fn matrix_permalink(&self, join: bool) -> Result<String, ClientError> {
+        Ok(self.inner.matrix_permalink(join).await?.to_string())
+    }
+
+    /// Get a `matrix:` URI permalink to an event in this room.
+    pub async fn matrix_event_permalink(&self, event_id: String) -> Result<String, ClientError> {
+        let event_id = EventId::parse(event_id)?;
+        Ok(self.inner.matrix_event_permalink(event_id).await?.to_string())
     }
 
     /// Returns whether the send queue for that particular room is enabled or
@@ -1094,7 +1157,7 @@ impl Room {
         let (stream, seen_ids_cleanup_handle) = self.inner.subscribe_to_knock_requests().await?;
 
         let handle = Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(stream);
+            let mut stream = pin!(stream);
             while let Some(requests) = stream.next().await {
                 listener.call(requests.into_iter().map(Into::into).collect());
             }
@@ -1103,13 +1166,6 @@ impl Room {
         })));
 
         Ok(handle)
-    }
-
-    /// Return a debug representation for the internal room events data
-    /// structure, one line per entry in the resulting vector.
-    pub async fn room_events_debug_string(&self) -> Result<Vec<String>, ClientError> {
-        let (cache, _drop_guards) = self.inner.event_cache().await?;
-        Ok(cache.debug_string().await)
     }
 
     /// Update the canonical alias of the room.
@@ -1441,6 +1497,25 @@ impl Room {
     }
 }
 
+#[cfg(feature = "unstable-msc4536")]
+#[matrix_sdk_ffi_macros::export]
+impl Room {
+    /// Gets the members for this room, like [`Room::members`], but also fetches
+    /// any missing global profiles for those members in the background (when
+    /// supported by the server).
+    pub async fn members_fetching_global_profiles(
+        &self,
+    ) -> Result<Arc<RoomMembersIterator>, ClientError> {
+        let members = self.inner.members(RoomMemberships::empty()).await?;
+
+        if let Err(error) = self.inner.fetch_missing_global_profiles_in_background().await {
+            warn!(?error, "Failed to start fetching the joined members' missing global profiles");
+        }
+
+        Ok(Arc::new(RoomMembersIterator::new(members)))
+    }
+}
+
 /// The relation types that can be used to filter related events when calling
 /// [`Room::load_or_fetch_event_with_relations`].
 #[derive(uniffi::Enum)]
@@ -1463,6 +1538,30 @@ impl From<RelationType> for RumaRelationType {
             RelationType::Replacement => Self::Replacement,
             RelationType::Thread => Self::Thread,
         }
+    }
+}
+
+/// Overrides of the client's request config for a single request.
+///
+/// Fields that are not set keep the values of the client's request config.
+#[derive(Clone, uniffi::Record)]
+pub struct RequestConfigOverride {
+    /// Max number of retries. `0` disables retries.
+    pub retry_limit: Option<u64>,
+    /// Timeout for a single attempt of the request, in milliseconds.
+    pub timeout: Option<u64>,
+}
+
+impl RequestConfigOverride {
+    /// Apply the fields that are set in this override on top of `config`.
+    pub(crate) fn apply_to(self, mut config: RequestConfig) -> RequestConfig {
+        if let Some(retry_limit) = self.retry_limit {
+            config = config.retry_limit(retry_limit.try_into().unwrap_or(usize::MAX));
+        }
+        if let Some(timeout) = self.timeout {
+            config = config.timeout(Duration::from_millis(timeout));
+        }
+        config
     }
 }
 
@@ -1646,9 +1745,37 @@ pub fn matrix_to_room_alias_permalink(
     Ok(room_alias.matrix_to_uri().to_string())
 }
 
+/// Generates a `matrix:` URI permalink to the given room alias.
+#[matrix_sdk_ffi_macros::export]
+pub fn matrix_room_alias_permalink(room_alias: String) -> std::result::Result<String, ClientError> {
+    let room_alias = RoomAliasId::parse(room_alias)?;
+    Ok(room_alias.matrix_uri(false).to_string())
+}
+
 #[matrix_sdk_ffi_macros::export(callback_interface)]
 pub trait RoomInfoListener: SyncOutsideWasm + SendOutsideWasm {
     fn call(&self, room_info: RoomInfo);
+}
+
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait EffectiveRetentionListener: SyncOutsideWasm + SendOutsideWasm {
+    fn call(&self, retention: Option<RoomRetentionPolicy>);
+}
+
+/// A message retention policy
+/// ([MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RoomRetentionPolicy {
+    /// The minimum amount of time messages should be kept, if any.
+    pub min_lifetime: Option<Duration>,
+    /// The maximum amount of time messages should be kept, if any.
+    pub max_lifetime: Option<Duration>,
+}
+
+impl From<RoomRetentionEventContent> for RoomRetentionPolicy {
+    fn from(content: RoomRetentionEventContent) -> Self {
+        Self { min_lifetime: content.min_lifetime(), max_lifetime: content.max_lifetime() }
+    }
 }
 
 #[matrix_sdk_ffi_macros::export(callback_interface)]
@@ -1865,6 +1992,8 @@ impl From<SdkDraftAttachment> for DraftAttachment {
                         thumbnail_info,
                         thumbnail_source: None,
                         blurhash,
+                        #[cfg(feature = "unstable-msc4546")]
+                        circle: false,
                     },
                     source: UploadSource::Data { bytes: data, filename: value.filename },
                     thumbnail_source,

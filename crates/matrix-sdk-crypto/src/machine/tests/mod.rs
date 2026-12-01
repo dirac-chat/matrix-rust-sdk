@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{assert_matches, collections::BTreeMap, iter, ops::Not, sync::Arc, time::Duration};
+use std::{
+    assert_matches, collections::BTreeMap, iter, ops::Not, pin::pin, sync::Arc, time::Duration,
+};
 
-use futures_util::{FutureExt, StreamExt, pin_mut};
+use futures_util::{FutureExt, StreamExt};
 use itertools::Itertools;
 use matrix_sdk_common::{
     deserialized_responses::{
@@ -71,8 +73,8 @@ use crate::{
     machine::{
         EncryptionSyncChanges, OlmMachine,
         test_helpers::{
-            get_machine_after_query_test_helper, get_machine_pair_with_session,
-            get_machine_pair_with_session_using_store,
+            bootstrap_requests_to_keys_query_response, get_machine_after_query_test_helper,
+            get_machine_pair_with_session, get_machine_pair_with_session_using_store,
             get_machine_pair_with_setup_sessions_test_helper, get_prepared_machine_test_helper,
         },
     },
@@ -1145,7 +1147,7 @@ async fn test_withheld_unverified() {
     let room_id = room_id!("!test:example.org");
 
     let room_keys_withheld_received_stream = bob.store().room_keys_withheld_received_stream();
-    pin_mut!(room_keys_withheld_received_stream);
+    let mut room_keys_withheld_received_stream = pin!(room_keys_withheld_received_stream);
 
     let encryption_settings = EncryptionSettings::default();
     let encryption_settings = EncryptionSettings {
@@ -2227,4 +2229,128 @@ async fn test_verified_latch_migration() {
     alice_store.load_tracked_users().await.unwrap().iter().for_each(|tu| {
         assert!(!tu.dirty);
     });
+}
+
+/// Sign the given device keys with the machine's own self-signing key.
+async fn cross_sign_device_keys(machine: &OlmMachine, device_keys: &mut DeviceKeys) {
+    let private_identity = machine.store().private_identity();
+    let private_identity = private_identity.lock().await;
+    let self_signing = private_identity.self_signing_key.lock().await;
+    self_signing.as_ref().unwrap().sign_device(device_keys).unwrap();
+}
+
+#[async_test]
+async fn test_has_other_devices_to_verify_against() {
+    let machine = OlmMachine::new(user_id(), alice_device_id()).await;
+
+    // Without a cross-signing identity there is nothing to verify against.
+    let devices = machine.get_user_devices(user_id(), None).await.unwrap();
+    assert!(!devices.has_other_devices_to_verify_against());
+
+    // Bootstrap cross-signing and feed the public keys back in, so that our
+    // own device becomes cross-signed.
+    let bootstrap_requests = machine.bootstrap_cross_signing(false).await.unwrap();
+    let kq_response = bootstrap_requests_to_keys_query_response(bootstrap_requests);
+    machine.receive_keys_query_response(&TransactionId::new(), &kq_response).await.unwrap();
+
+    let devices = machine.get_user_devices(user_id(), None).await.unwrap();
+    let own_device = devices.get(alice_device_id()).unwrap();
+    assert!(own_device.is_cross_signed_by_owner());
+    // Our own device is cross-signed, but it is not a device we can verify
+    // against.
+    assert!(!devices.has_other_devices_to_verify_against());
+
+    let own_device_keys = own_device.as_device_keys().clone();
+
+    // A cross-signed dehydrated device is not a candidate either.
+    let mut dehydrated_device_keys = Account::new_dehydrated(user_id()).device_keys();
+    cross_sign_device_keys(&machine, &mut dehydrated_device_keys).await;
+
+    let kq_response = ruma_response_from_json(&json!({
+        "device_keys": { user_id(): {
+            own_device_keys.device_id.clone(): &own_device_keys,
+            dehydrated_device_keys.device_id.clone(): &dehydrated_device_keys,
+        }}
+    }));
+    machine.receive_keys_query_response(&TransactionId::new(), &kq_response).await.unwrap();
+
+    let devices = machine.get_user_devices(user_id(), None).await.unwrap();
+    assert!(!devices.has_other_devices_to_verify_against());
+
+    // A cross-signed regular device is a candidate.
+    let mut other_device_keys =
+        Account::with_device_id(user_id(), device_id!("OTHERDEVICE")).device_keys();
+    cross_sign_device_keys(&machine, &mut other_device_keys).await;
+
+    let kq_response = ruma_response_from_json(&json!({
+        "device_keys": { user_id(): {
+            own_device_keys.device_id.clone(): &own_device_keys,
+            other_device_keys.device_id.clone(): &other_device_keys,
+        }}
+    }));
+    machine.receive_keys_query_response(&TransactionId::new(), &kq_response).await.unwrap();
+
+    let devices = machine.get_user_devices(user_id(), None).await.unwrap();
+    assert!(devices.has_other_devices_to_verify_against());
+}
+
+/// The sticky marker of MSC4354 is on the encrypted envelope and decryption
+/// carries it over to the plaintext event.
+#[async_test]
+async fn test_megolm_decryption_keeps_the_sticky_marker() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    let room_id = room_id!("!test:example.org");
+
+    let to_device_requests = alice
+        .share_room_key(room_id, iter::once(bob.user_id()), EncryptionSettings::default())
+        .await
+        .unwrap();
+    let event = ToDeviceEvent::new(
+        alice.user_id().to_owned(),
+        to_device_requests_to_content(to_device_requests),
+    );
+
+    let decryption_settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+
+    let group_session = bob
+        .store()
+        .with_transaction(async |tr| {
+            let res = bob
+                .decrypt_to_device_event(tr, &event, &mut Changes::default(), &decryption_settings)
+                .await?;
+            Ok(res)
+        })
+        .await
+        .unwrap()
+        .inbound_group_session
+        .unwrap();
+    bob.store().save_inbound_group_sessions(std::slice::from_ref(&group_session)).await.unwrap();
+
+    let content = RoomMessageEventContent::text_plain("I am sticky");
+    let result = alice
+        .encrypt_room_event(room_id, AnyMessageLikeEventContent::RoomMessage(content))
+        .await
+        .unwrap();
+
+    let sticky = json!({ "duration_ms": 600_000 });
+    let event = json!({
+        "event_id": "$xxxxx:example.org",
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "sender": alice.user_id(),
+        "type": "m.room.encrypted",
+        "content": result.content,
+        "msc4354_sticky": sticky,
+    });
+    let event = json_convert(&event).unwrap();
+
+    let decryption_result =
+        bob.try_decrypt_room_event(&event, room_id, &decryption_settings).await.unwrap();
+    assert_let!(RoomEventDecryptionResult::Decrypted(decrypted_event) = decryption_result);
+
+    let marker = decrypted_event.event.get_field::<serde_json::Value>("msc4354_sticky").unwrap();
+    assert_eq!(marker, Some(sticky));
+    // The stable name is only carried over when the envelope used it.
+    assert_eq!(decrypted_event.event.get_field::<serde_json::Value>("sticky").unwrap(), None);
 }

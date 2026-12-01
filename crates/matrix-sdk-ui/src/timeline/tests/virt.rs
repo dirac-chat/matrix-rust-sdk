@@ -13,10 +13,10 @@
 // limitations under the License.
 
 use assert_matches::assert_matches;
-use chrono::{Datelike, TimeZone, Utc};
 use eyeball_im::VectorDiff;
 use futures_util::{FutureExt, StreamExt as _};
-use matrix_sdk_test::{ALICE, BOB, async_test};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
+use matrix_sdk_test::{User, async_test};
 use ruma::{
     events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
     owned_event_id,
@@ -24,8 +24,11 @@ use ruma::{
 use strass::assert_let;
 use stream_assert::assert_next_matches;
 
-use super::TestTimeline;
-use crate::timeline::{VirtualTimelineItem, traits::RoomDataProvider as _};
+use super::{TestRoomDataProvider, TestTimeline, TestTimelineBuilder};
+use crate::timeline::{
+    TimelineReadReceiptTracking, VirtualTimelineItem, controller::TimelineSettings,
+    event_item::RemoteEventOrigin, traits::RoomDataProvider as _,
+};
 
 #[async_test]
 async fn test_date_divider() {
@@ -35,7 +38,9 @@ async fn test_date_divider() {
     let f = &timeline.factory;
 
     timeline
-        .handle_live_event(f.text_msg("This is a first message on the first day").sender(*ALICE))
+        .handle_live_event(
+            f.text_msg("This is a first message on the first day").sender(User::Alice),
+        )
         .await;
 
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
@@ -43,13 +48,15 @@ async fn test_date_divider() {
 
     let date_divider = assert_next_matches!(stream, VectorDiff::PushFront { value } => value);
     assert_let!(VirtualTimelineItem::DateDivider(ts) = date_divider.as_virtual().unwrap());
-    let date = Utc.timestamp_millis_opt(ts.0.into()).single().unwrap();
+    let date = ZonedDateTime::new(Timestamp::from_millisecond(ts.0.into()).unwrap(), TimeZone::UTC);
     assert_eq!(date.year(), 1970);
     assert_eq!(date.month(), 1);
     assert_eq!(date.day(), 1);
 
     timeline
-        .handle_live_event(f.text_msg("This is a second message on the first day").sender(*ALICE))
+        .handle_live_event(
+            f.text_msg("This is a second message on the first day").sender(User::Alice),
+        )
         .await;
 
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
@@ -59,7 +66,9 @@ async fn test_date_divider() {
     f.set_next_ts(24 * 60 * 60 * 1000);
 
     timeline
-        .handle_live_event(f.text_msg("This is a first message on the next day").sender(*ALICE))
+        .handle_live_event(
+            f.text_msg("This is a first message on the next day").sender(User::Alice),
+        )
         .await;
 
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
@@ -68,7 +77,7 @@ async fn test_date_divider() {
     let date_divider =
         assert_next_matches!(stream, VectorDiff::Insert { index: 3, value } => value);
     assert_let!(VirtualTimelineItem::DateDivider(ts) = date_divider.as_virtual().unwrap());
-    let date = Utc.timestamp_millis_opt(ts.0.into()).single().unwrap();
+    let date = ZonedDateTime::new(Timestamp::from_millisecond(ts.0.into()).unwrap(), TimeZone::UTC);
     assert_eq!(date.year(), 1970);
     assert_eq!(date.month(), 1);
     assert_eq!(date.day(), 2);
@@ -115,7 +124,7 @@ async fn test_update_read_marker() {
     assert!(stream.next().now_or_never().is_none());
 
     // Timeline: [date-divider, A, B].
-    timeline.handle_live_event(f.text_msg("B").sender(&BOB)).await;
+    timeline.handle_live_event(f.text_msg("B").sender(User::Bob)).await;
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
     let event_id2 = item.as_event().unwrap().event_id().unwrap().to_owned();
 
@@ -135,7 +144,7 @@ async fn test_update_read_marker() {
 
     // Timeline: [date-divider, A, B, C].
     //                            ^-- fully read
-    timeline.handle_live_event(f.text_msg("C").sender(&BOB)).await;
+    timeline.handle_live_event(f.text_msg("C").sender(User::Bob)).await;
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
     let event_id3 = item.as_event().unwrap().event_id().unwrap().to_owned();
 
@@ -161,7 +170,7 @@ async fn test_update_read_marker() {
 
     // Timeline: [date-divider, A, B, read-marker, C, D].
     //                            ^-- fully read
-    timeline.handle_live_event(f.text_msg("D").sender(&BOB)).await;
+    timeline.handle_live_event(f.text_msg("D").sender(User::Bob)).await;
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
     let event_id4 = item.as_event().unwrap().event_id().unwrap().to_owned();
 
@@ -216,7 +225,7 @@ async fn test_update_read_marker() {
     //
     // Timeline: [date-divider, A, B, C, D, E, F, G, H].
     //                     fully read --^
-    timeline.handle_live_event(f.text_msg("H").sender(&BOB)).await;
+    timeline.handle_live_event(f.text_msg("H").sender(User::Bob)).await;
     let item = assert_next_matches!(stream, VectorDiff::PushBack { value } => value);
     item.as_event().unwrap();
 
@@ -229,4 +238,99 @@ async fn test_update_read_marker() {
     assert!(marker.is_read_marker());
 
     assert!(stream.next().now_or_never().is_none());
+}
+
+#[async_test]
+async fn test_read_marker_on_hidden_event() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+
+    let event_id_a = owned_event_id!("$a");
+    let event_id_b = owned_event_id!("$b");
+    let reaction_id = owned_event_id!("$reaction");
+
+    // Timeline: [date-divider, A, B], with a (hidden) reaction to A between A
+    // and B.
+    timeline.handle_live_event(f.text_msg("A").sender(User::Bob).event_id(&event_id_a)).await;
+    timeline
+        .handle_live_event(f.reaction(&event_id_a, "+1").sender(User::Bob).event_id(&reaction_id))
+        .await;
+    timeline.handle_live_event(f.text_msg("B").sender(User::Bob).event_id(&event_id_b)).await;
+
+    let mut fully_read = timeline.controller.fully_read_event_id.subscribe();
+    assert_eq!(fully_read.get(), None);
+
+    // The fully read event is the reaction, which isn't rendered: the read
+    // marker goes after the closest previous visible event, A.
+    // Timeline: [date-divider, A, read-marker, B].
+    timeline.controller.handle_fully_read_marker(reaction_id).await;
+
+    let items = timeline.controller.items().await;
+    assert_eq!(items.len(), 4);
+    assert_eq!(items[1].as_event().unwrap().event_id(), Some(&*event_id_a));
+    assert!(items[2].is_read_marker());
+
+    // The fully read event ID is resolved to the closest previous visible
+    // event.
+    assert_eq!(fully_read.next().now_or_never(), Some(Some(Some(event_id_a.clone()))));
+    assert_eq!(timeline.controller.fully_read_event_id.get(), Some(event_id_a));
+
+    // If the fully read event isn't loaded, its ID is published as is.
+    let unknown_id = owned_event_id!("$unknown");
+    timeline.controller.handle_fully_read_marker(unknown_id.clone()).await;
+    assert_eq!(fully_read.next().now_or_never(), Some(Some(Some(unknown_id))));
+
+    // A hidden event at the end of the timeline (caught up) is resolved too.
+    let reaction_to_b_id = owned_event_id!("$reaction_to_b");
+    timeline
+        .handle_live_event(
+            f.reaction(&event_id_b, "+1").sender(User::Bob).event_id(&reaction_to_b_id),
+        )
+        .await;
+    timeline.controller.handle_fully_read_marker(reaction_to_b_id).await;
+    assert_eq!(fully_read.next().now_or_never(), Some(Some(Some(event_id_b))));
+    assert!(fully_read.next().now_or_never().is_none());
+}
+
+#[async_test]
+async fn test_fully_read_event_id_is_kept_across_timeline_resets() {
+    let event_id_a = owned_event_id!("$a");
+    let event_id_b = owned_event_id!("$b");
+
+    let timeline = TestTimelineBuilder::new()
+        .provider(TestRoomDataProvider::default().with_fully_read_marker(event_id_a.clone()))
+        .settings(TimelineSettings {
+            track_read_receipts: TimelineReadReceiptTracking::AllEvents,
+            ..Default::default()
+        })
+        .build()
+        .await;
+
+    let f = &timeline.factory;
+    let events = || {
+        [
+            f.text_msg("A").sender(User::Bob).event_id(&event_id_a).into_event(),
+            f.text_msg("B").sender(User::Bob).event_id(&event_id_b).into_event(),
+        ]
+    };
+
+    timeline
+        .controller
+        .replace_with_initial_remote_events(events(), RemoteEventOrigin::Cache)
+        .await;
+
+    let mut fully_read = timeline.controller.fully_read_event_id.subscribe();
+    assert_eq!(fully_read.get(), Some(event_id_a.clone()));
+
+    // Resetting the timeline with the same events, e.g. after the event cache
+    // lagged, doesn't publish any update, not even a temporary `None`.
+    timeline
+        .controller
+        .replace_with_initial_remote_events(events(), RemoteEventOrigin::Cache)
+        .await;
+    assert!(fully_read.next().now_or_never().is_none());
+
+    // The read marker item is placed again.
+    let items = timeline.controller.items().await;
+    assert!(items[2].is_read_marker());
 }

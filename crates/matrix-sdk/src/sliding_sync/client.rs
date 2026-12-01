@@ -1,17 +1,27 @@
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use futures_util::future::try_join_all;
 use matrix_sdk_base::{
     RequestedRequiredStates, ThreadSubscriptionCatchupToken, sync::SyncResponse, timer,
 };
-use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
+use matrix_sdk_common::{deserialized_responses::ProcessedToDeviceEvent, timeout::timeout};
 use ruma::{
     OwnedRoomId,
     api::{
         FeatureFlag, SupportedVersions,
-        client::sync::sync_events::v5::{self as http, response},
+        client::sync::sync_events::{
+            msc4186::{self as http, response},
+            v4,
+        },
     },
-    events::GlobalAccountDataEventType,
+    assign,
+    directory::RoomTypeFilter,
+    events::{GlobalAccountDataEventType, StateEventType},
+    presence::PresenceState,
+    uint,
 };
 use tokio::sync::MutexGuard;
 use tracing::error;
@@ -19,7 +29,18 @@ use tracing::error;
 use super::{SlidingSync, SlidingSyncBuilder};
 use crate::{Client, Result, sync::subscribe_to_room_latest_events};
 
+/// The connection ID of the dedicated sliding sync connection used by
+/// [`Client::has_encrypted_rooms`].
+const HAS_ENCRYPTED_ROOMS_CONNECTION_ID: &str = "encrypted-rooms";
+
+/// The name of the single sliding sync list requested by
+/// [`Client::has_encrypted_rooms`].
+const HAS_ENCRYPTED_ROOMS_LIST_NAME: &str = "encrypted_rooms";
+
 /// A sliding sync version.
+///
+/// See [#7465](https://github.com/matrix-org/matrix-rust-sdk/issues/7465) for
+/// the move to the stable version.
 #[derive(Clone, Debug)]
 pub enum Version {
     /// No version. Useful to represent that sliding sync is disabled for
@@ -28,13 +49,16 @@ pub enum Version {
 
     /// Use the version of the sliding sync implementation inside Synapse, i.e.
     /// MSC4186.
-    Native,
+    Unstable,
+
+    /// Use the stable version of sliding sync, i.e. the merged MSC4186.
+    Stable,
 }
 
 impl Version {
     #[cfg(test)]
-    pub(crate) fn is_native(&self) -> bool {
-        matches!(self, Self::Native)
+    pub(crate) fn is_unstable(&self) -> bool {
+        matches!(self, Self::Unstable)
     }
 }
 
@@ -51,7 +75,25 @@ pub enum VersionBuilderError {
         "`/versions` does not contain `org.matrix.simplified_msc3575` in its `unstable_features`, \
          or it's not set to true."
     )]
-    NativeVersionIsUnset,
+    UnstableVersionIsUnset,
+
+    /// `/versions` does not contain `org.matrix.simplified_msc3575.stable` in
+    /// its `unstable_features`, or it's not set to true.
+    #[error(
+        "`/versions` does not contain `org.matrix.simplified_msc3575.stable` in its \
+         `unstable_features`, or it's not set to true."
+    )]
+    StableVersionIsUnset,
+
+    /// `/versions` contains neither `org.matrix.simplified_msc3575` nor
+    /// `org.matrix.simplified_msc3575.stable` in its `unstable_features`, or
+    /// they are not set to true.
+    #[error(
+        "`/versions` contains neither `org.matrix.simplified_msc3575` nor \
+         `org.matrix.simplified_msc3575.stable` in its `unstable_features`, or they are not set \
+         to true."
+    )]
+    NoVersionIsSet,
 }
 
 /// A builder for [`Version`].
@@ -60,18 +102,32 @@ pub enum VersionBuilder {
     /// Build a [`Version::None`].
     None,
 
-    /// Build a [`Version::Native`].
-    Native,
+    /// Build a [`Version::Unstable`].
+    Unstable,
 
-    /// Build a [`Version::Native`] by auto-discovering it.
+    /// Build a [`Version::Stable`].
+    Stable,
+
+    /// Build a [`Version::Unstable`] by auto-discovering it.
     ///
     /// It is available if the server enables it via `/versions`.
-    DiscoverNative,
+    DiscoverUnstable,
+
+    /// Build a [`Version::Stable`] by auto-discovering it.
+    ///
+    /// It is available if the server enables it via `/versions`.
+    DiscoverStable,
+
+    /// Build a [`Version::Stable`] by auto-discovering it, or a
+    /// [`Version::Unstable`] if the stable version isn't available.
+    ///
+    /// They are available if the server enables them via `/versions`.
+    Discover,
 }
 
 impl VersionBuilder {
     pub(crate) fn needs_get_supported_versions(&self) -> bool {
-        matches!(self, Self::DiscoverNative)
+        matches!(self, Self::DiscoverUnstable | Self::DiscoverStable | Self::Discover)
     }
 
     /// Build a [`Version`].
@@ -85,17 +141,45 @@ impl VersionBuilder {
         Ok(match self {
             Self::None => Version::None,
 
-            Self::Native => Version::Native,
+            Self::Unstable => Version::Unstable,
 
-            Self::DiscoverNative => {
+            Self::Stable => Version::Stable,
+
+            Self::DiscoverUnstable => {
                 let Some(supported) = supported else {
                     return Err(VersionBuilderError::MissingVersionsResponse);
                 };
 
                 if supported.features.contains(&FeatureFlag::Msc4186) {
-                    Version::Native
+                    Version::Unstable
                 } else {
-                    return Err(VersionBuilderError::NativeVersionIsUnset);
+                    return Err(VersionBuilderError::UnstableVersionIsUnset);
+                }
+            }
+
+            Self::DiscoverStable => {
+                let Some(supported) = supported else {
+                    return Err(VersionBuilderError::MissingVersionsResponse);
+                };
+
+                if supported.features.contains(&FeatureFlag::Msc4186Stable) {
+                    Version::Stable
+                } else {
+                    return Err(VersionBuilderError::StableVersionIsUnset);
+                }
+            }
+
+            Self::Discover => {
+                let Some(supported) = supported else {
+                    return Err(VersionBuilderError::MissingVersionsResponse);
+                };
+
+                if supported.features.contains(&FeatureFlag::Msc4186Stable) {
+                    Version::Stable
+                } else if supported.features.contains(&FeatureFlag::Msc4186) {
+                    Version::Unstable
+                } else {
+                    return Err(VersionBuilderError::NoVersionIsSet);
                 }
             }
         })
@@ -113,7 +197,7 @@ impl Client {
     pub async fn available_sliding_sync_versions(&self) -> Vec<Version> {
         let supported_versions = self.supported_versions().await.ok();
 
-        [VersionBuilder::DiscoverNative]
+        [VersionBuilder::DiscoverStable, VersionBuilder::DiscoverUnstable]
             .into_iter()
             .filter_map(|version_builder| version_builder.build(supported_versions.as_ref()).ok())
             .collect()
@@ -125,6 +209,92 @@ impl Client {
     /// Note: the identifier must not be more than 16 chars long!
     pub fn sliding_sync(&self, id: impl Into<String>) -> Result<SlidingSyncBuilder> {
         Ok(SlidingSync::builder(id.into(), self.clone())?)
+    }
+
+    /// Whether the user has joined at least one encrypted room.
+    ///
+    /// Spaces, as well as invited, knocked and left rooms, aren't taken into
+    /// account. A joined room whose encryption state is still unknown is
+    /// considered to be encrypted.
+    ///
+    /// The local room cache is consulted first. If it doesn't know of any
+    /// encrypted room, e.g. on a fresh login, the homeserver is asked directly
+    /// via a dedicated SS connection with the appropriate filters.
+    pub async fn has_encrypted_rooms(&self, wait: Duration) -> Result<bool> {
+        // Ask the local cache first to avoid asking the server if we already
+        // know the answer.
+        if self.joined_rooms().iter().any(|room| {
+            if room.is_space() {
+                return false;
+            }
+
+            let state = room.encryption_state();
+            state.is_encrypted() || state.is_unknown()
+        }) {
+            return Ok(true);
+        }
+
+        let version = self.sliding_sync_version();
+
+        if matches!(version, Version::None) {
+            return Err(super::Error::VersionIsMissing.into());
+        }
+
+        // Ask the server for an authoritative count using a one-off request on
+        // a dedicated SS connection.
+        let required_state = assign!(v4::request::RequiredState::new(), {
+            include: vec![
+                v4::request::RequiredStateElement::new()
+                    .with_event_type(StateEventType::RoomEncryption)
+                    .with_state_key(String::new()),
+            ],
+        });
+        let list = assign!(v4::request::List::new(required_state, uint!(0)), {
+            // Only fetch the first room.
+            range: Some((uint!(0), uint!(0))),
+            filters: assign!(v4::request::ListFilters::new(), {
+                is_encrypted: v4::request::FilterMode::Only,
+                is_invited: v4::request::FilterMode::Exclude,
+                not_room_types: vec![RoomTypeFilter::Space],
+            }),
+        });
+
+        let request = assign!(v4::Request::new(), {
+            conn_id: Some(HAS_ENCRYPTED_ROOMS_CONNECTION_ID.to_owned()),
+            lists: BTreeMap::from([(HAS_ENCRYPTED_ROOMS_LIST_NAME.to_owned(), list)]),
+            // This request must not mark the user as online.
+            set_presence: PresenceState::Offline,
+        });
+
+        let count = timeout(
+            async {
+                Ok::<_, crate::Error>(match version {
+                    Version::Stable => self
+                        .send(request)
+                        .await?
+                        .lists
+                        .get(HAS_ENCRYPTED_ROOMS_LIST_NAME)
+                        .map(|list| list.count),
+                    Version::None | Version::Unstable => self
+                        .send(http::Request::from(request))
+                        .await?
+                        .lists
+                        .get(HAS_ENCRYPTED_ROOMS_LIST_NAME)
+                        .map(|list| list.count),
+                })
+            },
+            wait,
+        )
+        .await
+        .map_err(|_| crate::Error::Timeout)??;
+
+        let Some(count) = count else {
+            return Err(crate::Error::UnknownError(
+                "the sliding sync response is missing the encrypted rooms count".into(),
+            ));
+        };
+
+        Ok(u64::from(count) > 0)
     }
 
     /// Handle all the information provided in a sliding sync response, except
@@ -149,6 +319,13 @@ impl Client {
             .await?;
 
         tracing::debug!("done processing on base_client");
+
+        // The Event Cache now receives the room updates.
+        if let Some(event_cache) = self.event_cache() {
+            Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
+        }
+
+        // Finally, let's call the sync response handler.
         self.call_sync_response_handlers(&response).await?;
 
         Ok(response)
@@ -259,6 +436,12 @@ impl SlidingSyncResponseProcessor {
 
         response.to_device.extend(self.to_device_events);
 
+        // The Event Cache now receives the room updates.
+        if let Some(event_cache) = self.client.event_cache() {
+            Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
+        }
+
+        // Finally, let's call the sync response handler.
         self.client.call_sync_response_handlers(&response).await?;
 
         Ok(response)
@@ -382,7 +565,9 @@ mod tests {
     };
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        api::client::discovery::get_supported_versions, assign, event_id, room_id, serde::Raw,
+        api::{FeatureFlag, client::discovery::get_supported_versions},
+        assign, event_id, room_id,
+        serde::Raw,
         user_id,
     };
     use serde_json::json;
@@ -402,37 +587,117 @@ mod tests {
     }
 
     #[test]
-    fn test_version_builder_native() {
-        assert_matches!(VersionBuilder::Native.build(None), Ok(Version::Native));
+    fn test_version_builder_unstable() {
+        assert_matches!(VersionBuilder::Unstable.build(None), Ok(Version::Unstable));
     }
 
     #[test]
-    fn test_version_builder_discover_native() {
+    fn test_version_builder_stable() {
+        assert_matches!(VersionBuilder::Stable.build(None), Ok(Version::Stable));
+    }
+
+    #[test]
+    fn test_version_builder_discover_stable() {
         let mut response = get_supported_versions::Response::new(vec![]);
-        response.unstable_features = [("org.matrix.simplified_msc3575".to_owned(), true)].into();
+        response.unstable_features =
+            [(FeatureFlag::Msc4186Stable.as_str().to_owned(), true)].into();
 
         assert_matches!(
-            VersionBuilder::DiscoverNative.build(Some(&response.as_supported_versions())),
-            Ok(Version::Native)
+            VersionBuilder::DiscoverStable.build(Some(&response.as_supported_versions())),
+            Ok(Version::Stable)
         );
     }
 
     #[test]
-    fn test_version_builder_discover_native_no_supported_versions() {
+    fn test_version_builder_discover_stable_no_supported_versions() {
         assert_matches!(
-            VersionBuilder::DiscoverNative.build(None),
+            VersionBuilder::DiscoverStable.build(None),
             Err(VersionBuilderError::MissingVersionsResponse)
         );
     }
 
     #[test]
-    fn test_version_builder_discover_native_unstable_features_is_disabled() {
+    fn test_version_builder_discover_stable_with_the_unstable_feature_only() {
         let mut response = get_supported_versions::Response::new(vec![]);
-        response.unstable_features = [("org.matrix.simplified_msc3575".to_owned(), false)].into();
+        response.unstable_features = [(FeatureFlag::Msc4186.as_str().to_owned(), true)].into();
 
         assert_matches!(
-            VersionBuilder::DiscoverNative.build(Some(&response.as_supported_versions())),
-            Err(VersionBuilderError::NativeVersionIsUnset)
+            VersionBuilder::DiscoverStable.build(Some(&response.as_supported_versions())),
+            Err(VersionBuilderError::StableVersionIsUnset)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover() {
+        let mut response = get_supported_versions::Response::new(vec![]);
+        response.unstable_features = [
+            (FeatureFlag::Msc4186.as_str().to_owned(), true),
+            (FeatureFlag::Msc4186Stable.as_str().to_owned(), true),
+        ]
+        .into();
+
+        assert_matches!(
+            VersionBuilder::Discover.build(Some(&response.as_supported_versions())),
+            Ok(Version::Stable)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_with_the_unstable_feature_only() {
+        let mut response = get_supported_versions::Response::new(vec![]);
+        response.unstable_features = [(FeatureFlag::Msc4186.as_str().to_owned(), true)].into();
+
+        assert_matches!(
+            VersionBuilder::Discover.build(Some(&response.as_supported_versions())),
+            Ok(Version::Unstable)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_no_supported_versions() {
+        assert_matches!(
+            VersionBuilder::Discover.build(None),
+            Err(VersionBuilderError::MissingVersionsResponse)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_without_any_feature() {
+        let response = get_supported_versions::Response::new(vec![]);
+
+        assert_matches!(
+            VersionBuilder::Discover.build(Some(&response.as_supported_versions())),
+            Err(VersionBuilderError::NoVersionIsSet)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_unstable() {
+        let mut response = get_supported_versions::Response::new(vec![]);
+        response.unstable_features = [(FeatureFlag::Msc4186.as_str().to_owned(), true)].into();
+
+        assert_matches!(
+            VersionBuilder::DiscoverUnstable.build(Some(&response.as_supported_versions())),
+            Ok(Version::Unstable)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_unstable_no_supported_versions() {
+        assert_matches!(
+            VersionBuilder::DiscoverUnstable.build(None),
+            Err(VersionBuilderError::MissingVersionsResponse)
+        );
+    }
+
+    #[test]
+    fn test_version_builder_discover_unstable_unstable_features_is_disabled() {
+        let mut response = get_supported_versions::Response::new(vec![]);
+        response.unstable_features = [(FeatureFlag::Msc4186.as_str().to_owned(), false)].into();
+
+        assert_matches!(
+            VersionBuilder::DiscoverUnstable.build(Some(&response.as_supported_versions())),
+            Err(VersionBuilderError::UnstableVersionIsUnset)
         );
     }
 
@@ -447,7 +712,7 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_available_sliding_sync_versions_native() {
+    async fn test_available_sliding_sync_versions_unstable() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().no_server_versions().build().await;
 
@@ -457,7 +722,29 @@ mod tests {
 
         // `/versions` is available.
         assert_eq!(available_versions.len(), 1);
-        assert_matches!(available_versions[0], Version::Native);
+        assert_matches!(available_versions[0], Version::Unstable);
+    }
+
+    #[async_test]
+    async fn test_available_sliding_sync_versions_stable_and_unstable() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().no_server_versions().build().await;
+
+        server
+            .mock_versions()
+            .with_simplified_sliding_sync()
+            .with_feature(FeatureFlag::Msc4186Stable.as_str(), true)
+            .ok()
+            .mock_once()
+            .mount()
+            .await;
+
+        let available_versions = client.available_sliding_sync_versions().await;
+
+        // The stable version comes first.
+        assert_eq!(available_versions.len(), 2);
+        assert_matches!(available_versions[0], Version::Stable);
+        assert_matches!(available_versions[1], Version::Unstable);
     }
 
     #[async_test]
@@ -472,7 +759,7 @@ mod tests {
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
             )
             .build()
             .await?;
@@ -638,18 +925,15 @@ mod tests {
         // Create the room beforehand.
         client.base_client().get_or_create_room(room_id, RoomState::Joined);
 
-        // Enable the event cache (required for the latest events).
-        client.event_cache().subscribe()?;
-
         // The latest event “listener” for this room has NOT been enabled.
-        assert!(client.latest_events().await.is_listening_to_room(room_id).await.not());
+        assert!(client.latest_events().await.unwrap().is_listening_to_room(room_id).await.not());
 
         // Create the sliding sync client.
         let sliding_sync = client
             .sliding_sync("test")?
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
             )
             .build()
             .await?;
@@ -678,18 +962,17 @@ mod tests {
         assert!(client.get_room(room_id).is_some());
 
         // The latest event “listener” for this room has been enabled.
-        assert!(client.latest_events().await.is_listening_to_room(room_id).await);
+        assert!(client.latest_events().await.unwrap().is_listening_to_room(room_id).await);
 
         Ok(())
     }
 
     #[async_test]
     async fn test_read_receipt_can_trigger_a_notable_update_reason() {
-        use ruma::api::client::sync::sync_events::v5 as http;
+        use ruma::api::client::sync::sync_events::msc4186 as http;
 
         // Given a logged-in client.
         let client = MockClientBuilder::new(None).build().await;
-        client.event_cache().subscribe().unwrap();
 
         let mut room_info_notable_update_stream = client.room_info_notable_update_receiver();
 

@@ -15,11 +15,12 @@
 use std::{
     collections::BTreeMap,
     ops::Deref,
+    pin::pin,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use futures_util::{StreamExt as _, pin_mut};
+use futures_util::StreamExt as _;
 use itertools::Itertools;
 use matrix_sdk::{
     Client, ClientBuildError, SlidingSyncList, SlidingSyncMode,
@@ -29,12 +30,12 @@ use matrix_sdk_base::{RoomState, StoreError, deserialized_responses::TimelineEve
 use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, timeout::timeout};
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, RoomId, UserId,
-    api::client::sync::sync_events::v5 as http,
+    api::client::sync::sync_events::msc4186 as http,
     assign,
     events::{
         AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContentChange,
-        AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventContentChange, StateEventType,
-        TimelineEventType,
+        AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType,
+        StateEventContentChange, StateEventType, TimelineEventType,
         room::{
             encrypted::OriginalSyncRoomEncryptedEvent,
             join_rules::JoinRule,
@@ -385,7 +386,7 @@ impl NotificationClient {
 
         let deadline = Instant::now() + self.timeouts.decryption_deadline;
         let iterations = encryption_sync.run_iterations(sync_permit_guard);
-        pin_mut!(iterations);
+        let mut iterations = pin!(iterations);
 
         let mut num_iterations = 0;
 
@@ -470,7 +471,7 @@ impl NotificationClient {
                 DecryptionAttempt::MissingRoomKey | DecryptionAttempt::Unrecoverable => None,
             });
         };
-        pin_mut!(room_keys);
+        let mut room_keys = pin!(room_keys);
 
         let deadline = Instant::now() + self.timeouts.decryption_deadline;
 
@@ -675,7 +676,7 @@ impl NotificationClient {
         ];
 
         let invites = SlidingSyncList::builder("invites")
-            .sync_mode(SlidingSyncMode::new_selective().add_range(0..=16))
+            .sync_mode(SlidingSyncMode::new_selective().range(0..=16))
             .timeline_limit(8)
             .required_state(required_state.clone())
             .filters(Some(assign!(http::request::ListFilters::default(), {
@@ -706,7 +707,7 @@ impl NotificationClient {
         let mut remaining_attempts = MAX_SLIDING_SYNC_ATTEMPTS;
 
         let stream = sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         // Sum the expected event count for each room
         let expected_event_count = requests.iter().map(|req| req.event_ids.len()).sum::<usize>();
@@ -1027,7 +1028,7 @@ fn is_event_encrypted(event_type: TimelineEventType) -> bool {
 
     #[cfg(feature = "unstable-msc3956")]
     let is_still_encrypted =
-        is_still_encrypted || matches!(event_type, ruma::events::TimelineEventType::Encrypted);
+        is_still_encrypted || matches!(event_type, TimelineEventType::Encrypted);
 
     is_still_encrypted
 }
@@ -1166,6 +1167,13 @@ pub struct NotificationItem {
 
     /// Whether the room this notification is from is a DM or not.
     pub room_is_dm: bool,
+
+    /// Whether the current user is allowed to send an `m.room.message` event
+    /// in the room, according to the room's power levels.
+    ///
+    /// Useful to decide whether to offer a quick reply action from the
+    /// notification.
+    pub can_send_message: bool,
 }
 
 impl NotificationItem {
@@ -1273,6 +1281,10 @@ impl NotificationItem {
             thread_id,
             actions: push_actions.map(|actions| actions.to_vec()),
             room_is_dm: room.compute_is_dm().await?,
+            can_send_message: room
+                .power_levels_or_default()
+                .await
+                .user_can_send_message(room.own_user_id(), MessageLikeEventType::RoomMessage),
         };
 
         Ok(item)
@@ -1322,9 +1334,9 @@ mod tests {
     use std::collections::BTreeMap;
 
     use matrix_sdk::test_utils::mocks::MatrixMockServer;
-    use matrix_sdk_test::{ALICE, async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
-        api::client::sync::sync_events::v5,
+        api::client::sync::sync_events::msc4186,
         assign, event_id,
         events::room::{member::MembershipState, message::RedactedRoomMessageEventContent},
         owned_event_id, owned_room_id, room_id, user_id,
@@ -1374,12 +1386,12 @@ mod tests {
             .membership(MembershipState::Invite)
             .no_event_id()
             .into_raw_sync_state();
-        let mut room = v5::response::Room::new();
+        let mut room = msc4186::response::Room::new();
         room.invite_state = Some(vec![invite.cast_unchecked()]);
         let rooms = BTreeMap::from_iter([(room_id.to_owned(), room)]);
         server
             .mock_sliding_sync()
-            .ok(assign!(v5::Response::new("1".to_owned()), {
+            .ok(assign!(msc4186::Response::new("1".to_owned()), {
                 rooms: rooms,
             }))
             .mount()
@@ -1438,10 +1450,10 @@ mod tests {
         let redacted_event = EventFactory::new()
             .room(room_id)
             .sender(user_id!("@sender:b.c"))
-            .redacted(&ALICE, RedactedRoomMessageEventContent::new())
+            .redacted(User::Alice, RedactedRoomMessageEventContent::new())
             .event_id(&event_id)
             .into_raw();
-        let mut room = v5::response::Room::new();
+        let mut room = msc4186::response::Room::new();
         room.timeline = vec![redacted_event];
 
         let mut rooms = BTreeMap::new();
@@ -1449,7 +1461,7 @@ mod tests {
 
         server
             .mock_sliding_sync()
-            .ok(assign!(v5::Response::new("1".to_owned()), {
+            .ok(assign!(msc4186::Response::new("1".to_owned()), {
                 rooms: rooms,
             }))
             .mount()

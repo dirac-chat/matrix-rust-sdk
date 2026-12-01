@@ -32,7 +32,10 @@ use std::{
     fmt,
     num::NonZeroUsize,
     ops::Deref,
-    sync::{Arc, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use matrix_sdk_base::{
@@ -51,11 +54,12 @@ use tokio::sync::{
     broadcast::{Receiver, Sender, channel},
     mpsc,
 };
-use tracing::{error, instrument, trace};
+use tracing::{info, instrument, trace};
 
 use crate::{
     Client,
     client::{ClientInner, WeakClient},
+    event_cache::caches::room::LinkedChunkUpdateSender,
     paginators::PaginatorError,
 };
 
@@ -72,6 +76,7 @@ mod tasks;
 #[cfg(feature = "e2e-encryption")]
 pub use redecryptor::{DecryptionRetryRequest, RedecryptorReport};
 
+pub(crate) use self::caches::room::RFindMapOutcome;
 pub use self::{
     back_pagination_queue::BackPaginationQueue,
     caches::{
@@ -96,13 +101,6 @@ use self::{
 /// An error observed in the [`EventCache`].
 #[derive(thiserror::Error, Clone, Debug)]
 pub enum EventCacheError {
-    /// The [`EventCache`] instance hasn't been initialized with
-    /// [`EventCache::subscribe`]
-    #[error(
-        "The EventCache hasn't subscribed to sync responses yet, call `EventCache::subscribe()`"
-    )]
-    NotSubscribedYet,
-
     /// Room cache is not found.
     #[error("Room cache `{room_id}` is not found.")]
     RoomNotFound {
@@ -191,14 +189,11 @@ pub type Result<T> = std::result::Result<T, EventCacheError>;
 
 /// Hold handles to the tasks spawn by a [`EventCache`].
 pub struct EventCacheDropHandles {
-    /// Task that listens to room updates.
-    _listen_updates_task: BackgroundTaskHandle,
-
     /// Task that listens to updates to the user's ignored list.
-    _ignore_user_list_update_task: BackgroundTaskHandle,
+    ignore_user_list_update_task: BackgroundTaskHandle,
 
     /// The task used to automatically shrink the linked chunks.
-    _auto_shrink_linked_chunk_task: BackgroundTaskHandle,
+    auto_shrink_linked_chunk_task: BackgroundTaskHandle,
 
     /// A background task listening to room and send queue updates, and
     /// automatically subscribing the user to threads when needed, based on the
@@ -206,7 +201,7 @@ pub struct EventCacheDropHandles {
     ///
     /// One important constraint is that there is only one such task per
     /// [`EventCache`], so it does listen to _all_ rooms at the same time.
-    _thread_subscriber_task: BackgroundTaskHandle,
+    thread_subscriber_task: BackgroundTaskHandle,
 
     /// A background task listening to room updates, and automatically handling
     /// search index operations add/remove/edit depending on the event type.
@@ -214,11 +209,120 @@ pub struct EventCacheDropHandles {
     /// One important constraint is that there is only one such task per
     /// [`EventCache`], so it does listen to _all_ rooms at the same time.
     #[cfg(feature = "experimental-search")]
-    _search_indexing_task: BackgroundTaskHandle,
+    search_indexing_task: BackgroundTaskHandle,
 
     /// The task used to automatically redecrypt UTDs.
     #[cfg(feature = "e2e-encryption")]
-    _redecryptor: redecryptor::Redecryptor,
+    redecryptor: OnceLock<redecryptor::Redecryptor>,
+
+    /// Whether [`EventCacheDropHandles::abort_all`] has been called, in which
+    /// case no task must be spawned anymore.
+    is_shut_down: AtomicBool,
+}
+
+impl EventCacheDropHandles {
+    fn new(
+        event_cache_inner: &Arc<EventCacheInner>,
+        event_cache_config: RwLockReadGuard<'_, EventCacheConfig>,
+        auto_shrink_receiver: mpsc::Receiver<AutoShrinkMessage>,
+        #[cfg(feature = "experimental-search")] search_index_receiver: mpsc::UnboundedReceiver<(
+            OwnedRoomId,
+            Vec<matrix_sdk_base::event_cache::Event>,
+        )>,
+        client: Client,
+    ) -> Self {
+        let task_monitor = client.task_monitor();
+
+        let ignore_user_list_update_task = task_monitor
+            .spawn_infinite_task(
+                "event_cache::ignore_user_list_update_task",
+                tasks::ignore_user_list_update_task(
+                    event_cache_inner.clone(),
+                    client.subscribe_to_ignore_user_list_changes(),
+                ),
+            )
+            .abort_on_drop();
+
+        let auto_shrink_linked_chunk_task = task_monitor
+            .spawn_infinite_task(
+                "event_cache::auto_shrink_linked_chunk_task",
+                tasks::auto_shrink_linked_chunk_task(
+                    Arc::downgrade(event_cache_inner),
+                    auto_shrink_receiver,
+                ),
+            )
+            .abort_on_drop();
+
+        let thread_subscriber_task = client
+            .task_monitor()
+            .spawn_infinite_task(
+                "event_cache::thread_subscriber",
+                tasks::thread_subscriber_task(
+                    event_cache_inner.client.clone(),
+                    event_cache_inner.linked_chunk_update_sender.clone(),
+                    event_cache_inner.thread_subscriber_sender.clone(),
+                ),
+            )
+            .abort_on_drop();
+
+        #[cfg(feature = "experimental-search")]
+        let search_indexing_task = client
+            .task_monitor()
+            .spawn_infinite_task(
+                "event_cache::search_indexing",
+                tasks::search_indexing_task(
+                    event_cache_inner.client.clone(),
+                    search_index_receiver,
+                ),
+            )
+            .abort_on_drop();
+
+        if event_cache_inner.enable_automatic_back_pagination {
+            // Deferred initialization of the shared back-pagination queue.
+            trace!("spawning the back-pagination queue");
+            let max_concurrent = event_cache_config.max_concurrent_back_paginations;
+
+            event_cache_inner.back_pagination_queue.get_or_init(|| {
+                BackPaginationQueue::new(
+                    Arc::downgrade(event_cache_inner),
+                    max_concurrent,
+                    task_monitor,
+                )
+            });
+        } else {
+            trace!("back-pagination queue is disabled");
+        }
+
+        Self {
+            ignore_user_list_update_task,
+            auto_shrink_linked_chunk_task,
+            // It is initialised with `EventCache::initialise_redecryptor`. See this method to learn
+            // more.
+            #[cfg(feature = "e2e-encryption")]
+            redecryptor: OnceLock::new(),
+            thread_subscriber_task,
+            #[cfg(feature = "experimental-search")]
+            search_indexing_task,
+            is_shut_down: AtomicBool::new(false),
+        }
+    }
+
+    /// Abort all the tasks, and prevent new ones from being spawned.
+    fn abort_all(&self) {
+        self.is_shut_down.store(true, Ordering::SeqCst);
+
+        self.ignore_user_list_update_task.abort();
+        self.auto_shrink_linked_chunk_task.abort();
+        self.thread_subscriber_task.abort();
+
+        #[cfg(feature = "experimental-search")]
+        self.search_indexing_task.abort();
+
+        #[cfg(feature = "e2e-encryption")]
+        if let Some(redecryptor) = self.redecryptor.get() {
+            redecryptor.abort();
+        }
+    }
 }
 
 impl fmt::Debug for EventCacheDropHandles {
@@ -235,7 +339,15 @@ impl fmt::Debug for EventCacheDropHandles {
 #[derive(Clone)]
 pub struct EventCache {
     /// Reference to the inner cache.
+    //
+    // It's behind an `Arc` to provide a cheap clone.
     inner: Arc<EventCacheInner>,
+
+    /// Handles to keep alive the tasks listening to updates.
+    //
+    // It's behind an `Arc` because this value is cloned and returned to callers
+    // of some methods.
+    drop_handles: Arc<EventCacheDropHandles>,
 }
 
 impl fmt::Debug for EventCache {
@@ -252,32 +364,49 @@ impl EventCache {
         enable_automatic_back_pagination: bool,
     ) -> Self {
         let (generic_update_sender, _) = channel(128);
-        let (linked_chunk_update_sender, _) = channel(128);
+        #[cfg(feature = "experimental-search")]
+        let (search_index_sender, search_index_receiver) = mpsc::unbounded_channel();
+        let linked_chunk_update_sender = LinkedChunkUpdateSender::new(
+            #[cfg(feature = "experimental-search")]
+            search_index_sender,
+        );
 
         let weak_client = WeakClient::from_inner(client);
+        let client =
+            weak_client.get().expect("Unreachable: `client` is still alive, it can be upgraded");
+
+        let (auto_shrink_sender, auto_shrink_receiver) = mpsc::channel(32);
 
         let (thread_subscriber_sender, _thread_subscriber_receiver) = channel(128);
 
         #[cfg(feature = "e2e-encryption")]
         let redecryption_channels = redecryptor::RedecryptorChannels::new();
 
-        Self {
-            inner: Arc::new(EventCacheInner {
-                client: weak_client,
-                config: StdRwLock::new(EventCacheConfig::default()),
-                state: StateLock::new(event_cache_store),
-                by_room: Default::default(),
-                drop_handles: Default::default(),
-                auto_shrink_sender: Default::default(),
-                generic_update_sender,
-                linked_chunk_update_sender,
-                #[cfg(feature = "e2e-encryption")]
-                redecryption_channels,
-                enable_automatic_back_pagination,
-                back_pagination_queue: OnceLock::new(),
-                thread_subscriber_sender,
-            }),
-        }
+        let inner = Arc::new(EventCacheInner {
+            client: weak_client,
+            config: StdRwLock::new(EventCacheConfig::default()),
+            state: StateLock::new(event_cache_store),
+            by_room: Default::default(),
+            auto_shrink_sender,
+            generic_update_sender,
+            linked_chunk_update_sender,
+            #[cfg(feature = "e2e-encryption")]
+            redecryption_channels,
+            enable_automatic_back_pagination,
+            back_pagination_queue: OnceLock::new(),
+            thread_subscriber_sender,
+        });
+
+        let drop_handles = Arc::new(EventCacheDropHandles::new(
+            &inner,
+            inner.config.read().unwrap(),
+            auto_shrink_receiver,
+            #[cfg(feature = "experimental-search")]
+            search_index_receiver,
+            client,
+        ));
+
+        Self { inner, drop_handles }
     }
 
     /// Get a read-only handle to the global configuration of the
@@ -291,6 +420,63 @@ impl EventCache {
         self.inner.config.write().unwrap()
     }
 
+    /// Initialise `Redecryptor`, aka R2D2.
+    ///
+    /// The `EventCache` is built when the `Client` is built. When a `Client` is
+    /// built, the `OlmMachine` does not exist. Thus, `Redecryptor` will fail to
+    /// start because it needs an `OlmMachine`. That's why this method exists:
+    /// once the `OlmMachine` is created, this method is called to build
+    /// `Redecryptor`. This usually happens in [`Client::activate`].
+    ///
+    /// This method initialises `Redecryptor` only once. Calling it several
+    /// times will have no effect.
+    ///
+    /// It returns an error if the `Client` has been dropped.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) fn initialise_redecryptor(&self) -> Result<()> {
+        if self.drop_handles.is_shut_down.load(Ordering::SeqCst) {
+            tracing::debug!("The event cache has been shut down, not starting the redecryptor");
+            return Ok(());
+        }
+
+        let client = self.inner.client()?;
+        let receiver =
+            self.inner.redecryption_channels.decryption_request_receiver.lock().take().expect(
+                "We should have initialized the channel an subscribing should happen only once",
+            );
+
+        self.drop_handles.redecryptor.get_or_init(|| {
+            redecryptor::Redecryptor::new(
+                &client,
+                Arc::downgrade(&self.inner),
+                receiver,
+                &self.inner.linked_chunk_update_sender,
+            )
+        });
+
+        Ok(())
+    }
+
+    /// Stop all the background work of the event cache, for good.
+    ///
+    /// This is meant to be called once the session has ended, e.g. after a
+    /// logout: the automatic back-paginations, the redecryption of UTDs, the
+    /// search indexing and the other background tasks would otherwise keep
+    /// running, and keep the [`Client`] alive, for a session that can't make
+    /// any request anymore.
+    ///
+    /// The event cache can still be read, but nothing will update it in the
+    /// background anymore.
+    pub(crate) fn shut_down(&self) {
+        info!("Shutting down the event cache");
+
+        if let Some(back_pagination_queue) = self.inner.back_pagination_queue.get() {
+            back_pagination_queue.shut_down();
+        }
+
+        self.drop_handles.abort_all();
+    }
+
     /// Subscribes to updates that a thread subscription has been sent.
     ///
     /// For testing purposes only.
@@ -299,115 +485,22 @@ impl EventCache {
         self.inner.thread_subscriber_sender.subscribe()
     }
 
-    /// Starts subscribing the [`EventCache`] to sync responses, if not done
-    /// before.
+    /// Handle [`RoomUpdates`], i.e. the entry point of the `EventCache` for
+    /// receiving new updates.
     ///
-    /// Re-running this has no effect if we already subscribed before, and is
-    /// cheap.
-    pub fn subscribe(&self) -> Result<()> {
-        let client = self.inner.client()?;
-
-        // Initialize the drop handles.
-        let _ = self.inner.drop_handles.get_or_init(|| {
-            let task_monitor = client.task_monitor();
-
-            // Spawn the task that will listen to all the room updates at once.
-            let listen_updates_task = task_monitor.spawn_infinite_task("event_cache::room_updates_task", tasks::room_updates_task(
-                self.inner.clone(),
-                client.subscribe_to_all_room_updates(),
-            )).abort_on_drop();
-
-            let ignore_user_list_update_task = task_monitor.spawn_infinite_task("event_cache::ignore_user_list_update_task", tasks::ignore_user_list_update_task(
-                self.inner.clone(),
-                client.subscribe_to_ignore_user_list_changes(),
-            )).abort_on_drop();
-
-            let (auto_shrink_sender, auto_shrink_receiver) = mpsc::channel(32);
-
-            // Force-initialize the sender in the [`RoomEventCacheInner`].
-            self.inner.auto_shrink_sender.get_or_init(|| auto_shrink_sender);
-
-            let auto_shrink_linked_chunk_task = task_monitor.spawn_infinite_task("event_cache::auto_shrink_linked_chunk_task", tasks::auto_shrink_linked_chunk_task(
-                Arc::downgrade(&self.inner),
-                auto_shrink_receiver,
-            )).abort_on_drop();
-
-            #[cfg(feature = "e2e-encryption")]
-            let redecryptor = {
-                let receiver = self
-                    .inner
-                    .redecryption_channels
-                    .decryption_request_receiver
-                    .lock()
-                    .take()
-                    .expect("We should have initialized the channel an subscribing should happen only once");
-
-                redecryptor::Redecryptor::new(&client, Arc::downgrade(&self.inner), receiver, &self.inner.linked_chunk_update_sender)
-            };
-
-        let thread_subscriber_task = client
-            .task_monitor()
-            .spawn_infinite_task(
-                "event_cache::thread_subscriber",
-                tasks::thread_subscriber_task(
-                    self.inner.client.clone(),
-                    self.inner.linked_chunk_update_sender.clone(),
-                    self.inner.thread_subscriber_sender.clone(),
-                ),
-            )
-            .abort_on_drop();
-
-        #[cfg(feature = "experimental-search")]
-        let search_indexing_task = client
-            .task_monitor()
-            .spawn_infinite_task(
-                "event_cache::search_indexing",
-                tasks::search_indexing_task(
-                    self.inner.client.clone(),
-                    self.inner.linked_chunk_update_sender.clone(),
-                ),
-            )
-            .abort_on_drop();
-
-            if self.inner.enable_automatic_back_pagination {
-                // Deferred initialization of the shared back-pagination queue.
-                trace!("spawning the back-pagination queue");
-                let max_concurrent = self.config().max_concurrent_back_paginations;
-                self.inner.back_pagination_queue.get_or_init(|| {
-                    BackPaginationQueue::new(
-                        Arc::downgrade(&self.inner),
-                        max_concurrent,
-                        task_monitor,
-                    )
-                });
-            } else {
-                trace!("back-pagination queue is disabled");
-            }
-
-            Arc::new(EventCacheDropHandles {
-                _listen_updates_task: listen_updates_task,
-                _ignore_user_list_update_task: ignore_user_list_update_task,
-                _auto_shrink_linked_chunk_task: auto_shrink_linked_chunk_task,
-                #[cfg(feature = "e2e-encryption")]
-                _redecryptor: redecryptor,
-                _thread_subscriber_task: thread_subscriber_task,
-                #[cfg(feature = "experimental-search")]
-                _search_indexing_task: search_indexing_task,
-            })
-        });
-
-        Ok(())
-    }
-
-    /// For benchmarking purposes only.
-    #[doc(hidden)]
+    /// This method is `pub` because the `testing` feature is turned on.
+    #[cfg(feature = "testing")]
     pub async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
         self.inner.handle_room_updates(updates).await
     }
 
-    /// Check whether [`EventCache::subscribe`] has been called.
-    pub fn has_subscribed(&self) -> bool {
-        self.inner.drop_handles.get().is_some()
+    /// Handle [`RoomUpdates`], i.e. the entry point of the `EventCache` for
+    /// receiving new updates.
+    ///
+    /// This method is `pub(crate)` because the `testing` feature is turned off.
+    #[cfg(not(feature = "testing"))]
+    pub(crate) async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
+        self.inner.handle_room_updates(updates).await
     }
 
     /// Return a room-specific view over the [`EventCache`].
@@ -415,9 +508,7 @@ impl EventCache {
         &self,
         room_id: &RoomId,
     ) -> Result<(RoomEventCache, Arc<EventCacheDropHandles>)> {
-        let Some(drop_handles) = self.inner.drop_handles.get().cloned() else {
-            return Err(EventCacheError::NotSubscribedYet);
-        };
+        let drop_handles = self.drop_handles.clone();
 
         let caches_for_room = self.inner.all_caches_for_room(room_id).await?;
 
@@ -425,14 +516,16 @@ impl EventCache {
     }
 
     /// Return a thread-specific view over the [`EventCache`].
+    ///
+    /// Note: it is impossible to know if `thread_id` represents a valid thread
+    /// identifier. It means it's possible to create a [`ThreadEventCache`] for
+    /// an event that is not a thread root.
     pub async fn thread(
         &self,
         room_id: &RoomId,
         thread_id: &EventId,
     ) -> Result<(ThreadEventCache, Arc<EventCacheDropHandles>)> {
-        let Some(drop_handles) = self.inner.drop_handles.get().cloned() else {
-            return Err(EventCacheError::NotSubscribedYet);
-        };
+        let drop_handles = self.drop_handles.clone();
 
         let caches_for_room = self.inner.all_caches_for_room(room_id).await?;
 
@@ -444,9 +537,7 @@ impl EventCache {
         &self,
         room_id: &RoomId,
     ) -> Result<(PinnedEventsCache, Arc<EventCacheDropHandles>)> {
-        let Some(drop_handles) = self.inner.drop_handles.get().cloned() else {
-            return Err(EventCacheError::NotSubscribedYet);
-        };
+        let drop_handles = self.drop_handles.clone();
 
         let caches_for_room = self.inner.all_caches_for_room(room_id).await?;
 
@@ -461,9 +552,7 @@ impl EventCache {
         thread_mode: EventFocusThreadMode,
         number_of_initial_events: u16,
     ) -> Result<(EventFocusedCache, Arc<EventCacheDropHandles>)> {
-        let Some(drop_handles) = self.inner.drop_handles.get().cloned() else {
-            return Err(EventCacheError::NotSubscribedYet);
-        };
+        let drop_handles = self.drop_handles.clone();
 
         let caches_for_room = self.inner.all_caches_for_room(room_id).await?;
 
@@ -593,19 +682,13 @@ struct EventCacheInner {
     // It's behind an `Arc` to get owned locks.
     by_room: Arc<RwLock<CachesByRoom>>,
 
-    /// Handles to keep alive the task listening to updates.
-    drop_handles: OnceLock<Arc<EventCacheDropHandles>>,
-
     /// A sender for notifications that a room _may_ need to be auto-shrunk.
     ///
     /// Needs to live here, so it may be passed to each [`RoomEventCache`]
     /// instance.
     ///
-    /// It's a `OnceLock` because its initialization is deferred to
-    /// [`EventCache::subscribe`].
-    ///
     /// See doc comment of [`tasks::auto_shrink_linked_chunk_task`].
-    auto_shrink_sender: OnceLock<mpsc::Sender<AutoShrinkMessage>>,
+    auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
 
     /// A sender for room generic update.
     ///
@@ -620,7 +703,7 @@ struct EventCacheInner {
     /// can be used by observers to look for new events.
     ///
     /// See doc comment of [`RoomEventCacheLinkedChunkUpdate`].
-    linked_chunk_update_sender: Sender<RoomEventCacheLinkedChunkUpdate>,
+    linked_chunk_update_sender: LinkedChunkUpdateSender,
 
     /// A test helper receiver that will be emitted every time the thread
     /// subscriber task subscribed to a new thread.
@@ -657,9 +740,11 @@ impl EventCacheInner {
         // See this information to understand them.
 
         let mut caches_for_all_rooms = self.by_room.write().await;
-        self.state.clear_and_reload(&caches_for_all_rooms, Some(room_id)).await?;
 
-        // Finally, we forget all the caches if any exists in memory.
+        // Clear the room's stored events and remove its underlying state
+        self.state.clear_and_remove(&caches_for_all_rooms, room_id).await?;
+
+        // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
 
         Ok(())
@@ -712,30 +797,22 @@ impl EventCacheInner {
 
         // Left rooms.
         for (room_id, left_room_update) in updates.left {
-            let Ok(caches) = self.all_caches_for_room(&room_id).await else {
-                error!(?room_id, "Room must exist");
-                continue;
-            };
+            trace!(?room_id, "Handling a `LeftRoomUpdate`");
 
-            if let Err(err) = caches.handle_left_room_update(left_room_update).await {
-                // Non-fatal error, try to continue to the next room.
-                error!("handling left room update: {err}");
-            }
+            self.all_caches_for_room(&room_id)
+                .await?
+                .handle_left_room_update(left_room_update)
+                .await?;
         }
 
         // Joined rooms.
         for (room_id, joined_room_update) in updates.joined {
             trace!(?room_id, "Handling a `JoinedRoomUpdate`");
 
-            let Ok(caches) = self.all_caches_for_room(&room_id).await else {
-                error!(?room_id, "Room must exist");
-                continue;
-            };
-
-            if let Err(err) = caches.handle_joined_room_update(joined_room_update).await {
-                // Non-fatal error, try to continue to the next room.
-                error!(%room_id, "handling joined room update: {err}");
-            }
+            self.all_caches_for_room(&room_id)
+                .await?
+                .handle_joined_room_update(joined_room_update)
+                .await?;
         }
 
         // Invited rooms.
@@ -779,11 +856,7 @@ impl EventCacheInner {
                     room_id,
                     self.generic_update_sender.clone(),
                     self.linked_chunk_update_sender.clone(),
-                    // SAFETY: we must have subscribed before reaching this
-                    // code, otherwise something is very wrong.
-                    self.auto_shrink_sender.get().cloned().expect(
-                        "we must have called `EventCache::subscribe()` before calling here.",
-                    ),
+                    self.auto_shrink_sender.clone(),
                     &self.state,
                     self.back_pagination_queue.get().cloned(),
                 )
@@ -821,7 +894,10 @@ mod tests {
     use futures_util::FutureExt as _;
     use matrix_sdk_base::{
         RoomState,
+        cross_process_lock::CrossProcessLockConfig,
+        event_cache::store::{EventCacheStore, MemoryStore},
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
+        store::StoreConfig,
         sync::{JoinedRoomUpdate, RoomUpdates, Timeline},
     };
     use matrix_sdk_test::{
@@ -835,20 +911,80 @@ mod tests {
         assert_event_matches_msg, client::MockClientBuilder, logged_in_client,
     };
 
+    #[cfg(not(target_family = "wasm"))]
     #[async_test]
-    async fn test_must_explicitly_subscribe() {
-        let client = logged_in_client(None).await;
+    async fn test_logout_shuts_down_the_event_cache() {
+        use std::ops::ControlFlow;
 
-        let event_cache = client.event_cache();
+        use matrix_sdk_common::timeout::timeout;
 
-        // If I create a room event subscriber for a room before subscribing the
-        // event cache,
-        let room_id = room_id!("!omelette:fromage.fr");
-        let result = event_cache.room(room_id).await;
+        use super::back_pagination_queue::{
+            BackPaginationQueueError, BackPaginationRequest, Priority,
+        };
+        use crate::test_utils::mocks::MatrixMockServer;
 
-        // Then it fails, because one must explicitly call `.subscribe()` on the
-        // event cache.
-        assert_matches!(result, Err(EventCacheError::NotSubscribedYet));
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.with_enable_automatic_back_pagination(true))
+            .build()
+            .await;
+
+        server.mock_logout().ok().mock_once().mount().await;
+
+        let event_cache = client.event_cache().unwrap();
+        let back_pagination_queue = event_cache
+            .back_pagination_queue()
+            .expect("the back-pagination queue should be enabled");
+        let drop_handles = event_cache.drop_handles.clone();
+
+        assert!(drop_handles.ignore_user_list_update_task.is_finished().not());
+
+        client.logout().await.unwrap();
+
+        // All the background tasks are aborted…
+        timeout(
+            async {
+                while !(drop_handles.ignore_user_list_update_task.is_finished()
+                    && drop_handles.auto_shrink_linked_chunk_task.is_finished()
+                    && drop_handles.thread_subscriber_task.is_finished())
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the event cache tasks should be aborted after a logout");
+
+        #[cfg(feature = "experimental-search")]
+        assert!(drop_handles.search_indexing_task.is_finished());
+
+        // … and the back-pagination queue doesn't accept new requests anymore.
+        timeout(
+            async {
+                loop {
+                    let request = BackPaginationRequest {
+                        room_id: room_id!("!galette:saucisse.bzh").to_owned(),
+                        priority: Priority::Normal,
+                        stop: Box::new(|_| ControlFlow::Continue(())),
+                        batch_size: 10,
+                        max_batches: None,
+                    };
+
+                    if let Err(BackPaginationQueueError::ShutDown) =
+                        back_pagination_queue.enqueue(request)
+                    {
+                        break;
+                    }
+
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("the back-pagination queue should be shut down after a logout");
     }
 
     #[async_test]
@@ -860,8 +996,7 @@ mod tests {
         client.base_client().get_or_create_room(room_id1, RoomState::Joined);
         client.base_client().get_or_create_room(room_id2, RoomState::Joined);
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
         // Insert two rooms with a few events.
         let f = EventFactory::new().room(room_id1).sender(user_id!("@ben:saucisse.bzh"));
@@ -897,9 +1032,7 @@ mod tests {
         event_cache.inner.handle_room_updates(updates).await.unwrap();
 
         // We can find the events in a single room.
-        let room1 = client.get_room(room_id1).unwrap();
-
-        let (room_event_cache, _drop_handles) = room1.event_cache().await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id1).await.unwrap();
 
         let found1 = room_event_cache.find_event(eid1).await.unwrap().unwrap();
         assert_event_matches_msg(&found1, "hey");
@@ -916,25 +1049,14 @@ mod tests {
     async fn test_generic_update_when_loading_rooms() {
         // Create 2 rooms. One of them has data in the event cache storage.
         let user = user_id!("@mnt_io:matrix.org");
-        let client = logged_in_client(None).await;
+
         let room_id_0 = room_id!("!raclette:patate.ch");
         let room_id_1 = room_id!("!fondue:patate.ch");
 
         let event_factory = EventFactory::new().room(room_id_0).sender(user);
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
-
-        client.base_client().get_or_create_room(room_id_0, RoomState::Joined);
-        client.base_client().get_or_create_room(room_id_1, RoomState::Joined);
-
-        client
-            .event_cache_store()
-            .lock()
-            .await
-            .expect("Could not acquire the event cache lock")
-            .as_clean()
-            .expect("Could not acquire a clean event cache lock")
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
             .handle_linked_chunk_updates(
                 LinkedChunkId::Room(room_id_0),
                 vec![
@@ -958,6 +1080,23 @@ mod tests {
             )
             .await
             .unwrap();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+
+        client.base_client().get_or_create_room(room_id_0, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_1, RoomState::Joined);
 
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
 
@@ -985,23 +1124,12 @@ mod tests {
     async fn test_generic_update_when_paginating_room() {
         // Create 1 room, with 4 chunks in the event cache storage.
         let user = user_id!("@mnt_io:matrix.org");
-        let client = logged_in_client(None).await;
         let room_id = room_id!("!raclette:patate.ch");
 
         let event_factory = EventFactory::new().room(room_id).sender(user);
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
-
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-
-        client
-            .event_cache_store()
-            .lock()
-            .await
-            .expect("Could not acquire the event cache lock")
-            .as_clean()
-            .expect("Could not acquire a clean event cache lock")
+        let event_cache_store = MemoryStore::new();
+        event_cache_store
             .handle_linked_chunk_updates(
                 LinkedChunkId::Room(room_id),
                 vec![
@@ -1054,6 +1182,22 @@ mod tests {
             .await
             .unwrap();
 
+        let client = MockClientBuilder::new(None)
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "foo".to_owned(),
+                    })
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
 
         // Room is initialised, it gets one event in the timeline.
@@ -1099,8 +1243,7 @@ mod tests {
         let client = logged_in_client(None).await;
         let room_id = room_id!("!raclette:patate.ch");
 
-        let event_cache = client.event_cache();
-        event_cache.subscribe().unwrap();
+        let event_cache = client.event_cache().unwrap();
 
         // Room doesn't exist. It returns an error.
         assert_matches!(
@@ -1127,8 +1270,8 @@ mod tests {
         // Wait for the init tasks to die.
         sleep(Duration::from_secs(1)).await;
 
-        let event_cache_weak = Arc::downgrade(&client.event_cache().inner);
-        assert_eq!(event_cache_weak.strong_count(), 1);
+        let event_cache_weak = Arc::downgrade(&client.event_cache().unwrap().inner);
+        assert_eq!(event_cache_weak.strong_count(), 2);
 
         {
             let room_id = room_id!("!room:example.org");
@@ -1139,10 +1282,8 @@ mod tests {
                 .build_sync_response();
             client.inner.base_client.receive_sync_response(response).await.unwrap();
 
-            client.event_cache().subscribe().unwrap();
-
             let (_room_event_cache, _drop_handles) =
-                client.get_room(room_id).unwrap().event_cache().await.unwrap();
+                client.event_cache().unwrap().room(room_id).await.unwrap();
         }
 
         drop(client);
@@ -1157,5 +1298,43 @@ mod tests {
             "Too many strong references to the event cache {}",
             event_cache_weak.strong_count()
         );
+    }
+
+    /// Dropping the future creating a room's caches must not leave the room
+    /// state half-created, which would make every later attempt fail.
+    #[async_test]
+    async fn test_cancelled_caches_creation_can_be_retried() {
+        let client = logged_in_client(None).await;
+        let room_id_a = room_id!("!a:saucisse.bzh");
+        let room_id_b = room_id!("!b:saucisse.bzh");
+
+        client.base_client().get_or_create_room(room_id_a, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id_b, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+
+        let (room_a, _drop_handles) = event_cache.room(room_id_a).await.unwrap();
+
+        // Hold the state write lock so that creating room B's caches waits on
+        // it.
+        let guard = room_a.state().write().await.unwrap();
+
+        let mut create_b = Box::pin(event_cache.room(room_id_b));
+        assert!(create_b.as_mut().now_or_never().is_none());
+
+        // Queue another writer behind room B's creation.
+        let mut other_writer = Box::pin(room_a.state().write());
+        assert!(other_writer.as_mut().now_or_never().is_none());
+
+        // Room B's creation gets the lock and inserts its state. If anything
+        // still has to wait after that (behind the other writer), cancel it
+        // there.
+        drop(guard);
+        let _ = create_b.as_mut().now_or_never();
+        drop(create_b);
+        drop(other_writer);
+
+        // Creating room B's caches again works.
+        event_cache.room(room_id_b).await.unwrap();
     }
 }

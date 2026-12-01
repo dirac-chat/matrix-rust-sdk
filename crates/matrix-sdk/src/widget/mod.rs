@@ -15,9 +15,9 @@
 #![allow(rustdoc::private_intra_doc_links)]
 #![doc = include_str!("README.md")]
 
-use std::{fmt, time::Duration};
+use std::{fmt, pin::pin, time::Duration};
 
-use futures_util::{StreamExt, pin_mut};
+use futures_util::StreamExt;
 use matrix_sdk_common::executor::spawn;
 use ruma::api::client::delayed_events::DelayParameters;
 use serde::de::{self, Deserialize, Deserializer, Visitor};
@@ -247,8 +247,20 @@ impl WidgetDriver {
                         .await
                         .map(MatrixDriverResponse::StateRead),
 
+                    #[cfg(feature = "unstable-msc4354")]
+                    MatrixDriverRequestData::ReadStickyEvents => {
+                        Ok(MatrixDriverResponse::EventsRead(matrix_driver.read_sticky_events()))
+                    }
+
                     MatrixDriverRequestData::SendEvent(req) => {
-                        let SendEventRequest { event_type, state_key, content, delay } = req;
+                        let SendEventRequest {
+                            event_type,
+                            state_key,
+                            content,
+                            delay,
+                            #[cfg(feature = "unstable-msc4354")]
+                            sticky_duration_ms,
+                        } = req;
                         // The widget api action does not use the unstable
                         // prefix: `org.matrix.msc4140.delay` so we cannot use
                         // the `DelayParameters` here and need to convert
@@ -257,7 +269,14 @@ impl WidgetDriver {
                             timeout: Duration::from_millis(d),
                         });
                         matrix_driver
-                            .send(event_type.into(), state_key, content, delay_event_parameter)
+                            .send(
+                                event_type.into(),
+                                state_key,
+                                content,
+                                delay_event_parameter,
+                                #[cfg(feature = "unstable-msc4354")]
+                                sticky_duration_ms.map(Duration::from_millis),
+                            )
                             .await
                             .map(MatrixDriverResponse::EventSent)
                     }
@@ -289,6 +308,16 @@ impl WidgetDriver {
                         .get_rtc_transports()
                         .await
                         .map(MatrixDriverResponse::RtcTransportsReceived),
+
+                    MatrixDriverRequestData::RtcLivekitGetToken(req) => matrix_driver
+                        .get_rtc_livekit_token(req)
+                        .await
+                        .map(MatrixDriverResponse::RtcLivekitTokenReceived),
+
+                    MatrixDriverRequestData::RtcLivekitDelegateDelayedLeave(req) => matrix_driver
+                        .delegate_rtc_livekit_delayed_leave(req)
+                        .await
+                        .map(MatrixDriverResponse::RtcLivekitDelayedLeaveDelegated),
                 };
 
                 // Forward the Matrix driver response to the incoming message
@@ -317,7 +346,7 @@ impl WidgetDriver {
                 let incoming_msg_tx = incoming_msg_tx.clone();
 
                 spawn(async move {
-                    pin_mut!(to_device_events);
+                    let mut to_device_events = pin!(to_device_events);
 
                     loop {
                         tokio::select! {

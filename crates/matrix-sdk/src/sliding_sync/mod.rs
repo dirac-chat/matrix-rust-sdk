@@ -36,9 +36,11 @@ use matrix_sdk_base::RequestedRequiredStates;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, timer};
+#[cfg(feature = "e2e-encryption")]
+use ruma::api::error::{ErrorBody, StandardErrorBody};
 use ruma::{
     OwnedRoomId, RoomId,
-    api::{client::sync::sync_events::v5 as http, error::ErrorKind},
+    api::{client::sync::sync_events::msc4186 as http, error::ErrorKind},
     assign,
 };
 use tokio::{
@@ -460,13 +462,6 @@ impl SlidingSync {
 
         position.pos = pos;
 
-        // The sticky events extension only sends a `next_batch` when it has
-        // something new; keep the previous one otherwise.
-        #[cfg(feature = "unstable-msc4354")]
-        if let Some(next_batch) = sliding_sync_response.extensions.sticky_events.next_batch.take() {
-            position.sticky_events_since = Some(next_batch);
-        }
-
         Ok(update_summary)
     }
 
@@ -508,7 +503,7 @@ impl SlidingSync {
 
         debug!(pos = ?position_guard.pos, "Got a position");
 
-        let to_device_enabled = self.inner.extensions.to_device.enabled == Some(true);
+        let to_device_enabled = self.inner.extensions.to_device.enabled;
 
         let restored_fields = if self.inner.share_pos || to_device_enabled {
             restore_sliding_sync_state(&self.inner.client, &self.inner.storage_key).await?
@@ -587,12 +582,6 @@ impl SlidingSync {
         if to_device_enabled {
             request.extensions.to_device.since =
                 restored_fields.and_then(|fields| fields.to_device_token);
-        }
-
-        // Same for the sticky events token, which lives in memory only.
-        #[cfg(feature = "unstable-msc4354")]
-        if self.is_sticky_events_enabled() {
-            request.extensions.sticky_events.since = position_guard.sticky_events_since.clone();
         }
 
         Ok((
@@ -720,6 +709,18 @@ impl SlidingSync {
             // can be generated and then handled later.
             drop(position_guard);
 
+            // Handling the response can queue new E2EE requests (e.g. SAS
+            // verification replies). Send them now, as `Client::sync_once`
+            // does: the next request may long-poll for a while.
+            //
+            // Fixes https://github.com/element-hq/element-x-ios/issues/2428
+            #[cfg(feature = "e2e-encryption")]
+            if this.is_e2ee_enabled()
+                && let Err(error) = this.inner.client.send_outgoing_requests().await
+            {
+                error!(?error, "Error while sending outgoing E2EE requests");
+            }
+
             debug!("Done handling response");
 
             Ok(updates)
@@ -734,19 +735,13 @@ impl SlidingSync {
     /// Is the e2ee extension enabled for this sliding sync instance?
     #[cfg(feature = "e2e-encryption")]
     fn is_e2ee_enabled(&self) -> bool {
-        self.inner.extensions.e2ee.enabled == Some(true)
+        self.inner.extensions.e2ee.enabled
     }
 
     /// Is the thread subscriptions extension enabled for this sliding sync
     /// instance?
     fn is_thread_subscriptions_enabled(&self) -> bool {
-        self.inner.extensions.thread_subscriptions.enabled == Some(true)
-    }
-
-    /// Is the sticky events extension enabled for this sliding sync instance?
-    #[cfg(feature = "unstable-msc4354")]
-    fn is_sticky_events_enabled(&self) -> bool {
-        self.inner.extensions.sticky_events.enabled == Some(true)
+        self.inner.extensions.thread_subscriptions.enabled
     }
 
     #[cfg(not(feature = "e2e-encryption"))]
@@ -830,6 +825,19 @@ impl SlidingSync {
                                     self.expire_session().await;
                                 }
 
+                                #[cfg(feature = "e2e-encryption")]
+                                if is_synapse_incompatible_token_error(&error)
+                                    && let Some(olm_machine) = &*self.inner.client.olm_machine().await {
+                                    // Just delete the token since that error should only happen
+                                    // once when upgrading to Sliding Sync.
+
+
+                                    if let Ok(()) = olm_machine.store().delete_next_batch_token().await {
+                                        warn!("Outdated to_device token loaded from cache. Retrying without token.");
+                                        continue;
+                                    }
+                                }
+
                                 yield Err(error);
 
                                 // Terminates the loop, and terminates the stream.
@@ -886,13 +894,6 @@ impl SlidingSync {
             // Invalidate in memory.
             position.pos = None;
 
-            // Start the stream of sticky events over too: the server will
-            // re-send those that are still live.
-            #[cfg(feature = "unstable-msc4354")]
-            {
-                position.sticky_events_since = None;
-            }
-
             // Propagate to disk. Note: this propagates both the sliding sync
             // state and the cached lists' state to disk.
             if let Err(err) = self.cache_to_storage(&position).await {
@@ -906,6 +907,27 @@ impl SlidingSync {
             self.inner.room_subscriptions.write().unwrap().clear();
         }
     }
+}
+
+/// Identify whether an error indicates an invalid `next_batch` token.
+///
+/// Synapse uses different `to_device` tokens for Sliding Sync and sync v3. This
+/// function matches the error that is returned if the sync v3 token is used
+/// with the Sliding Sync API.
+#[cfg(feature = "e2e-encryption")]
+fn is_synapse_incompatible_token_error(error: &crate::Error) -> bool {
+    let Some(ruma::api::error::Error {
+        status_code: ::http::StatusCode::BAD_REQUEST,
+        body: ErrorBody::Standard(StandardErrorBody { message, .. }),
+        ..
+    }) = error.as_client_api_error()
+    else {
+        return false;
+    };
+
+    message.starts_with("1 validation error for SlidingSyncBody")
+        && message.contains("'extensions.to_device.since' is invalid")
+        && message.contains("(should look like an int)")
 }
 
 /// Add a subscription for each room of `room_ids` that isn't subscribed yet,
@@ -1008,16 +1030,6 @@ pub(super) struct SlidingSyncPositionMarkers {
     /// An ephemeral position in the current stream, as received from the
     /// previous `/sync` response, or `None` for the first request.
     pos: Option<String>,
-
-    /// The position in the stream of sticky events (MSC4480), as received in
-    /// the `next_batch` of the extension in the previous response, or `None`
-    /// for the first request.
-    ///
-    /// This is deliberately not persisted: without it, the server sends every
-    /// sticky event that is still live, which is exactly what a fresh client
-    /// needs.
-    #[cfg(feature = "unstable-msc4354")]
-    sticky_events_since: Option<String>,
 }
 
 /// A summary of the updates received after a sync (like in
@@ -1085,16 +1097,17 @@ mod tests {
         collections::BTreeMap,
         future::ready,
         ops::Not,
+        pin::pin,
         sync::{Arc, Mutex},
         time::Duration,
     };
 
     use assert_matches::assert_matches;
     use event_listener::Listener;
-    use futures_util::{StreamExt, future::join_all, pin_mut};
+    use futures_util::{StreamExt, future::join_all};
     use matrix_sdk_base::{RequestedRequiredStates, RoomMemberships};
     use matrix_sdk_common::executor::spawn;
-    use matrix_sdk_test::{ALICE, async_test, event_factory::EventFactory};
+    use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
         OwnedRoomId, assign,
         events::{direct::DirectEvent, room::member::MembershipState},
@@ -1174,7 +1187,7 @@ mod tests {
 
         // Subscribing emits the currently stored value immediately.
         let stream = client.subscribe_to_own_profile().expect("client should be logged in");
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         let profile = stream.next().await.expect("should emit the initial profile");
         assert_eq!(profile.get_static::<DisplayName>().unwrap().as_deref(), Some("Example"));
@@ -1188,7 +1201,7 @@ mod tests {
             .extensions
             .profiles
             .users
-            .insert(ALICE.to_owned(), UserProfileUpdate::Updated(profile_changes));
+            .insert(User::Alice.into(), UserProfileUpdate::Updated(profile_changes));
         client
             .process_sliding_sync_test_helper(&response, &RequestedRequiredStates::default())
             .await
@@ -1256,12 +1269,12 @@ mod tests {
     async fn test_add_room_subscriptions() -> Result<()> {
         let (server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
         let stream = sliding_sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         let room_id_0 = room_id!("!r0:bar.org");
         let room_id_1 = room_id!("!r1:bar.org");
@@ -1377,7 +1390,7 @@ mod tests {
     async fn test_add_remove_and_reset_room_subscriptions() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -1447,7 +1460,7 @@ mod tests {
     async fn test_set_room_subscriptions_refreshes_the_settings() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -1502,7 +1515,7 @@ mod tests {
     async fn test_set_room_subscriptions_cancels_the_in_flight_request() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -1546,7 +1559,7 @@ mod tests {
     async fn test_reset_and_add_room_subscriptions_cancels_the_in_flight_request() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -1589,12 +1602,12 @@ mod tests {
     async fn test_set_room_subscriptions() -> Result<()> {
         let (server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
         let stream = sliding_sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         let room_id_0 = room_id!("!r0:bar.org");
         let room_id_1 = room_id!("!r1:bar.org");
@@ -1719,7 +1732,7 @@ mod tests {
     async fn test_room_subscriptions_are_reset_when_session_expires() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -1776,17 +1789,17 @@ mod tests {
     async fn test_add_list() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
         let _stream = sliding_sync.sync();
-        pin_mut!(_stream);
+        let mut _stream = pin!(_stream);
 
         sliding_sync
             .add_list(
                 SlidingSyncList::builder("bar")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(50..=60)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(50..=60)),
             )
             .await?;
 
@@ -1812,7 +1825,7 @@ mod tests {
             .with_to_device_extension(assign!(
                 http::request::ToDevice::default(),
                 {
-                    enabled: Some(true),
+                    enabled: true,
                 }
             ))
             .build()
@@ -1823,7 +1836,7 @@ mod tests {
         {
             let to_device = &sliding_sync.inner.extensions.to_device;
 
-            assert_eq!(to_device.enabled, Some(true));
+            assert!(to_device.enabled);
             assert!(to_device.since.is_none());
         }
 
@@ -1833,7 +1846,7 @@ mod tests {
 
             let to_device = &request.extensions.to_device;
 
-            assert_eq!(to_device.enabled, Some(true));
+            assert!(to_device.enabled);
             assert!(to_device.since.is_none());
         }
 
@@ -1861,102 +1874,9 @@ mod tests {
 
             let to_device = &request.extensions.to_device;
 
-            assert_eq!(to_device.enabled, Some(true));
+            assert!(to_device.enabled);
             assert_eq!(to_device.since, Some(since_token));
         }
-    }
-
-    #[cfg(feature = "unstable-msc4354")]
-    #[async_test]
-    async fn test_extensions_sticky_events_since_is_set() -> Result<()> {
-        let server = MockServer::start().await;
-
-        #[derive(Deserialize)]
-        struct PartialRequest {
-            txn_id: Option<String>,
-        }
-
-        // The server answers with a sticky events `next_batch` on the first two
-        // responses, then without.
-        let response_count = Arc::new(Mutex::new(0));
-        let _mock_guard = Mock::given(SlidingSyncMatcher)
-            .respond_with(move |request: &Request| {
-                let request: PartialRequest = request.body_json().unwrap();
-                let count = {
-                    let mut count = response_count.lock().unwrap();
-                    *count += 1;
-                    *count
-                };
-
-                let mut response = json!({
-                    "txn_id": request.txn_id,
-                    "pos": count.to_string(),
-                });
-
-                if count <= 2 {
-                    response["extensions"] = json!({
-                        "org.matrix.msc4354.sticky_events": {
-                            "next_batch": format!("sticky_{count}"),
-                        }
-                    });
-                }
-
-                ResponseTemplate::new(200).set_body_json(response)
-            })
-            .mount_as_scoped(&server)
-            .await;
-
-        let client = logged_in_client(Some(server.uri())).await;
-
-        let sliding_sync = client
-            .sliding_sync("sticky")?
-            .with_sticky_events_extension(assign!(
-                http::request::StickyEvents::default(),
-                { enabled: Some(true) }
-            ))
-            .build()
-            .await?;
-
-        // No `since` to start with.
-        {
-            let (request, _, _) = sliding_sync.generate_sync_request().await?;
-            assert_eq!(request.extensions.sticky_events.enabled, Some(true));
-            assert!(request.extensions.sticky_events.since.is_none());
-        }
-
-        // The `next_batch` of a response is the `since` of the next request.
-        sliding_sync.sync_once().await?;
-
-        {
-            let (request, _, _) = sliding_sync.generate_sync_request().await?;
-            assert_eq!(request.extensions.sticky_events.since.as_deref(), Some("sticky_1"));
-        }
-
-        sliding_sync.sync_once().await?;
-
-        {
-            let (request, _, _) = sliding_sync.generate_sync_request().await?;
-            assert_eq!(request.extensions.sticky_events.since.as_deref(), Some("sticky_2"));
-        }
-
-        // A response without `next_batch` leaves the `since` untouched.
-        sliding_sync.sync_once().await?;
-
-        {
-            let (request, _, _) = sliding_sync.generate_sync_request().await?;
-            assert_eq!(request.extensions.sticky_events.since.as_deref(), Some("sticky_2"));
-        }
-
-        // Expiring the session starts the stream of sticky events over.
-        sliding_sync.expire_session().await;
-
-        {
-            let (request, _, _) = sliding_sync.generate_sync_request().await?;
-            assert!(request.pos.is_none());
-            assert!(request.extensions.sticky_events.since.is_none());
-        }
-
-        Ok(())
     }
 
     // With MSC4186, with the `e2ee` extension enabled, if a request has no
@@ -2042,7 +1962,7 @@ mod tests {
         let sync = client
             .sliding_sync("test-slidingsync")?
             .add_list(SlidingSyncList::builder("new_list"))
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -2103,6 +2023,47 @@ mod tests {
 
     #[cfg(feature = "e2e-encryption")]
     #[async_test]
+    async fn test_e2ee_requests_are_sent_after_handling_response() -> Result<()> {
+        let server = MockServer::start().await;
+
+        // The response reports no one-time keys left, so handling it queues a
+        // new `/keys/upload`.
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pos": "0",
+                "extensions": {
+                    "e2ee": { "device_one_time_keys_count": { "signed_curve25519": 0 } },
+                },
+            })))
+            .mount(&server)
+            .await;
+
+        // Once alongside the sync request, once after handling its response.
+        Mock::given(method("POST"))
+            .and(wiremock::matchers::path_regex("/keys/upload$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "one_time_key_counts": { "signed_curve25519": 50 },
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client
+            .sliding_sync("e2ee")?
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true}))
+            .build()
+            .await?;
+
+        // A single iteration: the second upload must not wait for the next one.
+        sliding_sync.sync_once().await?;
+        server.verify().await;
+
+        Ok(())
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
     async fn test_sliding_sync_doesnt_remember_pos() -> Result<()> {
         let server = MockServer::start().await;
 
@@ -2144,7 +2105,7 @@ mod tests {
         }
 
         let sync = sliding_sync.sync();
-        pin_mut!(sync);
+        let mut sync = pin!(sync);
 
         // Sync goes well, and then the position is saved both into the internal
         // memory and the database.
@@ -2233,7 +2194,7 @@ mod tests {
         }
 
         let sync = sliding_sync.sync();
-        pin_mut!(sync);
+        let mut sync = pin!(sync);
 
         // Sync goes well, and then the position is saved both into the internal
         // memory and the database.
@@ -2303,13 +2264,13 @@ mod tests {
     async fn test_stop_sync_loop() -> Result<()> {
         let (_server, sliding_sync) = new_sliding_sync(vec![
             SlidingSyncList::builder("foo")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
         // Start the sync loop.
         let stream = sliding_sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         // The sync loop is actually running.
         assert!(stream.next().await.is_some());
@@ -2322,7 +2283,7 @@ mod tests {
 
         // Start a new sync loop.
         let stream = sliding_sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         // The sync loop is actually running.
         assert!(stream.next().await.is_some());
@@ -2336,7 +2297,6 @@ mod tests {
 
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
-        client.event_cache().subscribe().unwrap();
 
         let sliding_sync = client
             .sliding_sync("test")?
@@ -2345,7 +2305,7 @@ mod tests {
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=100)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=100)),
             )
             .build()
             .await?;
@@ -2431,7 +2391,7 @@ mod tests {
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=100)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=100)),
             )
             .build()
             .await?;
@@ -2553,7 +2513,7 @@ mod tests {
             )
             .add_list(
                 SlidingSyncList::builder("all")
-                    .sync_mode(SlidingSyncMode::new_selective().add_range(0..=100)),
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=100)),
             )
             .build()
             .await?;
@@ -2656,9 +2616,9 @@ mod tests {
         let sliding_sync = client
             .sliding_sync("test")?
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -2733,9 +2693,9 @@ mod tests {
             .sliding_sync("test")?
             .add_list(SlidingSyncList::builder("thelist"))
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -2791,9 +2751,9 @@ mod tests {
         let sliding_sync = client
             .sliding_sync("test")?
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -2838,13 +2798,13 @@ mod tests {
                 ))
                 .add_list(
                     SlidingSyncList::builder("another-list")
-                        .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                        .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
                 )
                 .build()
                 .await?;
 
         let stream = sliding_sync.sync();
-        pin_mut!(stream);
+        let mut stream = pin!(stream);
 
         let cloned_sync = sliding_sync.clone();
         spawn(async move {
@@ -2852,7 +2812,7 @@ mod tests {
 
             cloned_sync
                 .on_list("another-list", |list| {
-                    list.set_sync_mode(SlidingSyncMode::new_selective().add_range(10..=20));
+                    list.set_sync_mode(SlidingSyncMode::new_selective().range(10..=20));
                     ready(())
                 })
                 .await;
@@ -2979,7 +2939,7 @@ mod tests {
             SlidingSyncList::builder("foo").sync_mode(SlidingSyncMode::new_growing(10)),
             SlidingSyncList::builder("bar").sync_mode(SlidingSyncMode::new_paging(10)),
             SlidingSyncList::builder("baz")
-                .sync_mode(SlidingSyncMode::new_selective().add_range(0..=10)),
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
         ])
         .await?;
 
@@ -3064,9 +3024,9 @@ mod tests {
         let sliding_sync = client
             .sliding_sync("test")?
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -3094,9 +3054,9 @@ mod tests {
         let sliding_sync = client
             .sliding_sync("test")?
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}))
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
             .build()
             .await?;
 
@@ -3153,7 +3113,7 @@ mod tests {
             .and(wiremock::matchers::path_regex(r"/_matrix/client/v3/rooms/.*/members"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "chunk": [
-                    f.member(&ALICE).membership(MembershipState::Join).into_raw_timeline(),
+                    f.member(User::Alice).membership(MembershipState::Join).into_raw_timeline(),
                 ]
             })))
             .mount(server.server())
@@ -3243,7 +3203,7 @@ mod tests {
                 let sliding_sync = $client
                     .sliding_sync("test")?
                     .with_e2ee_extension(
-                        assign!(http::request::E2EE::default(), { enabled: Some(true)}),
+                        assign!(http::request::E2EE::default(), { enabled: true }),
                     )
                     .build()
                     .await?;
@@ -3276,5 +3236,149 @@ mod tests {
         assert_key_count!(client, 10);
 
         Ok(())
+    }
+
+    /// `pos` must never be persisted ahead of the event cache: if the process
+    /// dies after `pos` is saved but before the events of the same response
+    /// are in the event cache store, or if the store fails to write them, the
+    /// server won't send these events again, and they're lost for good. See
+    /// #5500.
+    ///
+    /// `pos` is only persisted with the `e2e-encryption` feature, as it lives
+    /// in the crypto store (see `store_sliding_sync_state`).
+    #[cfg(feature = "e2e-encryption")]
+    mod pos_and_event_cache {
+        use std::time::Duration;
+
+        use matrix_sdk_base::{
+            event_cache::store::{ControlledMemoryStore, EventCacheStore},
+            store::StoreConfig,
+        };
+        use matrix_sdk_common::{
+            cross_process_lock::CrossProcessLockConfig, executor::spawn, sleep::sleep,
+        };
+        use matrix_sdk_test::{async_test, event_factory::EventFactory};
+        use ruma::{event_id, room_id};
+        use serde_json::json;
+        use tokio::time::timeout;
+        use wiremock::{Mock, ResponseTemplate};
+
+        use super::{SlidingSyncMatcher, restore_sliding_sync_state};
+        use crate::{
+            Client, Result, SlidingSyncList, sliding_sync::SlidingSync,
+            test_utils::mocks::MatrixMockServer,
+        };
+
+        /// Create a client using the given event cache store, and a sliding
+        /// sync whose next response carries a timeline event for a room.
+        async fn set_up(
+            server: &MatrixMockServer,
+            store: &ControlledMemoryStore,
+        ) -> Result<(Client, SlidingSync)> {
+            let store_config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                .event_cache_store(store.clone());
+            let client = server
+                .client_builder()
+                .on_builder(|builder| builder.store_config(store_config))
+                .build()
+                .await;
+
+            let room_id = room_id!("!r0:example.org");
+            let f = EventFactory::new().room(room_id).sender(ruma::user_id!("@alice:example.org"));
+
+            Mock::given(SlidingSyncMatcher)
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "pos": "0",
+                    "lists": {},
+                    "rooms": {
+                        room_id: {
+                            "initial": true,
+                            "timeline": [
+                                f.text_msg("hello").event_id(event_id!("$ev0")).into_raw_sync(),
+                            ],
+                        },
+                    },
+                })))
+                .mount(server.server())
+                .await;
+
+            let sliding_sync = client
+                .sliding_sync("pos-test")?
+                .add_list(SlidingSyncList::builder("all"))
+                .build()
+                .await?;
+
+            Ok((client, sliding_sync))
+        }
+
+        async fn persisted_pos(client: &Client, sliding_sync: &SlidingSync) -> Option<String> {
+            restore_sliding_sync_state(client, &sliding_sync.inner.storage_key)
+                .await
+                .unwrap()
+                .and_then(|fields| fields.pos)
+        }
+
+        #[async_test]
+        async fn test_pos_is_persisted_after_the_event_cache() -> Result<()> {
+            let server = MatrixMockServer::new().await;
+            let store = ControlledMemoryStore::new();
+            store.block_writes();
+
+            let (client, sliding_sync) = set_up(&server, &store).await?;
+
+            let sync = spawn({
+                let sliding_sync = sliding_sync.clone();
+                async move { sliding_sync.sync_once().await }
+            });
+
+            // The event cache has started to write the events of the response…
+            timeout(Duration::from_secs(5), store.wait_for_write_to_start())
+                .await
+                .expect("the event cache never wrote to its store");
+
+            // … but hasn't finished. If the process was killed now, the `pos`
+            // must still be the previous one. Leave some time to the sync to
+            // (wrongly) persist it.
+            sleep(Duration::from_millis(200)).await;
+            assert!(!sync.is_finished(), "the sync must wait for the event cache store");
+            assert_eq!(persisted_pos(&client, &sliding_sync).await, None);
+
+            // Once the events are stored, the `pos` can be persisted.
+            store.unblock_writes();
+            timeout(Duration::from_secs(5), sync)
+                .await
+                .expect("the sync never finished after unblocking the store")
+                .unwrap()?;
+
+            assert!(
+                store.find_event(room_id!("!r0:example.org"), event_id!("$ev0")).await?.is_some()
+            );
+            assert_eq!(persisted_pos(&client, &sliding_sync).await.as_deref(), Some("0"));
+
+            Ok(())
+        }
+
+        /// If the event cache fails to write the events of a response, the
+        /// sync must fail and `pos` must not be persisted, otherwise the
+        /// events are lost for good. See #7300.
+        #[async_test]
+        async fn test_pos_is_not_persisted_if_the_event_cache_fails() -> Result<()> {
+            let server = MatrixMockServer::new().await;
+            let store = ControlledMemoryStore::new();
+            store.fail_writes();
+
+            let (client, sliding_sync) = set_up(&server, &store).await?;
+
+            // The event cache can't store the events of the response, so the
+            // sync must fail…
+            assert!(sliding_sync.sync_once().await.is_err());
+
+            // … and the `pos` must not move forward, so that the server sends
+            // the events again.
+            assert_eq!(persisted_pos(&client, &sliding_sync).await, None);
+            assert_eq!(sliding_sync.inner.position.lock().await.pos, None);
+
+            Ok(())
+        }
     }
 }

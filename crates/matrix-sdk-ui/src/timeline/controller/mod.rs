@@ -20,6 +20,7 @@ use std::{
 };
 
 use as_variant::as_variant;
+use eyeball::SharedObservable;
 use eyeball_im::{VectorDiff, VectorSubscriberStream};
 use eyeball_im_util::vector::{FilterMap, VectorObserverExt};
 use futures_core::Stream;
@@ -59,7 +60,6 @@ pub(super) use self::{
     metadata::{RelativePosition, TimelineMetadata},
     observable_items::{
         AllRemoteEvents, ObservableItems, ObservableItemsEntry, ObservableItemsTransaction,
-        ObservableItemsTransactionEntry,
     },
     state::TimelineState,
     state_transaction::TimelineStateTransaction,
@@ -237,6 +237,10 @@ pub(super) struct TimelineController<P: RoomDataProvider = Room> {
 
     /// Settings applied to this timeline.
     pub(super) settings: TimelineSettings,
+
+    /// The ID of the closest visible event at or before the user's
+    /// `m.fully_read` marker.
+    pub(super) fully_read_event_id: SharedObservable<Option<OwnedEventId>>,
 }
 
 #[derive(Clone)]
@@ -452,7 +456,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         };
 
         let focus = Arc::new(focus);
-        let state = Arc::new(RwLock::new(TimelineState::new(
+        let state = TimelineState::new(
             event_cache.clone(),
             focus.clone(),
             room_data_provider.own_user_id().to_owned(),
@@ -461,9 +465,11 @@ impl<P: RoomDataProvider> TimelineController<P> {
             unable_to_decrypt_hook,
             is_room_encrypted,
             None,
-        )));
+        );
+        let fully_read_event_id = state.meta.fully_read_event_id.clone();
+        let state = Arc::new(RwLock::new(state));
 
-        Ok(Self { state, focus, room_data_provider, settings })
+        Ok(Self { state, focus, room_data_provider, settings, fully_read_event_id })
     }
 
     /// Listens to encryption state changes for the room in
@@ -733,7 +739,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
             SendTarget::Edit => aggregations
                 .pending_send_handle(&target_id, |kind| matches!(kind, AggregationKind::Edit(_))),
             SendTarget::Redaction => aggregations
-                .pending_send_handle(&target_id, |kind| matches!(kind, AggregationKind::Redaction)),
+                .pending_send_handle(&target_id, |kind| matches!(kind, AggregationKind::Redaction { .. })),
             SendTarget::Reaction { key } => {
                 aggregations.pending_send_handle(&target_id, |kind| {
                     matches!(kind, AggregationKind::Reaction { key: k, sender, .. } if k == key && sender == own_user_id)
@@ -1336,10 +1342,11 @@ impl<P: RoomDataProvider> TimelineController<P> {
                 self.handle_local_reaction(key, send_handle, applies_to).await;
             }
 
-            LocalEchoContent::Redaction { redacts, send_handle, send_error, .. } => {
+            LocalEchoContent::Redaction { redacts, reason, send_handle, send_error } => {
                 self.handle_local_redaction(
                     echo.transaction_id.clone(),
                     redacts,
+                    reason,
                     Some(send_handle),
                 )
                 .await;
@@ -1401,6 +1408,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         &self,
         txn_id: OwnedTransactionId,
         redacts: OwnedEventId,
+        reason: Option<String>,
         send_handle: Option<SendHandle>,
     ) {
         let mut state = self.state.write().await;
@@ -1410,7 +1418,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
         let aggregation = Aggregation::new_local(
             TimelineEventItemId::TransactionId(txn_id),
-            AggregationKind::Redaction,
+            AggregationKind::Redaction { reason },
             send_handle,
         );
 
@@ -1520,11 +1528,17 @@ impl TimelineController {
     ///
     /// Should be called only once after creation of the [`TimelineController`],
     /// with all its fields set.
-    pub(super) async fn init_focus(&self) -> Result<InitFocusResult, Error> {
+    ///
+    /// `initial_live_events` are the events of the room's event cache, as
+    /// returned when subscribing to it. They're only used for a live focus.
+    pub(super) async fn init_focus(
+        &self,
+        initial_live_events: Vec<TimelineEvent>,
+    ) -> Result<InitFocusResult, Error> {
         match self.focus.deref() {
             TimelineFocusKind::Live { event_cache, .. } => {
-                // Retrieve the cached events, and add them to the timeline.
-                let events = event_cache.events().await?;
+                // Add the cached events to the timeline.
+                let events = initial_live_events;
 
                 let has_events = !events.is_empty();
 
@@ -1988,7 +2002,7 @@ impl TimelineController {
             refresh_info_session_ids: decrypted,
         };
 
-        self.room().client().event_cache().request_decryption(request);
+        self.state.read().await.meta.event_cache.request_decryption(request);
     }
 
     /// Combine the global (event cache) pagination status with the local state

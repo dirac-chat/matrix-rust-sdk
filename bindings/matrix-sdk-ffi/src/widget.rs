@@ -172,6 +172,7 @@ pub fn get_element_call_required_permissions(
         },
         // To read and send encryption keys
         WidgetEventFilter::ToDevice { event_type: "io.element.call.encryption_keys".to_owned() },
+        WidgetEventFilter::ToDevice { event_type: "m.rtc.encryption_key".to_owned() },
         // TODO change this to the appropriate to-device version once ready
         // remove this once all matrixRTC call apps supports to-device
         // encryption.
@@ -198,6 +199,18 @@ pub fn get_element_call_required_permissions(
         },
     ];
 
+    // The MatrixRTC (MSC4143) member event in stable and unstable form.
+    #[cfg(feature = "unstable-msc4354")]
+    let read_send: Vec<_> = read_send
+        .into_iter()
+        .chain([
+            WidgetEventFilter::MessageLikeWithType {
+                event_type: "org.matrix.msc4143.rtc.member".to_owned(),
+            },
+            WidgetEventFilter::MessageLikeWithType { event_type: "m.rtc.member".to_owned() },
+        ])
+        .collect();
+
     WidgetCapabilities {
         read: vec![
             // To compute the current state of the matrixRTC session.
@@ -213,6 +226,11 @@ pub fn get_element_call_required_permissions(
             // This allows the widget to check the room version, so it can know
             // about version-specific auth rules (namely MSC3779).
             WidgetEventFilter::StateWithType { event_type: StateEventType::RoomCreate.to_string() },
+            // To ignore bots and other service accounts when picking who to
+            // ring and when deciding whether the room is a DM.
+            WidgetEventFilter::StateWithType {
+                event_type: StateEventType::MemberHints.to_string(),
+            },
         ]
         .into_iter()
         .chain(read_send.clone())
@@ -272,6 +290,12 @@ pub fn get_element_call_required_permissions(
         send_delayed_event: true,
         download_files: true,
         rtc_transports: true,
+        rtc_livekit_get_token: true,
+        rtc_livekit_delegate_delayed_leave: true,
+        #[cfg(feature = "unstable-msc4354")]
+        send_sticky_event: true,
+        #[cfg(feature = "unstable-msc4354")]
+        receive_sticky_event: true,
     }
 }
 
@@ -342,6 +366,21 @@ pub struct WidgetCapabilities {
     /// This allows the widget to discover the RTC transports advertised by the
     /// homeserver (MSC4515).
     pub rtc_transports: bool,
+    /// This allows the widget to obtain a token to authenticate with a LiveKit
+    /// SFU from the homeserver (MSC4533).
+    pub rtc_livekit_get_token: bool,
+    /// This allows the widget to hand the delayed leave event of a MatrixRTC
+    /// session over to the homeserver (MSC4533).
+    pub rtc_livekit_delegate_delayed_leave: bool,
+    /// This allows the widget to send sticky events (MSC4354) of the types it
+    /// may send, as per MSC4407.
+    #[cfg(feature = "unstable-msc4354")]
+    pub send_sticky_event: bool,
+    /// This allows the widget to receive the live sticky events (MSC4354) of
+    /// the types it may read when its capabilities are negotiated, as per
+    /// MSC4407.
+    #[cfg(feature = "unstable-msc4354")]
+    pub receive_sticky_event: bool,
 }
 
 impl From<WidgetCapabilities> for matrix_sdk::widget::Capabilities {
@@ -354,6 +393,12 @@ impl From<WidgetCapabilities> for matrix_sdk::widget::Capabilities {
             send_delayed_event: value.send_delayed_event,
             download_file: value.download_files,
             rtc_transports: value.rtc_transports,
+            rtc_livekit_get_token: value.rtc_livekit_get_token,
+            rtc_livekit_delegate_delayed_leave: value.rtc_livekit_delegate_delayed_leave,
+            #[cfg(feature = "unstable-msc4354")]
+            send_sticky_event: value.send_sticky_event,
+            #[cfg(feature = "unstable-msc4354")]
+            receive_sticky_event: value.receive_sticky_event,
         }
     }
 }
@@ -368,6 +413,12 @@ impl From<matrix_sdk::widget::Capabilities> for WidgetCapabilities {
             send_delayed_event: value.send_delayed_event,
             download_files: value.download_file,
             rtc_transports: value.rtc_transports,
+            rtc_livekit_get_token: value.rtc_livekit_get_token,
+            rtc_livekit_delegate_delayed_leave: value.rtc_livekit_delegate_delayed_leave,
+            #[cfg(feature = "unstable-msc4354")]
+            send_sticky_event: value.send_sticky_event,
+            #[cfg(feature = "unstable-msc4354")]
+            receive_sticky_event: value.receive_sticky_event,
         }
     }
 }
@@ -543,6 +594,7 @@ mod tests {
         cap_assert("org.matrix.msc2762.receive.event:org.matrix.rageshake_request");
         cap_assert("org.matrix.msc2762.receive.event:io.element.call.encryption_keys");
         cap_assert("org.matrix.msc2762.receive.state_event:m.room.create");
+        cap_assert("org.matrix.msc2762.receive.state_event:io.element.functional_members");
         cap_assert(
             "org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#@my_user:my_domain.org",
         );
@@ -560,10 +612,25 @@ mod tests {
         );
         cap_assert("org.matrix.msc2762.send.event:org.matrix.rageshake_request");
         cap_assert("org.matrix.msc2762.send.event:io.element.call.encryption_keys");
+        cap_assert("org.matrix.msc3819.receive.to_device:io.element.call.encryption_keys");
+        cap_assert("org.matrix.msc3819.receive.to_device:m.rtc.encryption_key");
+        cap_assert("org.matrix.msc3819.send.to_device:io.element.call.encryption_keys");
+        cap_assert("org.matrix.msc3819.send.to_device:m.rtc.encryption_key");
 
         // RTC decline
         cap_assert("org.matrix.msc2762.receive.event:org.matrix.msc4310.rtc.decline");
         cap_assert("org.matrix.msc2762.send.event:org.matrix.msc4310.rtc.decline");
+
+        // Sticky RTC memberships (MSC4407)
+        #[cfg(feature = "unstable-msc4354")]
+        {
+            cap_assert("org.matrix.msc4407.send.sticky_event");
+            cap_assert("org.matrix.msc4407.receive.sticky_event");
+            cap_assert("org.matrix.msc2762.receive.event:org.matrix.msc4143.rtc.member");
+            cap_assert("org.matrix.msc2762.send.event:org.matrix.msc4143.rtc.member");
+            cap_assert("org.matrix.msc2762.receive.event:m.rtc.member");
+            cap_assert("org.matrix.msc2762.send.event:m.rtc.member");
+        }
 
         // Download avatars
         cap_assert("org.matrix.msc4039.download_file");

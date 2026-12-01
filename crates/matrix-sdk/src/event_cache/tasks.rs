@@ -21,74 +21,26 @@ use std::{
 use eyeball::Subscriber;
 use matrix_sdk_base::{
     linked_chunk::OwnedLinkedChunkId, serde_helpers::extract_thread_root_from_content,
-    sync::RoomUpdates,
 };
 use ruma::{OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId};
 use tokio::{
     select,
     sync::{
         OwnedRwLockReadGuard,
-        broadcast::{Receiver, Sender, error::RecvError},
+        broadcast::{Sender, error::RecvError},
         mpsc,
     },
 };
 use tracing::{Instrument as _, Span, debug, error, info, info_span, instrument, trace, warn};
 
 use super::{
-    AutoShrinkMessage, Caches, CachesByRoom, EventCacheError, EventCacheInner,
-    RoomEventCacheLinkedChunkUpdate,
+    AutoShrinkMessage, Caches, CachesByRoom, EventCacheInner, RoomEventCacheLinkedChunkUpdate,
 };
 use crate::{
     client::WeakClient,
+    event_cache::caches::room::LinkedChunkUpdateSender,
     send_queue::{LocalEchoContent, RoomSendQueueUpdate, SendQueueUpdate},
 };
-
-/// Listen to [`RoomUpdates`] to update the Event Cache.
-#[instrument(skip_all)]
-pub(super) async fn room_updates_task(
-    inner: Arc<EventCacheInner>,
-    mut room_updates_feed: Receiver<RoomUpdates>,
-) {
-    trace!("Spawning the listen task");
-    loop {
-        match room_updates_feed.recv().await {
-            Ok(updates) => {
-                trace!("Receiving `RoomUpdates`");
-
-                if let Err(err) = inner.handle_room_updates(updates).await {
-                    match err {
-                        EventCacheError::ClientDropped => {
-                            // The client has dropped, exit the listen task.
-                            info!(
-                                "Closing the event cache global listen task because client dropped"
-                            );
-                            break;
-                        }
-                        err => {
-                            error!("Error when handling room updates: {err}");
-                        }
-                    }
-                }
-            }
-
-            Err(RecvError::Lagged(num_skipped)) => {
-                // Forget everything we know; we could have missed events, and
-                // we have no way to reconcile at the moment! TODO: implement
-                // Smart Matching™,
-                warn!(num_skipped, "Lagged behind room updates, clearing all rooms");
-                if let Err(err) = inner.clear_all_rooms().await {
-                    error!("when clearing storage after lag in listen_task: {err}");
-                }
-            }
-
-            Err(RecvError::Closed) => {
-                // The sender has shut down, exit.
-                info!("Closing the event cache global listen task because receiver closed");
-                break;
-            }
-        }
-    }
-}
 
 /// Listen to _ignore user list update changes_ to clear the rooms when a user
 /// is ignored or unignored.
@@ -101,6 +53,12 @@ pub(super) async fn ignore_user_list_update_task(
     span.follows_from(Span::current());
 
     async move {
+        // The event cache is created with the client, before it's activated, so
+        // the first update is always the ignore user list being loaded from the
+        // store in `BaseClient::activate`, not an actual change made by the
+        // user: skip it.
+        let _ = ignore_user_list_stream.next().await;
+
         while ignore_user_list_stream.next().await.is_some() {
             info!("Received an ignore user list change");
 
@@ -223,7 +181,7 @@ pub(super) async fn auto_shrink_linked_chunk_task(
 #[instrument(skip_all)]
 pub(super) async fn thread_subscriber_task(
     client: WeakClient,
-    linked_chunk_update_sender: Sender<RoomEventCacheLinkedChunkUpdate>,
+    linked_chunk_update_sender: LinkedChunkUpdateSender,
     thread_subscriber_sender: Sender<()>,
 ) {
     let mut send_q_rx = if let Some(client) = client.get() {
@@ -480,8 +438,9 @@ async fn handle_thread_subscriber_linked_chunk_update(
     true
 }
 
-/// Takes an [`Event`] and passes it to the [`RoomIndex`] of the given room
-/// which will add/remove/edit an event in the index based on the event type.
+/// Takes the [`Event`]s sent to the search index and passes them to the
+/// [`RoomIndex`] of their room, which will add/remove/edit them in the index
+/// based on their type.
 ///
 /// [`Event`]: matrix_sdk_base::event_cache::Event
 /// [`RoomIndex`]: matrix_sdk_search::index::RoomIndex
@@ -489,66 +448,44 @@ async fn handle_thread_subscriber_linked_chunk_update(
 #[instrument(skip_all)]
 pub(super) async fn search_indexing_task(
     client: WeakClient,
-    linked_chunk_update_sender: Sender<RoomEventCacheLinkedChunkUpdate>,
+    mut search_index_receiver: mpsc::UnboundedReceiver<(
+        ruma::OwnedRoomId,
+        Vec<matrix_sdk_base::event_cache::Event>,
+    )>,
 ) {
-    let mut linked_chunk_update_receiver = linked_chunk_update_sender.subscribe();
+    while let Some((room_id, events)) = search_index_receiver.recv().await {
+        let Some(client) = client.get() else {
+            trace!("Client is shutting down, exiting search task");
+            return;
+        };
 
-    loop {
-        match linked_chunk_update_receiver.recv().await {
-            Ok(room_ec_lc_update) => {
-                let OwnedLinkedChunkId::Room(room_id) = room_ec_lc_update.linked_chunk_id.clone()
-                else {
-                    trace!("Received non-room updates, ignoring.");
-                    continue;
-                };
+        let Some(event_cache) = client.event_cache() else {
+            error!("EventCache must be enabled since this task runs");
+            return;
+        };
 
-                let mut timeline_events = room_ec_lc_update.events().peekable();
+        let maybe_room_cache = event_cache.room(&room_id).await;
 
-                if timeline_events.peek().is_none() {
-                    continue;
-                }
+        let Ok((room_cache, _drop_handles)) = maybe_room_cache else {
+            warn!(for_room = %room_id, "Failed to get RoomEventCache: {maybe_room_cache:?}");
+            continue;
+        };
 
-                let Some(client) = client.get() else {
-                    trace!("Client is shutting down, exiting search task");
-                    return;
-                };
+        let maybe_room = client.get_room(&room_id);
 
-                let maybe_room_cache = client.event_cache().room(&room_id).await;
-                let Ok((room_cache, _drop_handles)) = maybe_room_cache else {
-                    warn!(for_room = %room_id, "Failed to get RoomEventCache: {maybe_room_cache:?}");
-                    continue;
-                };
+        let Some(room) = maybe_room else {
+            warn!(get_room = %room_id, "Failed to get room while indexing: {maybe_room:?}");
+            continue;
+        };
 
-                let maybe_room = client.get_room(&room_id);
-                let Some(room) = maybe_room else {
-                    warn!(get_room = %room_id, "Failed to get room while indexing: {maybe_room:?}");
-                    continue;
-                };
-                let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
+        let redaction_rules = room.clone_info().room_version_rules_or_default().redaction;
 
-                let mut search_index_guard = client.search_index().lock().await;
-
-                if let Err(err) = search_index_guard
-                    .bulk_handle_timeline_event(
-                        timeline_events,
-                        &room_cache,
-                        &room_id,
-                        &redaction_rules,
-                    )
-                    .await
-                {
-                    error!("Failed to handle events for indexing: {err}")
-                }
-            }
-            Err(RecvError::Closed) => {
-                debug!(
-                    "Linked chunk update channel has been closed, exiting thread subscriber task"
-                );
-                break;
-            }
-            Err(RecvError::Lagged(num_skipped)) => {
-                warn!(num_skipped, "Lagged behind linked chunk updates");
-            }
+        if let Err(err) = client
+            .search_index()
+            .bulk_handle_timeline_event(events.into_iter(), &room_cache, &room_id, &redaction_rules)
+            .await
+        {
+            error!("Failed to handle events for indexing: {err}")
         }
     }
 }

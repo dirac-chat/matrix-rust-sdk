@@ -12,20 +12,21 @@
 // See the License for that specific language governing permissions and
 // limitations under the License.
 
+#[cfg(feature = "experimental-prelude")]
+use std::ops::Deref;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Debug,
     path::PathBuf,
+    pin::pin,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 use anyhow::{Context as _, anyhow};
-use futures_util::pin_mut;
-#[cfg(feature = "sqlite")]
-use matrix_sdk::STATE_STORE_DATABASE_NAME;
 #[cfg(not(target_family = "wasm"))]
 use matrix_sdk::media::MediaFileHandle as SdkMediaFileHandle;
+pub use matrix_sdk::sliding_sync::Version as SdkSlidingSyncVersion;
 use matrix_sdk::{
     Account, AuthApi, AuthSession, Client as MatrixClient, Error, SessionChange, SessionTokens,
     ToDeviceMessage as SdkToDeviceMessage,
@@ -44,7 +45,9 @@ use matrix_sdk::{
         api::client::{
             account::request_openid_token,
             discovery::get_authorization_server_metadata::v1::Prompt as RumaOAuthPrompt,
+            presence::get_presence,
             push::{EmailPusherData, PusherIds, PusherInit, PusherKind as RumaPusherKind},
+            retention::{RoomIdOrAllRooms, get_retention_configuration},
             room::{Visibility, create_room},
             session::get_login_types,
             user_directory::search_users,
@@ -58,10 +61,13 @@ use matrix_sdk::{
         },
         serde::Raw,
     },
-    sliding_sync::Version as SdkSlidingSyncVersion,
     store::RoomLoadSettings as SdkRoomLoadSettings,
     sync::Notification,
     task_monitor::BackgroundTaskFailureReason,
+};
+#[cfg(feature = "sqlite")]
+use matrix_sdk::{
+    EVENT_CACHE_STORE_DATABASE_NAME, MEDIA_STORE_DATABASE_NAME, STATE_STORE_DATABASE_NAME,
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
 use matrix_sdk_base::crypto::x509::RawX509Signature;
@@ -84,13 +90,14 @@ use ruma::{
     api::{
         client::{
             alias::get_alias,
+            delayed_events::update_delayed_event::UpdateAction,
             discovery::get_authorization_server_metadata::v1::{
                 AccountManagementActionData, DeviceDeleteData, DeviceViewData,
             },
             profile::{AvatarUrl, Call, DisplayName, ProfileFieldName, StaticProfileField, Status},
             room::create_room::{RoomPowerLevelsContentOverride, v3::CreationContent},
             rtc::RtcTransport as RumaRtcTransport,
-            uiaa::{EmailUserIdentifier, UserIdentifier},
+            uiaa::{self, EmailUserIdentifier, Password, UserIdentifier},
         },
         error::ErrorKind,
     },
@@ -129,9 +136,11 @@ use tracing::{debug, error, warn};
 use url::Url;
 
 use super::{
-    room::{Room, room_info::RoomInfo},
+    room::{RequestConfigOverride, Room, room_info::RoomInfo},
     session_verification::SessionVerificationController,
 };
+#[cfg(not(target_family = "wasm"))]
+use crate::http_client::HttpClient;
 use crate::{
     ClientError,
     authentication::{
@@ -147,12 +156,13 @@ use crate::{
     },
     notification_settings::NotificationSettings,
     qr_code::{GrantLoginWithQrCodeHandler, LoginWithQrCodeHandler},
-    room::{RoomHistoryVisibility, RoomInfoListener, RoomSendQueueUpdate},
+    room::{RoomHistoryVisibility, RoomInfoListener, RoomRetentionPolicy, RoomSendQueueUpdate},
     room_directory_search::RoomDirectorySearch,
     room_preview::RoomPreview,
     ruma::{
-        AccountDataEvent, AccountDataEventType, AuthData, InviteAvatars, MediaPreviewConfig,
-        MediaPreviews, MediaSource, PresenceState, RoomAccountDataEvent, UserCall, UserStatus,
+        AccountDataEvent, AccountDataEventType, InviteAvatars, InvitePermissionAction,
+        InvitePermissionState, MediaPreviewConfig, MediaPreviews, MediaSource, PresenceState,
+        RoomAccountDataEvent, UserCall, UserStatus,
     },
     runtime::get_runtime_handle,
     spaces::SpaceService,
@@ -160,7 +170,7 @@ use crate::{
     sync_v2::{SyncListenerV2, SyncResponseV2, SyncSettingsV2},
     task_handle::TaskHandle,
     utd::{UnableToDecryptDelegate, UtdHook},
-    utils::AsyncRuntimeDropped,
+    utils::{AsyncRuntimeDropped, u64_to_uint},
 };
 
 #[derive(Clone, uniffi::Record)]
@@ -396,6 +406,73 @@ impl From<request_openid_token::v3::Response> for OpenIdToken {
     }
 }
 
+/// The server's message retention policy configuration.
+///
+/// See
+/// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+/// for more info.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionConfiguration {
+    /// The server's default retention policy (`"*"`), if any.
+    pub default_policy: Option<RoomRetentionPolicy>,
+    /// Map between a room ID and the per-room override the server defines for
+    /// that room.
+    pub room_policies: HashMap<String, RoomRetentionPolicy>,
+    /// Limits to apply to policies defined by `m.room.retention` state events.
+    pub limits: RetentionLimits,
+}
+
+impl From<get_retention_configuration::msc1763::Response> for RetentionConfiguration {
+    fn from(value: get_retention_configuration::msc1763::Response) -> Self {
+        let mut default_policy = None;
+        let mut room_policies = HashMap::new();
+
+        for (room, policy) in value.policies {
+            match room {
+                RoomIdOrAllRooms::AllRooms => default_policy = Some(policy.into()),
+                RoomIdOrAllRooms::RoomId(room_id) => {
+                    room_policies.insert(room_id.to_string(), policy.into());
+                }
+            }
+        }
+
+        Self { default_policy, room_policies, limits: value.limits.into() }
+    }
+}
+
+/// Limits to apply to policies defined by `m.room.retention` state events.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionLimits {
+    /// Limits to apply to the minimum lifetime of `m.room.retention` policies.
+    pub min_lifetime: Option<RetentionLifetimeLimits>,
+    /// Limits to apply to the maximum lifetime of `m.room.retention` policies.
+    pub max_lifetime: Option<RetentionLifetimeLimits>,
+}
+
+impl From<get_retention_configuration::msc1763::RetentionLimits> for RetentionLimits {
+    fn from(value: get_retention_configuration::msc1763::RetentionLimits) -> Self {
+        Self {
+            min_lifetime: value.min_lifetime.map(Into::into),
+            max_lifetime: value.max_lifetime.map(Into::into),
+        }
+    }
+}
+
+/// Global limits for the per-room retention policy lifetimes.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct RetentionLifetimeLimits {
+    /// The minimum accepted value for this limit.
+    pub min: Option<Duration>,
+    /// The maximum accepted value for this limit.
+    pub max: Option<Duration>,
+}
+
+impl From<get_retention_configuration::msc1763::LifetimeLimits> for RetentionLifetimeLimits {
+    fn from(value: get_retention_configuration::msc1763::LifetimeLimits) -> Self {
+        Self { min: value.min(), max: value.max() }
+    }
+}
+
 struct ClientDelegateData {
     /// The delegate itself, that will receive the callbacks.
     delegate: Arc<dyn ClientDelegate>,
@@ -422,6 +499,12 @@ pub struct Client {
     #[cfg_attr(not(feature = "sqlite"), allow(unused))]
     store_path: Option<PathBuf>,
 
+    /// The path to the directory where the event cache store and the media
+    /// store are located, if the `Client` instance has been built with an
+    /// SQLite store.
+    #[cfg_attr(not(feature = "sqlite"), allow(unused))]
+    cache_path: Option<PathBuf>,
+
     content_scanner: RwLock<Option<Arc<ContentScanner>>>,
 }
 
@@ -430,14 +513,21 @@ impl Client {
         sdk_client: MatrixClient,
         session_delegate: Option<Arc<dyn ClientSessionDelegate>>,
         store_path: Option<PathBuf>,
+        cache_path: Option<PathBuf>,
     ) -> Result<Self, ClientError> {
         let session_verification_controller: Arc<
             tokio::sync::RwLock<Option<SessionVerificationController>>,
         > = Default::default();
-        let controller = session_verification_controller.clone();
+        // The event handlers are owned by the SDK client, and the controller
+        // holds on to the SDK client too: they must only hold a weak
+        // reference to the controller, or the SDK client would never be
+        // dropped.
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(
             move |event: ToDeviceKeyVerificationRequestEvent| async move {
-                if let Some(session_verification_controller) = &*controller.clone().read().await {
+                let Some(controller) = controller.upgrade() else { return };
+
+                if let Some(session_verification_controller) = &*controller.read().await {
                     session_verification_controller
                         .process_incoming_verification_request(
                             &event.sender,
@@ -448,10 +538,12 @@ impl Client {
             },
         );
 
-        let controller = session_verification_controller.clone();
+        let controller = Arc::downgrade(&session_verification_controller);
         sdk_client.add_event_handler(move |event: OriginalSyncRoomMessageEvent| async move {
+            let Some(controller) = controller.upgrade() else { return };
+
             if let MessageType::VerificationRequest(_) = &event.content.msgtype
-                && let Some(session_verification_controller) = &*controller.clone().read().await
+                && let Some(session_verification_controller) = &*controller.read().await
             {
                 session_verification_controller
                     .process_incoming_verification_request(&event.sender, event.event_id)
@@ -467,6 +559,7 @@ impl Client {
             utd_hook_manager: OnceLock::new(),
             session_verification_controller,
             store_path,
+            cache_path,
             content_scanner: Default::default(),
         };
 
@@ -503,6 +596,22 @@ impl Client {
         }
 
         Ok(client)
+    }
+
+    #[cfg(feature = "experimental-prelude")]
+    /// get hold of the inner actual matrix client for reusing in other crates
+    pub fn cloned_inner(&self) -> MatrixClient {
+        self.inner.clone().deref().clone()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// The [`HttpClient`] used by this client, sharing its HTTP settings,
+    /// request config and concurrency limits.
+    pub fn http_client(&self) -> Arc<HttpClient> {
+        Arc::new(HttpClient { inner: self.inner.http_client().clone() })
     }
 }
 
@@ -621,9 +730,9 @@ impl Client {
     }
 
     /// Login using JWT This is an implementation of the custom_login
-    /// https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom
+    /// <https://docs.rs/matrix-sdk/latest/matrix_sdk/matrix_auth/struct.MatrixAuth.html#method.login_custom>
     /// For more information on logging in with JWT:
-    /// https://element-hq.github.io/synapse/latest/jwt.html
+    /// <https://element-hq.github.io/synapse/latest/jwt.html>
     pub async fn custom_login_with_jwt(
         &self,
         jwt: String,
@@ -707,8 +816,7 @@ impl Client {
     ///   by the spec as external providers all have their own way to handle the
     ///   hint. However, it should be noted that when providing a user ID as a
     ///   hint for MAS (with no upstream provider), then the format to use is
-    ///   defined by [MSC4198]:
-    ///   https://github.com/matrix-org/matrix-spec-proposals/pull/4198
+    ///   defined by [MSC4198].
     ///
     /// - `device_id` - The unique ID that will be associated with the session.
     ///   If not set, a random one will be generated. It can be an existing
@@ -721,6 +829,8 @@ impl Client {
     ///   and the device ID according to the
     ///   [specification](https://spec.matrix.org/v1.15/client-server-api/#allocated-scope-tokens)
     ///   are always requested.
+    ///
+    ///   [MSC4198]: https://github.com/matrix-org/matrix-spec-proposals/pull/4198
     pub async fn url_for_oauth(
         &self,
         oauth_configuration: &OAuthConfiguration,
@@ -948,7 +1058,7 @@ impl Client {
         let stream = self.inner.observe_own_beacon_info_updates()?;
 
         Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(stream);
+            let mut stream = pin!(stream);
 
             while let Some(update) = stream.next().await {
                 listener.on_update(update.into());
@@ -1112,26 +1222,6 @@ impl Client {
             .await;
     }
 
-    /// Allows generic GET requests to be made through the SDK's internal HTTP
-    /// client. This is useful when the caller's native HTTP client wouldn't
-    /// have the same configuration (such as certificates, proxies, etc.) This
-    /// method returns the raw bytes of the response, so that any kind of
-    /// resource can be fetched including images, files, etc.
-    ///
-    /// Note: When an HTTP error occurs, the error response can be found in the
-    /// `ClientError::Generic`'s `details` field.
-    pub async fn get_url(&self, url: String) -> Result<Vec<u8>, ClientError> {
-        let response = self.inner.http_client().get(url).send().await?;
-        if response.status().is_success() {
-            Ok(response.bytes().await?.into())
-        } else {
-            Err(ClientError::Generic {
-                msg: response.status().to_string(),
-                details: response.text().await.ok(),
-            })
-        }
-    }
-
     /// Empty the server version and unstable features cache.
     ///
     /// Since the SDK caches the supported versions, it's possible to have a
@@ -1146,9 +1236,10 @@ impl Client {
     ///
     /// Some deployments must not emit any request to the well-known URI of
     /// their domain. When disabled, [`Client::tile_server`] returns `None`,
-    /// [`Client::well_known_rtc_transports`] returns an empty list, and
-    /// [`Client::discover_rtc_transports`] doesn't fall back to the well-known
-    /// `m.rtc_foci`, relying only on the MSC4143 discovery endpoint.
+    /// [`matrix_sdk::Client::well_known_rtc_transports`] returns an empty list,
+    /// and [`matrix_sdk::Client::discover_rtc_transports`] doesn't fall
+    /// back to the well-known `m.rtc_foci`, relying only on the MSC4143
+    /// discovery endpoint.
     pub fn disable_well_known_lookup(&self, disable: bool) {
         self.inner.disable_well_known_lookup(disable);
     }
@@ -1256,6 +1347,12 @@ impl Client {
         immediate: bool,
     ) -> Result<(), ClientError> {
         Ok(self.inner.set_presence(presence.into(), None, immediate).await?)
+    }
+
+    /// Fetch the presence of a user from the homeserver.
+    pub async fn fetch_presence(&self, user_id: String) -> Result<PresenceInfo, ClientError> {
+        let user_id = <&UserId>::try_from(user_id.as_str())?;
+        Ok(self.inner.fetch_presence(user_id).await?.into())
     }
 
     /// Sets the [ClientDelegate] which will inform about authentication errors.
@@ -1443,7 +1540,7 @@ impl Client {
         let stream = self.inner.subscribe_to_own_profile()?;
 
         Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(stream);
+            let mut stream = pin!(stream);
 
             while let Some(profile) = stream.next().await {
                 match UserProfile::from_profile(&user_id, &profile) {
@@ -1523,28 +1620,72 @@ impl Client {
             .await?)
     }
 
+    #[uniffi::method(default(animated = false))]
     pub async fn get_media_thumbnail(
         &self,
         media_source: Arc<MediaSource>,
         width: u64,
         height: u64,
+        animated: bool,
     ) -> Result<Vec<u8>, ClientError> {
         let source = (*media_source).clone().media_source;
 
-        debug!(?source, width, height, "requesting media thumbnail");
+        debug!(?source, width, height, animated, "requesting media thumbnail");
+
+        let mut settings = MediaThumbnailSettings::new(u64_to_uint(width), u64_to_uint(height));
+        settings.animated = animated;
+
         Ok(self
             .inner
             .media()
             .get_media_content(
-                &MediaRequestParameters {
-                    source,
-                    format: MediaFormat::Thumbnail(MediaThumbnailSettings::new(
-                        UInt::new(width).unwrap(),
-                        UInt::new(height).unwrap(),
-                    )),
-                },
+                &MediaRequestParameters { source, format: MediaFormat::Thumbnail(settings) },
                 true,
             )
+            .await?)
+    }
+
+    /// Get a media file's content from the cache only, without fetching it from
+    /// the network.
+    ///
+    /// Returns `None` if it isn't cached.
+    pub async fn get_cached_media_content(
+        &self,
+        media_source: Arc<MediaSource>,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters { source, format: MediaFormat::File })
+            .await?)
+    }
+
+    /// Get a media thumbnail from the cache only, without fetching it from the
+    /// network.
+    ///
+    /// Returns `None` if it isn't cached.
+    #[uniffi::method(default(animated = false))]
+    pub async fn get_cached_media_thumbnail(
+        &self,
+        media_source: Arc<MediaSource>,
+        width: u64,
+        height: u64,
+        animated: bool,
+    ) -> Result<Option<Vec<u8>>, ClientError> {
+        let source = (*media_source).clone().media_source;
+
+        let mut settings = MediaThumbnailSettings::new(u64_to_uint(width), u64_to_uint(height));
+        settings.animated = animated;
+
+        Ok(self
+            .inner
+            .media()
+            .get_cached_media_content(&MediaRequestParameters {
+                source,
+                format: MediaFormat::Thumbnail(settings),
+            })
             .await?)
     }
 
@@ -1680,7 +1821,7 @@ impl Client {
     /// all events in a room including those inside threads.
     ///
     /// This is useful to mitigate backend led wrong iOS app badges and work
-    /// around https://github.com/element-hq/element-x-ios/issues/3151
+    /// around <https://github.com/element-hq/element-x-ios/issues/3151>
     pub async fn mark_all_rooms_as_read(&self) -> Result<(), ClientError> {
         use matrix_sdk::room::Receipts;
         use matrix_sdk_base::RoomStateFilter;
@@ -1876,6 +2017,19 @@ impl Client {
 
     pub fn encryption(self: Arc<Self>) -> Arc<Encryption> {
         Arc::new(Encryption { inner: self.inner.encryption(), _client: self.clone() })
+    }
+
+    /// Whether the user has joined at least one encrypted room, spaces
+    /// excluded.
+    ///
+    /// The local cache is consulted first, falling back to asking the
+    /// homeserver directly if no encrypted room is known. If the server
+    /// does not answer in `timeout_ms` milliseconds, this returns an error.
+    ///
+    /// Clients should treat errors as "maybe encrypted", not as "not
+    /// encrypted".
+    pub async fn has_encrypted_rooms(&self, timeout: Duration) -> Result<bool, ClientError> {
+        Ok(self.inner.has_encrypted_rooms(timeout).await?)
     }
 
     // Ignored users
@@ -2082,22 +2236,29 @@ impl Client {
     /// `encryption::reset_identity` this will only work with password-based
     /// authentication (`m.login.password`)
     ///
-    /// # Arguments
-    ///
-    /// - `auth_data` - This request uses the [User-Interactive Authentication
-    ///   API][uiaa]. The first request needs to set this to `None` and will
-    ///   always fail and the same request needs to be made but this time with
-    ///   some `auth_data` provided.
+    /// This sends the initial unauthenticated request to retrieve a User-
+    /// Interactive Authentication session, then completes it with the given
+    /// password.
     pub async fn deactivate_account(
         &self,
-        auth_data: Option<AuthData>,
+        password: String,
         erase_data: bool,
     ) -> Result<(), ClientError> {
-        if let Some(auth_data) = auth_data {
-            _ = self.inner.account().deactivate(None, Some(auth_data.into()), erase_data).await?;
-        } else {
-            _ = self.inner.account().deactivate(None, None, erase_data).await?;
-        }
+        let account = self.inner.account();
+
+        let Err(error) = account.deactivate(None, None, erase_data).await else {
+            return Ok(());
+        };
+
+        let Some(session) = error.as_uiaa_response().and_then(|info| info.session.clone()) else {
+            return Err(error.into());
+        };
+
+        let user_id = self.inner.user_id().context("No user ID found")?;
+        let mut password = Password::new(user_id.to_owned().into(), password);
+        password.session = Some(session);
+
+        account.deactivate(None, Some(uiaa::AuthData::Password(password)), erase_data).await?;
 
         Ok(())
     }
@@ -2145,11 +2306,12 @@ impl Client {
     /// it via dropping the previous and re-creating it, restarting their
     /// application, or any other similar means.
     ///
-    /// - This will get rid of the backing state store file, if provided.
     /// - This will empty all the room's persisted event caches, so all rooms
     ///   will start as if they were empty.
-    /// - This will empty the media cache according to the current media
-    ///   retention policy.
+    /// - This will delete the search index.
+    /// - This will close all the stores, then get rid of the backing state
+    ///   store, event cache store and media store files, if provided. The
+    ///   crypto store is kept.
     pub async fn clear_caches(
         &self,
         sync_service: Option<Arc<SyncService>>,
@@ -2160,57 +2322,46 @@ impl Client {
                 sync_service.inner.expire_sessions().await;
             }
 
-            // Disable the send queues, as they might read and write to the
-            // state store. Events being send might still be active, and cause
-            // errors if processing finishes, so this will only minimize damage.
-            // Since this method should only be called in exceptional cases,
-            // this has been deemed acceptable.
-            self.inner.send_queue().set_enabled(false).await;
+            // Disable the send queues, and close all the stores: in-flight
+            // operations complete, then the database connections are released,
+            // so the files below aren't deleted while still in use. This must
+            // come after expiring the sessions, which saves the reset sync
+            // position in the crypto store.
+            self.inner.pause().await?;
 
-            // Clean up the media cache according to the current media retention
-            // policy.
-            self.inner
-                .media_store()
-                .lock()
-                .await
-                .map_err(Error::from)?
-                .clean()
-                .await
-                .map_err(Error::from)?;
+            // Delete the search index, now that no new event can be saved, and
+            // indexed, anymore. It may share its directory with the stores, so
+            // only its own files are deleted.
+            #[cfg(feature = "experimental-search")]
+            self.inner.search_index().clear().await.map_err(ClientError::from_err)?;
 
-            // Clear all the room chunks. It's important to _not_ call
-            // `EventCacheStore::clear_all_events` here, because there might be
-            // live observers of the linked chunks, and that would cause some
-            // very bad state mismatch.
-            self.inner.event_cache().clear_all_rooms().await?;
-
-            // Delete the state store file, if it exists.
+            // Delete the store files, if they exist.
             #[cfg(feature = "sqlite")]
-            if let Some(store_path) = &self.store_path {
-                debug!("Removing the state store: {}", store_path.display());
-
+            if let (Some(store_path), Some(cache_path)) = (&self.store_path, &self.cache_path) {
                 // The state store and the crypto store both live in the same
                 // store path, so we can't blindly delete the directory.
                 //
-                // Delete the state store SQLite file, as well as the
-                // write-ahead log (WAL) and shared-memory (SHM) files, if they
-                // exist.
-
-                for file_name in [
-                    PathBuf::from(STATE_STORE_DATABASE_NAME),
-                    PathBuf::from(format!("{STATE_STORE_DATABASE_NAME}-wal")),
-                    PathBuf::from(format!("{STATE_STORE_DATABASE_NAME}-shm")),
+                // Delete the SQLite files, as well as the write-ahead log (WAL)
+                // and shared-memory (SHM) files, if they exist.
+                for (dir, database_name) in [
+                    (store_path, STATE_STORE_DATABASE_NAME),
+                    (cache_path, EVENT_CACHE_STORE_DATABASE_NAME),
+                    (cache_path, MEDIA_STORE_DATABASE_NAME),
                 ] {
-                    let file_path = store_path.join(file_name);
-                    if file_path.exists() {
-                        debug!("Removing file: {}", file_path.display());
-                        std::fs::remove_file(&file_path).map_err(|err| ClientError::Generic {
-                            msg: format!(
-                                "couldn't delete the state store file {}: {err}",
-                                file_path.display()
-                            ),
-                            details: None,
-                        })?;
+                    for suffix in ["", "-wal", "-shm"] {
+                        let file_path = dir.join(format!("{database_name}{suffix}"));
+                        if file_path.exists() {
+                            debug!("Removing file: {}", file_path.display());
+                            std::fs::remove_file(&file_path).map_err(|err| {
+                                ClientError::Generic {
+                                    msg: format!(
+                                        "couldn't delete the store file {}: {err}",
+                                        file_path.display()
+                                    ),
+                                    details: None,
+                                }
+                            })?;
+                        }
                     }
                 }
             }
@@ -2223,7 +2374,10 @@ impl Client {
 
     /// Checks if the server supports the report room API.
     pub async fn is_report_room_api_supported(&self) -> Result<bool, ClientError> {
-        Ok(self.inner.server_versions().await?.contains(&ruma::api::MatrixVersion::V1_13))
+        use ruma::api::{Metadata, client::room::report_room};
+
+        let supported_versions = self.inner.supported_versions().await?;
+        Ok(report_room::v3::Request::PATH_BUILDER.is_supported(&supported_versions))
     }
 
     /// Checks if the server supports the LiveKit RTC focus for placing calls.
@@ -2232,11 +2386,17 @@ impl Client {
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement it, the well-known `m.rtc_foci` are used as
     /// a fallback, unless well-known discovery was disabled with
-    /// [`ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::ClientBuilder::disable_well_known_lookup`] or
     /// [`Client::disable_well_known_lookup`].
+    ///
+    /// Both the `m.livekit` and the legacy `livekit` transport types count as
+    /// LiveKit support.
+    #[allow(deprecated)]
     pub async fn is_livekit_rtc_supported(&self) -> Result<bool, ClientError> {
         let transports = self.inner.discover_rtc_transports().await?.unwrap_or_default();
-        Ok(transports.iter().any(|focus| matches!(focus, RumaRtcTransport::LiveKit { .. })))
+        Ok(transports.iter().any(|transport| {
+            matches!(transport, RumaRtcTransport::LiveKit(_) | RumaRtcTransport::LegacyLiveKit(_))
+        }))
     }
 
     /// Discover the RTC transports advertised by the homeserver.
@@ -2245,8 +2405,8 @@ impl Client {
     /// `GET /_matrix/client/v1/rtc/transports` endpoint (MSC4143). If the
     /// homeserver doesn't implement that endpoint, this falls back to the
     /// `m.rtc_foci` field of the well-known, unless well-known discovery was
-    /// disabled with [`ClientBuilder::disable_well_known_lookup`] or
-    /// [`Client::disable_well_known_lookup`].
+    /// disabled with [`crate::ClientBuilder::disable_well_known_lookup`] or
+    /// [`crate::Client::disable_well_known_lookup`].
     ///
     /// Returns `None` if neither source could provide transports, which is kept
     /// distinct from an empty list, i.e. a homeserver that advertises no
@@ -2257,6 +2417,68 @@ impl Client {
             .discover_rtc_transports()
             .await?
             .map(|transports| transports.iter().map(Into::into).collect()))
+    }
+
+    /// Obtain a JWT to authenticate with a LiveKit SFU, through the
+    /// homeserver's `/rtc/livekit/get_token` endpoint (MSC4195).
+    ///
+    /// # Arguments
+    ///
+    /// * `url` - The WebSocket URL of the LiveKit SFU to obtain a token for.
+    /// * `room_id` - The room where the `m.rtc.member` event is present.
+    /// * `slot_id` - The slot ID from the `m.rtc.member` event.
+    /// * `member_id` - The `member.id` property of the user's own
+    ///   `m.rtc.member` event.
+    /// * `server_name` - The server name of the sender of the `m.rtc.member`
+    ///   event that advertised the SFU. If `None`, the homeserver uses its own
+    ///   server name.
+    ///
+    /// Homeservers that don't implement the endpoint respond with an
+    /// `M_UNRECOGNIZED` error.
+    pub async fn rtc_livekit_get_token(
+        &self,
+        url: String,
+        room_id: String,
+        slot_id: String,
+        member_id: String,
+        server_name: Option<String>,
+    ) -> Result<String, ClientError> {
+        let room_id = RoomId::parse(room_id)?;
+        let server_name = server_name.map(ServerName::parse).transpose()?;
+        let response =
+            self.inner.rtc_livekit_get_token(url, room_id, slot_id, member_id, server_name).await?;
+        Ok(response.jwt)
+    }
+
+    /// Hand the delayed leave event of a MatrixRTC session over to the
+    /// homeserver, through its `/rtc/livekit/delegate_delayed_leave` endpoint
+    /// (MSC4195).
+    ///
+    /// # Arguments
+    ///
+    /// * `url` - The WebSocket URL of the LiveKit SFU that the user has
+    ///   connected to.
+    /// * `room_id` - The room where the `m.rtc.member` event is present.
+    /// * `slot_id` - The slot ID from the `m.rtc.member` event.
+    /// * `member_id` - The `member.id` property of the `m.rtc.member` event.
+    /// * `delay_id` - The ID of the delayed `m.rtc.member` leave event to
+    ///   delegate.
+    ///
+    /// Homeservers that don't implement the endpoint respond with an
+    /// `M_UNRECOGNIZED` error.
+    pub async fn rtc_livekit_delegate_delayed_leave(
+        &self,
+        url: String,
+        room_id: String,
+        slot_id: String,
+        member_id: String,
+        delay_id: String,
+    ) -> Result<(), ClientError> {
+        let room_id = RoomId::parse(room_id)?;
+        self.inner
+            .rtc_livekit_delegate_delayed_leave(url, room_id, slot_id, member_id, delay_id)
+            .await?;
+        Ok(())
     }
 
     /// Checks if the server supports the Profiles sliding sync extension.
@@ -2303,6 +2525,56 @@ impl Client {
         Ok(self.inner.server_vendor_info(None).await?)
     }
 
+    /// Subscribe to changes in the room invite permission configuration.
+    pub async fn subscribe_to_invite_permission(
+        &self,
+        listener: Box<dyn InvitePermissionListener>,
+    ) -> Result<Arc<TaskHandle>, ClientError> {
+        let (initial_value, stream) =
+            self.inner.account().observe_invite_permission_config().await?;
+
+        // Missing configuration is treated as unrestricted.
+        let state = initial_value
+            .map_or(InvitePermissionState::Unrestricted, |config| config.default_action.into());
+
+        // Send the initial value to the listener.
+        listener.on_change(state);
+
+        Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            // Listen for changes and notify the listener.
+            let mut stream = pin!(stream);
+            while let Some(config) = stream.next().await {
+                listener.on_change(config.default_action.into());
+            }
+        }))))
+    }
+
+    /// Set the room invite permission for this account.
+    pub async fn set_invite_permission(
+        &self,
+        action: InvitePermissionAction,
+    ) -> Result<(), ClientError> {
+        let account = self.inner.account();
+
+        let mut config = account.fetch_invite_permission_config().await?.unwrap_or_default();
+
+        config.default_action = action.into();
+
+        account.set_invite_permission_config(config).await?;
+
+        Ok(())
+    }
+
+    /// Get the room invite permission stored in the cache.
+    ///
+    /// A missing configuration is treated as unrestricted.
+    pub async fn get_invite_permission(&self) -> Result<InvitePermissionState, ClientError> {
+        let config = self.inner.account().get_invite_permission_config().await?;
+
+        Ok(config
+            .map_or(InvitePermissionState::Unrestricted, |config| config.default_action.into()))
+    }
+
     /// Subscribe to changes in the media preview configuration.
     pub async fn subscribe_to_media_preview_config(
         &self,
@@ -2315,7 +2587,7 @@ impl Client {
 
         Ok(Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
             // Listen for changes and notify the listener.
-            pin_mut!(stream);
+            let mut stream = pin!(stream);
             while let Some(media_preview_config) = stream.next().await {
                 listener.on_change(Some(media_preview_config.into()));
             }
@@ -2369,6 +2641,45 @@ impl Client {
         &self,
     ) -> Result<Option<MediaPreviewConfig>, ClientError> {
         Ok(self.inner.account().fetch_media_preview_config_event_content().await?.map(Into::into))
+    }
+
+    /// Fetch the server's message retention policy configuration.
+    ///
+    /// Returns the server-level retention policy limits and any per-room
+    /// overrides defined by the server, or `None` if the homeserver doesn't
+    /// implement the endpoint.
+    ///
+    /// This always makes a request to the homeserver. On success, the
+    /// response is stored in the client's cache and persisted in the state
+    /// store, so it can be read with [`Client::retention_configuration`],
+    /// even after a restart without connectivity.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn fetch_retention_configuration(
+        &self,
+    ) -> Result<Option<RetentionConfiguration>, ClientError> {
+        Ok(self.inner.fetch_retention_configuration().await?.map(Into::into))
+    }
+
+    /// Get the server's message retention policy configuration, from the cache
+    /// if possible.
+    ///
+    /// If the cached value is missing or older than 6 hours, it is re-fetched
+    /// from the homeserver with [`Client::fetch_retention_configuration`]. If
+    /// that request fails (e.g. because there is no connectivity) and a stale
+    /// value is cached, the stale value is returned instead. The only
+    /// exception is when the homeserver doesn't implement the endpoint, in
+    /// which case `None` is always returned.
+    ///
+    /// See
+    /// [MSC1763](https://github.com/matrix-org/matrix-spec-proposals/pull/1763)
+    /// for more info.
+    pub async fn retention_configuration(
+        &self,
+    ) -> Result<Option<RetentionConfiguration>, ClientError> {
+        Ok(self.inner.retention_configuration().await?.map(Into::into))
     }
 
     /// Gets the `max_upload_size` value from the homeserver, which controls the
@@ -2427,13 +2738,16 @@ impl Client {
     /// front-loaded by recency (the last week for all rooms first, then the
     /// previous week, and so on), to populate the search index.
     ///
-    /// Requires `ClientBuilder::enable_automatic_back_pagination` to have been
-    /// enabled, otherwise this no-ops.
+    /// Requires `ClientBuilder::enable_automatic_back_pagination` and
+    /// `ClientBuilder::enable_event_cache` to have been enabled, otherwise
+    /// this no-ops.
     pub fn run_search_backfill(&self, strategy: SearchBackfillStrategy) -> Arc<TaskHandle> {
         let client = self.inner.clone();
 
         Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            client.event_cache().run_search_backfill(strategy).await;
+            if let Some(event_cache) = client.event_cache() {
+                event_cache.run_search_backfill(strategy).await;
+            }
         })))
     }
 
@@ -2540,7 +2854,7 @@ impl Client {
         let messages = self.inner.subscribe_to_custom_to_device_messages(event_types);
 
         Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(messages);
+            let mut messages = pin!(messages);
 
             while let Some(message) = messages.next().await {
                 match ToDeviceMessage::try_from(message) {
@@ -2549,6 +2863,97 @@ impl Client {
                 }
             }
         })))
+    }
+
+    /// Subscribe to the total unread notification count of this [`Client`].
+    ///
+    /// The listener is called at most once every `min_interval` when new
+    /// [`RoomInfoNotableUpdate`] are received. This interval mode is to avoid
+    /// calculating hundreds of new values in a very small amount of time.
+    ///
+    /// An initial value will be reported as soon as the subscription starts.
+    ///
+    /// Use the returned [`TaskHandle`] to cancel the subscription.
+    pub fn observe_total_unread_notifications(
+        &self,
+        listener: Box<dyn TotalUnreadNotificationsListener>,
+        min_interval: Duration,
+    ) -> Arc<TaskHandle> {
+        let stream = self.inner.observe_total_unread_notifications(min_interval);
+
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            let mut stream = pin!(stream);
+
+            while let Some(total_count) = stream.next().await {
+                listener.on_update(total_count);
+            }
+        })))
+    }
+}
+
+/// A callback interface for receiving updates of the total unread notification
+/// count.
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait TotalUnreadNotificationsListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_update(&self, count: u64);
+}
+
+/// What to do with a delayed event that hasn't been distributed to the room
+/// yet ([MSC4140]).
+///
+/// [MSC4140]: https://github.com/matrix-org/matrix-spec-proposals/pull/4140
+#[derive(Clone, Copy, Debug, uniffi::Enum)]
+pub enum DelayedEventUpdateAction {
+    /// Cancel the delayed event: it will never be sent to the room.
+    Cancel,
+    /// Restart the delay timeout, keeping the event scheduled.
+    Restart,
+    /// Send the event to the room right away.
+    Send,
+}
+
+impl From<DelayedEventUpdateAction> for UpdateAction {
+    fn from(value: DelayedEventUpdateAction) -> Self {
+        match value {
+            DelayedEventUpdateAction::Cancel => Self::Cancel,
+            DelayedEventUpdateAction::Restart => Self::Restart,
+            DelayedEventUpdateAction::Send => Self::Send,
+        }
+    }
+}
+
+#[matrix_sdk_ffi_macros::export]
+impl Client {
+    /// Cancel, restart or immediately send a previously scheduled delayed
+    /// event ([MSC4140]).
+    ///
+    /// # Arguments
+    ///
+    /// * `delay_id` - The identifier returned by [`Room::send_delayed_event`]
+    ///   or [`Room::send_delayed_state_event`].
+    ///
+    /// * `action` - What should happen to the delayed event.
+    ///
+    /// * `request_config_override` - Overrides the client's request config for
+    ///   this request. Fields that are not set keep the client's values.
+    ///
+    /// [MSC4140]: https://github.com/matrix-org/matrix-spec-proposals/pull/4140
+    /// [`Room::send_delayed_event`]: crate::room::Room::send_delayed_event
+    /// [`Room::send_delayed_state_event`]: crate::room::Room::send_delayed_state_event
+    #[uniffi::method(default(request_config_override = None))]
+    pub async fn update_delayed_event(
+        &self,
+        delay_id: String,
+        action: DelayedEventUpdateAction,
+        request_config_override: Option<RequestConfigOverride>,
+    ) -> Result<(), ClientError> {
+        let request_config = request_config_override.map(|request_config_override| {
+            request_config_override.apply_to(self.inner.request_config())
+        });
+
+        self.inner.update_delayed_event(delay_id, action.into(), request_config).await?;
+
+        Ok(())
     }
 }
 
@@ -2736,6 +3141,10 @@ async fn notification_handler(
         is_direct,
         is_space: room.is_space(),
         is_dm: room.compute_is_dm().await.ok().unwrap_or_default(),
+        can_send_message: room.power_levels_or_default().await.user_can_send_message(
+            room.own_user_id(),
+            ruma::events::MessageLikeEventType::RoomMessage,
+        ),
     };
 
     listener.on_notification(
@@ -2787,6 +3196,11 @@ mod recent_emoji {
                 .collect::<Vec<RecentEmoji>>())
         }
     }
+}
+
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait InvitePermissionListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_change(&self, invite_permission: InvitePermissionState);
 }
 
 #[matrix_sdk_ffi_macros::export(callback_interface)]
@@ -2848,6 +3262,31 @@ impl From<search_users::v3::Response> for SearchUsersResults {
     fn from(value: search_users::v3::Response) -> Self {
         let results: Vec<UserProfile> = value.results.iter().map(UserProfile::from).collect();
         SearchUsersResults { results, limited: value.limited }
+    }
+}
+
+/// A user's presence, as reported by the homeserver.
+#[derive(uniffi::Record)]
+pub struct PresenceInfo {
+    pub presence: PresenceState,
+    /// The user's status message, if they set one.
+    pub status_msg: Option<String>,
+    /// Whether the user is currently active.
+    pub currently_active: Option<bool>,
+    /// How long ago, in milliseconds, the user last performed an action.
+    pub last_active_ago_ms: Option<u64>,
+}
+
+impl From<get_presence::v3::Response> for PresenceInfo {
+    fn from(response: get_presence::v3::Response) -> Self {
+        Self {
+            presence: response.presence.into(),
+            status_msg: response.status_msg,
+            currently_active: response.currently_active,
+            last_active_ago_ms: response
+                .last_active_ago
+                .map(|ago| ago.as_millis().try_into().unwrap_or(u64::MAX)),
+        }
     }
 }
 
@@ -3465,14 +3904,16 @@ impl MediaFileHandle {
 #[derive(Clone, uniffi::Enum)]
 pub enum SlidingSyncVersion {
     None,
-    Native,
+    Unstable,
+    Stable,
 }
 
 impl From<SdkSlidingSyncVersion> for SlidingSyncVersion {
     fn from(value: SdkSlidingSyncVersion) -> Self {
         match value {
             SdkSlidingSyncVersion::None => Self::None,
-            SdkSlidingSyncVersion::Native => Self::Native,
+            SdkSlidingSyncVersion::Unstable => Self::Unstable,
+            SdkSlidingSyncVersion::Stable => Self::Stable,
         }
     }
 }
@@ -3483,7 +3924,8 @@ impl TryFrom<SlidingSyncVersion> for SdkSlidingSyncVersion {
     fn try_from(value: SlidingSyncVersion) -> Result<Self, Self::Error> {
         Ok(match value {
             SlidingSyncVersion::None => Self::None,
-            SlidingSyncVersion::Native => Self::Native,
+            SlidingSyncVersion::Unstable => Self::Unstable,
+            SlidingSyncVersion::Stable => Self::Stable,
         })
     }
 }
@@ -3670,10 +4112,27 @@ impl TryFrom<RumaAllowRule> for AllowRule {
 /// Information about a MatrixRTC transport advertised by the homeserver.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum RtcTransport {
-    /// A LiveKit RTC transport.
+    /// A LiveKit RTC transport with the `m.livekit` type, as defined in the
+    /// merged state of MSC4195.
     LiveKit {
-        /// The URL of the LiveKit service.
-        service_url: String,
+        /// The WebSocket URL of the LiveKit SFU.
+        url: String,
+
+        /// The URL of the LiveKit JWT service.
+        ///
+        /// Deprecated in favor of `url`. Should only be used when backwards
+        /// compatibility with older versions of MSC4195 is required.
+        service_url: Option<String>,
+    },
+
+    /// A LiveKit RTC transport with the legacy `livekit` type, used by
+    /// implementations of earlier versions of MSC4195.
+    LegacyLiveKit {
+        /// The WebSocket URL of the LiveKit SFU.
+        url: Option<String>,
+
+        /// The URL of the LiveKit JWT service.
+        service_url: Option<String>,
     },
 
     /// A transport type the SDK doesn't know about, up for interpretation by
@@ -3689,10 +4148,16 @@ pub enum RtcTransport {
 }
 
 impl From<&RumaRtcTransport> for RtcTransport {
+    // `LegacyLiveKit` and `service_url` are deprecated, but still exposed for
+    // backwards compatibility.
+    #[allow(deprecated)]
     fn from(value: &RumaRtcTransport) -> Self {
         match value {
             RumaRtcTransport::LiveKit(info) => {
-                Self::LiveKit { service_url: info.service_url.clone() }
+                Self::LiveKit { url: info.url.clone(), service_url: info.service_url.clone() }
+            }
+            RumaRtcTransport::LegacyLiveKit(info) => {
+                Self::LegacyLiveKit { url: info.url.clone(), service_url: info.service_url.clone() }
             }
             _ => Self::Custom {
                 transport_type: value.transport_type().to_owned(),
@@ -3715,6 +4180,8 @@ pub struct StoreSizes {
     event_cache_store: Option<u64>,
     /// The size of the MediaStore.
     media_store: Option<u64>,
+    /// The size of the search index.
+    search_index: Option<u64>,
 }
 
 impl From<matrix_sdk::StoreSizes> for StoreSizes {
@@ -3724,6 +4191,7 @@ impl From<matrix_sdk::StoreSizes> for StoreSizes {
             state_store: value.state_store.map(|v| v as u64),
             event_cache_store: value.event_cache_store.map(|v| v as u64),
             media_store: value.media_store.map(|v| v as u64),
+            search_index: value.search_index.map(|v| v as u64),
         }
     }
 }
@@ -3802,7 +4270,10 @@ mod tests {
 
     use ruma::{
         ServerName,
-        api::client::room::{Visibility, create_room},
+        api::client::{
+            room::{Visibility, create_room},
+            rtc::LiveKitRtcTransport,
+        },
         authentication::TokenType,
         events::StateEventType,
         room::RoomType,
@@ -3912,7 +4383,7 @@ mod tests {
         // reference to `ClientInner` is the local `sdk_client` variable.
         tokio::time::sleep(Duration::from_secs(1)).await;
 
-        let ffi_client = super::Client::new(sdk_client.clone(), None, None).await.unwrap();
+        let ffi_client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
 
         // Dropping `sdk_client` leaves `ffi_client` as the sole Arc holder of
         // `ClientInner` — mirroring what happens when the last JS reference to
@@ -3924,6 +4395,87 @@ mod tests {
         std::thread::spawn(move || drop(ffi_client))
             .join()
             .expect("Client::drop panicked on a non-tokio thread");
+    }
+
+    /// The event handlers registered by `Client::new` must not keep the
+    /// session verification controller alive: the controller holds the SDK
+    /// client, which owns the event handlers, so that would be a reference
+    /// cycle, and the SDK client would never be dropped.
+    #[tokio::test]
+    async fn test_event_handlers_dont_keep_the_session_verification_controller_alive() {
+        use std::sync::Arc;
+
+        use matrix_sdk::{Client, config::RequestConfig};
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let sdk_client = Client::builder()
+            .homeserver_url("https://example.com")
+            .request_config(RequestConfig::new().disable_retry())
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await
+            .unwrap();
+
+        let ffi_client = super::Client::new(sdk_client.clone(), None, None, None).await.unwrap();
+        let controller_cache = Arc::downgrade(&ffi_client.session_verification_controller);
+
+        drop(ffi_client);
+
+        // The SDK client is still alive, and so are its event handlers, but
+        // they don't keep the controller cache alive anymore.
+        assert!(
+            controller_cache.upgrade().is_none(),
+            "the event handlers should only hold a weak reference to the controller"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn test_clear_caches_deletes_the_store_files() {
+        use matrix_sdk::{Client, config::RequestConfig};
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+        use tempfile::tempdir;
+
+        let data_dir = tempdir().unwrap();
+        let cache_dir = tempdir().unwrap();
+
+        let sdk_client = Client::builder()
+            .homeserver_url("https://example.com")
+            .request_config(RequestConfig::new().disable_retry())
+            .sqlite_store_with_cache_path(data_dir.path(), cache_dir.path(), None)
+            .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
+            .build()
+            .await
+            .unwrap();
+        let client = super::Client::new(
+            sdk_client,
+            None,
+            Some(data_dir.path().to_owned()),
+            Some(cache_dir.path().to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let crypto_store = data_dir.path().join("matrix-sdk-crypto.sqlite3");
+        let store_files = [
+            data_dir.path().join("matrix-sdk-state.sqlite3"),
+            cache_dir.path().join("matrix-sdk-event-cache.sqlite3"),
+            cache_dir.path().join("matrix-sdk-media.sqlite3"),
+        ];
+        assert!(crypto_store.exists());
+        for path in &store_files {
+            assert!(path.exists(), "{} doesn't exist", path.display());
+        }
+
+        client.clear_caches(None).await.unwrap();
+
+        assert!(crypto_store.exists());
+        for path in &store_files {
+            for suffix in ["", "-wal", "-shm"] {
+                let path = format!("{}{suffix}", path.display());
+                assert!(!std::path::Path::new(&path).exists(), "{path} wasn't removed");
+            }
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -3989,15 +4541,40 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn test_rtc_transport_conversion() {
-        use ruma::api::client::rtc::RtcTransport as RumaRtcTransport;
+        use ruma::api::client::rtc::{LegacyLiveKitRtcTransport, RtcTransport as RumaRtcTransport};
         use strass::assert_let;
 
         use super::RtcTransport;
 
-        let livekit = RumaRtcTransport::livekit("https://livekit.example.com".to_owned());
-        assert_let!(RtcTransport::LiveKit { service_url } = RtcTransport::from(&livekit));
-        assert_eq!(service_url, "https://livekit.example.com");
+        let mut transport = LiveKitRtcTransport::new("wss://livekit.example.com".to_owned());
+        transport.service_url = Some("https://livekit-jwt.example.com".to_owned());
+        let livekit = RumaRtcTransport::LiveKit(transport);
+        assert_let!(RtcTransport::LiveKit { url, service_url } = RtcTransport::from(&livekit));
+        assert_eq!(url, "wss://livekit.example.com");
+        assert_eq!(service_url.as_deref(), Some("https://livekit-jwt.example.com"));
+
+        // The legacy `livekit` transport type keeps its own variant.
+        let legacy_livekit =
+            RumaRtcTransport::LegacyLiveKit(LegacyLiveKitRtcTransport::with_service_url(
+                "https://livekit-jwt.example.com".to_owned(),
+            ));
+        assert_let!(
+            RtcTransport::LegacyLiveKit { url, service_url } = RtcTransport::from(&legacy_livekit)
+        );
+        assert_eq!(url, None);
+        assert_eq!(service_url.as_deref(), Some("https://livekit-jwt.example.com"));
+
+        // A legacy `livekit` transport naming only its SFU url is still legacy.
+        let legacy_livekit = RumaRtcTransport::LegacyLiveKit(LegacyLiveKitRtcTransport::new(
+            "wss://livekit.example.com".to_owned(),
+        ));
+        assert_let!(
+            RtcTransport::LegacyLiveKit { url, service_url } = RtcTransport::from(&legacy_livekit)
+        );
+        assert_eq!(url.as_deref(), Some("wss://livekit.example.com"));
+        assert_eq!(service_url, None);
 
         let custom = RumaRtcTransport::new(
             "com.example.custom",

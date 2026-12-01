@@ -21,10 +21,10 @@ use thiserror::Error;
 
 /// The current version and keys used in the database.
 pub mod current {
-    use super::{Version, v8};
+    use super::{Version, v11};
 
-    pub const VERSION: Version = Version::V8;
-    pub use v8::keys;
+    pub const VERSION: Version = Version::V11;
+    pub use v11::keys;
 }
 
 /// Opens a connection to the IndexedDB database and takes care of upgrading it
@@ -68,6 +68,12 @@ pub enum Version {
     V7 = 7,
     /// Version 8 of the database, for details see [`v8`].
     V8 = 8,
+    /// Version 9 of the database, for details see [`v9`].
+    V9 = 9,
+    /// Version 10 of the database, for details see [`v10`].
+    V10 = 10,
+    /// Version 11 of the database, for details see [`v11`].
+    V11 = 11,
 }
 
 impl Version {
@@ -82,7 +88,10 @@ impl Version {
             Self::V5 => v5::upgrade(transaction).map(Some),
             Self::V6 => v6::upgrade(transaction).map(Some),
             Self::V7 => v7::upgrade(transaction).map(Some),
-            Self::V8 => Ok(None),
+            Self::V8 => v8::upgrade(transaction).map(Some),
+            Self::V9 => v9::upgrade(transaction).map(Some),
+            Self::V10 => v10::upgrade(transaction).map(Some),
+            Self::V11 => Ok(None),
         }
     }
 }
@@ -105,6 +114,9 @@ impl TryFrom<u32> for Version {
             6 => Ok(Version::V6),
             7 => Ok(Version::V7),
             8 => Ok(Version::V8),
+            9 => Ok(Version::V9),
+            10 => Ok(Version::V10),
+            11 => Ok(Version::V11),
             v => Err(UnknownVersionError(v)),
         }
     }
@@ -493,6 +505,183 @@ pub mod v8 {
 
     /// Empty the entire store, as the logic for adding events has been updated
     /// to ensure that event content is consistent across linked chunks.
+    pub fn empty_event_cache(transaction: &Transaction<'_>) -> Result<(), Error> {
+        let linked_chunks = transaction.object_store(keys::LINKED_CHUNKS)?;
+        linked_chunks.clear()?;
+
+        let gaps = transaction.object_store(keys::GAPS)?;
+        gaps.clear()?;
+
+        let events = transaction.object_store(keys::EVENTS)?;
+        events.clear()?;
+
+        let threads = transaction.object_store(keys::THREADS)?;
+        threads.clear()?;
+
+        Ok(())
+    }
+
+    /// Upgrade database from `v8` to `v9`
+    pub fn upgrade(transaction: &Transaction<'_>) -> Result<Version, Error> {
+        v9::empty_event_cache(transaction)?;
+        v9::add_out_of_band_index_to_events_object_store(transaction)?;
+        Ok(Version::V9)
+    }
+}
+
+pub mod v9 {
+    use indexed_db_futures::Build;
+
+    use super::*;
+
+    pub mod keys {
+        // Re-use all the same keys from `v8`.
+        pub use super::v8::keys::*;
+
+        pub const EVENTS_OUT_OF_BAND: &str = "events_out_of_band";
+        pub const EVENTS_OUT_OF_BAND_KEY_PATH: &str = "out_of_band";
+    }
+
+    /// Empty the entire store, as the logic for querying whether events are
+    /// stored out-of-band has changed.
+    pub fn empty_event_cache(transaction: &Transaction<'_>) -> Result<(), Error> {
+        let linked_chunks = transaction.object_store(keys::LINKED_CHUNKS)?;
+        linked_chunks.clear()?;
+
+        let gaps = transaction.object_store(keys::GAPS)?;
+        gaps.clear()?;
+
+        let events = transaction.object_store(keys::EVENTS)?;
+        events.clear()?;
+
+        let threads = transaction.object_store(keys::THREADS)?;
+        threads.clear()?;
+
+        Ok(())
+    }
+
+    /// Add a new index to the events object store which tracks whether the
+    /// corresponding event is stored out-of-band - i.e., not inside of a linked
+    /// chunk.
+    ///
+    /// The key for this index is unique and composed of the linked chunk id and
+    /// the event id of the event. Furthermore, events which have a position in
+    /// a linked chunk are not visible through this index.
+    ///
+    /// The benefit is that one can determine whether a given event is stored
+    /// out-of-band simply by checking whether the relevant key is present in
+    /// the index - i.e., without having to deserialize the entire event
+    /// object.
+    pub fn add_out_of_band_index_to_events_object_store(
+        transaction: &Transaction<'_>,
+    ) -> Result<(), Error> {
+        let events = transaction.object_store(keys::EVENTS)?;
+        let _ = events
+            .create_index(keys::EVENTS_OUT_OF_BAND, keys::EVENTS_OUT_OF_BAND_KEY_PATH.into())
+            .with_unique(true)
+            .build()?;
+        Ok(())
+    }
+
+    /// Upgrade database from `v9` to `v10`.
+    pub fn upgrade(transaction: &Transaction<'_>) -> Result<Version, Error> {
+        v10::empty_event_cache(transaction)?;
+        v10::add_timestamp_index_to_events_object_store(transaction)?;
+        Ok(Version::V10)
+    }
+}
+
+pub mod v10 {
+    use indexed_db_futures::Build;
+
+    use super::*;
+
+    pub mod keys {
+        // Re-use all the same keys from `v9`.
+        pub use super::v9::keys::*;
+
+        pub const EVENTS_TIMESTAMP: &str = "events_timestamp";
+        pub const EVENTS_TIMESTAMP_KEY_PATH: &str = "timestamp";
+    }
+
+    /// Add an index on the events object store tracking each event's timestamp,
+    /// so that events older than a given cutoff can be queried efficiently
+    /// (e.g. for MSC1763 retention policy enforcement).
+    pub fn add_timestamp_index_to_events_object_store(
+        transaction: &Transaction<'_>,
+    ) -> Result<(), Error> {
+        let events = transaction.object_store(keys::EVENTS)?;
+        let _ = events
+            .create_index(keys::EVENTS_TIMESTAMP, keys::EVENTS_TIMESTAMP_KEY_PATH.into())
+            .build()?;
+        Ok(())
+    }
+
+    /// Empty the event cache before adding the timestamp index, so newly cached
+    /// events all have a timestamp. This clears the dependent `linked_chunks`,
+    /// `gaps`, and `threads` stores so rooms start fresh and properly re-sync,
+    /// following the same precedent as `v4`/`v6`.
+    pub fn empty_event_cache(transaction: &Transaction<'_>) -> Result<(), Error> {
+        let linked_chunks = transaction.object_store(keys::LINKED_CHUNKS)?;
+        linked_chunks.clear()?;
+
+        let gaps = transaction.object_store(keys::GAPS)?;
+        gaps.clear()?;
+
+        let events = transaction.object_store(keys::EVENTS)?;
+        events.clear()?;
+
+        let threads = transaction.object_store(keys::THREADS)?;
+        threads.clear()?;
+
+        Ok(())
+    }
+
+    /// Upgrade database from `v10` to `v11`.
+    pub fn upgrade(transaction: &Transaction<'_>) -> Result<Version, Error> {
+        v11::empty_event_cache(transaction)?;
+        v11::add_state_key_timestamp_index_to_events_object_store(transaction)?;
+        Ok(Version::V11)
+    }
+}
+
+pub mod v11 {
+    use indexed_db_futures::Build;
+
+    use super::*;
+
+    pub mod keys {
+        // Re-use all the same keys from `v10`.
+        pub use super::super::v10::keys::*;
+
+        pub const EVENTS_STATE_KEY_TIMESTAMP: &str = "events_state_key_timestamp";
+        pub const EVENTS_STATE_KEY_TIMESTAMP_KEY_PATH: &str = "state_key_timestamp";
+    }
+
+    /// Add an index on the events object store tracking each event's room,
+    /// `state_key` (or lack thereof) and timestamp, so that events older than a
+    /// given cutoff can be queried efficiently while filtering on their
+    /// `state_key` (e.g. only non-state events, or only events with a given
+    /// `state_key`).
+    pub fn add_state_key_timestamp_index_to_events_object_store(
+        transaction: &Transaction<'_>,
+    ) -> Result<(), Error> {
+        let events = transaction.object_store(keys::EVENTS)?;
+        let _ = events
+            .create_index(
+                keys::EVENTS_STATE_KEY_TIMESTAMP,
+                keys::EVENTS_STATE_KEY_TIMESTAMP_KEY_PATH.into(),
+            )
+            .build()?;
+        Ok(())
+    }
+
+    /// Empty the event cache, as events are now indexed by their (possibly
+    /// hashed) `state_key`, if any, in the new `state_key_timestamp` index,
+    /// which can't be backfilled without reprocessing every event. This clears
+    /// the dependent `linked_chunks`, `gaps`, and `threads` stores so rooms
+    /// start fresh and properly re-sync, following the same precedent as
+    /// `v10`.
     pub fn empty_event_cache(transaction: &Transaction<'_>) -> Result<(), Error> {
         let linked_chunks = transaction.object_store(keys::LINKED_CHUNKS)?;
         linked_chunks.clear()?;

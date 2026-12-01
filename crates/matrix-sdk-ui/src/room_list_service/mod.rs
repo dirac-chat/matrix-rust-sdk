@@ -56,18 +56,18 @@ mod room_list;
 pub mod sorters;
 mod state;
 
-use std::{sync::Arc, time::Duration};
+use std::{pin::pin, sync::Arc, time::Duration};
 
 use async_stream::stream;
 use eyeball::Subscriber;
-use futures_util::{Stream, StreamExt, pin_mut};
+use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     Client, Error as SlidingSyncError, Room, SlidingSync, SlidingSyncList, SlidingSyncMode,
     event_cache::EventCacheError, sliding_sync::PollTimeout, timeout::timeout,
 };
 pub use room_list::*;
 use ruma::{
-    OwnedRoomId, RoomId, UInt, api::client::sync::sync_events::v5 as http, assign,
+    OwnedRoomId, RoomId, UInt, api::client::sync::sync_events::msc4186 as http, assign,
     events::StateEventType,
 };
 pub use state::*;
@@ -103,6 +103,8 @@ const DEFAULT_REQUIRED_STATE: &[(StateEventType, &str)] = &[
     // Required for `Room::retention`/`Room::effective_retention` (MSC1763) to
     // see room-level retention overrides.
     (StateEventType::RoomRetention, ""),
+    // Required for the image packs of the current room and of its spaces.
+    (StateEventType::RoomImagePack, "*"),
 ];
 
 /// The default `required_state` constant value for sliding sync room
@@ -192,7 +194,7 @@ impl RoomListService {
 
                 builder = builder.with_thread_subscriptions_extension(
                     assign!(http::request::ThreadSubscriptions::default(), {
-                        enabled: Some(true),
+                        enabled: true,
                         limit: Some(ruma::uint!(10))
                     }),
                 );
@@ -229,8 +231,7 @@ impl RoomListService {
             .add_cached_list(
                 SlidingSyncList::builder(ALL_ROOMS_LIST_NAME)
                     .sync_mode(
-                        SlidingSyncMode::new_selective()
-                            .add_range(ALL_ROOMS_DEFAULT_SELECTIVE_RANGE),
+                        SlidingSyncMode::new_selective().range(ALL_ROOMS_DEFAULT_SELECTIVE_RANGE),
                     )
                     .timeline_limit(timeline_limit)
                     .required_state(
@@ -281,9 +282,6 @@ impl RoomListService {
             .map(Arc::new)
             .map_err(Error::SlidingSync)?;
 
-        // Eagerly subscribe the event cache to sync responses.
-        client.event_cache().subscribe()?;
-
         Ok(Self { client, sliding_sync, state_machine })
     }
 
@@ -307,7 +305,7 @@ impl RoomListService {
     pub fn sync(&self) -> impl Stream<Item = Result<(), Error>> + '_ {
         stream! {
             let sync = self.sliding_sync.sync();
-            pin_mut!(sync);
+            let mut sync = pin!(sync);
 
             // This is a state machine implementation. Things happen in this
             // order:
@@ -535,16 +533,12 @@ impl RoomListService {
     }
 
     async fn listen_to_latest_events(&self, room_ids: &[&RoomId]) {
-        if !self.client.event_cache().has_subscribed() {
-            return;
-        }
-
-        let latest_events = self.client.latest_events().await;
-
-        for room_id in room_ids {
-            if let Err(error) = latest_events.listen_to_room(room_id).await {
-                // A failure here must not fail the room subscription.
-                error!(?error, ?room_id, "Failed to listen to the latest event for this room");
+        if let Some(latest_events) = self.client.latest_events().await {
+            for room_id in room_ids {
+                if let Err(error) = latest_events.listen_to_room(room_id).await {
+                    // A failure here must not fail the room subscription.
+                    error!(?error, ?room_id, "Failed to listen to the latest event for this room");
+                }
             }
         }
     }
@@ -622,12 +616,12 @@ pub enum SyncIndicator {
 
 #[cfg(test)]
 mod tests {
-    use std::future::ready;
+    use std::{future::ready, pin::pin};
 
-    use futures_util::{StreamExt, pin_mut};
+    use futures_util::StreamExt;
     use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer};
     use matrix_sdk_test::{TestError, async_test};
-    use ruma::{api::client::sync::sync_events::v5, assign, uint};
+    use ruma::{api::client::sync::sync_events::msc4186, assign, uint};
 
     use super::{ALL_ROOMS_LIST_NAME, Error, RoomListService, State};
 
@@ -644,7 +638,7 @@ mod tests {
             sliding_sync
                 .on_list(ALL_ROOMS_LIST_NAME, |list| ready(matches!(
                     list.sync_mode(),
-                    SlidingSyncMode::Selective { ranges } if ranges == vec![0..=19]
+                    SlidingSyncMode::Selective { range } if range == Some(0..=19)
                 )))
                 .await,
             Some(true)
@@ -661,17 +655,17 @@ mod tests {
         let room_list = RoomListService::new(client).await?;
 
         let sync = room_list.sync();
-        pin_mut!(sync);
+        let mut sync = pin!(sync);
 
         // Run a first sync.
         {
             let _mock_guard = server
                 .mock_sliding_sync()
                 .ok({
-                    let mut response = v5::Response::new("0".to_owned());
+                    let mut response = msc4186::Response::new("0".to_owned());
                     response.lists.insert(
                         ALL_ROOMS_LIST_NAME.to_owned(),
-                        assign!(v5::response::List::default(), { count: uint!(0) }),
+                        assign!(msc4186::response::List::default(), { count: uint!(0) }),
                     );
                     response
                 })

@@ -26,14 +26,17 @@
 //!
 //! [NSE]: https://developer.apple.com/documentation/usernotifications/unnotificationserviceextension
 
-use std::{pin::Pin, time::Duration};
+use std::{
+    pin::{Pin, pin},
+    time::Duration,
+};
 
 use async_stream::stream;
 use futures_core::stream::Stream;
-use futures_util::{StreamExt, pin_mut};
+use futures_util::StreamExt;
 use matrix_sdk::{Client, LEASE_DURATION_MS, SlidingSync, sleep::sleep};
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
-use ruma::{api::client::sync::sync_events::v5 as http, assign};
+use ruma::{api::client::sync::sync_events::msc4186 as http, assign};
 use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, instrument, trace};
 
@@ -84,9 +87,9 @@ impl EncryptionSyncService {
             .map_err(Error::SlidingSync)?
             //.share_pos() // TODO: This is racy, needs cross-process lock :')
             .with_to_device_extension(
-                assign!(http::request::ToDevice::default(), { enabled: Some(true)}),
+                assign!(http::request::ToDevice::default(), { enabled: true }),
             )
-            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: Some(true)}));
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }));
 
         if let Some((poll_timeout, network_timeout)) = poll_and_network_timeouts {
             builder = builder.poll_timeout(poll_timeout).network_timeout(network_timeout);
@@ -181,7 +184,7 @@ impl EncryptionSyncService {
 
             let sync = self.sliding_sync.sync();
 
-            pin_mut!(sync);
+            let mut sync = pin!(sync);
 
             loop {
                 match sync.next().await {
@@ -235,7 +238,7 @@ impl EncryptionSyncService {
 
             let sync = self.sliding_sync.sync();
 
-            pin_mut!(sync);
+            let mut sync = pin!(sync);
 
             loop {
                 match self.next_sync_with_lock(&mut sync).await? {

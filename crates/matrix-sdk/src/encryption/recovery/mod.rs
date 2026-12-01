@@ -96,6 +96,7 @@ use ruma::{
     api::client::keys::get_keys,
     events::{
         GlobalAccountDataEventType,
+        key_backup::KeyBackupEventContent,
         secret::{request::SecretName, send::ToDeviceSecretSendEvent},
         secret_storage::{default_key::SecretStorageDefaultKeyEvent, secret::SecretEventContent},
     },
@@ -111,7 +112,6 @@ use crate::encryption::{
 };
 use crate::{
     Client,
-    client::WeakClient,
     encryption::{backups::BackupState, secret_storage::SecretStorageError},
 };
 
@@ -120,7 +120,7 @@ mod types;
 pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result};
 use self::{
     futures::{Enable, RecoverAndReset, Reset},
-    types::{BackupDisabledContent, KeyBackupContent, SecretStorageDisabledContent},
+    types::{BackupDisabledContent, SecretStorageDisabledContent},
 };
 use crate::encryption::{AuthData, CrossSigningResetAuthType, CrossSigningResetHandle};
 
@@ -325,8 +325,8 @@ impl Recovery {
         // Now let's "delete" the actual `m.secret.storage.default_key` event.
         self.client.account().set_account_data(SecretStorageDisabledContent {}).await?;
         // Make sure that we don't re-enable backups automatically.
-        self.client.account().set_account_data(KeyBackupContent { enabled: false }).await?;
-        // (Unstable prefix version of KeyBackupContent)
+        self.client.account().set_account_data(KeyBackupEventContent::new(false)).await?;
+        // (Unstable prefix version of `m.key_backup`)
         self.client.account().set_account_data(BackupDisabledContent { disabled: true }).await?;
         // Finally, "delete" all the known secrets we have in the account data.
         self.delete_all_known_secrets().await?;
@@ -390,10 +390,15 @@ impl Recovery {
     /// Completely reset the current user's crypto identity. This method will go
     /// through the following steps:
     ///
-    /// 1. Disable backing up room keys and delete the active backup
-    /// 2. Disable recovery and delete secret storage
-    /// 3. Go through the cross-signing key reset flow
+    /// 1. Go through the cross-signing key reset flow, which may require
+    ///    authentication
+    /// 2. Disable backing up room keys and delete the active backup
+    /// 3. Disable recovery and delete secret storage
     /// 4. Finally, re-enable key backups (only if they were already enabled)
+    ///
+    /// Steps 2-4 only happen once the cross-signing reset has been authorized,
+    /// so cancelling or failing the authentication leaves backups and recovery
+    /// untouched.
     ///
     /// Disclaimer: failures in this flow will potentially leave the user in an
     /// inconsistent state but they're expected to just run the reset flow again
@@ -404,8 +409,7 @@ impl Recovery {
     ///
     /// ```no_run
     /// # use matrix_sdk::{
-    ///     encryption::recovery, encryption::CrossSigningResetAuthType, ruma::api::client::uiaa,
-    ///     Client,
+    ///     encryption::recovery, encryption::CrossSigningResetAuthType, Client,
     ///   };
     /// # use url::Url;
     /// # async {
@@ -418,47 +422,63 @@ impl Recovery {
     ///     match handle.auth_type() {
     ///         CrossSigningResetAuthType::Uiaa(uiaa) => {
     ///             let password = "1234".to_owned();
-    ///             let mut password = uiaa::Password::new(user_id, password);
-    ///             password.session = uiaa.session;
     ///
-    ///             handle.reset(Some(uiaa::AuthData::Password(password))).await?;
+    ///             handle.reset(uiaa.as_password_auth_data(user_id, password)).await?;
     ///         }
-    ///         CrossSigningResetAuthType::OAuth(o) => {
+    ///         CrossSigningResetAuthType::OAuth(oauth) => {
     ///             println!(
     ///                 "To reset your end-to-end encryption cross-signing identity, \
     ///                 you first need to approve it at {}",
-    ///                 o.approval_url
+    ///                 oauth.approval_url
     ///             );
-    ///             handle.reset(None).await?;
+    ///             handle.reset(oauth.as_auth_data()).await?;
     ///         }
     ///     }
     /// }
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_identity(&self) -> Result<Option<IdentityResetHandle>> {
-        self.client.encryption().backups().disable_and_delete().await?; // 1.
-
-        // 2. (We can't delete account data events)
-        self.client.account().set_account_data(SecretStorageDisabledContent {}).await?;
-        self.client.encryption().recovery().update_recovery_state().await?;
-
+        // 1. Reset cross-signing first, it may require authentication. If the
+        // user cancels or fails the authentication we don't want to have
+        // deleted their backup and recovery already.
         let cross_signing_reset_handle = self.client.encryption().reset_cross_signing().await?;
 
         if let Some(handle) = cross_signing_reset_handle {
-            // Authentication required, backups will be re-enabled after the
-            // reset
+            // Authentication required, the rest of the reset happens in
+            // [`IdentityResetHandle::reset`] once it succeeds.
             Ok(Some(IdentityResetHandle {
                 client: self.client.clone(),
                 cross_signing_reset_handle: handle,
             }))
         } else {
-            // No authentication required, re-enable backups
-            if self.client.encryption().recovery().should_auto_enable_backups().await? {
-                self.client.encryption().recovery().enable_backup().await?; // 4.
-            }
+            self.reset_backup_and_recovery().await?;
 
             Ok(None)
         }
+    }
+
+    /// Carry out the remaining steps of [`Recovery::reset_identity`] after a
+    /// successful cross-signing reset:
+    ///
+    /// 1. Disable backing up room keys and delete the active backup
+    /// 2. Disable recovery and delete secret storage
+    /// 3. Re-enable key backups, but only if they were enabled before
+    ///
+    /// This must only be called once the cross-signing reset has been
+    /// committed. Deleting the backup and recovery any earlier would leave the
+    /// user without either if they cancel or fail the reset's authentication.
+    async fn reset_backup_and_recovery(&self) -> Result<()> {
+        self.client.encryption().backups().disable_and_delete().await?; // 1.
+
+        // 2. (We can't delete account data events)
+        self.client.account().set_account_data(SecretStorageDisabledContent {}).await?;
+        self.update_recovery_state().await?;
+
+        if self.should_auto_enable_backups().await? {
+            self.enable_backup().await?; // 3.
+        }
+
+        Ok(())
     }
 
     /// Recover all the secrets from the homeserver.
@@ -655,7 +675,7 @@ impl Recovery {
     /// the account level.
     async fn are_backups_marked_as_disabled(&self) -> Result<bool> {
         if let Some(key_backup_content) =
-            self.client.account().fetch_account_data_static::<KeyBackupContent>().await?
+            self.client.account().fetch_account_data_static::<KeyBackupEventContent>().await?
         {
             Ok(key_backup_content.deserialize().map(|event| !event.enabled).unwrap_or(false))
         } else {
@@ -670,7 +690,7 @@ impl Recovery {
     }
 
     async fn mark_backup_as_enabled(&self) -> Result<()> {
-        self.client.account().set_account_data(KeyBackupContent { enabled: true }).await?;
+        self.client.account().set_account_data(KeyBackupEventContent::new(true)).await?;
 
         // Unstable prefix: will be removed when sufficient time has passed for
         // clients to use the stable prefix.
@@ -727,7 +747,7 @@ impl Recovery {
         client: &Client,
     ) -> impl Future<Output = ()> + use<> {
         let mut stream = client.encryption().backups().state_stream();
-        let weak = WeakClient::from_client(client);
+        let weak = client.downgrade();
 
         async move {
             while let Some(update) = stream.next().await {
@@ -771,9 +791,9 @@ impl Recovery {
     }
 }
 
-/// A helper struct that handles continues resetting a user's crypto identity
-/// after authentication was required and re-enabling backups (if necessary) at
-/// the end of it
+/// A helper struct that continues resetting a user's crypto identity after
+/// authentication was required, deleting backups and recovery and re-enabling
+/// backups (if necessary) at the end of it
 #[derive(Debug)]
 pub struct IdentityResetHandle {
     client: Client,
@@ -788,12 +808,14 @@ impl IdentityResetHandle {
     }
 
     /// This method will retry to upload the device keys after the previous try
-    /// failed due to required authentication
-    pub async fn reset(&self, auth: Option<AuthData>) -> Result<()> {
-        self.cross_signing_reset_handle.auth(auth).await?;
-
-        if self.client.encryption().recovery().should_auto_enable_backups().await? {
-            self.client.encryption().recovery().enable_backup().await?;
+    /// failed due to required authentication, then delete backups and recovery
+    /// and re-enable backups if they were enabled before
+    pub async fn reset(&self, auth: AuthData) -> Result<()> {
+        // Only delete the backup and recovery if this call committed the
+        // reset. If it was cancelled, or a concurrent call won the race, no
+        // new identity was uploaded by us and there is nothing to clean up.
+        if self.cross_signing_reset_handle.auth(auth).await? {
+            self.client.encryption().recovery().reset_backup_and_recovery().await?;
         }
 
         Ok(())

@@ -26,9 +26,10 @@ use matrix_sdk::{
         RoomRelationsResponseTemplate,
     },
 };
-use matrix_sdk_test::{ALICE, BOB, JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{
     EventSendState, TimelineBuilder, TimelineEventFocusThreadMode, TimelineFocus,
+    TimelineReadReceiptTracking, VirtualTimelineItem,
 };
 use ruma::{event_id, events::room::message::RoomMessageEventContent, room_id};
 use strass::assert_let;
@@ -51,15 +52,15 @@ async fn test_new_focused() {
             // events_before are passed in reverse chronological order (newest
             // first), as required by the /context response format.
             RoomContextResponseTemplate::new(
-                f.text_msg("in the end").event_id(target_event).sender(*BOB).into_event(),
+                f.text_msg("in the end").event_id(target_event).sender(User::Bob).into_event(),
             )
             .events_before(vec![
-                f.text_msg("and got so far").sender(*ALICE).into_event(),
-                f.text_msg("i tried so hard").sender(*ALICE).into_event(),
+                f.text_msg("and got so far").sender(User::Alice).into_event(),
+                f.text_msg("i tried so hard").sender(User::Alice).into_event(),
             ])
             .events_after(vec![
-                f.text_msg("it doesn't even").sender(*ALICE).into_event(),
-                f.text_msg("matter").sender(*ALICE).into_event(),
+                f.text_msg("it doesn't even").sender(User::Alice).into_event(),
+                f.text_msg("matter").sender(User::Alice).into_event(),
             ])
             .start("prev1")
             .end("next1"),
@@ -114,9 +115,9 @@ async fn test_new_focused() {
         .ok(RoomMessagesResponseTemplate::default().events(vec![
             // reversed manually here
             f.text_msg("And even though I tried, it all fell apart")
-                .sender(*BOB)
+                .sender(User::Bob)
                 .into_raw_timeline(),
-            f.text_msg("I kept everything inside").sender(*BOB).into_raw_timeline(),
+            f.text_msg("I kept everything inside").sender(User::Bob).into_raw_timeline(),
         ]))
         .mock_once()
         .mount()
@@ -146,9 +147,9 @@ async fn test_new_focused() {
         .match_from("next1")
         .ok(RoomMessagesResponseTemplate::default()
             .events(vec![
-                f.text_msg("I had to fall, to lose it all").sender(*BOB).into_raw_timeline(),
+                f.text_msg("I had to fall, to lose it all").sender(User::Bob).into_raw_timeline(),
                 f.text_msg("But in the end, it doesn't event matter")
-                    .sender(*BOB)
+                    .sender(User::Bob)
                     .into_raw_timeline(),
             ])
             .end_token("next2"))
@@ -191,7 +192,7 @@ async fn test_live_aggregations_are_reflected_on_focused_timelines() {
         .mock_room_event_context()
         .room(room_id)
         .ok(RoomContextResponseTemplate::new(
-            f.text_msg("yolo").event_id(target_event).sender(*BOB).into_event(),
+            f.text_msg("yolo").event_id(target_event).sender(User::Bob).into_event(),
         ))
         .mock_once()
         .mount()
@@ -228,9 +229,9 @@ async fn test_live_aggregations_are_reflected_on_focused_timelines() {
         .ok_and_run(&client, |builder| {
             builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_bulk([
                 // This event must be ignored.
-                f.text_msg("this is a sync event").sender(*ALICE).into(),
+                f.text_msg("this is a sync event").sender(User::Alice).into(),
                 // This event must not be ignored.
-                f.reaction(target_event, "👍").sender(*BOB).into(),
+                f.reaction(target_event, "👍").sender(User::Bob).into(),
             ]));
         })
         .await;
@@ -244,7 +245,7 @@ async fn test_live_aggregations_are_reflected_on_focused_timelines() {
     assert_eq!(event_item.content().as_message().unwrap().body(), "yolo");
     let reactions = event_item.reactions().clone();
     assert_eq!(reactions.len(), 1);
-    let _ = reactions["👍"][*BOB];
+    let _ = reactions["👍"][&User::Bob];
 }
 
 #[async_test]
@@ -261,7 +262,7 @@ async fn test_focused_timeline_local_echoes() {
         .mock_room_event_context()
         .room(room_id)
         .ok(RoomContextResponseTemplate::new(
-            f.text_msg("yolo").event_id(target_event).sender(*BOB).into_event(),
+            f.text_msg("yolo").event_id(target_event).sender(User::Bob).into_event(),
         ))
         .mock_once()
         .mount()
@@ -337,7 +338,7 @@ async fn test_focused_timeline_doesnt_show_local_echoes() {
         .mock_room_event_context()
         .room(room_id)
         .ok(RoomContextResponseTemplate::new(
-            f.text_msg("yolo").event_id(target_event).sender(*BOB).into_event(),
+            f.text_msg("yolo").event_id(target_event).sender(User::Bob).into_event(),
         ))
         .mock_once()
         .mount()
@@ -859,7 +860,6 @@ async fn test_focused_timeline_filters_out_threaded_events() {
             start: "prev_token_1".to_owned(),
             end: Some("prev_token_2".to_owned()),
             state: Vec::new(),
-            delay: None,
         })
         .mock_once()
         .mount()
@@ -892,7 +892,6 @@ async fn test_focused_timeline_filters_out_threaded_events() {
             start: "next_token_1".to_owned(),
             end: Some("next_token_2".to_owned()),
             state: Vec::new(),
-            delay: None,
         })
         .mock_once()
         .mount()
@@ -907,4 +906,60 @@ async fn test_focused_timeline_filters_out_threaded_events() {
     assert_eq!(timeline_updates.len(), 1);
     assert_let!(VectorDiff::PushBack { value: item } = &timeline_updates[0]);
     assert_eq!(item.as_event().unwrap().content().as_message().unwrap().body(), "Next no thread");
+}
+
+#[async_test]
+async fn test_focused_timeline_read_marker_on_hidden_event() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let f = EventFactory::new().room(room_id);
+    let event_id_a = event_id!("$a");
+    let reaction_id = event_id!("$reaction");
+
+    // The fully read event is a reaction, which isn't rendered.
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_account_data(f.fully_read(reaction_id)),
+        )
+        .await;
+
+    // Focus on the fully read event: [A, reaction to A, B].
+    server
+        .mock_room_event_context()
+        .room(room_id)
+        .ok(RoomContextResponseTemplate::new(
+            f.reaction(event_id_a, "👍").event_id(reaction_id).sender(User::Bob).into_event(),
+        )
+        .events_before(vec![f.text_msg("A").event_id(event_id_a).sender(User::Bob).into_event()])
+        .events_after(vec![
+            f.text_msg("B").event_id(event_id!("$b")).sender(User::Bob).into_event(),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let timeline = TimelineBuilder::new(&room)
+        .with_focus(TimelineFocus::Event {
+            target: reaction_id.to_owned(),
+            num_context_events: 20,
+            thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: false },
+        })
+        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+        .build()
+        .await
+        .unwrap();
+
+    // The read marker is displayed after A, the closest previous visible event.
+    // Timeline: [date-divider, A, read-marker, B].
+    let items = timeline.items().await;
+    assert_eq!(items.len(), 4);
+    assert!(items[0].is_date_divider());
+    assert_eq!(items[1].as_event().unwrap().event_id(), Some(event_id_a));
+    assert_matches!(items[2].as_virtual().unwrap(), VirtualTimelineItem::ReadMarker);
+    assert_eq!(items[3].as_event().unwrap().event_id(), Some(event_id!("$b")));
 }

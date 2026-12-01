@@ -15,11 +15,10 @@
 // Allow UniFFI to use methods marked as `#[deprecated]`.
 #![allow(deprecated)]
 
-use std::{collections::HashMap, fmt::Write as _, fs, panic, sync::Arc};
+use std::{collections::HashMap, fmt::Write as _, fs, panic, pin::pin, sync::Arc};
 
 use anyhow::{Context, Result};
 use eyeball_im::VectorDiff;
-use futures_util::pin_mut;
 use matrix_sdk::{
     attachment::{
         AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo, Thumbnail,
@@ -56,6 +55,7 @@ use ruma::{
         room::message::{
             MessageType, RoomMessageEventContentWithoutRelation, TextMessageEventContent,
         },
+        sticker::StickerEventContent,
     },
 };
 use tokio::sync::Mutex;
@@ -351,7 +351,7 @@ impl Timeline {
         listener.on_update(vec![TimelineDiff::new(VectorDiff::Reset { values: timeline_items })]);
 
         Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
-            pin_mut!(timeline_stream);
+            let mut timeline_stream = pin!(timeline_stream);
 
             // Then forward new items.
             while let Some(diffs) = timeline_stream.next().await {
@@ -438,6 +438,34 @@ impl Timeline {
         Ok(())
     }
 
+    /// Get the ID of the closest visible event at or before the user's
+    /// `m.fully_read` marker, or the marker's own event ID if neither is
+    /// loaded.
+    ///
+    /// See [`matrix_sdk_ui::timeline::Timeline::fully_read_event_id`].
+    pub fn fully_read_event_id(&self) -> Option<String> {
+        self.inner.fully_read_event_id().map(|id| id.to_string())
+    }
+
+    /// Subscribe to changes of [`Self::fully_read_event_id`]. The listener is
+    /// called with the current value right away.
+    ///
+    /// See [`matrix_sdk_ui::timeline::Timeline::subscribe_fully_read_event_id`].
+    pub fn subscribe_to_fully_read_event_id(
+        &self,
+        listener: Box<dyn FullyReadEventIdListener>,
+    ) -> Arc<TaskHandle> {
+        let mut subscriber = self.inner.subscribe_fully_read_event_id();
+
+        listener.on_update(subscriber.get().map(|id| id.to_string()));
+
+        Arc::new(TaskHandle::new(get_runtime_handle().spawn(async move {
+            while let Some(event_id) = subscriber.next().await {
+                listener.on_update(event_id.map(|id| id.to_string()));
+            }
+        })))
+    }
+
     /// Returns the latest [`EventId`] in the timeline.
     pub async fn latest_event_id(&self) -> Option<String> {
         self.inner.latest_event_id().await.as_deref().map(ToString::to_string)
@@ -472,6 +500,34 @@ impl Timeline {
             Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
             Err(err) => {
                 error!("error when sending a message: {err}");
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Sends an already uploaded image as a sticker, such as one of the images
+    /// of an image pack.
+    ///
+    /// In a threaded timeline, the sticker is sent in the thread.
+    ///
+    /// # Arguments
+    ///
+    /// - `body` - A textual description of the sticker.
+    /// - `url` - The `mxc://` URL of the image.
+    /// - `info` - Metadata about the image, if known.
+    pub async fn send_sticker(
+        self: Arc<Self>,
+        body: String,
+        url: String,
+        info: Option<ImageInfo>,
+    ) -> Result<Arc<SendHandle>, ClientError> {
+        let info = info.map(Into::into).unwrap_or_default();
+        let content = StickerEventContent::new(body, info, url.into());
+
+        match self.inner.send(content.into()).await {
+            Ok(handle) => Ok(Arc::new(SendHandle::new(handle))),
+            Err(err) => {
+                error!("error when sending a sticker: {err}");
                 Err(err.into())
             }
         }
@@ -1013,6 +1069,11 @@ pub trait PaginationStatusListener: SyncOutsideWasm + SendOutsideWasm {
     fn on_update(&self, status: PaginationStatus);
 }
 
+#[matrix_sdk_ffi_macros::export(callback_interface)]
+pub trait FullyReadEventIdListener: SyncOutsideWasm + SendOutsideWasm {
+    fn on_update(&self, event_id: Option<String>);
+}
+
 #[derive(Clone, uniffi::Enum)]
 pub enum TimelineDiff {
     Append { values: Vec<Arc<TimelineItem>> },
@@ -1239,6 +1300,9 @@ pub struct EventTimelineItem {
     edit_send_state: Option<EventSendState>,
     /// Send state of our pending redaction of this event, if any.
     redaction_send_state: Option<EventSendState>,
+    /// The reason given with the redaction of this event, if any: from the
+    /// server, or from our own redaction while it is still pending.
+    redaction_reason: Option<String>,
     local_created_at: Option<u64>,
     read_receipts: HashMap<String, Receipt>,
     origin: Option<EventItemOrigin>,
@@ -1282,6 +1346,7 @@ impl From<matrix_sdk_ui::timeline::EventTimelineItem> for EventTimelineItem {
             local_send_state: item.send_state().map(|s| s.into()),
             edit_send_state: item.edit_send_state().map(|s| s.into()),
             redaction_send_state: item.redaction_send_state().map(|s| s.into()),
+            redaction_reason: item.redaction_reason().map(ToOwned::to_owned),
             local_created_at: item.local_created_at().map(|t| t.0.into()),
             read_receipts,
             origin: item.origin(),
@@ -1477,7 +1542,7 @@ pub enum VirtualTimelineItem {
     TimelineStart,
 }
 
-/// A [`TimelineItem`](super::TimelineItem) that doesn't correspond to an event.
+/// A [`TimelineItem`] that doesn't correspond to an event.
 #[derive(uniffi::Enum)]
 pub enum ReceiptType {
     Read,

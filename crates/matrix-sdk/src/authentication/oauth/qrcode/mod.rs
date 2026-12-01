@@ -23,11 +23,14 @@
 
 use std::sync::Arc;
 
-use as_variant::as_variant;
 pub use matrix_sdk_base::crypto::types::qr_login::{
     LoginQrCodeDecodeError, Msc4108IntentData, QrCodeData, QrCodeIntent, QrCodeIntentData,
 };
-use matrix_sdk_base::crypto::{SecretImportError, store::SecretsBundleExportError};
+use matrix_sdk_base::crypto::{
+    SecretImportError,
+    store::SecretsBundleExportError,
+    types::qr_login::{InvalidLengthError, QrCodeCreationError},
+};
 pub use oauth2::{
     ConfigurationError, DeviceCodeErrorResponse, DeviceCodeErrorResponseType, HttpClientError,
     RequestTokenError, StandardErrorResponse,
@@ -36,8 +39,10 @@ pub use oauth2::{
 use ruma::api::error::ErrorKind;
 use thiserror::Error;
 use tokio::sync::Mutex;
-use url::Url;
-pub use vodozemac::ecies::{Error as EciesError, MessageDecodeError as EciesMessageDecodeError};
+pub use vodozemac::{
+    ecies::{Error as EciesError, MessageDecodeError as EciesMessageDecodeError},
+    hpke::{Error as HpkeError, MessageDecodeError as HpkeMessageDecodeError},
+};
 
 mod grant;
 mod login;
@@ -48,11 +53,15 @@ mod secure_channel;
 pub use self::{
     grant::{GrantLoginProgress, GrantLoginWithGeneratedQrCode, GrantLoginWithScannedQrCode},
     login::{LoginProgress, LoginWithGeneratedQrCode, LoginWithQrCode},
-    messages::{LoginFailureReason, LoginProtocolType, QrAuthMessage},
+    messages::{
+        AuthorizationGrant, LoginFailureReason, LoginProtocolData, LoginProtocolType,
+        QrAuthMessage, UnknownLoginProtocol,
+    },
 };
 use super::CrossProcessRefreshLockError;
 #[cfg(doc)]
 use super::OAuth;
+pub use super::error::DeviceAuthorizationOAuthError;
 use crate::HttpError;
 
 /// The error type for failures while trying to log in a new device using a QR
@@ -70,8 +79,9 @@ pub enum QRCodeLoginError {
     LoginFailure {
         /// The reason, as signaled by the other device, for the login failure.
         reason: LoginFailureReason,
-        /// The homeserver that we attempted to log in to.
-        homeserver: Option<Url>,
+        /// The homeserver the other device suggested we use, either as a
+        /// server name or as a homeserver URL.
+        homeserver: Option<String>,
     },
 
     /// An unexpected message was received from the other device.
@@ -159,6 +169,11 @@ pub enum QRCodeGrantLoginError {
     #[error("Unsupported protocol: {0}")]
     UnsupportedProtocol(LoginProtocolType),
 
+    /// The homeserver doesn't support any of the login protocols that we can
+    /// offer to the new device.
+    #[error("The homeserver doesn't support any of the login protocols we can offer")]
+    NoSupportedProtocols,
+
     /// The requested device ID is already in use.
     #[error("The requested device ID is already in use")]
     DeviceIDAlreadyInUse,
@@ -209,43 +224,6 @@ impl From<SecretsBundleExportError> for QRCodeGrantLoginError {
     }
 }
 
-/// Error type describing failures in the interaction between the device
-/// attempting to log in and the OAuth 2.0 authorization server.
-#[derive(Debug, Error)]
-pub enum DeviceAuthorizationOAuthError {
-    /// A generic OAuth 2.0 error happened while we were attempting to register
-    /// the device with the OAuth 2.0 authorization server.
-    #[error(transparent)]
-    OAuth(#[from] crate::authentication::oauth::OAuthError),
-
-    /// The OAuth 2.0 server doesn't support the device authorization grant.
-    #[error("OAuth 2.0 server doesn't support the device authorization grant")]
-    NoDeviceAuthorizationEndpoint,
-
-    /// An error happened while we attempted to request a device authorization
-    /// from the OAuth 2.0 authorization server.
-    #[error(transparent)]
-    DeviceAuthorization(#[from] BasicRequestTokenError<HttpClientError<reqwest::Error>>),
-
-    /// An error happened while waiting for the access token to be issued and
-    /// sent to us by the OAuth 2.0 authorization server.
-    #[error(transparent)]
-    RequestToken(
-        #[from] RequestTokenError<HttpClientError<reqwest::Error>, DeviceCodeErrorResponse>,
-    ),
-}
-
-impl DeviceAuthorizationOAuthError {
-    /// If the [`DeviceAuthorizationOAuthError`] is of the
-    /// [`DeviceCodeErrorResponseType`] error variant, return it.
-    pub fn as_request_token_error(&self) -> Option<&DeviceCodeErrorResponseType> {
-        let error = as_variant!(self, DeviceAuthorizationOAuthError::RequestToken)?;
-        let request_token_error = as_variant!(error, RequestTokenError::ServerResponse)?;
-
-        Some(request_token_error.error())
-    }
-}
-
 /// Error type which describes failures when messages which are received over
 /// the secure channel fail to be decoded.
 #[derive(Debug, Error)]
@@ -253,13 +231,35 @@ pub enum MessageDecodeError {
     /// A received message has failed to be decoded.
     #[error(transparent)]
     Ecies(#[from] EciesMessageDecodeError),
+
+    /// A received message has failed to be decoded.
+    #[error(transparent)]
+    Hpke(#[from] HpkeMessageDecodeError),
+
     /// A message we received over the secure channel was not a valid UTF-8
     /// encoded string.
     #[error(transparent)]
     Utf8(#[from] std::str::Utf8Error),
+
     /// A message couldn't be deserialized from JSON.
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+
+    /// The sequence token of the rendezvous channel needs to be at most
+    /// [`u8::MAX`] bytes long, otherwise it can't be encoded as additional
+    /// authenticated data.
+    #[error("The sequence token is too long")]
+    TooLongSequenceToken(InvalidLengthError),
+
+    /// The base URL of the homeserver needs to be at most [`u8::MAX`] bytes
+    /// long, otherwise it can't be encoded as additional authenticated data.
+    #[error("The base URL of the homeserver is too long")]
+    TooLongBaseUrl(InvalidLengthError),
+
+    /// The rendezvous ID of the channel needs to be at most [`u8::MAX`] bytes
+    /// long, otherwise it can't be encoded as additional authenticated data.
+    #[error("The rendezvous ID is too long")]
+    TooLongRendezvousId(InvalidLengthError),
 }
 
 /// Error type for decryption failures of the secure channel.
@@ -268,6 +268,9 @@ pub enum DecryptionError {
     /// A ECIES message failed to be decrypted.
     #[error(transparent)]
     Ecies(#[from] EciesError),
+    /// A HPKE message failed to be decrypted.
+    #[error(transparent)]
+    Hpke(#[from] HpkeError),
 }
 
 /// Error type for failures in when receiving or sending messages over the
@@ -319,9 +322,13 @@ pub enum SecureChannelError {
     )]
     CannotReceiveCheckCode,
 
-    #[error("The QR code specifies an unsupported protocol version")]
     /// The QR code specifies an unsupported protocol version.
+    #[error("The QR code specifies an unsupported protocol version")]
     UnsupportedQrCodeType,
+
+    /// The QR code couldn't have been created.
+    #[error(transparent)]
+    QrCodeCreationError(#[from] QrCodeCreationError),
 }
 
 /// Metadata to be used with [`LoginProgress::EstablishingSecureChannel`] or
@@ -430,7 +437,7 @@ pub enum SenderError {
     CannotSend,
 }
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(all(test, not(target_family = "wasm"), feature = "unstable-msc4388"))]
 mod tests {
     use matrix_sdk_test::async_test;
     use serde_json::json;

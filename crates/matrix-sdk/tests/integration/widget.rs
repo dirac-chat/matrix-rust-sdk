@@ -35,17 +35,17 @@ use matrix_sdk_base::crypto::CollectStrategy;
 use matrix_sdk_common::{
     deserialized_responses::EncryptionInfo, executor::spawn, locks::Mutex, timeout::timeout,
 };
-use matrix_sdk_test::{ALICE, BOB, JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{
+    JoinedRoomBuilder, TestDevice, TestRoom, User, async_test, event_factory::EventFactory,
+};
 use ruma::{
-    OwnedRoomId, device_id, event_id,
+    event_id,
     events::{
         AnySyncStateEvent, AnyToDeviceEvent, MessageLikeEventType, StateEventType,
         room::{member::MembershipState, message::RoomMessageEventContent},
     },
-    owned_room_id, room_id,
     serde::{Base64, JsonObject, Raw},
     to_device::DeviceIdOrAllDevices,
-    user_id,
 };
 use serde::Serialize;
 use serde_json::{Value as JsonValue, Value, json};
@@ -53,7 +53,7 @@ use strass::assert_let;
 use tracing::error;
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{method, path_regex},
+    matchers::{body_json, method, path_regex},
 };
 
 use crate::{recipients_of, record_sent_encrypted_to_device};
@@ -69,7 +69,6 @@ macro_rules! json_string {
 type HandledDeviceEventMutex = Arc<Mutex<(Option<Raw<AnyToDeviceEvent>>, Option<EncryptionInfo>)>>;
 
 const WIDGET_ID: &str = "test-widget";
-static ROOM_ID: LazyLock<OwnedRoomId> = LazyLock::new(|| owned_room_id!("!a98sd12bjh:example.org"));
 
 struct DummyCapabilitiesProvider;
 
@@ -87,7 +86,7 @@ async fn run_test_driver(
     let mock_server = MatrixMockServer::new().await;
     let client = mock_server.client_builder().build().await;
 
-    let room = mock_server.sync_joined_room(&client, &ROOM_ID).await;
+    let room = mock_server.sync_default_joined_room(&client).await;
 
     if is_room_e2ee {
         mock_server.mock_room_state_encryption().encrypted().mount().await;
@@ -127,7 +126,7 @@ async fn run_test_driver_e2e_with_room_encryption(
     mock_server.mock_crypto_endpoints_preset().await;
     let (alice, bob) = mock_server.set_up_alice_and_bob_for_encryption().await;
 
-    let room = mock_server.sync_joined_room(&alice, &ROOM_ID).await;
+    let room = mock_server.sync_default_joined_room(&alice).await;
 
     if is_room_e2ee {
         mock_server.mock_room_state_encryption().encrypted().mount().await;
@@ -252,9 +251,9 @@ static HELLO_EVENT: LazyLock<JsonValue> = LazyLock::new(|| {
         },
         "event_id": "$msda7m0df9E9op3",
         "origin_server_ts": 152037280,
-        "sender": "@example:localhost",
+        "sender": User::Default,
         "type": "m.room.message",
-        "room_id": &*ROOM_ID,
+        "room_id": TestRoom::Default,
     })
 });
 
@@ -266,10 +265,10 @@ static TOMBSTONE_EVENT: LazyLock<JsonValue> = LazyLock::new(|| {
         },
         "event_id": "$foun39djjod0f",
         "origin_server_ts": 152039280,
-        "sender": "@bob:localhost",
+        "sender": User::Bob,
         "state_key": "",
         "type": "m.room.tombstone",
-        "room_id": &*ROOM_ID,
+        "room_id": TestRoom::Default,
     })
 });
 
@@ -305,7 +304,7 @@ async fn test_read_messages() {
     mock_server
         .mock_room_messages()
         .match_limit(2)
-        .respond_with(ResponseTemplate::new(200).set_body_json(response_json))
+        .ok_json(response_json)
         .mock_once()
         .mount()
         .await;
@@ -356,7 +355,7 @@ async fn test_read_messages_with_msgtype_capabilities() {
     // No messages from the driver
     assert_matches!(recv_message(&driver_handle).now_or_never(), None);
 
-    let f = EventFactory::new().room(&ROOM_ID).sender(user_id!("@example:localhost"));
+    let f = EventFactory::new().default_room().sender(User::Default);
 
     let end = "t47409-4357353_219380_26003_2269";
     let chunk2 = vec![
@@ -416,15 +415,15 @@ async fn test_read_room_members() {
     // No further messages from the driver yet
     assert_matches!(recv_message(&driver_handle).now_or_never(), None);
 
-    let f = EventFactory::new().room(&ROOM_ID);
+    let f = EventFactory::new().default_room();
 
     let leave_event = f
-        .member(user_id!("@example:localhost"))
+        .member(User::Default)
         .membership(MembershipState::Leave)
         .previous(MembershipState::Join)
         .into_raw_timeline();
     let join_event = f
-        .member(user_id!("@example:localhost"))
+        .member(User::Default)
         .membership(MembershipState::Join)
         .previous(MembershipState::Leave)
         .into_raw_timeline();
@@ -437,7 +436,7 @@ async fn test_read_room_members() {
     mock_server
         .mock_room_messages()
         .match_limit(3)
-        .respond_with(ResponseTemplate::new(200).set_body_json(response_json))
+        .ok_json(response_json)
         .mock_once()
         .mount()
         .await;
@@ -496,14 +495,14 @@ async fn test_receive_live_events() {
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_joined_room(
-                JoinedRoomBuilder::new(&ROOM_ID)
+                JoinedRoomBuilder::default()
                     // text message from alice - matches filter #2
-                    .add_timeline_event(f.text_msg("simple text message").sender(&ALICE))
+                    .add_timeline_event(f.text_msg("simple text message").sender(User::Alice))
                     // emote from alice - doesn't match
-                    .add_timeline_event(f.emote("emote message").sender(&ALICE))
+                    .add_timeline_event(f.emote("emote message").sender(User::Alice))
                     // pointless member event - matches filter #4
                     .add_timeline_event(
-                        f.member(user_id!("@example:localhost"))
+                        f.member(User::Default)
                             .membership(MembershipState::Join)
                             .previous(MembershipState::Join),
                     )
@@ -511,18 +510,16 @@ async fn test_receive_live_events() {
                     // `#@example:localhost` bit is about the state_key, not the
                     // sender
                     .add_timeline_event(
-                        f.member(user_id!("@example:localhost"))
-                            .banned(&ALICE)
-                            .previous(MembershipState::Join),
+                        f.member(User::Default).banned(User::Alice).previous(MembershipState::Join),
                     )
                     // set room topic - doesn't match
-                    .add_timeline_event(f.room_topic("new room topic").sender(&BOB))
+                    .add_timeline_event(f.room_topic("new room topic").sender(User::Bob))
                     // set room name - matches filter #3
-                    .add_timeline_event(f.room_name("New Room Name").sender(&BOB)),
+                    .add_timeline_event(f.room_name("New Room Name").sender(User::Bob)),
             );
             // to device message - doesn't match
             sync_builder.add_to_device_event(json!({
-              "sender": "@alice:example.com",
+              "sender": User::Alice,
               "type": "m.not_matching.to.device",
               "content": {
                 "a": "test",
@@ -530,7 +527,7 @@ async fn test_receive_live_events() {
             }));
             // to device message - matches filter #6
             sync_builder.add_to_device_event(json!({
-                    "sender": "@alice:example.com",
+                    "sender": User::Alice,
                     "type": "my.custom.to.device",
                     "content": {
                       "a": "test",
@@ -556,22 +553,22 @@ async fn test_receive_live_events() {
     assert_eq!(events[0]["api"], "toWidget");
     assert_eq!(events[0]["action"], "send_event");
     assert_eq!(events[0]["data"]["type"], "m.room.message");
-    assert_eq!(events[0]["data"]["room_id"], ROOM_ID.as_str());
+    assert_eq!(events[0]["data"]["room_id"], TestRoom::Default);
     assert_eq!(events[0]["data"]["content"]["msgtype"], "m.text");
     assert_eq!(events[0]["data"]["content"]["body"], "simple text message");
 
     assert_eq!(events[1]["api"], "toWidget");
     assert_eq!(events[1]["action"], "send_event");
     assert_eq!(events[1]["data"]["type"], "m.room.member");
-    assert_eq!(events[1]["data"]["room_id"], ROOM_ID.as_str());
-    assert_eq!(events[1]["data"]["state_key"], "@example:localhost");
+    assert_eq!(events[1]["data"]["room_id"], TestRoom::Default);
+    assert_eq!(events[1]["data"]["state_key"], User::Default);
     assert_eq!(events[1]["data"]["content"]["membership"], "join");
     assert_eq!(events[1]["data"]["unsigned"]["prev_content"]["membership"], "join");
 
     assert_eq!(events[2]["api"], "toWidget");
     assert_eq!(events[2]["action"], "send_event");
     assert_eq!(events[2]["data"]["type"], "m.room.name");
-    assert_eq!(events[2]["data"]["sender"], BOB.as_str());
+    assert_eq!(events[2]["data"]["sender"], User::Bob);
     assert_eq!(events[2]["data"]["content"]["name"], "New Room Name");
 
     assert_eq!(to_device["api"], "toWidget");
@@ -602,13 +599,12 @@ async fn test_block_clear_to_device_in_e2ee_room() {
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_to_device_event(json!({
-                    "sender": "@alice:example.com",
-                    "type": "my.custom.to.device",
-                    "content": {
-                      "a": "test",
-                    }
-                  }
-            ));
+                "sender": User::Alice,
+                "type": "my.custom.to.device",
+                "content": {
+                    "a": "test",
+                }
+            }));
         })
         .await;
 
@@ -620,6 +616,9 @@ async fn test_block_clear_to_device_in_e2ee_room() {
 #[async_test]
 async fn test_accept_encrypted_to_device_in_e2ee_room() {
     let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let alice_id = alice.user_id().unwrap();
+    let alice_device_id = alice.device_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
 
     negotiate_capabilities(
         &driver_handle,
@@ -627,12 +626,8 @@ async fn test_accept_encrypted_to_device_in_e2ee_room() {
     )
     .await;
 
-    let bob_alice_device = bob
-        .encryption()
-        .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let bob_alice_device =
+        bob.encryption().get_device(alice_id, alice_device_id).await.unwrap().unwrap();
 
     let content_raw = Raw::new(&json!({
         "call_id": "",
@@ -641,7 +636,7 @@ async fn test_accept_encrypted_to_device_in_e2ee_room() {
     .cast_unchecked();
 
     let event_synced_future =
-        mock_server.mock_capture_put_to_device_then_sync_back(bob.user_id().unwrap(), &alice).await;
+        mock_server.mock_capture_put_to_device_then_sync_back(bob_id, &alice).await;
 
     bob.encryption()
         .encrypt_and_send_raw_to_device(
@@ -665,7 +660,7 @@ async fn test_accept_encrypted_to_device_in_e2ee_room() {
     let data = msg["data"].as_object().unwrap();
     assert_eq!(data["type"], "my.custom.to.device");
     assert_eq!(data["content"]["call_id"], "");
-    assert_eq!(data["sender"], "@bob:example.org");
+    assert_eq!(data["sender"], bob_id.as_str());
     // The message was received encrypted, so the widget is told so.
     assert_eq!(data["encrypted"], true);
     // Only these 4 fields should be exposed to the widget (no
@@ -680,6 +675,9 @@ async fn test_accept_encrypted_to_device_in_e2ee_room() {
 async fn test_encrypted_to_device_flag_in_clear_room() {
     let (alice, bob, mock_server, driver_handle) =
         run_test_driver_e2e_with_room_encryption(false, false).await;
+    let alice_id = alice.user_id().unwrap();
+    let alice_device_id = alice.device_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
 
     negotiate_capabilities(
         &driver_handle,
@@ -687,12 +685,8 @@ async fn test_encrypted_to_device_flag_in_clear_room() {
     )
     .await;
 
-    let bob_alice_device = bob
-        .encryption()
-        .get_device(alice.user_id().unwrap(), alice.device_id().unwrap())
-        .await
-        .unwrap()
-        .unwrap();
+    let bob_alice_device =
+        bob.encryption().get_device(alice_id, alice_device_id).await.unwrap().unwrap();
 
     let content_raw = Raw::new(&json!({
         "call_id": "",
@@ -721,7 +715,7 @@ async fn test_encrypted_to_device_flag_in_clear_room() {
 
     let data = msg["data"].as_object().unwrap();
     assert_eq!(data["type"], "my.custom.to.device");
-    assert_eq!(data["sender"], "@bob:example.org");
+    assert_eq!(data["sender"], bob_id.as_str());
     // Even though the room is in the clear, the message arrived encrypted.
     assert_eq!(data["encrypted"], true);
     assert_eq!(data.len(), 4);
@@ -746,7 +740,7 @@ async fn test_spoofed_encrypted_flag_is_ignored() {
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_to_device_event(json!({
-                "sender": "@alice:example.com",
+                "sender": User::Alice,
                 "type": "my.custom.to.device",
                 // Forged flag that a malicious sender might inject.
                 "encrypted": true,
@@ -781,29 +775,23 @@ async fn test_should_block_internal_to_device() {
     )
     .await;
 
-    let room_id = room_id!("!room_id:localhost");
-
     let alice_user_id = alice.user_id().unwrap();
-    let f = EventFactory::new().room(room_id);
+    let f = EventFactory::new().default_room();
 
     // Let's emulate what `MatrixMockServer::sync_joined_room()` does.
-    mock_server
-        .mock_sync()
-        .ok_and_run(&bob, |builder| {
-            builder.add_joined_room(
-                JoinedRoomBuilder::new(room_id)
-                    .add_state_event(f.room_encryption().sender(*BOB))
-                    .add_state_event(
-                        f.member(alice_user_id).sender(alice_user_id).display_name("Alice"),
-                    ),
-            );
-        })
+    let room_bob_pov = mock_server
+        .sync_room(
+            &bob,
+            JoinedRoomBuilder::default()
+                .add_state_event(f.room_encryption().sender(User::Bob))
+                .add_state_event(f.member(alice_user_id).display_name("Alice")),
+        )
         .await;
 
     // Needed for the message to be sent in an encrypted room
     mock_server
         .mock_get_members()
-        .ok(vec![f.member(alice_user_id).sender(alice_user_id).display_name("Alice").into_raw()])
+        .ok(vec![f.member(alice_user_id).display_name("Alice").into_raw()])
         .mock_once()
         .mount()
         .await;
@@ -812,7 +800,6 @@ async fn test_should_block_internal_to_device() {
         mock_server.mock_capture_put_to_device(bob.user_id().unwrap()).await;
 
     let msg = RoomMessageEventContent::text_plain("Hello world");
-    let room_bob_pov = bob.get_room(room_id).unwrap();
 
     // We don't need to mock the room send end point for our test, just let the
     // event in queue the important part is the room key
@@ -838,15 +825,15 @@ async fn test_should_block_internal_to_device() {
 async fn test_receive_state() {
     let (client, mock_server, driver_handle) = run_test_driver(false, false).await;
 
-    let f = EventFactory::new().room(&ROOM_ID);
-    let name_event_1: Raw<AnySyncStateEvent> = f.room_name("room name").sender(&BOB).into();
+    let f = EventFactory::new().default_room();
+    let name_event_1: Raw<AnySyncStateEvent> = f.room_name("room name").sender(User::Bob).into();
 
     mock_server
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_joined_room(
                 // set room name - matches filter
-                JoinedRoomBuilder::new(&ROOM_ID).add_state_event(name_event_1),
+                JoinedRoomBuilder::default().add_state_event(name_event_1),
             );
         })
         .await;
@@ -863,25 +850,26 @@ async fn test_receive_state() {
     assert_eq!(msg["action"], "update_state");
     assert_eq!(msg["data"]["state"].as_array().unwrap().len(), 1);
     assert_eq!(msg["data"]["state"][0]["type"], "m.room.name");
-    assert_eq!(msg["data"]["state"][0]["room_id"], ROOM_ID.as_str());
-    assert_eq!(msg["data"]["state"][0]["sender"], BOB.as_str());
+    assert_eq!(msg["data"]["state"][0]["room_id"], TestRoom::Default);
+    assert_eq!(msg["data"]["state"][0]["sender"], User::Bob);
     assert_eq!(msg["data"]["state"][0]["state_key"], "");
     assert_eq!(msg["data"]["state"][0]["content"]["name"], "room name");
     // No further messages from the driver yet
     assert_matches!(recv_message(&driver_handle).now_or_never(), None);
 
-    let topic_event: Raw<AnySyncStateEvent> = f.room_topic("new room topic").sender(&BOB).into();
-    let name_event_2 = f.room_name("new room name").sender(&BOB);
+    let topic_event: Raw<AnySyncStateEvent> =
+        f.room_topic("new room topic").sender(User::Bob).into();
+    let name_event_2 = f.room_name("new room name").sender(User::Bob);
     let name_event_3: Raw<AnySyncStateEvent> =
-        f.room_name("even newer room name").sender(&BOB).into();
+        f.room_name("even newer room name").sender(User::Bob).into();
 
     mock_server
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_joined_room(
-                JoinedRoomBuilder::new(&ROOM_ID)
+                JoinedRoomBuilder::default()
                     // text message from alice - doesn't match
-                    .add_timeline_event(f.text_msg("simple text message").sender(&ALICE))
+                    .add_timeline_event(f.text_msg("simple text message").sender(User::Alice))
                     // set room topic - doesn't match
                     .add_timeline_event(topic_event.clone().cast())
                     .add_state_event(topic_event)
@@ -909,8 +897,8 @@ async fn test_receive_state() {
     assert_eq!(msg["api"], "toWidget");
     assert_eq!(msg["data"]["state"].as_array().unwrap().len(), 1);
     assert_eq!(msg["data"]["state"][0]["type"], "m.room.name");
-    assert_eq!(msg["data"]["state"][0]["room_id"], ROOM_ID.as_str());
-    assert_eq!(msg["data"]["state"][0]["sender"], BOB.as_str());
+    assert_eq!(msg["data"]["state"][0]["room_id"], TestRoom::Default);
+    assert_eq!(msg["data"]["state"][0]["sender"], User::Bob);
     assert_eq!(msg["data"]["state"][0]["state_key"], "");
     assert_eq!(msg["data"]["state"][0]["content"]["name"], "even newer room name");
 
@@ -918,8 +906,8 @@ async fn test_receive_state() {
     assert_eq!(msg["api"], "toWidget");
     assert_eq!(msg["action"], "send_event");
     assert_eq!(msg["data"]["type"], "m.room.name");
-    assert_eq!(msg["data"]["room_id"], ROOM_ID.as_str());
-    assert_eq!(msg["data"]["sender"], BOB.as_str());
+    assert_eq!(msg["data"]["room_id"], TestRoom::Default);
+    assert_eq!(msg["data"]["sender"], User::Bob);
     assert_eq!(msg["data"]["state_key"], "");
     assert_eq!(msg["data"]["content"]["name"], "new room name");
 
@@ -927,8 +915,8 @@ async fn test_receive_state() {
     assert_eq!(msg["api"], "toWidget");
     assert_eq!(msg["action"], "send_event");
     assert_eq!(msg["data"]["type"], "m.room.name");
-    assert_eq!(msg["data"]["room_id"], ROOM_ID.as_str());
-    assert_eq!(msg["data"]["sender"], BOB.as_str());
+    assert_eq!(msg["data"]["room_id"], TestRoom::Default);
+    assert_eq!(msg["data"]["sender"], User::Bob);
     assert_eq!(msg["data"]["state_key"], "");
     assert_eq!(msg["data"]["content"]["name"], "even newer room name");
 }
@@ -1024,9 +1012,9 @@ async fn test_send_delayed_message_event() {
         .mock_room_send()
         .match_delayed_event(Duration::from_millis(1000))
         .for_type(MessageLikeEventType::RoomMessage)
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .ok_json(json!({
             "delay_id": "1234",
-        })))
+        }))
         .mock_once()
         .mount()
         .await;
@@ -1070,9 +1058,9 @@ async fn test_send_delayed_state_event() {
         .mock_room_send_state()
         .match_delayed_event(Duration::from_millis(1000))
         .for_type(StateEventType::RoomName)
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+        .ok_json(json!({
             "delay_id": "1234",
-        })))
+        }))
         .mock_once()
         .mount()
         .await;
@@ -1114,10 +1102,13 @@ async fn test_fail_sending_delay_rate_limit() {
 
     mock_server
         .mock_room_send()
-        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
-            "errcode": "M_LIMIT_EXCEEDED",
-            "error": "Sending too many delay events"
-        })))
+        .respond_with_code_and_json(
+            400,
+            json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Sending too many delay events"
+            }),
+        )
         .mock_once()
         .mount()
         .await;
@@ -1313,11 +1304,48 @@ async fn test_send_redaction() {
     let msg = recv_message(&driver_handle).await;
     assert_eq!(msg["api"], "fromWidget");
     assert_eq!(msg["action"], "send_event");
-    let redact_event_id = msg["response"]["event_id"].as_str().unwrap();
-    let redact_room_id = msg["response"]["room_id"].as_str().unwrap();
+    assert_eq!(msg["response"]["event_id"], "$redact_event_id");
+    assert_eq!(msg["response"]["room_id"], TestRoom::Default);
+}
 
-    assert_eq!(redact_event_id, "$redact_event_id");
-    assert_eq!(redact_room_id, "!a98sd12bjh:example.org");
+/// A non-redaction event with a `redacts` field in its content must be sent as
+/// is, and must not trigger a redaction (which would bypass the
+/// `m.room.redaction` capability check).
+#[async_test]
+async fn test_non_redaction_event_with_redacts_field_is_not_a_redaction() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    // Only allowed to send `m.room.message`, not `m.room.redaction`.
+    negotiate_capabilities(&driver_handle, json!(["org.matrix.msc2762.send.event:m.room.message"]))
+        .await;
+
+    mock_server.mock_room_redact().ok(event_id!("$redact_event_id")).never().mount().await;
+    mock_server
+        .mock_room_send()
+        .for_type("m.room.message".into())
+        .ok(event_id!("$foobar"))
+        .mock_once()
+        .mount()
+        .await;
+
+    send_request(
+        &driver_handle,
+        "send-room-message-with-redacts",
+        "send_event",
+        json!({
+            "type": "m.room.message",
+            "content": {
+                "msgtype": "m.text",
+                "body": "Not a redaction",
+                "redacts": "$1234",
+            },
+        }),
+    );
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["api"], "fromWidget");
+    assert_eq!(msg["action"], "send_event");
+    assert_eq!(msg["response"]["event_id"], "$foobar");
 }
 
 async fn send_to_device_test_helper(
@@ -1362,8 +1390,8 @@ async fn test_send_to_device_event() {
             "type":"my.custom.to_device_type",
             "encrypted": false,
             "messages":{
-                "@username:test.org": {
-                    "DEVICEID": {
+                User::Alice: {
+                    TestDevice::Default: {
                         "param1":"test",
                     },
                 },
@@ -1383,8 +1411,8 @@ async fn test_error_to_device_event_no_permission() {
             "type": "my.unallowed_type",
             "encrypted": false,
             "messages": {
-                "@username:test.org": {
-                    "DEVICEID": {
+                User::Alice: {
+                    TestDevice::Default: {
                         "param1":"test",
                     },
                 },
@@ -1401,6 +1429,11 @@ async fn test_error_to_device_event_no_permission() {
 async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
     let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
     let carl = mock_server.set_up_carl_for_encryption(&alice, &bob).await;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
+    let bob_device_id = bob.device_id().unwrap();
+    let carl_id = carl.user_id().unwrap();
+    let carl_device_id = carl.device_id().unwrap();
 
     negotiate_capabilities(
         &driver_handle,
@@ -1413,13 +1446,13 @@ async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            bob.user_id().unwrap().to_string(): {
-                bob.device_id().unwrap().to_string(): {
+            bob_id: {
+                bob_device_id: {
                     "param1":"test",
                 },
             },
-            carl.user_id().unwrap().to_string(): {
-                carl.device_id().unwrap().to_string(): {
+            carl_id: {
+                carl_device_id: {
                     "param1":"test",
                 },
             },
@@ -1428,8 +1461,7 @@ async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
 
     let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
 
-    let guard =
-        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let guard = mock_server.capture_put_to_device_traffic(alice_id, queue.clone()).await;
 
     let bob_received: Arc<Mutex<(Option<AnyToDeviceEvent>, Option<EncryptionInfo>)>> =
         Default::default();
@@ -1490,15 +1522,18 @@ async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
 #[async_test]
 async fn test_send_encrypted_to_device_with_wildcard_expands_to_all_devices() {
     let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let bob_id = bob.user_id().unwrap();
+    let bob_device1_id = bob.device_id().unwrap();
 
-    let bob_2 = mock_server
-        .set_up_new_device_for_encryption(&bob, device_id!("BOB2BOB2"), vec![&alice])
+    let bob_device2_id = TestDevice::Alt2;
+    let _bob_2 = mock_server
+        .set_up_new_device_for_encryption(&bob, bob_device2_id.into(), vec![&alice])
         .await;
 
     mock_server
         .mock_sync()
         .ok_and_run(&alice, |builder| {
-            builder.add_change_device(bob.user_id().unwrap());
+            builder.add_change_device(bob_id);
         })
         .await;
 
@@ -1513,7 +1548,7 @@ async fn test_send_encrypted_to_device_with_wildcard_expands_to_all_devices() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            bob.user_id().unwrap().to_string(): {
+            bob_id: {
                 "*": {
                     "param1":"test",
                 },
@@ -1540,10 +1575,10 @@ async fn test_send_encrypted_to_device_with_wildcard_expands_to_all_devices() {
     assert_eq!(
         recipients_of(&sent_messages[0]),
         BTreeMap::from([(
-            bob.user_id().unwrap().to_owned(),
+            bob_id.into(),
             BTreeSet::from([
-                DeviceIdOrAllDevices::DeviceId(bob.device_id().unwrap().to_owned()),
-                DeviceIdOrAllDevices::DeviceId(bob_2.device_id().unwrap().to_owned()),
+                DeviceIdOrAllDevices::DeviceId(bob_device1_id.into()),
+                DeviceIdOrAllDevices::DeviceId(bob_device2_id.into()),
             ]),
         )])
     );
@@ -1555,15 +1590,18 @@ async fn test_send_encrypted_to_device_with_wildcard_expands_to_all_devices() {
 #[async_test]
 async fn test_send_encrypted_to_device_wildcard_edge_cases() {
     let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let bob_id = bob.user_id().unwrap();
+    let bob_device1_id = bob.device_id().unwrap();
 
-    let bob_2 = mock_server
-        .set_up_new_device_for_encryption(&bob, device_id!("BOB2BOB2"), vec![&alice])
+    let bob_device2_id = TestDevice::Alt2;
+    let _bob_2 = mock_server
+        .set_up_new_device_for_encryption(&bob, bob_device2_id.into(), vec![&alice])
         .await;
 
     mock_server
         .mock_sync()
         .ok_and_run(&alice, |builder| {
-            builder.add_change_device(bob.user_id().unwrap());
+            builder.add_change_device(bob_id);
         })
         .await;
 
@@ -1578,7 +1616,7 @@ async fn test_send_encrypted_to_device_wildcard_edge_cases() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            bob.user_id().unwrap().to_string(): {
+            bob_id: {
                 "*": {
                     "param1":"test",
                 },
@@ -1586,7 +1624,7 @@ async fn test_send_encrypted_to_device_wildcard_edge_cases() {
                     "param1":"test",
                 },
             },
-            "@carl:example.org": {
+            User::Carol: {
                 "*": {
                     "param1":"test",
                 },
@@ -1615,10 +1653,10 @@ async fn test_send_encrypted_to_device_wildcard_edge_cases() {
     assert_eq!(
         recipients_of(&sent_messages[0]),
         BTreeMap::from([(
-            bob.user_id().unwrap().to_owned(),
+            bob_id.into(),
             BTreeSet::from([
-                DeviceIdOrAllDevices::DeviceId(bob.device_id().unwrap().to_owned()),
-                DeviceIdOrAllDevices::DeviceId(bob_2.device_id().unwrap().to_owned()),
+                DeviceIdOrAllDevices::DeviceId(bob_device1_id.into()),
+                DeviceIdOrAllDevices::DeviceId(bob_device2_id.into()),
             ]),
         )])
     );
@@ -1639,7 +1677,7 @@ async fn test_send_encrypted_to_device_event_unknown_device() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            "@carl:example.org": {
+            User::Carol: {
                 "UNKNOWN_DEVICE": {
                     "param1":"test",
                 },
@@ -1657,13 +1695,11 @@ async fn test_send_encrypted_to_device_event_unknown_device() {
     let response = msg["response"].clone();
     assert_eq!(
         response,
-        json!(
-            {
-                "failures": {
-                    "@carl:example.org": ["UNKNOWN_DEVICE"]
-                }
+        json!({
+            "failures": {
+                User::Carol: ["UNKNOWN_DEVICE"]
             }
-        )
+        })
     );
 }
 
@@ -1706,8 +1742,8 @@ async fn test_send_internal_to_device_event() {
         let data = json!({
             "type": internal_type,
             "messages": {
-                bob.user_id().unwrap().to_string(): {
-                    bob.device_id().unwrap().to_string(): {
+                bob.user_id().unwrap(): {
+                    bob.device_id().unwrap(): {
                         "foo":"bar",
                     },
                 },
@@ -1744,13 +1780,13 @@ async fn test_send_encrypted_to_device_event_partial_error() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            "@carl:example.org": {
+            User::Carol: {
                 "UNKNOWN_DEVICE": {
                     "param1":"test",
                 },
             },
-            bob.user_id().unwrap().to_string(): {
-                bob.device_id().unwrap().to_string(): {
+            bob.user_id().unwrap(): {
+                bob.device_id().unwrap(): {
                     "param1":"test",
                 },
             },
@@ -1765,7 +1801,11 @@ async fn test_send_encrypted_to_device_event_partial_error() {
     // It was sent to bob even though other recipients failed
     let event_as_sent_by_alice = event_as_sent_by_alice.await.deserialize().unwrap();
     drop(guard);
-    assert_eq!(event_as_sent_by_alice.algorithm().as_str(), "m.olm.v1.curve25519-aes-sha2");
+    let algorithm = event_as_sent_by_alice.algorithm();
+    assert!(
+        algorithm.as_str() == "m.olm.v1.curve25519-aes-sha2"
+            || algorithm.as_str() == "m.olm.v2.curve25519-aes-sha2"
+    );
 
     // Receive the response
     let msg = recv_message(&driver_handle).await;
@@ -1775,19 +1815,19 @@ async fn test_send_encrypted_to_device_event_partial_error() {
     let response = msg["response"].clone();
     assert_eq!(
         response,
-        json!(
-            {
-                "failures": {
-                    "@carl:example.org": ["UNKNOWN_DEVICE"]
-                }
+        json!({
+            "failures": {
+                User::Carol: ["UNKNOWN_DEVICE"]
             }
-        )
+        })
     );
 }
 
 #[async_test]
 async fn test_send_encrypted_to_device_event_server_error() {
     let (_, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let bob_id = bob.user_id().unwrap();
+    let bob_device_id = bob.device_id().unwrap();
 
     negotiate_capabilities(
         &driver_handle,
@@ -1800,8 +1840,8 @@ async fn test_send_encrypted_to_device_event_server_error() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-            bob.user_id().unwrap().to_string(): {
-                bob.device_id().unwrap().to_string(): {
+            bob_id: {
+                bob_device_id: {
                     "param1":"test",
                 },
             },
@@ -1823,7 +1863,7 @@ async fn test_send_encrypted_to_device_event_server_error() {
         json!(
             {
                 "failures": {
-                    bob.user_id().unwrap().to_string(): [bob.device_id().unwrap().to_string()]
+                    bob_id: [bob_device_id]
                 }
             }
         )
@@ -1835,8 +1875,12 @@ async fn test_send_encrypted_to_device_event_server_error() {
 #[async_test]
 async fn test_send_encrypted_to_device_different_content() {
     let (alice, bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let bob_id = bob.user_id().unwrap();
+    let bob_device_id = bob.device_id().unwrap();
 
     let carl = mock_server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap();
+    let carl_device_id = carl.device_id().unwrap();
 
     negotiate_capabilities(
         &driver_handle,
@@ -1849,14 +1893,14 @@ async fn test_send_encrypted_to_device_different_content() {
     let data = json!({
         "type": "my.custom.to_device_type",
         "messages": {
-             carl.user_id().unwrap().to_string(): {
-                carl.device_id().unwrap().to_string(): {
+             carl_id: {
+                carl_device_id: {
                     "param1":"This for carl",
                     "param2": "val",
                 },
             },
-            bob.user_id().unwrap().to_string(): {
-                bob.device_id().unwrap().to_string(): {
+            bob_id: {
+                bob_device_id: {
                     "param1":"This for bob",
                     "param2":"val",
                 },
@@ -2017,10 +2061,13 @@ async fn test_get_rtc_transports() {
 
     negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4515.rtc_transports"])).await;
 
+    // The homeserver advertises both the current `m.livekit` and the legacy
+    // `livekit` transport types, both must be forwarded unchanged.
     Mock::given(method("GET"))
         .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "rtc_transports": [
+                { "type": "m.livekit", "url": "wss://livekit.example.com" },
                 { "type": "livekit", "livekit_service_url": "https://livekit-jwt.example.com" }
             ]
         })))
@@ -2043,6 +2090,7 @@ async fn test_get_rtc_transports() {
         response["response"],
         json!({
             "rtc_transports": [
+                { "type": "m.livekit", "url": "wss://livekit.example.com" },
                 { "type": "livekit", "livekit_service_url": "https://livekit-jwt.example.com" }
             ]
         })
@@ -2115,7 +2163,7 @@ async fn test_get_rtc_transports_falls_back_to_well_known() {
         response["response"],
         json!({
             "rtc_transports": [
-                { "type": "livekit", "livekit_service_url": "https://livekit.example.com" }
+                { "type": "m.livekit", "url": "wss://livekit.example.com" }
             ]
         })
     );
@@ -2140,6 +2188,278 @@ async fn test_get_rtc_transports_without_permission() {
     assert_eq!(
         response["response"]["error"]["message"].as_str().unwrap(),
         "Not allowed: missing the org.matrix.msc4515.rtc_transports capability."
+    );
+}
+
+#[async_test]
+async fn test_rtc_livekit_get_token() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4533.rtc_livekit_get_token"]))
+        .await;
+
+    let request_data = json!({
+        "server_name": "example.org",
+        "url": "wss://livekit.example.org",
+        "room_id": "!1:example.org",
+        "slot_id": "m.call",
+        "member_id": "member-id",
+    });
+
+    // The request data is forwarded verbatim to the homeserver.
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token$"))
+        .and(body_json(&request_data))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-get-token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        request_data,
+    );
+
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["api"], "fromWidget");
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_get_token");
+    assert_eq!(response["requestId"], "rtc-livekit-get-token");
+    assert_eq!(response["response"], json!({ "jwt": "the-jwt" }));
+}
+
+#[async_test]
+async fn test_rtc_livekit_get_token_without_server_name() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4533.rtc_livekit_get_token"]))
+        .await;
+
+    let request_data = json!({
+        "url": "wss://livekit.example.org",
+        "room_id": "!1:example.org",
+        "slot_id": "m.call",
+        "member_id": "member-id",
+    });
+
+    // The `server_name` is omitted from the homeserver request as well, so the
+    // homeserver falls back to its own server name.
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token$"))
+        .and(body_json(&request_data))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-get-token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        request_data,
+    );
+
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_get_token");
+    assert_eq!(response["response"], json!({ "jwt": "the-jwt" }));
+}
+
+#[async_test]
+async fn test_rtc_livekit_get_token_propagates_homeserver_errors() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4533.rtc_livekit_get_token"]))
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token$"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN",
+            "error": "Not in room",
+        })))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-get-token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        json!({
+            "server_name": "example.org",
+            "url": "wss://livekit.example.org",
+            "room_id": "!1:example.org",
+            "slot_id": "m.call",
+            "member_id": "member-id",
+        }),
+    );
+
+    // The Matrix error reaches the widget as `matrix_api_error` details.
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_get_token");
+    assert!(response["response"]["error"]["message"].is_string());
+    assert_eq!(
+        response["response"]["error"]["matrix_api_error"],
+        json!({
+            "http_status": 403,
+            "response": {
+                "errcode": "M_FORBIDDEN",
+                "error": "Not in room",
+            },
+        })
+    );
+}
+
+#[async_test]
+async fn test_rtc_livekit_get_token_without_permission() {
+    let (_, _mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(&driver_handle, json!([])).await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-get-token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        json!({
+            "server_name": "example.org",
+            "url": "wss://livekit.example.org",
+            "room_id": "!1:example.org",
+            "slot_id": "m.call",
+            "member_id": "member-id",
+        }),
+    );
+
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["api"], "fromWidget");
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_get_token");
+    assert_eq!(
+        response["response"]["error"]["message"].as_str().unwrap(),
+        "Not allowed: missing the org.matrix.msc4533.rtc_livekit_get_token capability."
+    );
+}
+
+#[async_test]
+async fn test_rtc_livekit_delegate_delayed_leave() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc4533.rtc_livekit_delegate_delayed_leave"]),
+    )
+    .await;
+
+    let request_data = json!({
+        "url": "wss://livekit.example.org",
+        "room_id": "!1:example.org",
+        "slot_id": "m.call",
+        "member_id": "member-id",
+        "delay_id": "delay-id",
+    });
+
+    // The request data is forwarded verbatim to the homeserver.
+    Mock::given(method("POST"))
+        .and(path_regex(
+            r"^/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave$",
+        ))
+        .and(body_json(&request_data))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-delegate-delayed-leave",
+        "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave",
+        request_data,
+    );
+
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["api"], "fromWidget");
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave");
+    assert_eq!(response["requestId"], "rtc-livekit-delegate-delayed-leave");
+    assert_eq!(response["response"], json!({}));
+}
+
+#[async_test]
+async fn test_rtc_livekit_delegate_delayed_leave_propagates_homeserver_errors() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc4533.rtc_livekit_delegate_delayed_leave"]),
+    )
+    .await;
+
+    // The homeserver doesn't implement the endpoint.
+    Mock::given(method("POST"))
+        .and(path_regex(
+            r"^/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave$",
+        ))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_UNRECOGNIZED",
+            "error": "Unrecognized request",
+        })))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-delegate-delayed-leave",
+        "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave",
+        json!({
+            "url": "wss://livekit.example.org",
+            "room_id": "!1:example.org",
+            "slot_id": "m.call",
+            "member_id": "member-id",
+            "delay_id": "delay-id",
+        }),
+    );
+
+    // The Matrix error reaches the widget as `matrix_api_error` details, so it
+    // can detect homeservers without support for the endpoint.
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave");
+    assert!(response["response"]["error"]["message"].is_string());
+    assert_eq!(
+        response["response"]["error"]["matrix_api_error"],
+        json!({
+            "http_status": 404,
+            "response": {
+                "errcode": "M_UNRECOGNIZED",
+                "error": "Unrecognized request",
+            },
+        })
+    );
+}
+
+#[async_test]
+async fn test_rtc_livekit_delegate_delayed_leave_without_permission() {
+    let (_, _mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(&driver_handle, json!([])).await;
+
+    send_request(
+        &driver_handle,
+        "rtc-livekit-delegate-delayed-leave",
+        "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave",
+        json!({
+            "url": "wss://livekit.example.org",
+            "room_id": "!1:example.org",
+            "slot_id": "m.call",
+            "member_id": "member-id",
+            "delay_id": "delay-id",
+        }),
+    );
+
+    let response = recv_message(&driver_handle).await;
+    assert_eq!(response["api"], "fromWidget");
+    assert_eq!(response["action"], "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave");
+    assert_eq!(
+        response["response"]["error"]["message"].as_str().unwrap(),
+        "Not allowed: missing the org.matrix.msc4533.rtc_livekit_delegate_delayed_leave capability."
     );
 }
 
@@ -2168,4 +2488,91 @@ async fn negotiate_capabilities(driver_handle: &WidgetDriverHandle, caps: JsonVa
         // ACK the notification
         send_response(driver_handle, request_id, "notify_capabilities", caps, json!({}));
     }
+}
+
+#[cfg(feature = "unstable-msc4354")]
+#[async_test]
+async fn test_send_sticky_event() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc4407.send.sticky_event",
+            "org.matrix.msc2762.send.event:m.rtc.member",
+        ]),
+    )
+    .await;
+
+    mock_server
+        .mock_room_send()
+        .for_type("m.rtc.member".into())
+        .with_sticky_duration(Duration::from_secs(5))
+        .ok(event_id!("$sticky"))
+        .mock_once()
+        .mount()
+        .await;
+
+    send_request(
+        &driver_handle,
+        "send-sticky-event",
+        "send_event",
+        json!({
+            "type": "m.rtc.member",
+            "content": { "msc4354_sticky_key": "slot", "application": "m.call" },
+            "sticky_duration_ms": 5000,
+        }),
+    );
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["api"], "fromWidget");
+    assert_eq!(msg["action"], "send_event");
+    assert_eq!(msg["response"]["event_id"], "$sticky");
+}
+
+#[cfg(feature = "unstable-msc4354")]
+#[async_test]
+async fn test_send_delayed_sticky_event() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc4157.send.delayed_event",
+            "org.matrix.msc4407.send.sticky_event",
+            "org.matrix.msc2762.send.event:m.rtc.member",
+        ]),
+    )
+    .await;
+
+    Mock::given(method("PUT"))
+        .and(path_regex(
+            r"^/_matrix/client/unstable/org.matrix.msc4140/rooms/.*/delayed_event/m.rtc.member/.*$",
+        ))
+        .and(body_json(json!({
+            "delay_ms": 1000,
+            "content": { "msc4354_sticky_key": "slot" },
+            "org.matrix.msc4354.sticky_duration_ms": 5000,
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "delay_id": "1234" })))
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+
+    send_request(
+        &driver_handle,
+        "send-delayed-sticky-event",
+        "send_event",
+        json!({
+            "type": "m.rtc.member",
+            "content": { "msc4354_sticky_key": "slot" },
+            "delay": 1000,
+            "sticky_duration_ms": 5000,
+        }),
+    );
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["api"], "fromWidget");
+    assert_eq!(msg["action"], "send_event");
+    assert_eq!(msg["response"]["delay_id"], "1234");
 }
