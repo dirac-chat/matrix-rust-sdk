@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,6 +18,11 @@ use matrix_sdk_base::crypto::{
     CancelInfo, DeviceData, VerificationRequest as BaseVerificationRequest,
 };
 use ruma::{RoomId, events::key::verification::VerificationMethod};
+
+#[cfg(feature = "qrcode")]
+use matrix_sdk_base::crypto::ScanError;
+#[cfg(feature = "qrcode")]
+use ruma::events::key::verification::cancel::CancelCode;
 
 #[cfg(feature = "qrcode")]
 use super::{QrVerification, QrVerificationData};
@@ -186,7 +192,22 @@ impl VerificationRequest {
     /// remainder of the verification flow.
     #[cfg(feature = "qrcode")]
     pub async fn scan_qr_code(&self, data: QrVerificationData) -> Result<Option<QrVerification>> {
-        let Some(qr) = self.inner.scan_qr_code(data).await? else { return Ok(None) };
+        let qr = match self.inner.scan_qr_code(data).await {
+            Ok(Some(qr)) => qr,
+            Ok(None) => return Ok(None),
+            // Changed for Dirac: a code that belongs to this verification but
+            // names other keys than the ones known, or is of a kind that does
+            // not fit who takes part, is not a misread: someone may stand
+            // between the two sides. The verification ends, saying why,
+            // rather than waiting for another code.
+            Err(error @ (ScanError::KeyMismatch { .. } | ScanError::ModeMismatch)) => {
+                if let Some(request) = self.inner.cancel_with_code(CancelCode::KeyMismatch) {
+                    self.client.send_verification_request(request).await?;
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        };
         if let Some(request) = qr.reciprocate() {
             self.client.send_verification_request(request).await?;
         }
