@@ -336,7 +336,12 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn disable(&self) -> Result<()> {
-        self.client.encryption().backups().disable().await?;
+        // Changed for Dirac: recovery set up without a key backup, because the
+        // user turned the backup off, can be turned off as well.
+        match self.client.encryption().backups().disable().await {
+            Ok(()) | Err(crate::Error::BackupNotEnabled) => {}
+            Err(error) => return Err(error.into()),
+        }
 
         // Why oh why, can't we delete account data events?
         //

@@ -825,6 +825,68 @@ async fn test_recovery_disabling() {
     server.verify().await
 }
 
+// Changed for Dirac: turning recovery off works on an account whose key
+// backup is off, where this device has never had a backup.
+#[async_test]
+async fn test_recovery_disabling_without_a_backup() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    assert!(!client.encryption().backups().are_enabled().await);
+
+    let written = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    Mock::given(method("PUT"))
+        .and(path_regex(format!(r"_matrix/client/r0/user/{user_id}/account_data/.*")))
+        .and(header("authorization", "Bearer 1234"))
+        .and({
+            let written = written.clone();
+            move |request: &wiremock::Request| {
+                let event_type = request.url.path().rsplit('/').next().unwrap().to_owned();
+                let content: Value = request.body_json().expect("The body should be a JSON body");
+                written.lock().unwrap().push((event_type, content));
+                true
+            }
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(r"_matrix/client/r0/user/{user_id}/account_data/.*")))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND",
+            "error": "Account data not found"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .named("no backup to delete")
+        .mount(&server)
+        .await;
+
+    client
+        .encryption()
+        .recovery()
+        .disable()
+        .await
+        .expect("Recovery without a backup should be turned off as well");
+
+    let written = written.lock().unwrap();
+    let content_of = |event_type: &str| {
+        written.iter().rev().find(|(t, _)| t == event_type).map(|(_, content)| content.clone())
+    };
+    assert_eq!(content_of("m.secret_storage.default_key"), Some(json!({})));
+    assert_eq!(content_of("m.key_backup"), Some(json!({ "enabled": false })));
+    assert_eq!(
+        content_of("m.org.matrix.custom.backup_disabled"),
+        Some(json!({ "disabled": true }))
+    );
+    assert_eq!(client.encryption().recovery().state(), RecoveryState::Disabled);
+
+    server.verify().await
+}
+
 #[async_test]
 async fn test_reset_recovery_key() {
     let user_id = user_id!("@example:morpheus.localhost");
