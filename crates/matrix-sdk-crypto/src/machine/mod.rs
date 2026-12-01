@@ -686,6 +686,18 @@ impl OlmMachine {
         Ok(requests)
     }
 
+    /// Changed for Dirac: the requests that verifications have queued, and
+    /// nothing else: their to-device and room messages, and the signatures
+    /// of what they verified.
+    ///
+    /// Unlike [`OlmMachine::outgoing_requests`], this builds no `/keys/query`
+    /// request, so it does not replace the identifier of a key query in
+    /// flight, whose response would then no longer mark its users as up to
+    /// date.
+    pub fn outgoing_verification_requests(&self) -> Vec<OutgoingRequest> {
+        self.inner.verification_machine.outgoing_messages()
+    }
+
     /// Generate an "out-of-band" key query request for the given set of users.
     ///
     /// This can be useful if we need the results from [`get_identity`] or

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -2353,4 +2354,30 @@ async fn test_megolm_decryption_keeps_the_sticky_marker() {
     assert_eq!(marker, Some(sticky));
     // The stable name is only carried over when the envelope used it.
     assert_eq!(decrypted_event.event.get_field::<serde_json::Value>("sticky").unwrap(), None);
+}
+
+// Changed for Dirac: reading the verification queue leaves a key query in
+// flight as it is, so that its response marks its users as up to date.
+#[async_test]
+async fn test_verification_requests_leave_a_key_query_in_flight() {
+    let own_user = user_id!("@alice:example.org");
+    let machine = OlmMachine::new(own_user, device_id!("ALICEDEVICE")).await;
+    let in_flight = machine
+        .outgoing_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|request| matches!(request.request(), AnyOutgoingRequest::KeysQuery(_)))
+        .expect("our own keys are asked for");
+
+    assert!(machine.outgoing_verification_requests().is_empty());
+
+    let mut response = KeysQueryResponse::new();
+    response.device_keys.insert(own_user.to_owned(), BTreeMap::new());
+    machine.mark_request_as_sent(in_flight.request_id(), &response).await.unwrap();
+    let tracked = machine.store().load_tracked_users().await.unwrap();
+    assert!(
+        tracked.iter().any(|user| user.user_id == own_user && !user.dirty),
+        "the response to the query in flight marks the user as up to date"
+    );
 }

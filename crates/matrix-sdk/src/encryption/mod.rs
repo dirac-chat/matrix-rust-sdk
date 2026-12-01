@@ -1475,13 +1475,16 @@ impl Client {
     pub(crate) async fn send_outgoing_verification_requests(&self) -> Result<()> {
         use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
 
+        // Only the verification queue: building the general list would also
+        // build a key query, which replaces the identifier of the one the
+        // connection with the E2EE extension has in flight, and its users
+        // would then stay pending.
         let requests = self
             .olm_machine()
             .await
             .as_ref()
             .ok_or(Error::NoOlmMachine)?
-            .outgoing_requests()
-            .await?;
+            .outgoing_verification_requests();
         for request in requests {
             if matches!(
                 request.request(),
