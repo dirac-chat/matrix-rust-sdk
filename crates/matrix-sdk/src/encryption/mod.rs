@@ -1216,6 +1216,33 @@ impl Client {
         Ok(())
     }
 
+    /// Changed for Dirac: sends the outgoing E2EE requests that a
+    /// verification in a room makes, and nothing else: its replies, which are
+    /// room messages, and the signatures of what it verified. A room message
+    /// is sent with its transaction ID and a signature can be uploaded twice,
+    /// so a second sender of the same request does no harm.
+    #[instrument(skip_all)]
+    pub(crate) async fn send_outgoing_verification_requests(&self) -> Result<()> {
+        use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
+
+        let requests = self
+            .olm_machine()
+            .await
+            .as_ref()
+            .ok_or(Error::NoOlmMachine)?
+            .outgoing_requests()
+            .await?;
+        for request in requests {
+            if matches!(
+                request.request(),
+                AnyOutgoingRequest::RoomMessage(_) | AnyOutgoingRequest::SignatureUpload(_)
+            ) {
+                self.send_outgoing_request(request).await?;
+            }
+        }
+        Ok(())
+    }
+
     #[instrument(skip_all)]
     pub(crate) async fn send_outgoing_requests(&self) -> Result<()> {
         const MAX_CONCURRENT_REQUESTS: usize = 20;

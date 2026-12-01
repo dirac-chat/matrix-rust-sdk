@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022-2023 Benjamin Kampmann
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
@@ -715,10 +716,18 @@ impl SlidingSync {
             //
             // Fixes https://github.com/element-hq/element-x-ios/issues/2428
             #[cfg(feature = "e2e-encryption")]
-            if this.is_e2ee_enabled()
-                && let Err(error) = this.inner.client.send_outgoing_requests().await
+            if this.is_e2ee_enabled() {
+                if let Err(error) = this.inner.client.send_outgoing_requests().await {
+                    error!(?error, "Error while sending outgoing E2EE requests");
+                }
+            } else if let Err(error) =
+                this.inner.client.send_outgoing_verification_requests().await
             {
-                error!(?error, "Error while sending outgoing E2EE requests");
+                // Changed for Dirac: what a verification in a room sends by
+                // itself on the events this connection carries would otherwise
+                // wait for the connection with the E2EE extension to come back
+                // from its long poll, up to its timeout at each step.
+                error!(?error, "Error while sending outgoing verification requests");
             }
 
             debug!("Done handling response");
