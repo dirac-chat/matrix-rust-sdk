@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -183,7 +184,10 @@ impl VerificationMachine {
         // have for this user if someone tries to have two verifications going
         // on at once.
         for old_verification in user_requests.values_mut() {
-            if !old_verification.is_cancelled() {
+            // Changed for Dirac: a request that is done is not ongoing, and
+            // is kept until the next garbage collection. A new request right
+            // after one finished used to be cancelled.
+            if !old_verification.is_cancelled() && !old_verification.is_done() {
                 warn!(
                     user_id = ?request.other_user(),
                     old_flow_id = old_verification.flow_id().as_str(),
@@ -578,7 +582,8 @@ mod tests {
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
         events::{
-            AnyMessageLikeEvent,
+            AnyMessageLikeEvent, AnyToDeviceEventContent,
+            key::verification::done::ToDeviceKeyVerificationDoneEventContent,
             room::message::{MessageType, RoomMessageEventContent},
         },
         room_id, user_id,
@@ -593,7 +598,7 @@ mod tests {
         verification::{
             FlowId, VerificationStore,
             cache::VerificationCache,
-            event_enums::{AcceptContent, KeyContent, MacContent, OutgoingContent},
+            event_enums::{AcceptContent, KeyContent, MacContent, OutgoingContent, ReadyContent},
             tests::{
                 alice_device_id, alice_id, bob_device_id, bob_id, setup_stores,
                 wrap_any_to_device_content,
@@ -821,6 +826,73 @@ mod tests {
         // Make sure both of them are cancelled.
         assert!(alice_request.is_cancelled());
         assert!(second_request.is_cancelled());
+    }
+
+    /// Test that a verification request that is done does not cancel a new
+    /// one from the same user, before the next garbage collection drops it.
+    #[async_test]
+    async fn test_new_verification_request_after_a_finished_one() {
+        let (machine, bob_store) = verification_machine().await;
+        let alice_device =
+            bob_store.get_device(alice_id(), alice_device_id()).await.unwrap().unwrap();
+
+        // Bob asks, Alice accepts, and Bob starts comparing emoji.
+        let bob_request = VerificationRequest::new(
+            VerificationCache::new(),
+            bob_store.clone(),
+            FlowId::ToDevice("FIRST_FLOW_ID".into()),
+            alice_id(),
+            vec![],
+            None,
+        );
+        let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
+        machine
+            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
+            .await
+            .unwrap();
+        let first_request =
+            machine.get_request(bob_request.own_user_id(), bob_request.flow_id().as_str()).unwrap();
+
+        let content: OutgoingContent = first_request.accept().unwrap().try_into().unwrap();
+        let content = ReadyContent::try_from(&content).unwrap();
+        bob_request.receive_ready(alice_id(), &content, alice_device);
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        machine
+            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
+            .await
+            .unwrap();
+
+        // Bob says that it is done, and the request is.
+        let content = OutgoingContent::from(AnyToDeviceEventContent::KeyVerificationDone(
+            ToDeviceKeyVerificationDoneEventContent::new("FIRST_FLOW_ID".into()),
+        ));
+        machine
+            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
+            .await
+            .unwrap();
+        assert!(first_request.is_done());
+
+        // Bob asks again at once.
+        let bob_request = VerificationRequest::new(
+            VerificationCache::new(),
+            bob_store,
+            FlowId::ToDevice("SECOND_FLOW_ID".into()),
+            alice_id(),
+            vec![],
+            None,
+        );
+        let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
+        machine
+            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
+            .await
+            .unwrap();
+        let second_request =
+            machine.get_request(bob_request.own_user_id(), bob_request.flow_id().as_str()).unwrap();
+
+        // The new request goes on, and the finished one stays done.
+        assert!(!second_request.is_cancelled());
+        assert!(first_request.is_done());
     }
 
     /// Ensure that if a duplicate request is added (i.e. matching user and
