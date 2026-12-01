@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1229,13 +1230,13 @@ impl From<&matrix_sdk::encryption::CrossSigningResetAuthType> for CrossSigningRe
 
 #[derive(uniffi::Record)]
 pub struct UiaaCrossSigningResetInfo {
-    /// The UIAA session token.
-    pub session: String,
+    /// The UIAA session token, if the homeserver gave one.
+    pub session: Option<String>,
 }
 
 impl From<&matrix_sdk::encryption::UiaaCrossSigningResetInfo> for UiaaCrossSigningResetInfo {
     fn from(value: &matrix_sdk::encryption::UiaaCrossSigningResetInfo) -> Self {
-        Self { session: value.session().to_owned() }
+        Self { session: value.session().map(ToOwned::to_owned) }
     }
 }
 

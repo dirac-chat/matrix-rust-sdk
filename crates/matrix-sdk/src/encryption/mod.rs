@@ -543,7 +543,7 @@ impl CrossSigningResetAuthType {
                 Ok(Some(CrossSigningResetAuthType::OAuth(auth_info)))
             } else {
                 Ok(Some(CrossSigningResetAuthType::Uiaa(
-                    UiaaCrossSigningResetInfo::from_auth_info(auth_info)?,
+                    UiaaCrossSigningResetInfo::from_auth_info(auth_info),
                 )))
             }
         } else {
@@ -560,17 +560,17 @@ pub struct UiaaCrossSigningResetInfo {
 }
 
 impl UiaaCrossSigningResetInfo {
-    fn from_auth_info(auth_info: &UiaaInfo) -> Result<Self> {
-        if auth_info.session.is_none() {
-            return Err(serde_json::Error::custom("UIAA info is missing a session token").into());
-        }
-
-        Ok(UiaaCrossSigningResetInfo { auth_info: auth_info.clone() })
+    fn from_auth_info(auth_info: &UiaaInfo) -> Self {
+        UiaaCrossSigningResetInfo { auth_info: auth_info.clone() }
     }
 
-    /// Session key to use to complete the authentication.
-    pub fn session(&self) -> &str {
-        self.auth_info.session.as_deref().expect("The session is checked in from_auth_info")
+    /// Session key to use to complete the authentication, if the homeserver
+    /// gave one.
+    ///
+    /// The session is optional in the specification: a homeserver may leave
+    /// it out, and the authentication is then sent without one.
+    pub fn session(&self) -> Option<&str> {
+        self.auth_info.session.as_deref()
     }
 
     /// The full UIAA info, containing the flows the homeserver supports, their
@@ -586,7 +586,7 @@ impl UiaaCrossSigningResetInfo {
     /// see [`UiaaCrossSigningResetInfo::auth_info`] for the available flows.
     pub fn as_password_auth_data(&self, identifier: UserIdentifier, password: String) -> AuthData {
         AuthData::Password(assign!(Password::new(identifier, password), {
-            session: Some(self.session().to_owned()),
+            session: self.auth_info.session.clone(),
         }))
     }
 }

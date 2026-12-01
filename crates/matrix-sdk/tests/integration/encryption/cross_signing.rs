@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,8 +21,10 @@ use ruma::api::{
     client::uiaa,
     error::{ErrorKind, StandardErrorBody},
 };
+use serde_json::{Value, json};
 use similar_asserts::assert_eq;
 use strass::assert_let;
+use wiremock::{Request, ResponseTemplate};
 
 #[async_test]
 async fn test_reset_legacy_auth() {
@@ -61,6 +64,74 @@ async fn test_reset_legacy_auth() {
         .auth(uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()))
         .await
         .expect("We should be able to reset the cross-signing keys using the reset handle");
+
+    assert!(
+        client.encryption().cross_signing_status().await.unwrap().is_complete(),
+        "After the reset we have the cross-signing available.",
+    );
+}
+
+#[async_test]
+async fn test_reset_legacy_auth_without_session() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().expect("We should be able to access the user ID by now");
+
+    server.mock_upload_keys().ok().mock_once().mount().await;
+
+    // The session is optional in the specification, and some homeservers
+    // leave it out.
+    let reset_handle = {
+        let _guard = server
+            .mock_upload_cross_signing_keys()
+            .respond_with_code_and_json(
+                401,
+                json!({
+                    "flows": [{ "stages": ["m.login.password"] }],
+                    "params": {},
+                }),
+            )
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+
+        client
+            .encryption()
+            .reset_cross_signing()
+            .await
+            .expect("A reset without a session should still give a handle")
+            .expect("We should have received a reset handle")
+    };
+
+    // The password goes back without a session (ruma writes it as `null`,
+    // which homeservers read as no session).
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with(|request: &Request| {
+            let body: Value = request.body_json().expect("The upload should be JSON");
+            let auth = &body["auth"];
+            if auth["type"] == "m.login.password" && auth["session"].is_null() {
+                ResponseTemplate::new(200).set_body_json(json!({}))
+            } else {
+                ResponseTemplate::new(400).set_body_json(json!({
+                    "errcode": "M_UNRECOGNIZED",
+                    "error": format!("Unexpected auth: {auth}"),
+                }))
+            }
+        })
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_upload_cross_signing_signatures().ok().expect(1).mount().await;
+
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
+    assert_eq!(uiaa_info.session(), None);
+    assert_eq!(uiaa_info.auth_info().flows[0].stages, vec![uiaa::AuthType::Password]);
+
+    reset_handle
+        .auth(uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()))
+        .await
+        .expect("We should be able to reset the cross-signing keys without a session");
 
     assert!(
         client.encryption().cross_signing_status().await.unwrap().is_complete(),
