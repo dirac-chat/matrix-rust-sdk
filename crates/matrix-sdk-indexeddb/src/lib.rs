@@ -1,8 +1,12 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 #![cfg_attr(not(target_family = "wasm"), allow(unused))]
 
+use indexed_db_futures::{database::Database, internals::SystemRepr};
 #[cfg(feature = "state-store")]
 use matrix_sdk_base::store::StoreError;
 use thiserror::Error;
+use tracing::warn;
+use wasm_bindgen::{JsCast, prelude::Closure};
 
 #[cfg(feature = "e2e-encryption")]
 mod crypto_store;
@@ -241,4 +245,25 @@ pub enum OpenStoreError {
     #[cfg(feature = "media-store")]
     #[error(transparent)]
     Media(#[from] IndexeddbMediaStoreError),
+}
+
+/// Helper method to close the database when an IndexedDB `versionchange` event
+/// is received, as is the case when tearing down the store on logout. Used to
+/// unblock the database deletion and prevent hanging starts due to leaked
+/// connections: a [`Database`] does not close its connection when it is
+/// dropped, so it would stay open until the JavaScript garbage collector
+/// frees it, and the deletion, and any later open of the same database, would
+/// wait for that.
+fn close_on_version_change(database: &Database) {
+    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
+        // Avoid capturing `database` into the closure, since this would create
+        // a JS <-> WASM reference cycle.
+        if let Some(db) = event.target().and_then(|t| t.dyn_into::<web_sys::IdbDatabase>().ok()) {
+            warn!("IndexedDB versionchange on {}: closing connection", db.name());
+            db.close();
+        }
+    });
+    database.as_sys().set_onversionchange(Some(handler.as_ref().unchecked_ref()));
+    // Hand ownership of the closure to the JS GC
+    handler.forget();
 }

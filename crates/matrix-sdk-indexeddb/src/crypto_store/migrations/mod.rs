@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,10 +24,12 @@ use indexed_db_futures::{
     prelude::*,
     transaction::Transaction,
 };
-use tracing::{info, warn};
-use wasm_bindgen::{JsCast, prelude::Closure};
+use tracing::info;
 
-use crate::{IndexeddbCryptoStoreError, crypto_store::Result, serializer::SafeEncodeSerializer};
+use crate::{
+    IndexeddbCryptoStoreError, close_on_version_change, crypto_store::Result,
+    serializer::SafeEncodeSerializer,
+};
 
 mod old_keys;
 mod v0_to_v5;
@@ -289,24 +292,6 @@ fn add_unique_index<'a>(
     key_path: &str,
 ) -> Result<Index<'a>, Error> {
     object_store.create_index(name, key_path.into()).with_unique(true).build()
-}
-
-/// Helper method to close the database when an IndexedDB `versionchange` event
-/// is received, as is the case when tearing down the store on logout. Used to
-/// unblock the database deletion and prevent hanging starts due to leaked
-/// connections.
-fn close_on_version_change(database: &Database) {
-    let handler = Closure::<dyn FnMut(web_sys::Event)>::new(|event: web_sys::Event| {
-        // Avoid capturing `database` into the closure, since this would create
-        // a JS <-> WASM reference cycle.
-        if let Some(db) = event.target().and_then(|t| t.dyn_into::<web_sys::IdbDatabase>().ok()) {
-            warn!("IndexedDB versionchange on {}: closing connection", db.name());
-            db.close();
-        }
-    });
-    database.as_sys().set_onversionchange(Some(handler.as_ref().unchecked_ref()));
-    // Hand ownership of the closure to the JS GC
-    handler.forget();
 }
 
 #[cfg(all(test, target_family = "wasm"))]

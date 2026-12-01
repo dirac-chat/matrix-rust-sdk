@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -78,8 +79,10 @@ impl IndexeddbEventCacheStoreBuilder {
     /// opened, builds the [`IndexeddbEventCacheStore`] with that database and
     /// the provided store cipher.
     pub async fn build(self) -> Result<IndexeddbEventCacheStore, IndexeddbEventCacheStoreError> {
+        let inner = open_and_upgrade_db(&self.database_name).await?;
+        crate::close_on_version_change(&inner);
         Ok(IndexeddbEventCacheStore {
-            inner: Rc::new(open_and_upgrade_db(&self.database_name).await?),
+            inner: Rc::new(inner),
             serializer: IndexedTypeSerializer::new(SafeEncodeSerializer::new(self.store_cipher)),
         })
     }
