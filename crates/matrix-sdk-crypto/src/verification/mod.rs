@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -212,6 +213,16 @@ impl Verification {
             Verification::SasV1(s) => s.is_done(),
             #[cfg(feature = "qrcode")]
             Verification::QrV1(qr) => qr.is_done(),
+        }
+    }
+
+    /// Changed for Dirac: whether the flow is over: cancelled, or at its end
+    /// even if what it verified is still being stored.
+    pub(crate) fn is_over(&self) -> bool {
+        match self {
+            Verification::SasV1(s) => s.reached_done() || s.is_cancelled(),
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(qr) => qr.is_done() || qr.is_cancelled(),
         }
     }
 

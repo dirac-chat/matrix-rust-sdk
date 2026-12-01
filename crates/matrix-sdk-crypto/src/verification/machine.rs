@@ -575,7 +575,7 @@ impl VerificationMachine {
 
                 let content = s.receive_any_event(event.sender(), &content);
 
-                if s.is_done() {
+                if s.reached_done() {
                     Box::pin(self.mark_sas_as_done(&s, content.map(|(c, _)| c))).await?;
                 } else {
                     // Even if we are not done (yet), there might be content to
@@ -593,17 +593,19 @@ impl VerificationMachine {
                 }
             }
             AnyVerificationContent::Done(c) => {
-                if let Some(verification) = self.get_request(event.sender(), flow_id.as_str()) {
-                    verification.receive_done(event.sender(), c);
-                }
+                // Changed for Dirac: the method takes the other side's done
+                // first, and the request is done only once the method is, with
+                // what it verified stored. The other side saying so is not
+                // enough: it may say so before anything was compared here, or
+                // the result may be refused.
+                let verification = self.get_verification(event.sender(), flow_id.as_str());
 
-                #[allow(clippy::single_match)]
-                match self.get_verification(event.sender(), flow_id.as_str()) {
+                match &verification {
                     Some(Verification::SasV1(sas)) => {
                         let content = sas.receive_any_event(event.sender(), &content);
 
-                        if sas.is_done() {
-                            Box::pin(self.mark_sas_as_done(&sas, content.map(|(c, _)| c))).await?;
+                        if sas.reached_done() {
+                            Box::pin(self.mark_sas_as_done(sas, content.map(|(c, _)| c))).await?;
                         }
                     }
                     #[cfg(feature = "qrcode")]
@@ -619,6 +621,14 @@ impl VerificationMachine {
                         }
                     }
                     None => {}
+                }
+
+                // A request no method of ours runs in, because another of our
+                // devices answered it, ends when the other side says so.
+                if verification.as_ref().is_none_or(Verification::is_done)
+                    && let Some(request) = self.get_request(event.sender(), flow_id.as_str())
+                {
+                    request.receive_done(event.sender(), c);
                 }
             }
         }
@@ -643,6 +653,7 @@ impl VerificationMachine {
 mod tests {
     use std::sync::Arc;
 
+    use assert_matches::assert_matches;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
@@ -656,6 +667,7 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::{Sas, VerificationMachine};
+    use crate::SasState;
     use crate::{
         Account, DeviceData, VerificationRequest,
         store::types::{Changes, DeviceChanges},
@@ -664,7 +676,9 @@ mod tests {
         verification::{
             FlowId, VerificationStore,
             cache::VerificationCache,
-            event_enums::{AcceptContent, KeyContent, MacContent, OutgoingContent, ReadyContent},
+            event_enums::{
+                AcceptContent, DoneContent, KeyContent, MacContent, OutgoingContent, ReadyContent,
+            },
             tests::{
                 alice_device_id, alice_id, bob_device_id, bob_id, setup_stores,
                 wrap_any_to_device_content,
@@ -763,6 +777,10 @@ mod tests {
         let content = OutgoingContent::try_from(request).unwrap();
         let content = MacContent::try_from(&content).unwrap().into();
         alice.receive_any_event(bob.user_id(), &content);
+        // Changed for Dirac: done once what it verified is stored, as the
+        // machine does after taking the event in.
+        assert!(!alice.is_done());
+        alice.mark_as_done().await.unwrap();
 
         assert!(alice.is_done());
         assert!(bob.is_done());
@@ -895,71 +913,150 @@ mod tests {
         assert!(second_request.is_cancelled());
     }
 
-    /// Test that a verification request that is done does not cancel a new
-    /// one from the same user, before the next garbage collection drops it.
-    #[async_test]
-    async fn test_new_verification_request_after_a_finished_one() {
-        let (machine, bob_store) = verification_machine().await;
+    /// Changed for Dirac: the messages the machine queued, marked as sent.
+    fn sent_by(machine: &VerificationMachine) -> Vec<OutgoingContent> {
+        machine
+            .verifications
+            .outgoing_requests()
+            .into_iter()
+            .filter_map(|request| {
+                machine.mark_request_as_sent(request.request_id());
+                OutgoingContent::try_from(request).ok()
+            })
+            .collect()
+    }
+
+    /// Changed for Dirac: Bob asks Alice's machine to verify, Alice accepts,
+    /// Bob starts comparing emoji, and they exchange keys. Bob's side is
+    /// driven by hand. Returns Alice's request and both comparisons.
+    async fn compare_with_bob(
+        machine: &VerificationMachine,
+        bob_store: &VerificationStore,
+        flow_id: &str,
+    ) -> (VerificationRequest, Box<Sas>, Sas) {
         let alice_device =
             bob_store.get_device(alice_id(), alice_device_id()).await.unwrap().unwrap();
+        let to_alice = |content: OutgoingContent| wrap_any_to_device_content(bob_id(), content);
 
-        // Bob asks, Alice accepts, and Bob starts comparing emoji.
         let bob_request = VerificationRequest::new(
             VerificationCache::new(),
             bob_store.clone(),
-            FlowId::ToDevice("FIRST_FLOW_ID".into()),
+            FlowId::ToDevice(flow_id.into()),
             alice_id(),
             vec![],
             None,
         );
         let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
-        machine
-            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
-            .await
-            .unwrap();
-        let first_request =
-            machine.get_request(bob_request.own_user_id(), bob_request.flow_id().as_str()).unwrap();
+        machine.receive_any_event(&to_alice(content)).await.unwrap();
+        let alice_request = machine.get_request(bob_id(), flow_id).unwrap();
 
-        let content: OutgoingContent = first_request.accept().unwrap().try_into().unwrap();
-        let content = ReadyContent::try_from(&content).unwrap();
-        bob_request.receive_ready(alice_id(), &content, alice_device);
-        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
-        let content: OutgoingContent = request.try_into().unwrap();
-        machine
-            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
-            .await
-            .unwrap();
+        let content: OutgoingContent = alice_request.accept().unwrap().try_into().unwrap();
+        let ready = ReadyContent::try_from(&content).unwrap();
+        bob_request.receive_ready(alice_id(), &ready, alice_device);
+        let (bob_sas, request) = bob_request.start_sas().await.unwrap().unwrap();
+        machine.receive_any_event(&to_alice(request.try_into().unwrap())).await.unwrap();
+        let alice_sas = machine.get_sas(bob_id(), flow_id).unwrap();
 
-        // Bob says that it is done, and the request is.
-        let content = OutgoingContent::from(AnyToDeviceEventContent::KeyVerificationDone(
-            ToDeviceKeyVerificationDoneEventContent::new("FIRST_FLOW_ID".into()),
-        ));
-        machine
-            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
-            .await
+        let content: OutgoingContent = alice_sas.accept().unwrap().try_into().unwrap();
+        let (content, info) = bob_sas
+            .receive_any_event(alice_id(), &AcceptContent::try_from(&content).unwrap().into())
             .unwrap();
+        bob_sas.mark_request_as_sent(&info.unwrap().request_id);
+        machine.receive_any_event(&to_alice(content)).await.unwrap();
+        for content in sent_by(machine) {
+            bob_sas.receive_any_event(alice_id(), &KeyContent::try_from(&content).unwrap().into());
+        }
+        assert_eq!(alice_sas.emoji(), bob_sas.emoji());
+
+        (alice_request, alice_sas, bob_sas)
+    }
+
+    /// Changed for Dirac: both confirm, and the comparison runs to its end.
+    async fn confirm_with_bob(machine: &VerificationMachine, alice_sas: &Sas, bob_sas: &Sas) {
+        for request in alice_sas.confirm().await.unwrap().0 {
+            let content = OutgoingContent::try_from(request).unwrap();
+            bob_sas.receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+        }
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        for content in sent_by(machine) {
+            if let Ok(done) = DoneContent::try_from(&content) {
+                bob_sas.receive_any_event(alice_id(), &done.into());
+            }
+        }
+    }
+
+    /// Changed for Dirac: a verification request that is done does not
+    /// cancel a new one from the same user before the next garbage collection
+    /// drops it, and the new one runs to its end.
+    #[async_test]
+    async fn test_new_verification_request_after_a_finished_one() {
+        let (machine, bob_store) = verification_machine().await;
+
+        let (first_request, first_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "FIRST_FLOW_ID").await;
+        confirm_with_bob(&machine, &first_sas, &bob_sas).await;
+        assert!(first_sas.is_done());
         assert!(first_request.is_done());
 
-        // Bob asks again at once.
-        let bob_request = VerificationRequest::new(
-            VerificationCache::new(),
-            bob_store,
-            FlowId::ToDevice("SECOND_FLOW_ID".into()),
-            alice_id(),
-            vec![],
-            None,
-        );
-        let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
-        machine
-            .receive_any_event(&wrap_any_to_device_content(bob_request.own_user_id(), content))
-            .await
-            .unwrap();
-        let second_request =
-            machine.get_request(bob_request.own_user_id(), bob_request.flow_id().as_str()).unwrap();
-
-        // The new request goes on, and the finished one stays done.
+        // Bob asks again at once, and they verify again.
+        let (second_request, second_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "SECOND_FLOW_ID").await;
         assert!(!second_request.is_cancelled());
+        assert!(!second_sas.is_cancelled());
+        confirm_with_bob(&machine, &second_sas, &bob_sas).await;
+        assert!(second_sas.is_done());
+        assert!(second_request.is_done());
+
+        // The finished one stays done.
+        assert!(first_sas.is_done());
         assert!(first_request.is_done());
+    }
+
+    /// Changed for Dirac: the other side saying that it is done does not make
+    /// a request done before its comparison is.
+    #[async_test]
+    async fn test_done_before_the_comparison_does_not_finish_the_request() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, _bob_sas) =
+            compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+
+        let content = OutgoingContent::from(AnyToDeviceEventContent::KeyVerificationDone(
+            ToDeviceKeyVerificationDoneEventContent::new("FLOW_ID".into()),
+        ));
+        machine.receive_any_event(&wrap_any_to_device_content(bob_id(), content)).await.unwrap();
+
+        assert!(!request.is_done());
+        assert!(!alice_sas.is_done());
+        assert_matches!(alice_sas.state(), SasState::KeysExchanged { .. });
+    }
+
+    /// Changed for Dirac: a comparison whose result cannot be stored, because
+    /// the device compared changed its keys meanwhile, is cancelled and never
+    /// shown as done.
+    #[async_test]
+    async fn test_refused_result_cancels_instead_of_finishing() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+
+        // Bob's device comes back with other keys while they compare.
+        let other_keys = Account::with_device_id(bob_id(), bob_device_id());
+        let changes = Changes {
+            devices: DeviceChanges {
+                changed: vec![DeviceData::from_account(&other_keys)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+
+        confirm_with_bob(&machine, &alice_sas, &bob_sas).await;
+        assert!(!alice_sas.is_done());
+        assert_matches!(alice_sas.state(), SasState::Cancelled(_));
+        assert!(!request.is_done());
     }
 
     /// Ensure that if a duplicate request is added (i.e. matching user and

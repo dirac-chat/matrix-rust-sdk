@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -87,7 +88,9 @@ impl VerificationCache {
         // this user if someone tries to have two verifications going on at
         // once.
         for old_verification in user_verifications.values() {
-            if !old_verification.is_cancelled() {
+            // Changed for Dirac: one that is over, done or cancelled, is not
+            // going on; the next garbage collection drops it.
+            if !old_verification.is_over() {
                 warn!(
                     user_id = ?verification.other_user(),
                     old_flow_id = old_verification.flow_id(),

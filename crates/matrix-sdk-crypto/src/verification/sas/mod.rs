@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,6 +58,11 @@ pub struct Sas {
     flow_id: Arc<FlowId>,
     we_started: bool,
     request_handle: Option<RequestHandle>,
+    /// Changed for Dirac: whether what the flow verified has been marked and
+    /// stored. Until then a flow that reached its end reports
+    /// [`SasState::Confirmed`], and one whose result is refused is cancelled:
+    /// [`SasState::Done`] is never shown for something that was not verified.
+    committed: SharedObservable<bool>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +347,7 @@ impl Sas {
                 flow_id: flow_id.into(),
                 we_started,
                 request_handle,
+                committed: SharedObservable::new(false),
             },
             content,
         )
@@ -422,6 +429,7 @@ impl Sas {
             flow_id: flow_id.into(),
             we_started,
             request_handle,
+            committed: SharedObservable::new(false),
         })
     }
 
@@ -540,9 +548,18 @@ impl Sas {
     }
 
     pub(crate) async fn mark_as_done(&self) -> Result<VerificationResult, CryptoStoreError> {
-        self.identities_being_verified
+        let result = self
+            .identities_being_verified
             .mark_as_done(self.verified_devices().as_deref(), self.verified_identities().as_deref())
-            .await
+            .await?;
+
+        // Changed for Dirac: the flow is done once its result is stored; a
+        // refused result is cancelled by the caller.
+        if !matches!(result, VerificationResult::Cancel(_)) {
+            self.committed.set(true);
+        }
+
+        Ok(result)
     }
 
     /// Cancel the verification.
@@ -576,7 +593,16 @@ impl Sas {
         }
 
         let sas: InnerSas = (*guard).clone();
-        let (sas, content) = sas.cancel(true, code);
+        let (sas, content) = match sas {
+            // Changed for Dirac: a flow that reached its end but whose result
+            // was refused is cancelled, not left looking done.
+            InnerSas::Done(s) if !self.committed.get() => {
+                let cancelled = s.cancel(true, code);
+                let content = cancelled.as_content();
+                (InnerSas::Cancelled(cancelled), Some(content))
+            }
+            sas => sas.cancel(true, code),
+        };
         ObservableWriteGuard::set(&mut guard, sas);
 
         content.map(|c| match c {
@@ -588,7 +614,7 @@ impl Sas {
     }
 
     pub(crate) fn cancel_if_timed_out(&self) -> Option<OutgoingVerificationRequest> {
-        if self.is_cancelled() || self.is_done() {
+        if self.is_cancelled() || self.reached_done() {
             None
         } else if self.timed_out() {
             self.cancel_with_code(CancelCode::Timeout)
@@ -608,7 +634,16 @@ impl Sas {
     }
 
     /// Is the SAS flow done.
+    ///
+    /// Changed for Dirac: only once what it verified has been marked and
+    /// stored.
     pub fn is_done(&self) -> bool {
+        self.inner.read().is_done() && self.committed.get()
+    }
+
+    /// Changed for Dirac: whether the flow reached its end, whether or not its
+    /// result is stored yet.
+    pub(crate) fn reached_done(&self) -> bool {
         self.inner.read().is_done()
     }
 
@@ -741,12 +776,25 @@ impl Sas {
     /// # anyhow::Ok(()) };
     /// ```
     pub fn changes(&self) -> impl Stream<Item = SasState> + use<> {
-        self.inner.subscribe().map(|s| (&s).into())
+        // Changed for Dirac: the state also changes when the result of a
+        // finished flow is stored.
+        let this = self.clone();
+        futures_util::stream::select(
+            self.inner.subscribe().map(|_| ()),
+            self.committed.subscribe().map(|_| ()),
+        )
+        .map(move |()| this.state())
     }
 
     /// Get the current state of the verification process.
     pub fn state(&self) -> SasState {
-        (&*self.inner.read()).into()
+        let inner = self.inner.read();
+        // Changed for Dirac: done only once what it verified is stored.
+        if inner.is_done() && !self.committed.get() {
+            SasState::Confirmed
+        } else {
+            (&*inner).into()
+        }
     }
 
     fn state_debug(&self) -> State {
@@ -907,12 +955,17 @@ mod tests {
         let bob = Account::with_device_id(bob_id(), bob_device_id());
         let bob_device = DeviceData::from_account(&bob);
 
+        // Changed for Dirac: Alice knows Bob's device too, or what she
+        // verifies could not be stored, and her side would be cancelled.
+        let alice_inner = MemoryStore::new();
+        alice_inner.save_devices(vec![bob_device.clone()]);
+
         let alice_store = VerificationStore {
             account: alice.static_data.clone(),
             inner: Arc::new(CryptoStoreWrapper::new(
                 alice.user_id(),
                 alice_device_id(),
-                MemoryStore::new(),
+                alice_inner,
             )),
             private_identity: Mutex::new(PrivateCrossSigningIdentity::empty(alice_id())).into(),
         };
@@ -996,6 +1049,10 @@ mod tests {
         let content = OutgoingContent::try_from(request).unwrap();
         let content = MacContent::try_from(&content).unwrap();
         alice.receive_any_event(bob.user_id(), &content.into());
+        // Changed for Dirac: done once what it verified is stored, as the
+        // machine does after taking the event in.
+        assert_matches!(alice.state(), SasState::Confirmed);
+        alice.mark_as_done().await.unwrap();
 
         assert!(alice.verified_devices().unwrap().contains(alice.other_device()));
         assert!(bob.verified_devices().unwrap().contains(bob.other_device()));
