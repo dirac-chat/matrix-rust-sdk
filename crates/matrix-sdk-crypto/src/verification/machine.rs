@@ -13,14 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 use matrix_sdk_common::locks::RwLock as StdRwLock;
 use ruma::{
     DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId,
     SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
-        AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
+        AnyMessageLikeEvent, AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
         key::verification::VerificationMethod,
     },
     serde::Raw,
@@ -50,7 +53,24 @@ pub struct VerificationMachine {
     pub(crate) store: VerificationStore,
     verifications: VerificationCache,
     requests: Arc<StdRwLock<HashMap<OwnedUserId, HashMap<String, VerificationRequest>>>>,
+    /// Changed for Dirac: in-room requests from a device whose keys we don't
+    /// have yet, see [`VerificationMachine::retry_requests_awaiting_keys()`].
+    awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
 }
+
+/// Changed for Dirac: in-room verification requests set aside until the
+/// sender's device keys arrive.
+#[derive(Debug, Default)]
+struct AwaitingKeys {
+    /// The requests, in the order they came.
+    events: Vec<AnyMessageLikeEvent>,
+    /// Their senders whose keys haven't been asked for yet.
+    to_query: BTreeSet<OwnedUserId>,
+}
+
+/// Changed for Dirac: how many requests wait for keys at most; the oldest
+/// make room.
+const MAX_AWAITING_KEYS: usize = 16;
 
 impl VerificationMachine {
     pub(crate) fn new(
@@ -62,7 +82,41 @@ impl VerificationMachine {
             store: VerificationStore { account, private_identity: identity, inner: store },
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            awaiting_keys: Default::default(),
         }
+    }
+
+    /// Changed for Dirac: set an in-room request aside until the keys of
+    /// the device that sent it arrive.
+    fn await_keys(&self, event: &AnyMessageLikeEvent) {
+        let mut awaiting = self.awaiting_keys.write();
+        if awaiting.events.iter().any(|known| known.event_id() == event.event_id()) {
+            return;
+        }
+        if awaiting.events.len() == MAX_AWAITING_KEYS {
+            awaiting.events.remove(0);
+        }
+        awaiting.to_query.insert(event.sender().to_owned());
+        awaiting.events.push(event.clone());
+    }
+
+    /// Changed for Dirac: the senders of requests set aside whose keys should
+    /// be asked for, each once.
+    pub(crate) fn take_senders_awaiting_keys(&self) -> BTreeSet<OwnedUserId> {
+        std::mem::take(&mut self.awaiting_keys.write().to_query)
+    }
+
+    /// Changed for Dirac: take the requests that were set aside in again,
+    /// after keys arrived. A request whose sender's device is still unknown
+    /// is set aside again, and one that has grown too old is dropped.
+    pub(crate) async fn retry_requests_awaiting_keys(&self) -> Result<(), CryptoStoreError> {
+        let events = std::mem::take(&mut self.awaiting_keys.write().events);
+        for event in &events {
+            self.receive_any_event(event).await?;
+        }
+        // Those still waiting were asked for already.
+        self.awaiting_keys.write().to_query.clear();
+        Ok(())
     }
 
     pub(crate) fn own_user_id(&self) -> &UserId {
@@ -396,10 +450,21 @@ impl VerificationMachine {
                 let Some(device_data) =
                     self.store.get_device(event.sender(), r.from_device()).await?
                 else {
-                    warn!(
-                        "Could not retrieve the device data for the incoming verification request, \
-                         ignoring it"
-                    );
+                    // Changed for Dirac: a request in a room we just joined
+                    // can come before we have the sender's keys. It is set
+                    // aside until they arrive, instead of being lost.
+                    if let AnyEvent::Room(room_event) = &event {
+                        info!(
+                            "Got an in-room verification request from a device we don't know \
+                             yet, waiting for its keys"
+                        );
+                        self.await_keys(room_event);
+                    } else {
+                        warn!(
+                            "Could not retrieve the device data for the incoming verification \
+                             request, ignoring it"
+                        );
+                    }
                     return Ok(());
                 };
 
@@ -586,13 +651,14 @@ mod tests {
             key::verification::done::ToDeviceKeyVerificationDoneEventContent,
             room::message::{MessageType, RoomMessageEventContent},
         },
-        room_id, user_id,
+        device_id, room_id, user_id,
     };
     use tokio::sync::Mutex;
 
     use super::{Sas, VerificationMachine};
     use crate::{
-        Account, VerificationRequest,
+        Account, DeviceData, VerificationRequest,
+        store::types::{Changes, DeviceChanges},
         olm::PrivateCrossSigningIdentity,
         store::{CryptoStoreWrapper, MemoryStore},
         verification::{
@@ -613,6 +679,7 @@ mod tests {
             store,
             verifications: VerificationCache::new(),
             requests: Default::default(),
+            awaiting_keys: Default::default(),
         };
 
         (machine, bob_store)
@@ -992,5 +1059,49 @@ mod tests {
         machine.receive_any_event(&event).await.unwrap();
 
         assert!(machine.get_requests(bob_id()).is_empty());
+    }
+
+    /// Changed for Dirac: an in-room request from a device whose keys we
+    /// don't have, as in a room just joined, waits for them instead of being
+    /// dropped.
+    #[async_test]
+    async fn test_in_room_request_waits_for_the_keys_of_its_device() {
+        let (machine, _) = verification_machine().await;
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(carol.user_id(), carol.device_id(), alice_id(), None),
+        ));
+        let event: AnyMessageLikeEvent = EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(carol.user_id())
+            .event(content)
+            .event_id(event_id!("$carol"))
+            .server_ts(MilliSecondsSinceUnixEpoch::now())
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap();
+
+        machine.receive_any_event(&event).await.unwrap();
+        assert!(machine.get_request(carol.user_id(), "$carol").is_none());
+        assert_eq!(
+            machine.take_senders_awaiting_keys().into_iter().collect::<Vec<_>>(),
+            vec![carol.user_id().to_owned()]
+        );
+        assert!(machine.take_senders_awaiting_keys().is_empty(), "asked for once");
+
+        // Keys that don't have the device leave it waiting.
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        assert!(machine.get_request(carol.user_id(), "$carol").is_none());
+
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(&carol)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        assert!(machine.get_request(carol.user_id(), "$carol").is_some());
     }
 }

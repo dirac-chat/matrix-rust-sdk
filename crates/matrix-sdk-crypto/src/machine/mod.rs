@@ -1000,7 +1000,13 @@ impl OlmMachine {
         request_id: &TransactionId,
         response: &KeysQueryResponse,
     ) -> OlmResult<(DeviceChanges, IdentityChanges)> {
-        self.inner.identity_manager.receive_keys_query_response(request_id, response).await
+        let changes =
+            self.inner.identity_manager.receive_keys_query_response(request_id, response).await?;
+
+        // Changed for Dirac: verification requests that waited for these keys.
+        self.inner.verification_machine.retry_requests_awaiting_keys().await?;
+
+        Ok(changes)
     }
 
     /// Get a request to upload E2EE keys to the server.
@@ -1524,7 +1530,16 @@ impl OlmMachine {
     /// [`OlmMachine::query_keys_for_users`], sending the request, and
     /// processing the response with [`OlmMachine::mark_request_as_sent`].
     pub async fn receive_verification_event(&self, event: &AnyMessageLikeEvent) -> StoreResult<()> {
-        self.inner.verification_machine.receive_any_event(event).await
+        self.inner.verification_machine.receive_any_event(event).await?;
+
+        // Changed for Dirac: a request from a device whose keys we don't have
+        // waits for them; ask for them.
+        let senders = self.inner.verification_machine.take_senders_awaiting_keys();
+        if !senders.is_empty() {
+            self.mark_users_as_outdated(senders.iter().map(|user| user.as_ref())).await?;
+        }
+
+        Ok(())
     }
 
     /// Receive and properly handle a decrypted to-device event.
@@ -2886,14 +2901,21 @@ impl OlmMachine {
     /// Changed for Dirac: flag our own keys for a `/keys/query` request, also
     /// if a response to a request sent before is processed after this.
     pub async fn mark_own_keys_as_outdated(&self) -> StoreResult<()> {
+        self.mark_users_as_outdated(std::iter::once(self.user_id())).await
+    }
+
+    /// Changed for Dirac: flag the users' keys for a `/keys/query` request,
+    /// also if a response to a request sent before is processed after this.
+    async fn mark_users_as_outdated(
+        &self,
+        users: impl Iterator<Item = &UserId>,
+    ) -> StoreResult<()> {
         let cache = self.inner.store.cache().await?;
-        self.inner
-            .identity_manager
-            .key_query_manager
-            .synced(&cache)
-            .await?
-            .mark_user_as_changed(self.user_id())
-            .await
+        let manager = self.inner.identity_manager.key_query_manager.synced(&cache).await?;
+        for user in users {
+            manager.mark_user_as_changed(user).await?;
+        }
+        Ok(())
     }
 
     async fn wait_if_user_pending(
