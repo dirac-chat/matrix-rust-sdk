@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -142,7 +143,9 @@ use matrix_sdk_base::{
 use matrix_sdk_common::deserialized_responses::EncryptionInfo;
 use ruma::{
     OwnedEventId, OwnedRoomId, RoomId,
-    events::{AnySyncTimelineEvent, room::encrypted::OriginalSyncRoomEncryptedEvent},
+    events::{
+        AnySyncTimelineEvent, AnyTimelineEvent, room::encrypted::OriginalSyncRoomEncryptedEvent,
+    },
     push::Action,
     serde::Raw,
 };
@@ -746,6 +749,17 @@ impl EventCacheInner {
                 )
                 .await
             {
+                // Changed for Dirac: the sync saw this event as undecryptable
+                // and could not pass it to verification; a request, or a step
+                // of a verification under way, would be lost.
+                if let Some(client) = room.as_ref().map(|room| room.client())
+                    && let Ok(AnyTimelineEvent::MessageLike(event)) =
+                        decrypted_event.event.deserialize()
+                    && let Err(error) =
+                        client.encryption().receive_late_verification_event(&event).await
+                {
+                    warn!(?error, "Failed to take in a verification event decrypted late");
+                }
                 decrypted_events.push(ResolvedUtd { event_id, decrypted_event, actions });
             }
         }
@@ -1729,6 +1743,64 @@ mod tests {
         );
         assert_eq!(expected_room_id, room_id);
         assert!(generic_stream.is_empty());
+    }
+
+    // Changed for Dirac: a verification request that came before its room key
+    // reaches the verification machine once the key arrives.
+    #[async_test]
+    async fn test_verification_request_decrypted_late_is_taken_in() {
+        use ruma::events::{
+            key::verification::VerificationMethod,
+            room::message::{KeyVerificationRequestEventContent, MessageType},
+        };
+
+        let room_id = room_id!("!test:localhost");
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let request_id = event_id!("$request");
+
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            KeyVerificationRequestEventContent::new(
+                "Alice asks to verify".to_owned(),
+                vec![VerificationMethod::SasV1],
+                alice.device_id().unwrap().to_owned(),
+                bob.user_id().unwrap().to_owned(),
+            ),
+        ));
+        let (event, room_key) =
+            send_encrypted(&matrix_mock_server, &alice, room_id, request_id, content).await;
+
+        let event_cache = bob.event_cache().unwrap();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+
+        // The request comes before its key: the sync cannot read it.
+        sync_room(
+            &matrix_mock_server,
+            &bob,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(event),
+        )
+        .await;
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                subscriber.recv()
+        );
+        let alice_id = alice.user_id().unwrap();
+        assert!(bob.encryption().get_verification_request(alice_id, request_id).await.is_none());
+
+        // The key arrives, the event cache decrypts the request, and Bob can
+        // answer it.
+        sync_room_keys(&matrix_mock_server, &bob, &[room_key]).await;
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                subscriber.recv()
+        );
+        let request = bob
+            .encryption()
+            .get_verification_request(alice_id, request_id)
+            .await
+            .expect("the request decrypted late is known");
+        assert!(!request.we_started());
     }
 
     #[cfg(feature = "experimental-search")]

@@ -81,7 +81,7 @@ use ruma::{
     },
     assign,
     events::{
-        AnySyncMessageLikeEvent, SyncMessageLikeEvent,
+        AnyMessageLikeEvent, AnySyncMessageLikeEvent, MessageLikeEvent,
         room::{
             MediaSource, ThumbnailInfo,
             member::{MembershipChange, OriginalSyncRoomMemberEvent},
@@ -1872,27 +1872,45 @@ impl Encryption {
         room_id: &RoomId,
         event: &AnySyncMessageLikeEvent,
     ) -> Result<()> {
+        self.receive_late_verification_event(&event.clone().into_full_event(room_id.to_owned()))
+            .await
+    }
+
+    /// Changed for Dirac: hands a verification event that the sync did not
+    /// pass on to the verification machine, with the same filtering: only
+    /// verification events are taken, and only when the client handles
+    /// verification events. The event cache uses it for an event it could
+    /// decrypt only after its room key arrived; the sync had seen it as
+    /// undecryptable, and a request, or a step of a verification under way,
+    /// was lost.
+    pub(crate) async fn receive_late_verification_event(
+        &self,
+        event: &AnyMessageLikeEvent,
+    ) -> Result<()> {
+        if !self.client.base_client().handle_verification_events {
+            return Ok(());
+        }
+        let relevant = match event {
+            AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(original)) => {
+                matches!(original.content.msgtype, MessageType::VerificationRequest(_))
+            }
+            AnyMessageLikeEvent::KeyVerificationReady(_)
+            | AnyMessageLikeEvent::KeyVerificationStart(_)
+            | AnyMessageLikeEvent::KeyVerificationCancel(_)
+            | AnyMessageLikeEvent::KeyVerificationAccept(_)
+            | AnyMessageLikeEvent::KeyVerificationKey(_)
+            | AnyMessageLikeEvent::KeyVerificationMac(_)
+            | AnyMessageLikeEvent::KeyVerificationDone(_) => true,
+            _ => false,
+        };
+        if !relevant {
+            return Ok(());
+        }
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else {
             return Ok(());
         };
-        let relevant = match event {
-            AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(original)) => {
-                matches!(original.content.msgtype, MessageType::VerificationRequest(_))
-            }
-            AnySyncMessageLikeEvent::KeyVerificationReady(_)
-            | AnySyncMessageLikeEvent::KeyVerificationStart(_)
-            | AnySyncMessageLikeEvent::KeyVerificationCancel(_)
-            | AnySyncMessageLikeEvent::KeyVerificationAccept(_)
-            | AnySyncMessageLikeEvent::KeyVerificationKey(_)
-            | AnySyncMessageLikeEvent::KeyVerificationMac(_)
-            | AnySyncMessageLikeEvent::KeyVerificationDone(_) => true,
-            _ => false,
-        };
-        if relevant {
-            olm.receive_verification_event(&event.clone().into_full_event(room_id.to_owned()))
-                .await?;
-        }
+        olm.receive_verification_event(event).await?;
         Ok(())
     }
 
