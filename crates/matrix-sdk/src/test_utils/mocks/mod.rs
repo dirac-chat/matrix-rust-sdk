@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -93,7 +94,7 @@ use crate::{
 
 /// Structure used to store the crypto keys uploaded to the server. They will be
 /// served back to clients when requested.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Keys {
     device: BTreeMap<OwnedUserId, BTreeMap<String, Raw<DeviceKeys>>>,
     master: BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,

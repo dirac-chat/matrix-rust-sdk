@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -64,7 +65,7 @@ use tracing::{
     field::{debug, display},
     info, instrument, trace, warn,
 };
-use vodozemac::{Curve25519PublicKey, Ed25519Signature, megolm::DecryptionError};
+use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature, megolm::DecryptionError};
 
 #[cfg(feature = "experimental-push-secrets")]
 use crate::error::SecretPushError;
@@ -82,8 +83,8 @@ use crate::{
     identities::{Device, IdentityManager, UserDevices, user::UserIdentity},
     olm::{
         Account, CrossSigningStatus, EncryptionSettings, IdentityKeys, InboundGroupSession,
-        KnownSenderData, OlmDecryptionInfo, PrivateCrossSigningIdentity, SenderData,
-        SenderDataFinder, SessionType, StaticAccountData,
+        KnownSenderData, OlmDecryptionInfo, PickledCrossSigningIdentity,
+        PrivateCrossSigningIdentity, SenderData, SenderDataFinder, SessionType, StaticAccountData,
     },
     session_manager::{GroupSessionManager, SessionManager},
     store::{
@@ -869,6 +870,49 @@ impl OlmMachine {
             upload_signatures_req,
             olm_machine: self.clone(),
         })
+    }
+
+    /// Changed for Dirac: get the cross-signing reset whose new identity was
+    /// saved with [`UncommittedCrossSigningReset::save_pending()`], and neither
+    /// committed nor discarded since.
+    ///
+    /// The homeserver may have accepted its new keys without us hearing of it,
+    /// because the app stopped or the answer was lost: the reset is committed
+    /// once the homeserver serves its master key.
+    pub async fn pending_cross_signing_reset(
+        &self,
+    ) -> Result<Option<UncommittedCrossSigningReset>, CryptoStoreError> {
+        let Some(value) =
+            self.inner.store.get_custom_value(PENDING_CROSS_SIGNING_RESET).await?
+        else {
+            return Ok(None);
+        };
+
+        let pickle: PickledCrossSigningIdentity = serde_json::from_slice(&value)?;
+        if pickle.user_id != *self.user_id() {
+            return Ok(None);
+        }
+        let identity = PrivateCrossSigningIdentity::from_pickle(pickle)
+            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+
+        let account = self.inner.store.static_account();
+        let public = identity
+            .to_public_identity()
+            .await
+            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+        let upload_signing_keys_req = identity.as_upload_request().await;
+        let upload_signatures_req = identity
+            .sign_account(account)
+            .await
+            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+
+        Ok(Some(UncommittedCrossSigningReset {
+            identity,
+            public,
+            upload_signing_keys_req,
+            upload_signatures_req,
+            olm_machine: self.clone(),
+        }))
     }
 
     /// Upload the device keys for this [`OlmMachine`].
@@ -2839,6 +2883,19 @@ impl OlmMachine {
             .await
     }
 
+    /// Changed for Dirac: flag our own keys for a `/keys/query` request, also
+    /// if a response to a request sent before is processed after this.
+    pub async fn mark_own_keys_as_outdated(&self) -> StoreResult<()> {
+        let cache = self.inner.store.cache().await?;
+        self.inner
+            .identity_manager
+            .key_query_manager
+            .synced(&cache)
+            .await?
+            .mark_user_as_changed(self.user_id())
+            .await
+    }
+
     async fn wait_if_user_pending(
         &self,
         user_id: &UserId,
@@ -3363,10 +3420,45 @@ pub struct UncommittedCrossSigningReset {
     upload_signatures_req: UploadSignaturesRequest,
 }
 
+/// Changed for Dirac: the crypto store's custom value that holds the new
+/// identity of a cross-signing reset, pickled, between
+/// [`UncommittedCrossSigningReset::save_pending()`] and the commit or discard.
+const PENDING_CROSS_SIGNING_RESET: &str = "dirac.pending_cross_signing_reset";
+
 impl UncommittedCrossSigningReset {
     /// Get a reference to the request to upload the new cross-signing keys.
     pub fn upload_signing_keys_req(&self) -> &UploadSigningKeysRequest {
         &self.upload_signing_keys_req
+    }
+
+    /// Changed for Dirac: the master key of the new identity.
+    pub fn master_key(&self) -> Option<Ed25519PublicKey> {
+        self.public.master_key().get_first_key()
+    }
+
+    /// Changed for Dirac: save the new identity in the crypto store, before
+    /// its keys are uploaded, so that it isn't lost if the homeserver accepts
+    /// them and we never hear of it: the app stops, or the answer is lost.
+    /// [`OlmMachine::pending_cross_signing_reset()`] gets it back.
+    ///
+    /// This replaces the identity of any earlier reset that was saved and
+    /// neither committed nor discarded.
+    pub async fn save_pending(&self) -> Result<(), CryptoStoreError> {
+        let value = serde_json::to_vec(&self.identity.pickle().await)?;
+
+        self.olm_machine.store().set_custom_value(PENDING_CROSS_SIGNING_RESET, value).await
+    }
+
+    /// Changed for Dirac: forget the new identity, if it is the one saved as
+    /// pending: the homeserver serves another identity than ours or this one.
+    pub async fn discard(self) -> Result<(), CryptoStoreError> {
+        let pending = self.olm_machine.pending_cross_signing_reset().await?;
+
+        if pending.and_then(|pending| pending.master_key()) == self.master_key() {
+            self.olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
+        }
+
+        Ok(())
     }
 
     /// Commit the cross-signing reset.
@@ -3394,6 +3486,10 @@ impl UncommittedCrossSigningReset {
                 ..Default::default()
             })
             .await?;
+
+        // Changed for Dirac: the new identity is the store's own now. If the
+        // app stops before this, it is still pending, and committed again.
+        olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
 
         Ok(upload_signatures_req.clone())
     }

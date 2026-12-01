@@ -15,7 +15,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use matrix_sdk::{encryption::CrossSigningResetAuthType, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    encryption::CrossSigningResetAuthType,
+    test_utils::mocks::{MatrixMockServer, encryption::{MockSwitch, UnheardAnswer}},
+};
 use matrix_sdk_test::async_test;
 use ruma::api::{
     client::uiaa,
@@ -633,4 +636,466 @@ async fn test_reset_cancel_during_auth_does_not_commit() {
         !client.encryption().cross_signing_status().await.unwrap().is_complete(),
         "A cancelled reset must not commit the new identity to the store",
     );
+}
+
+// Changed for Dirac: the tests below force the interleavings of an identity
+// reset with an app that stops, an answer that is lost and a homeserver that
+// serves outdated keys.
+
+/// A client of `@alice:example.org` on a store kept in `dir`, so that it can
+/// be started again.
+async fn alice_on_disk(server: &MatrixMockServer, dir: &std::path::Path) -> matrix_sdk::Client {
+    let client = server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@alice:example.org"),
+            ruma::device_id!("ALICEDEVICE"),
+        )
+        .on_builder(|builder| builder.sqlite_store(dir, None))
+        .build()
+        .await;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+    client
+}
+
+/// The master key of the client's own identity as the client knows it.
+async fn own_master_key(client: &matrix_sdk::Client) -> String {
+    client
+        .encryption()
+        .get_user_identity(client.user_id().unwrap())
+        .await
+        .unwrap()
+        .expect("the client should know its own identity")
+        .master_key()
+        .get_first_key()
+        .unwrap()
+        .to_base64()
+}
+
+/// Whether the client holds the private keys of its own identity, as the
+/// homeserver serves it, and its device is signed by them.
+async fn holds_its_identity(client: &matrix_sdk::Client) -> bool {
+    let encryption = client.encryption();
+    let user_id = client.user_id().unwrap();
+    encryption.request_user_identity(user_id).await.unwrap();
+
+    encryption.cross_signing_status().await.is_some_and(|status| status.is_complete())
+        && encryption
+            .get_user_identity(user_id)
+            .await
+            .unwrap()
+            .is_some_and(|identity| identity.is_verified())
+        && encryption
+            .get_own_device()
+            .await
+            .unwrap()
+            .is_some_and(|device| device.is_cross_signed_by_owner())
+}
+
+/// Another device of `@alice:example.org` resets the identity. Returns the
+/// master key of the identity it made.
+async fn reset_on_another_device(server: &MatrixMockServer) -> String {
+    let other = server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@alice:example.org"),
+            ruma::device_id!("OTHERDEVICE"),
+        )
+        .build()
+        .await;
+    server.mock_sync().ok_and_run(&other, |_| {}).await;
+    assert!(other.encryption().reset_cross_signing().await.unwrap().is_none());
+    own_master_key(&other).await
+}
+
+/// A client with an identity of its own, which the homeserver has.
+async fn alice_with_identity(
+    server: &MatrixMockServer,
+    dir: &std::path::Path,
+) -> (matrix_sdk::Client, String) {
+    let client = alice_on_disk(server, dir).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert!(holds_its_identity(&client).await);
+    let master_key = own_master_key(&client).await;
+    (client, master_key)
+}
+
+/// The app stops after the homeserver accepted the keys of a reset, before
+/// the answer arrives. Without the new identity in the store, the device
+/// would keep the old private keys while the homeserver has the new identity:
+/// no device could sign anything anymore. Started again, it commits the
+/// reset.
+#[async_test]
+async fn test_reset_whose_answer_never_came_is_committed_after_a_restart() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+        let reset = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.encryption().reset_cross_signing(),
+        )
+        .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    drop(client);
+
+    // Settled as the app starts, before anything asks for the keys.
+    let client = alice_on_disk(&server, dir.path()).await;
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+    assert_ne!(own_master_key(&client).await, old_key);
+    assert!(holds_its_identity(&client).await);
+}
+
+/// The homeserver accepted the keys of a reset and the answer is a server
+/// error, as a gateway that gave up waiting sends. The reset asks the
+/// homeserver, and finishes.
+#[async_test]
+async fn test_reset_answered_with_a_server_error_is_committed() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let _error = server.mock_accepted_cross_signing_upload(UnheardAnswer::ServerError).await;
+        let handle = client.encryption().reset_cross_signing().await.unwrap();
+        assert!(handle.is_none(), "the reset should be done");
+    }
+
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(own_master_key(&client).await, old_key);
+}
+
+/// The homeserver refuses the keys of a reset: the device keeps its identity,
+/// also after a restart.
+#[async_test]
+async fn test_refused_reset_keeps_the_identity() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let refusal = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(refusal.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+                serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "No." }),
+            ))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().reset_cross_signing().await.unwrap_err();
+    }
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, old_key);
+
+    drop(client);
+    let client = alice_on_disk(&server, dir.path()).await;
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, old_key);
+}
+
+/// The app stops while it uploads the keys of a reset, which never reach the
+/// homeserver. Started again, the device keeps its identity, and a new reset
+/// works.
+#[async_test]
+async fn test_reset_that_never_arrived_is_not_committed_after_a_restart() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let lost = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(lost.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let reset = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.encryption().reset_cross_signing(),
+        )
+        .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    drop(client);
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, old_key);
+
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(own_master_key(&client).await, old_key);
+}
+
+/// A homeserver keeps serving the identity a reset replaced for a while,
+/// also after the app is started again. The device keeps the new private
+/// keys: without the replaced identity kept in the store, the first query
+/// after a restart would take the old identity as a new one and remove them.
+#[async_test]
+async fn test_replaced_identity_is_ignored_after_a_restart() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    let outdated = server.mock_query_keys_as_now().await;
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    let new_key = own_master_key(&client).await;
+    assert_ne!(new_key, old_key);
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+    assert_eq!(own_master_key(&client).await, new_key);
+
+    drop(client);
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+    assert_eq!(own_master_key(&client).await, new_key);
+
+    drop(outdated);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, new_key);
+}
+
+/// Another device of the account resets the identity after this one did.
+/// The identity it made is neither ours nor a replaced one: this device takes
+/// it, and no longer holds private keys of its own.
+#[async_test]
+async fn test_identity_reset_on_another_device_is_taken() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    let our_key = own_master_key(&client).await;
+    assert_ne!(our_key, old_key);
+
+    let their_key = reset_on_another_device(&server).await;
+    assert_ne!(their_key, our_key);
+
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert!(!client.encryption().cross_signing_status().await.unwrap().has_master);
+}
+
+/// The upload of a reset's keys fails with a server error before it reaches
+/// the homeserver. The reset asks the homeserver, which still has the old
+/// identity: the reset fails, and the device keeps its identity.
+#[async_test]
+async fn test_reset_that_failed_before_arriving_is_an_error() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let unreachable = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(unreachable.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().reset_cross_signing().await.unwrap_err();
+    }
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, old_key);
+
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(own_master_key(&client).await, old_key);
+}
+
+/// Another device resets the identity, and this one asks for its own keys
+/// before it resets the identity too: the answer comes after the reset, with
+/// the other device's identity, which the reset replaced. The device keeps
+/// its own identity and asks again; without that, it would take the other
+/// device's identity and remove the private keys of the one the homeserver
+/// has.
+#[async_test]
+async fn test_identity_in_an_answer_that_overlapped_a_reset_is_asked_again() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let their_key = reset_on_another_device(&server).await;
+    assert_ne!(their_key, old_key);
+
+    let slow = server.mock_query_keys_once_as_now(Duration::from_secs(2)).await;
+
+    let queries = || async {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().filter(|request| request.url.path().ends_with("/keys/query")).count()
+    };
+    let before = queries().await;
+    let asking = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+        }
+    });
+    while queries().await == before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    let our_key = own_master_key(&client).await;
+    assert_ne!(our_key, their_key);
+    asking.await.unwrap();
+    drop(slow);
+
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+    assert_eq!(own_master_key(&client).await, our_key);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, our_key);
+}
+
+/// The app stops while it uploads the keys of a reset, which never reach the
+/// homeserver, and another device resets the identity meanwhile. Started
+/// again, the device takes the other device's identity, and forgets the
+/// reset that never took.
+#[async_test]
+async fn test_pending_reset_is_forgotten_when_another_device_reset() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let lost = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(lost.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let reset = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.encryption().reset_cross_signing(),
+        )
+        .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    drop(client);
+    let their_key = reset_on_another_device(&server).await;
+    assert_ne!(their_key, old_key);
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert!(!client.encryption().cross_signing_status().await.unwrap().has_master);
+    let olm = client.olm_machine_for_testing().await;
+    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap();
+    assert!(pending.is_none(), "the reset that never took should be forgotten");
+}
+
+/// Another device resets the identity while this one waits for the user to
+/// approve its own reset, and this one learns of it. The homeserver keeps
+/// serving the other device's identity for a while after this reset. The
+/// device keeps its new identity: its reset replaced the other device's too.
+#[async_test]
+async fn test_identity_replaced_while_the_user_approved_is_ignored() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let user_id = client.user_id().unwrap().to_owned();
+
+    let handle = {
+        let approval = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(approval.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "flows": [{ "stages": ["m.login.password"] }],
+                "params": {},
+                "session": "dummy",
+            })))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().reset_cross_signing().await.unwrap().expect("a reset handle")
+    };
+
+    let their_key = reset_on_another_device(&server).await;
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+    let outdated = server.mock_query_keys_as_now().await;
+
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = handle.auth_type());
+    assert!(
+        handle
+            .auth(
+                uiaa_info.as_password_auth_data(user_id.clone().into(), "1234".to_owned()).unwrap()
+            )
+            .await
+            .unwrap()
+    );
+    let our_key = own_master_key(&client).await;
+    assert_ne!(our_key, their_key);
+    assert_ne!(our_key, old_key);
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+
+    drop(outdated);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, our_key);
+}
+
+/// The user approves a reset, the homeserver takes its keys and a gateway
+/// answers with an error, and the homeserver serves the new keys only later.
+/// The app cancels the reset that seemed to fail. The device keeps the new
+/// identity aside, and commits it once the homeserver serves it; without it,
+/// no device would hold the private keys of the account's identity.
+#[async_test]
+async fn test_cancelled_reset_whose_upload_may_have_arrived_is_kept() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let user_id = client.user_id().unwrap().to_owned();
+
+    let handle = {
+        let approval = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(approval.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "flows": [{ "stages": ["m.login.password"] }],
+                "params": {},
+                "session": "dummy",
+            })))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().reset_cross_signing().await.unwrap().expect("a reset handle")
+    };
+
+    {
+        let _slow = server.mock_query_keys_as_now().await;
+        let _error = server.mock_accepted_cross_signing_upload(UnheardAnswer::ServerError).await;
+        assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = handle.auth_type());
+        handle
+            .auth(
+                uiaa_info.as_password_auth_data(user_id.clone().into(), "1234".to_owned()).unwrap()
+            )
+            .await
+            .unwrap_err();
+        handle.cancel().await;
+        assert_eq!(own_master_key(&client).await, old_key);
+    }
+
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(own_master_key(&client).await, old_key);
 }

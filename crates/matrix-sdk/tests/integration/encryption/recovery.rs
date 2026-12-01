@@ -872,7 +872,7 @@ async fn test_recovery_disabling_without_a_backup() {
         .await
         .expect("Recovery without a backup should be turned off as well");
 
-    let written = written.lock().unwrap();
+    let written = written.lock().unwrap().clone();
     let content_of = |event_type: &str| {
         written.iter().rev().find(|(t, _)| t == event_type).map(|(_, content)| content.clone())
     };

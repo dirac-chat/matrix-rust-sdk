@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -18,7 +19,11 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedToDeviceEvent;
@@ -50,6 +55,44 @@ use crate::{
         mocks::{Keys, MatrixMockServer},
     },
 };
+
+/// Changed for Dirac: how the server answers an upload of cross-signing keys
+/// it accepted, see [`MatrixMockServer::mock_accepted_cross_signing_upload`].
+#[derive(Clone, Copy, Debug)]
+pub enum UnheardAnswer {
+    /// With a server error, as a gateway that gave up waiting does.
+    ServerError,
+    /// Only after ten minutes: the app stops before it.
+    Late,
+}
+
+/// Changed for Dirac: a mock that answers until this is dropped.
+///
+/// Unlike a [`MockGuard`], it holds for a mock with a priority: wiremock
+/// reorders its mocks by priority as it serves requests, so dropping the
+/// guard of such a mock can switch off another one instead.
+#[derive(Debug)]
+pub struct MockSwitch(Arc<AtomicBool>);
+
+impl MockSwitch {
+    /// A switch that is on until it is dropped.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
+
+    /// A matcher for the mock, which matches while the switch is on.
+    pub fn matcher(&self) -> impl Fn(&Request) -> bool + Send + Sync + 'static {
+        let on = self.0.clone();
+        move |_: &Request| on.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for MockSwitch {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// Stores pending to-device messages for each user and device. To be used with
 /// [`MatrixMockServer::capture_put_to_device_traffic`].
@@ -275,6 +318,69 @@ impl MatrixMockServer {
             .respond_with(mock_keys_claimed_request(keys.clone()))
             .mount(&self.server)
             .await;
+    }
+
+    /// Changed for Dirac: accept uploads of cross-signing keys, as
+    /// [`MatrixMockServer::mock_crypto_endpoints_preset`] does, but answer
+    /// them as `answer` says, as long as the switch lives.
+    pub async fn mock_accepted_cross_signing_upload(
+        &self,
+        answer: UnheardAnswer,
+    ) -> MockSwitch {
+        let accept = mock_keys_device_signing_upload(self.keys.clone());
+        let switch = MockSwitch::new();
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(switch.matcher())
+            .respond_with(move |request: &Request| {
+                accept(request);
+                match answer {
+                    UnheardAnswer::ServerError => ResponseTemplate::new(504),
+                    UnheardAnswer::Late => ResponseTemplate::new(200)
+                        .set_body_json(json!({}))
+                        .set_delay(Duration::from_secs(600)),
+                }
+            })
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+        switch
+    }
+
+    /// Changed for Dirac: answer `/keys/query` with the keys the server has
+    /// now, as long as the switch lives, as a homeserver that is slow to serve
+    /// the keys it is given.
+    pub async fn mock_query_keys_as_now(&self) -> MockSwitch {
+        let now = Arc::new(Mutex::new(self.keys.lock().unwrap().clone()));
+        let switch = MockSwitch::new();
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .and(switch.matcher())
+            .respond_with(mock_keys_query(now))
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+        switch
+    }
+
+    /// Changed for Dirac: answer the next `/keys/query` with the keys the
+    /// server has now, after the given delay, as long as the switch lives.
+    pub async fn mock_query_keys_once_as_now(&self, delay: Duration) -> MockSwitch {
+        let now = Arc::new(Mutex::new(self.keys.lock().unwrap().clone()));
+        let answer = mock_keys_query(now);
+        let switch = MockSwitch::new();
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .and(switch.matcher())
+            .respond_with(move |request: &Request| answer(request).set_delay(delay))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+        switch
     }
 
     /// Creates a response handler for mocking encrypted to-device message
