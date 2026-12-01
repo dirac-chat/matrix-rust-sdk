@@ -205,6 +205,59 @@ async fn test_reset_with_unreadable_oauth_challenge_fails() {
 }
 
 #[async_test]
+async fn test_reset_legacy_auth_limited_answers_at_once() {
+    let server = MatrixMockServer::new().await;
+    // With the retries a client has by default, unlike the other tests'.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(matrix_sdk::config::RequestConfig::new()))
+        .build()
+        .await;
+    let user_id = client.user_id().expect("We should be able to access the user ID by now");
+
+    server.mock_upload_keys().ok().mount().await;
+
+    let reset_handle = {
+        let _guard = server
+            .mock_upload_cross_signing_keys()
+            .error_uiaa_password()
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        client
+            .encryption()
+            .reset_cross_signing()
+            .await
+            .unwrap()
+            .expect("We should have received a reset handle")
+    };
+
+    // The user's answer meets a limit of a minute: it comes back at once,
+    // for the user to see, instead of being waited out.
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            429,
+            json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 60_000,
+            }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
+    let auth = uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned());
+    let answered =
+        tokio::time::timeout(std::time::Duration::from_secs(10), reset_handle.auth(auth))
+            .await
+            .expect("The limit was waited out");
+    answered.expect_err("The limit is an error");
+}
+
+#[async_test]
 async fn test_reset_legacy_auth_invalid_password() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;

@@ -433,13 +433,28 @@ impl CrossSigningResetHandle {
         };
         upload_signing_keys_req.auth = Some(auth);
 
+        // Someone waits on a user-interactive authentication's answer: a limit
+        // the homeserver sets comes back at once instead of being waited out.
+        // An OAuth 2.0 approval is polled, and keeps the client's retries.
+        let request_config = match self.auth_type {
+            CrossSigningResetAuthType::Uiaa(_) => {
+                Some(self.client.request_config().disable_retry())
+            }
+            CrossSigningResetAuthType::OAuth(_) => None,
+        };
+
         let signing_keys_uploaded = timeout(
             async {
                 debug!(
                     "Repeatedly PUTting to keys/device_signing/upload until it works \
                     or we hit a permanent failure."
                 );
-                while let Err(e) = self.client.send(upload_signing_keys_req.clone()).await {
+                while let Err(e) = self
+                    .client
+                    .send(upload_signing_keys_req.clone())
+                    .with_request_config(request_config)
+                    .await
+                {
                     // If the cross-signing reset has been cancelled or if
                     // someone else has already completed
                     // it, then we have nothing to do.
