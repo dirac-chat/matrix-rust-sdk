@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -235,8 +236,13 @@ pub async fn get_push_room_context(
     } else if let Some(member) = Box::pin(room.get_member(user_id)).await? {
         member.name().to_owned()
     } else {
-        trace!("Couldn't get push context because of missing own member information");
-        return Ok(None);
+        // Some homeservers, like Continuwuity, never send our own member event
+        // with sliding sync. The display name only matters for the legacy
+        // display name mention rule, so use the localpart, as for a member
+        // event without a display name, instead of computing no push actions
+        // at all.
+        trace!("Own member information is missing, using the localpart as display name");
+        user_id.localpart().to_owned()
     };
 
     let power_levels = if let Some(power_levels) = context.state_changes.power_levels(room_id) {

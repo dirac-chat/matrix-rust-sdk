@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -459,6 +460,43 @@ mod tests {
         // Check it's been updated in the store.
         let room = client.get_room(room_id).expect("found room");
         assert_eq!(room.unread_notification_counts(), count.into());
+    }
+
+    #[async_test]
+    async fn test_mention_without_own_member_event_is_highlighted() {
+        // Some homeservers never send our own member event with sliding sync.
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!room:example.org");
+
+        let mut room = http::response::Room::new();
+        room.timeline.push(
+            Raw::new(&json!({
+                "type": "m.room.message",
+                "sender": "@alice:example.org",
+                "event_id": "$mention:example.org",
+                "origin_server_ts": 1,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "hello",
+                    "m.mentions": { "user_ids": ["@u:e.uk"] },
+                },
+            }))
+            .unwrap()
+            .cast_unchecked(),
+        );
+
+        let sync_response = client
+            .process_sliding_sync(
+                &response_with_room(room_id, room),
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        let room = sync_response.rooms.joined.get(room_id).unwrap();
+        let actions = room.timeline.events[0].push_actions().expect("push actions are computed");
+        assert!(actions.iter().any(|action| action.is_highlight()));
     }
 
     #[async_test]

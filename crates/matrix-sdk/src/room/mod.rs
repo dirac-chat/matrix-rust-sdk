@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -3706,7 +3707,11 @@ impl Room {
         let user_display_name = if let Some(member) = self.get_member_no_sync(user_id).await? {
             member.name().to_owned()
         } else {
-            return Ok(None);
+            // Some homeservers, like Continuwuity, never send our own member
+            // event with sliding sync. The display name only matters for the
+            // legacy display name mention rule, so use the localpart, as for a
+            // member event without a display name.
+            user_id.localpart().to_owned()
         };
 
         let power_levels = match self.power_levels().await {
