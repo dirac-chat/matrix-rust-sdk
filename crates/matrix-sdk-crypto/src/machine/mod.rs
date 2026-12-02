@@ -927,6 +927,55 @@ impl OlmMachine {
         }))
     }
 
+    /// Changed for Dirac: the request that uploads the signatures of the
+    /// identity a reset committed, if the homeserver may not have them yet.
+    ///
+    /// [`UncommittedCrossSigningReset::owe_signatures()`] notes them as owed
+    /// before the reset is committed, and
+    /// [`OlmMachine::reset_signatures_uploaded()`] once they went out. Owed
+    /// signatures of an identity that is not ours anymore are forgotten.
+    pub async fn owed_reset_signatures(
+        &self,
+    ) -> Result<Option<UploadSignaturesRequest>, CryptoStoreError> {
+        let Some(owed) = self.inner.store.get_custom_value(RESET_SIGNATURES_OWED).await? else {
+            return Ok(None);
+        };
+
+        let identity = self.inner.user_identity.lock().await.clone();
+        let own = identity
+            .master_public_key()
+            .await
+            .and_then(|key| key.get_first_key())
+            .map(|key| key.to_base64());
+
+        if own.as_deref().map(str::as_bytes) == Some(owed.as_slice()) {
+            let account = self.inner.store.static_account();
+            match identity.sign_account(account).await {
+                Ok(request) => Ok(Some(request)),
+                Err(error) => {
+                    warn!("Couldn't sign this device again for a reset: {error:?}");
+                    Ok(None)
+                }
+            }
+        } else {
+            // The identity is committed again from the pending reset, if the
+            // store has it, and noted as owed again then.
+            let pending = self.pending_cross_signing_reset().await?;
+            let pending = pending.and_then(|pending| pending.master_key());
+            if pending.map(|key| key.to_base64().into_bytes()) != Some(owed) {
+                self.inner.store.remove_custom_value(RESET_SIGNATURES_OWED).await?;
+            }
+            Ok(None)
+        }
+    }
+
+    /// Changed for Dirac: note that the signatures
+    /// [`OlmMachine::owed_reset_signatures()`] returns went out, or that the
+    /// homeserver refused them.
+    pub async fn reset_signatures_uploaded(&self) -> Result<(), CryptoStoreError> {
+        self.inner.store.remove_custom_value(RESET_SIGNATURES_OWED).await
+    }
+
     /// Upload the device keys for this [`OlmMachine`].
     ///
     /// **Warning**: Do not use this method if
@@ -3459,6 +3508,16 @@ pub struct UncommittedCrossSigningReset {
 /// [`UncommittedCrossSigningReset::save_pending()`] and the commit or discard.
 const PENDING_CROSS_SIGNING_RESET: &str = "dirac.pending_cross_signing_reset";
 
+/// Changed for Dirac: the crypto store's custom value that holds the master
+/// key of the pending reset whose keys may have reached the homeserver, see
+/// [`UncommittedCrossSigningReset::mark_sent()`].
+const PENDING_RESET_SENT: &str = "dirac.pending_cross_signing_reset_sent";
+
+/// Changed for Dirac: the crypto store's custom value that holds the master
+/// key of a committed identity whose signatures the homeserver may not have,
+/// see [`OlmMachine::owed_reset_signatures()`].
+const RESET_SIGNATURES_OWED: &str = "dirac.reset_signatures_owed";
+
 impl UncommittedCrossSigningReset {
     /// Get a reference to the request to upload the new cross-signing keys.
     pub fn upload_signing_keys_req(&self) -> &UploadSigningKeysRequest {
@@ -3491,8 +3550,54 @@ impl UncommittedCrossSigningReset {
         if pending.and_then(|pending| pending.master_key()) == self.master_key() {
             self.olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
         }
+        self.mark_refused().await
+    }
+
+    /// Changed for Dirac: note in the crypto store, before an upload of the
+    /// new keys goes out, that the homeserver may take them: an identity
+    /// marked so is forgotten only once the homeserver serves another one.
+    /// [`UncommittedCrossSigningReset::mark_refused()`] takes it back.
+    pub async fn mark_sent(&self) -> Result<(), CryptoStoreError> {
+        let Some(master_key) = self.master_key() else { return Ok(()) };
+
+        self.olm_machine
+            .store()
+            .set_custom_value(PENDING_RESET_SENT, master_key.to_base64().into_bytes())
+            .await
+    }
+
+    /// Changed for Dirac: note that the homeserver answered every upload of
+    /// the new keys, and took none of them.
+    pub async fn mark_refused(&self) -> Result<(), CryptoStoreError> {
+        if self.may_have_been_sent().await? {
+            self.olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
+        }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: note in the crypto store that the signatures of the
+    /// new identity are owed, before the reset is committed, until
+    /// [`OlmMachine::reset_signatures_uploaded()`]: an app that stops before
+    /// they went out sends them at its next start, see
+    /// [`OlmMachine::owed_reset_signatures()`].
+    pub async fn owe_signatures(&self) -> Result<(), CryptoStoreError> {
+        let Some(master_key) = self.master_key() else { return Ok(()) };
+
+        self.olm_machine
+            .store()
+            .set_custom_value(RESET_SIGNATURES_OWED, master_key.to_base64().into_bytes())
+            .await
+    }
+
+    /// Changed for Dirac: whether an upload of the new keys went out that the
+    /// homeserver may have taken, see
+    /// [`UncommittedCrossSigningReset::mark_sent()`].
+    pub async fn may_have_been_sent(&self) -> Result<bool, CryptoStoreError> {
+        let Some(master_key) = self.master_key() else { return Ok(false) };
+        let sent = self.olm_machine.store().get_custom_value(PENDING_RESET_SENT).await?;
+
+        Ok(sent == Some(master_key.to_base64().into_bytes()))
     }
 
     /// Commit the cross-signing reset.
@@ -3524,6 +3629,7 @@ impl UncommittedCrossSigningReset {
         // Changed for Dirac: the new identity is the store's own now. If the
         // app stops before this, it is still pending, and committed again.
         olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
+        olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
 
         Ok(upload_signatures_req.clone())
     }
