@@ -606,10 +606,21 @@ impl Recovery {
     /// backup must be the one it was made for. Otherwise the change is
     /// dropped and the old key stays: [`RecoveryError::StagedKeyIncomplete`]
     /// or [`RecoveryError::BackupChangedElsewhere`].
+    ///
+    /// Confirming a key that is the default one already succeeds: a confirm
+    /// whose answer was lost may be asked again.
     #[instrument(skip_all)]
     pub async fn confirm_key(&self, key_id: &str) -> Result<()> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
-        let change = self.key_change(key_id).await?;
+        let in_place = self.default_key_id().await?.as_deref() == Some(key_id);
+        let change = match self.key_change(key_id).await {
+            // Made the default one by an earlier confirm, which stopped
+            // before the old key was retired.
+            Ok(change) if in_place => return self.finish_key_change(&change).await,
+            Ok(change) => change,
+            Err(RecoveryError::NoKeyChange) if in_place => return Ok(()),
+            Err(error) => return Err(error),
+        };
 
         let store = SecretStore::with_key(self.client.clone(), self.staged_key(&change)?);
         // The key of a backup that is gone recovers nothing.
@@ -704,12 +715,7 @@ impl Recovery {
     /// Finishes the change if the server holds its key as the default one,
     /// and drops it otherwise.
     async fn settle_key_change(&self, change: KeyChange) -> Result<()> {
-        let default = match self.client.encryption().secret_storage().fetch_default_key_id().await?
-        {
-            Some(raw) => raw.deserialize().ok().map(|content| content.key_id),
-            None => None,
-        };
-        if default.as_deref() == Some(change.new.as_str()) {
+        if self.default_key_id().await?.as_deref() == Some(change.new.as_str()) {
             return self.finish_key_change(&change).await;
         }
 

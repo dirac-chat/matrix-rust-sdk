@@ -1659,7 +1659,10 @@ async fn test_staged_recovery_key_replaces_the_old_one_only_once_kept() {
     let new_store = secret_storage.open_secret_store(&staged.recovery_key).await.unwrap();
     assert!(new_store.get_secret(SecretName::CrossSigningMasterKey).await.unwrap().is_some());
     assert!(secret_storage.open_secret_store(&old_key).await.is_err());
-    assert_matches!(recovery.confirm_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
+    // A confirm whose answer was lost, asked again, finds the key in place.
+    recovery.confirm_key(&staged.key_id).await.unwrap();
+    assert_eq!(account_data.default_key(), staged.key_id);
+    assert_matches!(recovery.abandon_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
 }
 
 /// Changed for Dirac: a new key the user did not keep is dropped, and the
