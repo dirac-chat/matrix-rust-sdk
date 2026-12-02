@@ -576,10 +576,25 @@ mod answered_signing_keys_upload {
     }
 
     /// The upload of the new signing keys, with the answer to the
-    /// homeserver's question.
-    #[derive(Clone, Debug)]
+    /// homeserver's question. `Debug` leaves the answer out: it can carry
+    /// the user's password.
+    #[derive(Clone)]
     pub struct Request {
         body: Map<String, Value>,
+    }
+
+    impl std::fmt::Debug for Request {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let mut debug = f.debug_struct("Request");
+            for (name, value) in &self.body {
+                if name == "auth" {
+                    debug.field(name, &"<redacted>");
+                } else {
+                    debug.field(name, value);
+                }
+            }
+            debug.finish()
+        }
     }
 
     impl Request {
@@ -638,6 +653,29 @@ mod answered_signing_keys_upload {
         ) -> Result<http::Request<Self::Body>, IntoHttpError> {
             let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
             Ok(http::Request::builder().method(Self::METHOD).uri(url).body(Body(self.body))?)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use ruma::api::client::{
+            keys::upload_signing_keys,
+            uiaa::{AuthData, MatrixUserIdentifier, Password, UserIdentifier},
+        };
+
+        use super::Request;
+
+        #[test]
+        fn the_password_stays_out_of_debug() {
+            let secret = "correct horse battery staple";
+            let auth = AuthData::Password(Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new("someone".to_owned())),
+                secret.to_owned(),
+            ));
+            let request = Request::new(upload_signing_keys::v3::Request::new(), &auth).unwrap();
+            let shown = format!("{request:?}");
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
         }
     }
 }
