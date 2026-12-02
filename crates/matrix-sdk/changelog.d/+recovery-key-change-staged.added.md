@@ -6,3 +6,5 @@ an exit interrupted, by what the server holds as the default key. A change is
 recorded in the crypto store before anything is uploaded.
 `CreateStore::staged()`, `SecretStorage::make_default()` and
 `SecretStorage::retire_key()` are the steps they use.
+`SecretStorage::retire_key()` keeps the key's description while one of the
+secrets is held under that key alone.

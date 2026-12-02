@@ -1710,3 +1710,29 @@ async fn test_key_change_whose_switch_was_answered_late_is_finished() {
     assert_eq!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
     secret_storage.open_secret_store(&staged.recovery_key).await.unwrap();
 }
+
+/// Changed for Dirac: a secret that, for whatever reason, is held under the
+/// old key alone keeps that key's description, so that it stays readable.
+#[async_test]
+async fn test_confirmed_key_change_keeps_a_key_a_secret_still_needs() {
+    let (client, _server, account_data, old_id, _) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    // The new key's copy of the master key went missing.
+    account_data
+        .events
+        .lock()
+        .unwrap()
+        .get_mut("m.cross_signing.master")
+        .unwrap()["encrypted"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&staged.key_id);
+
+    recovery.confirm_key(&staged.key_id).await.unwrap();
+
+    assert_eq!(account_data.default_key(), staged.key_id);
+    assert_eq!(account_data.master_key_copies(), vec![old_id.clone()]);
+    assert_ne!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
+}

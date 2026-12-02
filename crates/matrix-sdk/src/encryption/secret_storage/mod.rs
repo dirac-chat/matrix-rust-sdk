@@ -80,6 +80,7 @@ use ruma::{
 };
 use serde_json::value::to_raw_value;
 use thiserror::Error;
+use tracing::warn;
 
 use super::identities::ManualVerifyError;
 use crate::Client;
@@ -354,7 +355,8 @@ impl SecretStorage {
     /// under the key with the given ID, and then the key's description.
     ///
     /// A copy is removed only where the secret is also stored under
-    /// `keep_key_id`, if given, so that no secret is left without a key.
+    /// `keep_key_id`, if given, so that no secret is left without a key; the
+    /// description stays while a secret is held under this key alone.
     /// Account data can't be deleted, so the description is replaced with
     /// an empty one.
     pub async fn retire_key(
@@ -364,6 +366,7 @@ impl SecretStorage {
         keep_key_id: Option<&str>,
     ) -> Result<()> {
         let _guard = self.client.locks().store_secret_lock.lock().await;
+        let mut held_alone = false;
 
         for secret_name in secrets {
             let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
@@ -375,12 +378,18 @@ impl SecretStorage {
                 continue;
             };
             if keep_key_id.is_some_and(|keep| !content.encrypted.contains_key(keep)) {
+                held_alone |= content.encrypted.contains_key(key_id);
                 continue;
             }
             if content.encrypted.remove(key_id).is_some() {
                 let content = Raw::from_json(to_raw_value(&content)?);
                 self.client.account().set_account_data_raw(event_type, content).await?;
             }
+        }
+
+        if held_alone {
+            warn!(key_id, "A secret is held under this key alone, keeping its description");
+            return Ok(());
         }
 
         let event_type = GlobalAccountDataEventType::SecretStorageKey(key_id.to_owned());
