@@ -70,7 +70,7 @@ pub struct EncryptionSnapshot {
 }
 
 /// Represents the state of a room encryption.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
 pub enum EncryptionState {
     /// The room is encrypted.
