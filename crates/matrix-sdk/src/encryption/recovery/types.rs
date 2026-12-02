@@ -55,6 +55,11 @@ pub enum RecoveryError {
     /// this device used; it has to catch up before it changes recovery.
     #[error("The key backup changed on another device")]
     BackupChangedElsewhere,
+
+    /// Changed for Dirac: the new key of a change doesn't read every secret
+    /// the old key does; the change was dropped, and the old key stays.
+    #[error("The new recovery key does not read every secret of the old one")]
+    StagedKeyIncomplete,
 }
 
 /// Changed for Dirac: a new recovery key stored beside the one in use, see
@@ -87,6 +92,10 @@ pub(super) struct KeyChange {
     pub old: String,
     /// The key the change brings.
     pub new: String,
+    /// Changed for Dirac: the version of the backup whose key the new key
+    /// stores, if there was one.
+    #[serde(default)]
+    pub backup: Option<String>,
 }
 
 /// Enum describing the states the [`Recovery::enable()`] method can be in.

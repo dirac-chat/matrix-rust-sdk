@@ -108,13 +108,13 @@ use serde_json::{json, value::to_raw_value};
 use tracing::{error, info, instrument, warn};
 
 #[cfg(doc)]
-use crate::encryption::{
-    backups::Backups,
-    secret_storage::{SecretStorage, SecretStore},
-};
+use crate::encryption::{backups::Backups, secret_storage::SecretStorage};
 use crate::{
     Client,
-    encryption::{backups::BackupState, secret_storage::SecretStorageError},
+    encryption::{
+        backups::BackupState,
+        secret_storage::{SecretStorageError, SecretStore},
+    },
 };
 
 pub mod futures;
@@ -531,8 +531,10 @@ impl Recovery {
             Some(passphrase) => SecretStorageKey::new_from_passphrase(passphrase),
             None => SecretStorageKey::new(),
         };
-        let change = KeyChange { old, new: key.key_id().to_owned() };
+        let backup = backups.current_version_id().await?;
+        let change = KeyChange { old, new: key.key_id().to_owned(), backup };
         self.save_key_change(Some(&change)).await?;
+        *self.client.inner.e2ee.staged_recovery_key.lock() = Some(key.clone());
 
         let store = secret_storage.create_secret_store().with_key(&key).staged().await?;
 
@@ -542,10 +544,36 @@ impl Recovery {
     /// Changed for Dirac: makes the key [`Recovery::stage_key()`] made the
     /// default one, and then removes the old key's copies of the secrets and
     /// its description, so that the old key stops working.
+    ///
+    /// The new key must read every secret the old key holds, and the key
+    /// backup must be the one it was made for. Otherwise the change is
+    /// dropped and the old key stays: [`RecoveryError::StagedKeyIncomplete`]
+    /// or [`RecoveryError::BackupChangedElsewhere`].
     #[instrument(skip_all)]
     pub async fn confirm_key(&self, key_id: &str) -> Result<()> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
         let change = self.key_change(key_id).await?;
+
+        // Only the client that made the key holds it; another one's change is
+        // not this one's to confirm.
+        let key = self.client.inner.e2ee.staged_recovery_key.lock().clone();
+        let Some(key) = key.filter(|key| key.key_id() == change.new) else {
+            return Err(RecoveryError::NoKeyChange);
+        };
+        let store = SecretStore::with_key(self.client.clone(), key);
+        let refusal = if !store.reads_everything_of(&change.old, Self::KNOWN_SECRETS).await? {
+            Some(RecoveryError::StagedKeyIncomplete)
+        } else if self.client.encryption().backups().current_version_id().await? != change.backup
+        {
+            Some(RecoveryError::BackupChangedElsewhere)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            warn!(old = change.old, new = change.new, "Dropping a key change: {refusal}");
+            self.settle_key_change(change).await?;
+            return Err(refusal);
+        }
 
         self.client.encryption().secret_storage().make_default(&change.new).await?;
         self.finish_key_change(&change).await
@@ -640,7 +668,10 @@ impl Recovery {
                 let value = serde_json::to_vec(change).map_err(crate::Error::from)?;
                 store.set_custom_value(KEY_CHANGE, value).await
             }
-            None => store.remove_custom_value(KEY_CHANGE).await,
+            None => {
+                *self.client.inner.e2ee.staged_recovery_key.lock() = None;
+                store.remove_custom_value(KEY_CHANGE).await
+            }
         }
         .map_err(crate::Error::from)?;
 

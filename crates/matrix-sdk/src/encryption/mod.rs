@@ -47,6 +47,7 @@ use matrix_sdk_base::{
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
         CrossSigningBootstrapRequests, OlmMachine, UncommittedCrossSigningReset,
+        secret_storage::SecretStorageKey,
         store::{
             LockableCryptoStore, SecretImportError,
             types::{RoomKeyBundleInfo, RoomKeyInfo},
@@ -227,6 +228,13 @@ pub(crate) struct EncryptionData {
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
+
+    /// Changed for Dirac: the key of the change of recovery key in progress,
+    /// see [`Recovery::stage_key()`]; held in memory only, so that the change
+    /// can be checked before it is confirmed.
+    ///
+    /// [`Recovery::stage_key()`]: recovery::Recovery::stage_key
+    pub staged_recovery_key: StdMutex<Option<SecretStorageKey>>,
 
     /// Changed for Dirac: the identities our resets replaced.
     ///
@@ -438,6 +446,7 @@ impl EncryptionData {
             backup_state: Default::default(),
             recovery_state: Default::default(),
             dehydrated_devices_state: Default::default(),
+            staged_recovery_key: StdMutex::new(None),
             cross_signing_resets: Default::default(),
             reset_activity: Default::default(),
         }

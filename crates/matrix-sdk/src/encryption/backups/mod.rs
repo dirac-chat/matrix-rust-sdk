@@ -817,6 +817,12 @@ impl Backups {
         BroadcastStream::new(self.client.inner.e2ee.backup_state.room_keys_broadcaster.subscribe())
     }
 
+    /// Changed for Dirac: the version of the homeserver's current backup, if
+    /// it has one.
+    pub(crate) async fn current_version_id(&self) -> Result<Option<String>, Error> {
+        Ok(self.get_current_version().await?.map(|current| current.version))
+    }
+
     /// Get info about the currently active backup from the server.
     async fn get_current_version(
         &self,

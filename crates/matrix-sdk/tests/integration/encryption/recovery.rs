@@ -1716,11 +1716,12 @@ async fn test_key_change_whose_switch_was_answered_late_is_finished() {
     secret_storage.open_secret_store(&staged.recovery_key).await.unwrap();
 }
 
-/// Changed for Dirac: a secret that, for whatever reason, is held under the
-/// old key alone keeps that key's description, so that it stays readable.
+/// Changed for Dirac: a new key that doesn't read every secret of the old
+/// one is never made the default: the change is dropped, and the old key
+/// goes on recovering everything.
 #[async_test]
-async fn test_confirmed_key_change_keeps_a_key_a_secret_still_needs() {
-    let (client, _server, account_data, old_id, _) = recovery_with_a_first_key().await;
+async fn test_key_change_refused_when_the_new_key_misses_a_secret() {
+    let (client, _server, account_data, old_id, old_key) = recovery_with_a_first_key().await;
     let recovery = client.encryption().recovery();
 
     let staged = recovery.stage_key(None).await.unwrap();
@@ -1735,11 +1736,49 @@ async fn test_confirmed_key_change_keeps_a_key_a_secret_still_needs() {
         .unwrap()
         .remove(&staged.key_id);
 
-    recovery.confirm_key(&staged.key_id).await.unwrap();
+    assert_matches!(
+        recovery.confirm_key(&staged.key_id).await,
+        Err(RecoveryError::StagedKeyIncomplete)
+    );
 
-    assert_eq!(account_data.default_key(), staged.key_id);
+    assert_eq!(account_data.default_key(), old_id);
     assert_eq!(account_data.master_key_copies(), vec![old_id.clone()]);
-    assert_ne!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
+    let old_store = client.encryption().secret_storage().open_secret_store(&old_key).await.unwrap();
+    assert!(old_store.get_secret(SecretName::CrossSigningMasterKey).await.unwrap().is_some());
+    assert_matches!(recovery.confirm_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
+}
+
+/// Changed for Dirac: a new key made for one key backup is not made the
+/// default once another client replaced that backup.
+#[async_test]
+async fn test_key_change_refused_when_the_backup_changed_meanwhile() {
+    let (client, server, account_data, old_id, old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    // Another client creates a backup.
+    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": { "public_key": other.megolm_v1_public_key().to_base64() },
+            "count": 0,
+            "etag": "0",
+            "version": "2",
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    assert_matches!(
+        recovery.confirm_key(&staged.key_id).await,
+        Err(RecoveryError::BackupChangedElsewhere)
+    );
+
+    assert_eq!(account_data.default_key(), old_id);
+    assert_eq!(account_data.master_key_copies(), vec![old_id.clone()]);
+    client.encryption().secret_storage().open_secret_store(&old_key).await.unwrap();
 }
 
 /// Changed for Dirac: the server's current backup, as the given version of the

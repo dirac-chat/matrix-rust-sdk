@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -99,6 +100,55 @@ pub struct SecretStore {
 }
 
 impl SecretStore {
+    /// Changed for Dirac: a store for a key held in memory, without reading
+    /// the key's description.
+    pub(crate) fn with_key(client: Client, key: SecretStorageKey) -> Self {
+        Self { client, key }
+    }
+
+    /// Changed for Dirac: whether every one of the given secrets stored under
+    /// the key with the ID `old_key_id` is also stored, readable, under this
+    /// store's key, so that this key recovers everything the old one does.
+    pub(crate) async fn reads_everything_of(
+        &self,
+        old_key_id: &str,
+        secrets: &[SecretName],
+    ) -> Result<bool> {
+        for secret_name in secrets {
+            let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
+            let Some(raw) = self.client.account().fetch_account_data(event_type).await? else {
+                continue;
+            };
+            let Ok(mut content) = raw.deserialize_as_unchecked::<SecretEventContent>() else {
+                // No key reads what isn't a secret.
+                continue;
+            };
+            if !content.encrypted.contains_key(old_key_id) {
+                continue;
+            }
+            let readable = content
+                .encrypted
+                .remove(self.key.key_id())
+                .and_then(|copy| copy.deserialize_as().ok())
+                .and_then(|copy| self.key.decrypt(&copy, secret_name).ok())
+                .is_some_and(|mut secret| {
+                    let text = std::str::from_utf8(&secret).is_ok();
+                    secret.zeroize();
+                    text
+                });
+            if !readable {
+                warn!(
+                    secret = %secret_name,
+                    key_id = self.key.key_id(),
+                    "A secret of the old key is not readable under the new one"
+                );
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Export the [`SecretStorageKey`] of this [`SecretStore`] as a
     /// base58-encoded string as defined in the [spec].
     ///
