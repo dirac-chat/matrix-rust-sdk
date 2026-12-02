@@ -434,7 +434,9 @@ impl VerificationRequest {
                 scan_qr_code(data, &r, &r.state, self.we_started, self.inner.to_owned().into())
                     .await?
             }
-            InnerRequest::Transitioned(r) => {
+            // Changed for Dirac: only in place of a code that we show and
+            // nobody scanned yet.
+            InnerRequest::Transitioned(r) if r.open_to_another_method() => {
                 scan_qr_code(
                     data,
                     &r,
@@ -884,7 +886,9 @@ impl VerificationRequest {
                     None
                 }
             }
-            InnerRequest::Transitioned(s) => {
+            // Changed for Dirac: only in place of a code that we show and
+            // nobody scanned yet.
+            InnerRequest::Transitioned(s) if s.open_to_another_method() => {
                 if let Some((new_state, sas, content)) =
                     s.start_sas(self.we_started, self.inner.clone().into()).await?
                 {
@@ -1655,6 +1659,17 @@ struct Transitioned {
 }
 
 impl RequestState<Transitioned> {
+    /// Changed for Dirac: whether a method we choose here may take the place
+    /// of the one under way: only a QR code that we show and nobody scanned
+    /// yet. A comparison, or a code scanned on either side, stays.
+    fn open_to_another_method(&self) -> bool {
+        match &self.state.verification {
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(qr) => matches!(qr.state(), QrVerificationState::Started),
+            Verification::SasV1(_) => false,
+        }
+    }
+
     #[cfg(feature = "qrcode")]
     async fn generate_qr_code(
         &self,
@@ -2195,6 +2210,46 @@ mod tests {
         );
         assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
         assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: once the other side started comparing emoji, this
+    /// side can neither start another comparison nor scan a code in its place.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_local_choice_does_not_replace_a_comparison_under_way() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let methods = vec![
+            VerificationMethod::SasV1,
+            VerificationMethod::QrCodeScanV1,
+            VerificationMethod::QrCodeShowV1,
+        ];
+
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(methods.clone()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(methods));
+
+        // Bob shows a code, then compares emoji instead.
+        let bob_qr = bob_request.generate_qr_code().await.unwrap().unwrap();
+        let bob_qr = QrVerificationData::from_bytes(bob_qr.to_bytes().unwrap()).unwrap();
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+        let alice_sas = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
+
+        assert!(alice_request.start_sas().await.unwrap().is_none());
+        assert!(alice_request.scan_qr_code(bob_qr).await.unwrap().is_none());
+
+        assert_let!(
+            VerificationRequestState::Transitioned { verification: Verification::SasV1(sas), .. } =
+                alice_request.state()
+        );
+        assert_eq!(sas.flow_id(), alice_sas.flow_id());
+        assert!(!alice_sas.is_cancelled());
+        let same = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
+        assert!(!same.is_cancelled());
+        assert!(alice_request.verification_cache.get_qr(bob_id(), "TEST_FLOW_ID").is_none());
     }
 
     /// Changed for Dirac: a second start once a comparison was accepted is a
