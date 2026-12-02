@@ -1569,8 +1569,12 @@ struct AccountData {
     /// server error, as if the answer was lost on the way back.
     lost_answers: Arc<Mutex<std::collections::HashMap<String, usize>>>,
     /// What another client writes once an event type is written.
-    after_writes: Arc<Mutex<std::collections::HashMap<String, Vec<(String, Value)>>>>,
+    after_writes: Arc<Mutex<std::collections::HashMap<String, Writes>>>,
 }
+
+/// Changed for Dirac: account data events, by type, as another client writes
+/// them.
+type Writes = Vec<(String, Value)>;
 
 impl AccountData {
     async fn mount(&self, user_id: &UserId, server: &wiremock::MockServer) {
