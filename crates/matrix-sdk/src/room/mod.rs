@@ -107,11 +107,11 @@ use ruma::{
     },
     assign,
     events::{
-        AnyRoomAccountDataEvent, AnyRoomAccountDataEventContent, AnyTimelineEvent, EmptyStateKey,
-        Mentions, MessageLikeEventContent, OriginalSyncStateEvent, RedactContent,
-        RedactedStateEventContent, RoomAccountDataEvent, RoomAccountDataEventContent,
-        RoomAccountDataEventType, StateEventContent, StateEventType, StaticEventContent,
-        StaticStateEventContent, SyncStateEvent,
+        AnyMessageLikeEventContent, AnyRoomAccountDataEvent, AnyRoomAccountDataEventContent,
+        AnyTimelineEvent, EmptyStateKey, Mentions, MessageLikeEventContent, OriginalSyncStateEvent,
+        RedactContent, RedactedStateEventContent, RoomAccountDataEvent,
+        RoomAccountDataEventContent, RoomAccountDataEventType, StateEventContent, StateEventType,
+        StaticEventContent, StaticStateEventContent, SyncStateEvent,
         beacon::BeaconEventContent,
         beacon_info::BeaconInfoEventContent,
         direct::DirectEventContent,
@@ -2843,9 +2843,80 @@ impl Room {
         send_progress: SharedObservable<TransmissionProgress>,
         store_in_cache: bool,
     ) -> Result<send_message_event::v3::Response> {
+        let txn_id = config.txn_id.take();
+        let (content, extra_content) = self
+            .upload_attachment_impl(
+                filename,
+                content_type,
+                data,
+                config,
+                send_progress,
+                store_in_cache,
+            )
+            .await?;
+
+        // With extra content, the event is sent raw so the custom fields can be
+        // included.
+        if let Some(object) = merge_attachment_extra_content(&content, extra_content)? {
+            let event_type = content.event_type().to_string();
+            let mut fut = self.send_raw(&event_type, serde_json::Value::Object(object));
+            if let Some(txn_id) = &txn_id {
+                fut = fut.with_transaction_id(txn_id);
+            }
+            return fut.await.map(|result| result.response);
+        }
+
+        let mut fut = self.send(content);
+        if let Some(txn_id) = txn_id {
+            fut = fut.with_transaction_id(txn_id);
+        }
+
+        fut.await.map(|result| result.response)
+    }
+
+    /// Uploads an attachment as [`Room::send_attachment`] does, encrypted in
+    /// an encrypted room, and returns the content of the event that would
+    /// send it, without sending it: the caller sends it, through the send
+    /// queue for instance. The configuration's transaction ID is unused.
+    pub async fn upload_attachment(
+        &self,
+        filename: &str,
+        content_type: &Mime,
+        data: Vec<u8>,
+        config: AttachmentConfig,
+        send_progress: SharedObservable<TransmissionProgress>,
+    ) -> Result<Raw<AnyMessageLikeEventContent>> {
+        let (content, extra_content) = self
+            .upload_attachment_impl(
+                filename.to_owned(),
+                content_type,
+                data,
+                config,
+                send_progress,
+                false,
+            )
+            .await?;
+        let value = match merge_attachment_extra_content(&content, extra_content)? {
+            Some(object) => serde_json::Value::Object(object),
+            None => serde_json::to_value(&content)
+                .map_err(|error| Error::UnknownError(Box::new(error)))?,
+        };
+        Ok(Raw::new(&value).map_err(|error| Error::UnknownError(Box::new(error)))?.cast_unchecked())
+    }
+
+    /// Uploads the attachment and its thumbnail, and builds its event's
+    /// content, with the extra content to add to it.
+    async fn upload_attachment_impl(
+        &self,
+        filename: String,
+        content_type: &Mime,
+        data: Vec<u8>,
+        mut config: AttachmentConfig,
+        send_progress: SharedObservable<TransmissionProgress>,
+        store_in_cache: bool,
+    ) -> Result<(RoomMessageEventContent, Option<serde_json::Map<String, serde_json::Value>>)> {
         self.ensure_room_joined()?;
 
-        let txn_id = config.txn_id.take();
         let extra_content = config.extra_content.take();
         let mentions = config.mentions.take();
 
@@ -2937,43 +3008,7 @@ impl Room {
             )
             .await?;
 
-        // With extra content, the event is sent raw so the custom fields can be
-        // included; fields of the media event itself take precedence over extra
-        // fields with the same name.
-        if let Some(extra_content) = extra_content.filter(|extra| !extra.is_empty()) {
-            let serde_json::Value::Object(mut object) = serde_json::to_value(&content)
-                .map_err(|error| Error::UnknownError(Box::new(error)))?
-            else {
-                unreachable!("a room message event content always serializes to a JSON object");
-            };
-            for (key, value) in extra_content {
-                match object.entry(key) {
-                    serde_json::map::Entry::Occupied(entry) => {
-                        warn!(
-                            key = entry.key(),
-                            "extra content field shadowed by the event's own field"
-                        );
-                    }
-                    serde_json::map::Entry::Vacant(entry) => {
-                        entry.insert(value);
-                    }
-                }
-            }
-
-            let event_type = content.event_type().to_string();
-            let mut fut = self.send_raw(&event_type, serde_json::Value::Object(object));
-            if let Some(txn_id) = &txn_id {
-                fut = fut.with_transaction_id(txn_id);
-            }
-            return fut.await.map(|result| result.response);
-        }
-
-        let mut fut = self.send(content);
-        if let Some(txn_id) = txn_id {
-            fut = fut.with_transaction_id(txn_id);
-        }
-
-        fut.await.map(|result| result.response)
+        Ok((content, extra_content))
     }
 
     /// Creates the inner [`MessageType`] for an already-uploaded media file
@@ -5104,6 +5139,34 @@ fn has_state_events_of_type(update: &RoomUpdate, event_type: &StateEventType) ->
             .flatten()
             .is_some_and(|received_type| received_type == *event_type)
     })
+}
+
+/// The content of an attachment's event with its extra content, as a JSON
+/// object; `None` without extra content. Fields of the media event itself
+/// take precedence over extra fields with the same name.
+fn merge_attachment_extra_content(
+    content: &RoomMessageEventContent,
+    extra_content: Option<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>> {
+    let Some(extra_content) = extra_content.filter(|extra| !extra.is_empty()) else {
+        return Ok(None);
+    };
+    let serde_json::Value::Object(mut object) =
+        serde_json::to_value(content).map_err(|error| Error::UnknownError(Box::new(error)))?
+    else {
+        unreachable!("a room message event content always serializes to a JSON object");
+    };
+    for (key, value) in extra_content {
+        match object.entry(key) {
+            serde_json::map::Entry::Occupied(entry) => {
+                warn!(key = entry.key(), "extra content field shadowed by the event's own field");
+            }
+            serde_json::map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+        }
+    }
+    Ok(Some(object))
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]

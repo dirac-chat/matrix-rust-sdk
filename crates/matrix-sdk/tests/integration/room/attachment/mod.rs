@@ -1,6 +1,9 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::time::Duration;
 
+use eyeball::SharedObservable;
 use matrix_sdk::{
+    TransmissionProgress,
     attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo, BaseVideoInfo, Thumbnail},
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     room::reply::{EnforceThread, Reply},
@@ -713,6 +716,91 @@ async fn test_room_attachment_send_circle_video() {
         .unwrap();
 
     assert_eq!(expected_event_id, response.event_id);
+}
+
+#[async_test]
+async fn test_room_upload_attachment_without_sending() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    // The file is uploaded, and nothing is sent.
+    mock.mock_upload()
+        .expect_mime_type("image/jpeg")
+        .ok(mxc_uri!("mxc://example.com/AQwafuaFswefuhsfAFAgsw"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_send().ok(event_id!("$unexpected")).never().mount().await;
+
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    let config = AttachmentConfig::new()
+        .caption(Some(TextMessageEventContent::plain("a caption")))
+        .extra_content(Some(serde_json::Map::from_iter([
+            ("com.example.custom".to_owned(), "custom value".into()),
+            ("msgtype".to_owned(), "com.example.overridden".into()),
+        ])));
+    let progress = SharedObservable::new(TransmissionProgress::default());
+    // The client only counts bytes for an observable that is watched.
+    let _watch_progress = progress.subscribe();
+    let content = room
+        .upload_attachment(
+            "image.jpg",
+            &mime::IMAGE_JPEG,
+            b"Hello world".to_vec(),
+            config,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+
+    let content = serde_json::from_str::<serde_json::Value>(content.json().get()).unwrap();
+    assert_eq!(content["msgtype"], "m.image");
+    assert_eq!(content["url"], "mxc://example.com/AQwafuaFswefuhsfAFAgsw");
+    assert_eq!(content["filename"], "image.jpg");
+    assert_eq!(content["body"], "a caption");
+    assert_eq!(content["com.example.custom"], "custom value");
+    // The progress reached the whole file.
+    let progress = progress.get();
+    assert_eq!(progress.current, progress.total);
+    assert!(progress.total > 0);
+}
+
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_upload_attachment_encrypts_in_an_encrypted_room() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_upload()
+        .expect_mime_type("application/octet-stream")
+        .ok(mxc_uri!("mxc://example.com/AQwafuaFswefuhsfAFAgsw"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_send().ok(event_id!("$unexpected")).never().mount().await;
+
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    mock.mock_room_state_encryption().encrypted().mount().await;
+
+    let content = room
+        .upload_attachment(
+            "image.jpg",
+            &mime::IMAGE_JPEG,
+            b"Hello world".to_vec(),
+            AttachmentConfig::new(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let content = serde_json::from_str::<serde_json::Value>(content.json().get()).unwrap();
+    assert!(content.get("url").is_none());
+    assert_eq!(content["file"]["url"], "mxc://example.com/AQwafuaFswefuhsfAFAgsw");
+    assert!(content["file"]["key"].is_object());
 }
 
 #[async_test]
