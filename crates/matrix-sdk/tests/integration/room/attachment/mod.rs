@@ -803,6 +803,93 @@ async fn test_room_upload_attachment_encrypts_in_an_encrypted_room() {
     assert!(content["file"]["key"].is_object());
 }
 
+// Changed for Dirac: a room that turned encryption on while this device was
+// away gets the file encrypted, also before sync has told.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_upload_attachment_asks_whether_the_room_turned_encryption_on() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    let uploaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_clone = uploaded.clone();
+    mock.mock_upload()
+        .expect_mime_type("application/octet-stream")
+        .respond_with(move |req: &wiremock::Request| {
+            uploaded_clone.lock().unwrap().push(req.body.clone());
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({ "content_uri": "mxc://example.com/AQwafuaFswefuhsfAFAgsw" }))
+        })
+        .mock_once()
+        .mount()
+        .await;
+
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+
+    // The store knows the room as unencrypted.
+    {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        room.request_encryption_state().await.unwrap();
+    }
+    assert!(!room.latest_encryption_state().await.unwrap().is_encrypted());
+
+    // While this device was away, the room turned encryption on; sync has not
+    // told yet.
+    mock.mock_room_state_encryption().encrypted().mount().await;
+
+    let content = room
+        .upload_attachment(
+            "image.jpg",
+            &mime::IMAGE_JPEG,
+            b"Hello world".to_vec(),
+            AttachmentConfig::new(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    // What went up is encrypted, and the event says how to decrypt it.
+    let uploaded = uploaded.lock().unwrap().clone();
+    assert_eq!(uploaded.len(), 1);
+    assert_ne!(uploaded[0], b"Hello world".to_vec());
+    let content = serde_json::from_str::<serde_json::Value>(content.json().get()).unwrap();
+    assert!(content.get("url").is_none());
+    assert_eq!(content["file"]["url"], "mxc://example.com/AQwafuaFswefuhsfAFAgsw");
+    assert!(content["file"]["key"].is_object());
+    // The store knows now.
+    assert!(room.latest_encryption_state().await.unwrap().is_encrypted());
+}
+
+// Changed for Dirac: when the homeserver cannot say whether the room turned
+// encryption on, nothing goes up.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_upload_attachment_waits_when_the_encryption_state_is_unknown() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://example.com/unexpected")).never().mount().await;
+
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        room.request_encryption_state().await.unwrap();
+    }
+    mock.mock_room_state_encryption().error500().mount().await;
+
+    room.upload_attachment(
+        "image.jpg",
+        &mime::IMAGE_JPEG,
+        b"Hello world".to_vec(),
+        AttachmentConfig::new(),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+}
+
 #[async_test]
 async fn test_room_attachment_send_extra_content() {
     let mock = MatrixMockServer::new().await;

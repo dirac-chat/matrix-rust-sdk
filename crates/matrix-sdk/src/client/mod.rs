@@ -4155,6 +4155,16 @@ impl Client {
         Ok(client)
     }
 
+    /// Resolves once the next sync response has been received and
+    /// processed, counting from the call. Only a running sliding sync loop
+    /// completes it; a failed request does not.
+    ///
+    /// Changed for Dirac: for what must wait until this device has caught up
+    /// with the homeserver again after being offline.
+    pub fn next_sync_response(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.inner.sync_beat.listen()
+    }
+
     /// The [`EventCache`] instance for this [`Client`].
     pub fn event_cache(&self) -> Option<&EventCache> {
         self.inner.event_cache.get()

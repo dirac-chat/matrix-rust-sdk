@@ -1142,36 +1142,61 @@ impl Room {
         self.client
             .locks()
             .encryption_state_deduplicated_handler
-            .run(self.room_id().to_owned(), async move {
-                // Request the event from the server.
-                let request = get_state_event_for_key::v3::Request::new(
-                    self.room_id().to_owned(),
-                    StateEventType::RoomEncryption,
-                    "".to_owned(),
-                );
-                let response = match self.client.send(request).await {
-                    Ok(response) => Some(
-                        response
-                            .into_content()
-                            .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>(
-                            )?,
-                    ),
-                    Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
-                    Err(err) => return Err(err.into()),
-                };
-
-                // Persist the event and the fact that we requested it from the
-                // server in `RoomInfo`.
-                self.update_and_save_room_info(|mut room_info| {
-                    room_info.mark_encryption_state_synced();
-                    room_info.set_encryption_event(response);
-                    (room_info, RoomInfoNotableUpdateReasons::empty())
-                })
-                .await?;
-
-                Ok(())
-            })
+            .run(self.room_id().to_owned(), self.fetch_encryption_event())
             .await
+    }
+
+    /// Asks the homeserver for the room's encryption state, also when the
+    /// store knows one, saves what it answers, and returns the state.
+    ///
+    /// For what must not go out in plaintext to a room that turned
+    /// encryption on while this device was away, before sync has told: an
+    /// upload that would go unencrypted asks first. A room already known to
+    /// be encrypted stays so whatever the answer.
+    pub async fn confirm_encryption_state(&self) -> Result<EncryptionState> {
+        if !self.encryption_state().is_encrypted() {
+            self.client
+                .locks()
+                .encryption_state_deduplicated_handler
+                .run(self.room_id().to_owned(), self.fetch_encryption_event())
+                .await?;
+        }
+        Ok(self.encryption_state())
+    }
+
+    /// Reads the room's `m.room.encryption` state event from the homeserver
+    /// and saves it. "Not found" means unencrypted; any other failure is
+    /// returned, and nothing is saved.
+    async fn fetch_encryption_event(&self) -> Result<()> {
+        let request = get_state_event_for_key::v3::Request::new(
+            self.room_id().to_owned(),
+            StateEventType::RoomEncryption,
+            "".to_owned(),
+        );
+        let response = match self.client.send(request).await {
+            Ok(response) => Some(
+                response
+                    .into_content()
+                    .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
+            ),
+            Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let known = self.encryption_state().is_encrypted();
+
+        // Persist the event and the fact that we requested it from the
+        // server in `RoomInfo`.
+        self.update_and_save_room_info(|mut room_info| {
+            room_info.mark_encryption_state_synced();
+            // Encryption is never turned off: what the store knows stays.
+            if response.is_some() || !known {
+                room_info.set_encryption_event(response);
+            }
+            (room_info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await?;
+
+        Ok(())
     }
 
     /// Check the encryption state of this room.
@@ -2878,6 +2903,9 @@ impl Room {
     /// an encrypted room, and returns the content of the event that would
     /// send it, without sending it: the caller sends it, through the send
     /// queue for instance. The configuration's transaction ID is unused.
+    ///
+    /// A room the store believes unencrypted is asked about first (see
+    /// [`Room::confirm_encryption_state`]).
     pub async fn upload_attachment(
         &self,
         filename: &str,
@@ -2886,6 +2914,10 @@ impl Room {
         config: AttachmentConfig,
         send_progress: SharedObservable<TransmissionProgress>,
     ) -> Result<Raw<AnyMessageLikeEventContent>> {
+        // The store may not know yet that the room turned encryption on: an
+        // upload after a lost connection can come before sync tells.
+        #[cfg(feature = "e2e-encryption")]
+        self.confirm_encryption_state().await?;
         let (content, extra_content) = self
             .upload_attachment_impl(
                 filename.to_owned(),
@@ -3860,20 +3892,19 @@ impl Room {
             return Err(Error::InsufficientData);
         };
 
-        let sender_member = if let Some(member) =
-            self.get_member_no_sync(member.event().sender()).await?
-        {
-            // If the sender room member info is already available, return it
-            Some(member)
-        } else if self.are_members_synced() {
-            // The room members are synced and we couldn't find the sender info
-            None
-        } else if self.sync_members().await.is_ok() {
-            // Try getting the sender room member info again after syncing
-            self.get_member_no_sync(member.event().sender()).await?
-        } else {
-            None
-        };
+        let sender_member =
+            if let Some(member) = self.get_member_no_sync(member.event().sender()).await? {
+                // If the sender room member info is already available, return it
+                Some(member)
+            } else if self.are_members_synced() {
+                // The room members are synced and we couldn't find the sender info
+                None
+            } else if self.sync_members().await.is_ok() {
+                // Try getting the sender room member info again after syncing
+                self.get_member_no_sync(member.event().sender()).await?
+            } else {
+                None
+            };
 
         Ok(RoomMemberWithSenderInfo { room_member: member, sender_info: sender_member })
     }

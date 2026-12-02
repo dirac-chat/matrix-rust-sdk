@@ -3410,6 +3410,65 @@ async fn test_media_upload_with_extra_content() {
     assert_eq!(body["info"]["mimetype"], json!("image/jpeg"));
 }
 
+// Changed for Dirac: a media upload in a room that turned encryption on while
+// this device was away goes up encrypted, also before sync has told.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_media_upload_asks_whether_the_room_turned_encryption_on() {
+    let mock = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    // The store knows the room as unencrypted.
+    {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        room.request_encryption_state().await.unwrap();
+    }
+    assert!(!room.latest_encryption_state().await.unwrap().is_encrypted());
+
+    // While this device was away, the room turned encryption on; sync has not
+    // told yet.
+    mock.mock_room_state_encryption().encrypted().mount().await;
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_clone = uploaded.clone();
+    mock.mock_upload()
+        .expect_mime_type("application/octet-stream")
+        .respond_with(move |req: &Request| {
+            uploaded_clone.lock().unwrap().push(req.body.clone());
+            ResponseTemplate::new(200).set_body_json(json!({ "content_uri": "mxc://sdk.rs/media" }))
+        })
+        .mock_once()
+        .mount()
+        .await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    q.send_attachment("village.jpg", mime::IMAGE_JPEG, b"hello world".to_vec(), Default::default())
+        .await
+        .expect("queuing the attachment works");
+
+    let (txn, _send_handle, _content) = assert_update!((global_watch, watch) => local echo event);
+    assert_let!(
+        Ok(Ok(RoomSendQueueUpdate::MediaUpload { related_to, file, .. })) =
+            timeout(Duration::from_secs(1), watch.recv()).await
+    );
+    assert_eq!(related_to, txn);
+    assert_let!(Some(MediaSource::Encrypted(file)) = file);
+    assert_eq!(file.url, mxc_uri!("mxc://sdk.rs/media"));
+
+    // What went up is encrypted.
+    let uploaded = uploaded.lock().unwrap().clone();
+    assert_eq!(uploaded.len(), 1);
+    assert_ne!(uploaded[0], b"hello world".to_vec());
+    assert!(room.latest_encryption_state().await.unwrap().is_encrypted());
+}
+
 #[async_test]
 async fn test_media_upload_retry() {
     let mock = MatrixMockServer::new().await;

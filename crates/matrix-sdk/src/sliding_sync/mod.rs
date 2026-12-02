@@ -3050,6 +3050,40 @@ mod tests {
         Ok(())
     }
 
+    // Changed for Dirac: what waits for the next sync response hears it, and
+    // only it.
+    #[async_test]
+    async fn test_next_sync_response_resolves_on_a_response_only() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = Arc::new(client.sliding_sync("test")?.build().await?);
+
+        let failing = Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(404))
+            .mount_as_scoped(&server)
+            .await;
+        let next = client.next_sync_response();
+        assert!(sliding_sync.sync_once().await.is_err());
+        drop(failing);
+        let mut next = Box::pin(next);
+        assert!(
+            futures_util::poll!(next.as_mut()).is_pending(),
+            "a failed request is no response"
+        );
+
+        let _answering = Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pos": "0",
+                "lists": {},
+                "rooms": {}
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        sliding_sync.sync_once().await?;
+        tokio::time::timeout(Duration::from_secs(1), next).await.expect("the response is heard");
+        Ok(())
+    }
+
     #[async_test]
     async fn test_sync_beat_is_not_notified_on_sync_failure() -> Result<()> {
         let server = MockServer::start().await;
