@@ -65,6 +65,53 @@ pub use types::{BackupState, UploadState};
 use self::futures::WaitForSteadyState;
 use crate::{Client, Error, Room, encryption::BackupDownloadStrategy};
 
+/// Changed for Dirac: the homeserver's current key backup, as
+/// [`Backups::current_backup()`] finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentBackup {
+    /// The backup's version.
+    pub version: String,
+    /// How many room keys it holds.
+    pub count: u64,
+    /// Whether the backup key this device holds opens it; `None` when this
+    /// device holds none.
+    pub key_matches: Option<bool>,
+    /// Whether it is signed by the account's identity or by a verified
+    /// device of the account.
+    pub trusted: bool,
+}
+
+/// Changed for Dirac: what [`Backups::restore_current()`] did, counted in
+/// room keys.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupRestore {
+    /// The room keys the backup holds.
+    pub total: usize,
+    /// Those this device lacked, or held in a worse form, and took in.
+    pub imported: usize,
+    /// Those this device held already.
+    pub skipped: usize,
+    /// Those that could not be read.
+    pub failed: usize,
+}
+
+/// Changed for Dirac: why [`Backups::restore_current()`] restored nothing.
+#[derive(Debug, thiserror::Error)]
+pub enum RestoreError {
+    /// The homeserver has no key backup.
+    #[error("the homeserver has no key backup")]
+    NoBackup,
+    /// This device holds no backup key.
+    #[error("this device holds no key for the key backup")]
+    NoKey,
+    /// The backup key this device holds doesn't open the current backup.
+    #[error("the key this device holds does not open the current key backup")]
+    WrongKey,
+    /// The homeserver or the store failed.
+    #[error(transparent)]
+    Sdk(#[from] Error),
+}
+
 /// The backups manager for the [`Client`].
 #[derive(Debug, Clone)]
 pub struct Backups {
@@ -515,6 +562,109 @@ impl Backups {
         }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: what this device can tell about the homeserver's
+    /// current key backup, `None` when it has none.
+    pub async fn current_backup(&self) -> Result<Option<CurrentBackup>, Error> {
+        let Some(current) = self.get_current_version().await? else { return Ok(None) };
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        let info = current.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
+        let key = olm_machine.store().load_backup_keys().await?.decryption_key;
+        let key_matches =
+            key.map(|key| info.as_ref().is_some_and(|info| key.backup_key_matches(info)));
+        let trusted = match info {
+            Some(info) => olm_machine.backup_machine().verify_backup(info, false).await?.trusted(),
+            None => false,
+        };
+
+        Ok(Some(CurrentBackup {
+            version: current.version,
+            count: current.count.into(),
+            key_matches,
+            trusted,
+        }))
+    }
+
+    /// Changed for Dirac: fetch every room key the homeserver's current
+    /// backup holds and import the ones this device lacks, after checking
+    /// that the backup key this device holds opens that backup.
+    ///
+    /// `progress` is told how many of the backup's room keys were handled,
+    /// and how many it holds, as the import goes on. Unlike
+    /// [`Backups::download_room_keys_for_room()`], this covers the rooms the
+    /// account is no longer in as well.
+    pub async fn restore_current(
+        &self,
+        progress: impl Fn(usize, usize),
+    ) -> Result<BackupRestore, RestoreError> {
+        let current = self.get_current_version().await?.ok_or(RestoreError::NoBackup)?;
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        let decryption_key = olm_machine
+            .store()
+            .load_backup_keys()
+            .await
+            .map_err(Error::from)?
+            .decryption_key
+            .ok_or(RestoreError::NoKey)?;
+        let info = current
+            .algorithm
+            .deserialize_as::<RoomKeyBackupInfo>()
+            .map_err(|_| RestoreError::WrongKey)?;
+        if !decryption_key.backup_key_matches(&info) {
+            return Err(RestoreError::WrongKey);
+        }
+
+        let version = current.version;
+        let request = get_backup_keys::v3::Request::new(version.clone());
+        let response = self.client.send(request).await.map_err(Error::from)?;
+
+        let mut failed = 0;
+        let mut room_keys = Vec::new();
+        for (room_id, backup) in response.rooms {
+            for (session_id, room_key) in backup.sessions {
+                let room_key = room_key
+                    .deserialize()
+                    .ok()
+                    .and_then(|key| decryption_key.decrypt_session_data(key.session_data).ok());
+                match room_key {
+                    Some(room_key) => room_keys.push(ExportedRoomKey::from_backed_up_room_key(
+                        room_id.clone(),
+                        session_id,
+                        room_key,
+                    )),
+                    None => {
+                        warn!(%room_id, session_id, "Couldn't read a room key from the backup");
+                        failed += 1;
+                    }
+                }
+            }
+        }
+
+        let read = room_keys.len();
+        let total = read + failed;
+        progress(failed, total);
+        let result = olm_machine
+            .store()
+            .import_room_keys(room_keys, Some(&version), |done, _| progress(failed + done, total))
+            .await
+            .map_err(Error::from)?;
+        progress(total, total);
+
+        // Keys that didn't convert into sessions count as failed as well.
+        let restore = BackupRestore {
+            total,
+            imported: result.imported_count,
+            skipped: result.total_count - result.imported_count,
+            failed: failed + (read - result.total_count),
+        };
+        let _ = self.client.inner.e2ee.backup_state.room_keys_broadcaster.send(result);
+
+        Ok(restore)
     }
 
     /// Download a single room key from the server-side key backup.

@@ -24,7 +24,9 @@ use matrix_sdk::{
     config::RequestConfig,
     encryption::{
         BackupDownloadStrategy, EncryptionSettings,
-        backups::{BackupState, UploadState, futures::SteadyStateError},
+        backups::{
+            BackupRestore, BackupState, RestoreError, UploadState, futures::SteadyStateError,
+        },
         secret_storage::{SecretStorageError, SecretStore},
     },
     test_utils::{
@@ -1749,4 +1751,142 @@ async fn mock_download_session_from_key_backup(
         .expect(1)
         .mount(server)
         .await;
+}
+
+/// Changed for Dirac: a client that took the backup key from secret storage
+/// for the backup [`mock_query_key_backup`] serves, without fetching any room
+/// key yet.
+async fn client_holding_the_backup_key() -> (Client, wiremock::MockServer) {
+    const KEY_ID: &str = "yJWwBm2Ts8jHygTBslKpABFyykavhhfA";
+    let user_id = user_id!("@example2:morpheus.localhost");
+    let (builder, server) = test_client_builder_with_server().await;
+    let client =
+        builder.request_config(RequestConfig::new().disable_retry()).build().await.unwrap();
+    client.restore_session(matrix_session_example2()).await.unwrap();
+
+    mock_secret_store_with_backup_key(user_id, KEY_ID, &server).await;
+    mock_query_key_backup(&server).await;
+    let store = client.encryption().secret_storage().open_secret_store("mypassphrase").await;
+    store.unwrap().import_secrets().await.unwrap();
+    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+    (client, server)
+}
+
+/// Changed for Dirac: the backup's room keys, one of a room the client was
+/// never in and one that can't be read.
+async fn mock_backup_room_keys(server: &wiremock::MockServer) {
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rooms": {
+                "!DovneieKSTkdHKpIXy:morpheus.localhost": {
+                    "sessions": {
+                        "64H7XKokIx0ASkYDHZKlT5zd/Zccz/cQspPNdvnNULA": {
+                            "first_message_index": 0,
+                            "forwarded_count": 0,
+                            "is_verified": true,
+                            "session_data": {
+                                "ciphertext": "UaxxJxPZN5jqhSoFw59s83KlK0k77KJRxowPUC3P2/bS+TIBXw2y\
+                                               qMHCpv01s+8mE95XU6RZO2/elktHiW1/mzx/2vqb4pFuARtj3rxF\
+                                               zCBO7cpVhmrSU6uKW9KH2HirZMZzyXLqr3v6xoOTe5roIF5scPR0\
+                                               cWxPcS/4+BZz4xGhGCVuTPFjWDszY1/iz4JAVosAF7XZLGh7aVhF\
+                                               +ciDDoaaqwkD2nnMUlGEl2uchWuZv7v2q9Pmmd+qzRCdLx5c+GK3\
+                                               OyT8qCSxubOvuSruwTliBl++drlMnh4vRO8UKPTuMNvEN89YKiSC\
+                                               MVzXVDCS6tnjligxUENYkyUqYCKdASLDFs1cCXJDED16oQGonkU8\
+                                               Lf7ccGg6XboJCmJfobrmDc3s/9IymtKaxquA2Vw2pW8Otoy4x9PK\
+                                               17xHLo2nT2nf3Amp6xaCYx+tblGkLIqw8H3YZZVPVuKAVpPdAhgC\
+                                               +aJA9n8qow3BLcCJSdGRMSV9MquidGgbEA/DCd6Eq3jokshcXR4v\
+                                               Ma5nT4CokeZ6OdAtMWgZSaGltyNNoc+b6hk6AqcYaoMslG58DC32\
+                                               EVSiFFwtSpKx7I6+J+hlV813Vx6IK0DoqTcYyVm4kFMvKnIoyAKJ\
+                                               yoCSik4NQpL7DcokDhs56UJ1LcDgQTnGLqhH2Q",
+                                "ephemeral": "+KmnQw7ECkCD+s2Hc0hhntT8n9zTLJvFHgX7g3XKBjs",
+                                "mac": "xdzih3IkRv4"
+                            }
+                        }
+                    }
+                },
+                "!unreadable:morpheus.localhost": {
+                    "sessions": {
+                        "unreadable": {
+                            "first_message_index": 0,
+                            "forwarded_count": 0,
+                            "is_verified": false,
+                            "session_data": {
+                                "ciphertext": "AAAAAAAAAAAAAAAAAAAAAA",
+                                "ephemeral": "+KmnQw7ECkCD+s2Hc0hhntT8n9zTLJvFHgX7g3XKBjs",
+                                "mac": "AAAAAAAAAAA"
+                            }
+                        }
+                    }
+                }
+            }
+        })))
+        .mount(server)
+        .await;
+}
+
+/// Changed for Dirac: a restore fetches every room key of the backup, also
+/// of rooms the client isn't in, and says what it took in, what it held
+/// already and what it could not read, with progress by room key.
+#[async_test]
+async fn test_restore_takes_every_key_of_the_backup() {
+    let (client, server) = client_holding_the_backup_key().await;
+    mock_backup_room_keys(&server).await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let session_id = "64H7XKokIx0ASkYDHZKlT5zd/Zccz/cQspPNdvnNULA";
+
+    let seen = std::sync::Mutex::new(Vec::new());
+    let restore = client
+        .encryption()
+        .backups()
+        .restore_current(|done, total| seen.lock().unwrap().push((done, total)))
+        .await
+        .unwrap();
+    assert_eq!(restore, BackupRestore { total: 2, imported: 1, skipped: 0, failed: 1 });
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.first(), Some(&(1, 2)));
+    assert_eq!(seen.last(), Some(&(2, 2)));
+
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+    assert!(session.is_some(), "the room key should be in the store");
+    drop(olm);
+
+    let again = client.encryption().backups().restore_current(|_, _| {}).await.unwrap();
+    assert_eq!(again, BackupRestore { total: 2, imported: 0, skipped: 1, failed: 1 });
+}
+
+/// Changed for Dirac: a backup the key this device holds doesn't open, such
+/// as one another client made since, is not fetched.
+#[async_test]
+async fn test_restore_refuses_a_backup_the_key_does_not_open() {
+    let (client, server) = client_holding_the_backup_key().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": {
+                "public_key": "3f3HZ0yI1k1nNzpMmxGSmQ3ZRoaIvbkyXgsIQ8ADK2o",
+                "signatures": {}
+            },
+            "count": 1,
+            "etag": "1",
+            "version": "7"
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "rooms": {} })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let refused = client.encryption().backups().restore_current(|_, _| {}).await;
+    assert_matches!(refused, Err(RestoreError::WrongKey));
+    let current = client.encryption().backups().current_backup().await.unwrap().unwrap();
+    assert_eq!(current.version, "7");
+    assert_eq!(current.key_matches, Some(false));
 }
