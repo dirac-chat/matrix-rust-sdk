@@ -458,29 +458,48 @@ async fn test_secrets_are_asked_for_again_once_signed() {
 }
 
 /// Changed for Dirac: the request IDs of the secret requests the mock
-/// homeserver received, sent or refused.
-async fn secret_request_ids(server: &MatrixMockServer) -> Vec<String> {
-    fn collect(value: &serde_json::Value, ids: &mut Vec<String>) {
+/// homeserver received from the given device, sent or refused.
+async fn secret_request_ids(server: &MatrixMockServer, device: &str) -> Vec<String> {
+    fn collect(value: &serde_json::Value, device: &str, ids: &mut Vec<String>) {
         match value {
             serde_json::Value::Object(map) => {
-                for (key, value) in map {
-                    match (key.as_str(), value) {
-                        ("request_id", serde_json::Value::String(id)) => ids.push(id.clone()),
-                        _ => collect(value, ids),
+                if let (Some(serde_json::Value::String(id)), Some(from)) =
+                    (map.get("request_id"), map.get("requesting_device_id"))
+                {
+                    if from == device {
+                        ids.push(id.clone());
                     }
+                    return;
                 }
+                map.values().for_each(|value| collect(value, device, ids));
             }
-            serde_json::Value::Array(values) => values.iter().for_each(|v| collect(v, ids)),
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| collect(value, device, ids))
+            }
             _ => {}
         }
     }
     let mut ids = Vec::new();
     for request in server.server().received_requests().await.unwrap() {
         if request.url.path().contains("/sendToDevice/m.secret.request/") {
-            collect(&request.body_json::<serde_json::Value>().unwrap(), &mut ids);
+            collect(&request.body_json::<serde_json::Value>().unwrap(), device, &mut ids);
         }
     }
     ids
+}
+
+/// Changed for Dirac: whether the device sends a secret request that is not
+/// among `known` within a few syncs. Requests made while a sync's requests go
+/// out are sent with the next one.
+async fn asks_anew(server: &MatrixMockServer, client: &Client, known: &[String]) -> bool {
+    for _ in 0..3 {
+        server.mock_sync().ok_and_run(client, |_builder| {}).await;
+        let device = client.device_id().unwrap().as_str();
+        if secret_request_ids(server, device).await.iter().any(|id| !known.contains(id)) {
+            return true;
+        }
+    }
+    false
 }
 
 // Changed for Dirac: a secret request whose answer the homeserver has not
@@ -520,7 +539,7 @@ async fn test_secrets_are_asked_anew_over_an_unacknowledged_request() {
         assert!(olm.as_ref().unwrap().query_missing_secrets_from_other_sessions().await.unwrap());
     }
     server.mock_sync().ok_and_run(&second, |_builder| {}).await;
-    let first_ids = secret_request_ids(&server).await;
+    let first_ids = secret_request_ids(&server, "SEC0ND").await;
     assert!(!first_ids.is_empty(), "the verification's request went out");
 
     // The first device signs the second one, which sees it.
@@ -547,11 +566,9 @@ async fn test_secrets_are_asked_anew_over_an_unacknowledged_request() {
         .await;
     assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
     drop(unanswered);
-    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
 
-    let ids = secret_request_ids(&server).await;
     assert!(
-        ids.iter().any(|id| !first_ids.contains(id)),
+        asks_anew(&server, &second, &first_ids).await,
         "the signed device asks with new requests, not only the unanswered ones again"
     );
 }
@@ -604,8 +621,12 @@ async fn test_a_verified_device_missing_secrets_asks_at_start() {
         })
         .await;
     assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
-    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
-    let asked = secret_request_ids(&server).await;
+    // Every request made so far goes out, so that none is left to be sent
+    // after the restart.
+    for _ in 0..3 {
+        server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    }
+    let asked = secret_request_ids(&server, "SEC0ND").await;
     assert!(!asked.is_empty());
     drop(second);
 
@@ -617,10 +638,8 @@ async fn test_a_verified_device_missing_secrets_asks_at_start() {
         .await;
     second.encryption().wait_for_e2ee_initialization_tasks().await;
     assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
-    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
-    let ids = secret_request_ids(&server).await;
     assert!(
-        ids.iter().any(|id| !asked.contains(id)),
+        asks_anew(&server, &second, &asked).await,
         "the device asks again for the secrets it misses when it starts"
     );
 }
