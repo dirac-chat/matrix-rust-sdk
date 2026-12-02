@@ -457,6 +457,174 @@ async fn test_secrets_are_asked_for_again_once_signed() {
     assert_eq!(secret_requests().await, asked);
 }
 
+/// Changed for Dirac: the request IDs of the secret requests the mock
+/// homeserver received, sent or refused.
+async fn secret_request_ids(server: &MatrixMockServer) -> Vec<String> {
+    fn collect(value: &serde_json::Value, ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("request_id", serde_json::Value::String(id)) => ids.push(id.clone()),
+                        _ => collect(value, ids),
+                    }
+                }
+            }
+            serde_json::Value::Array(values) => values.iter().for_each(|v| collect(v, ids)),
+            _ => {}
+        }
+    }
+    let mut ids = Vec::new();
+    for request in server.server().received_requests().await.unwrap() {
+        if request.url.path().contains("/sendToDevice/m.secret.request/") {
+            collect(&request.body_json::<serde_json::Value>().unwrap(), &mut ids);
+        }
+    }
+    ids
+}
+
+// Changed for Dirac: a secret request whose answer the homeserver has not
+// given yet when the device is signed may have reached the other devices
+// before they trusted this one; it is replaced, not counted as asked.
+#[async_test]
+async fn test_secrets_are_asked_anew_over_an_unacknowledged_request() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    // The verification asks as it finishes, and its request goes out without
+    // an answer being processed: here the homeserver's answers fail.
+    let unanswered = Mock::given(method("PUT"))
+        .and(wiremock::matchers::path_regex(r"/sendToDevice/m\.secret\.request/"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errcode": "M_UNKNOWN",
+            "error": "no answer processed",
+        })))
+        .with_priority(1)
+        .mount_as_scoped(server.server())
+        .await;
+    {
+        let olm = second.olm_machine_for_testing().await;
+        assert!(olm.as_ref().unwrap().query_missing_secrets_from_other_sessions().await.unwrap());
+    }
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    let first_ids = secret_request_ids(&server).await;
+    assert!(!first_ids.is_empty(), "the verification's request went out");
+
+    // The first device signs the second one, which sees it.
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    drop(unanswered);
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    let ids = secret_request_ids(&server).await;
+    assert!(
+        ids.iter().any(|id| !first_ids.contains(id)),
+        "the signed device asks with new requests, not only the unanswered ones again"
+    );
+}
+
+// Changed for Dirac: a device that starts verified while it misses secrets,
+// whose requests of an earlier run went unanswered, asks for them again.
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_a_verified_device_missing_secrets_asks_at_start() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server
+        .client_builder_for_crypto_end_to_end(&user_id, &second_id)
+        .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+        .build()
+        .await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    let asked = secret_request_ids(&server).await;
+    assert!(!asked.is_empty());
+    drop(second);
+
+    // Nobody answered. The device starts again, signed already.
+    let second = server
+        .client_builder_for_crypto_end_to_end(&user_id, &second_id)
+        .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+        .build()
+        .await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    let ids = secret_request_ids(&server).await;
+    assert!(
+        ids.iter().any(|id| !asked.contains(id)),
+        "the device asks again for the secrets it misses when it starts"
+    );
+}
+
 #[async_test]
 async fn test_request_user_identity() {
     let (client, server) = logged_in_client_with_server().await;

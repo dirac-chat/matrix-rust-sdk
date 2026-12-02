@@ -3437,6 +3437,13 @@ impl Encryption {
                 // middle of is settled before anything relies on the identity.
                 this.settle_pending_reset().await;
 
+                // Changed for Dirac: a device that starts verified while it
+                // misses secrets, because the requests of an earlier run were
+                // refused or never answered, asks for them again.
+                if this.client.inner.verification_state.get() == VerificationState::Verified {
+                    this.request_secrets_once_verified().await;
+                }
+
                 if this.settings().auto_enable_cross_signing
                     && let Err(e) = this.bootstrap_cross_signing_if_needed(auth_data).await
                 {
@@ -3531,7 +3538,9 @@ impl Encryption {
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else { return };
 
-        match olm.query_missing_secrets_from_other_sessions().await {
+        // A request the verification made may have gone out without the
+        // homeserver's answer having been processed yet: it is replaced.
+        match olm.request_missing_secrets_anew().await {
             Ok(true) => info!("Asked our other devices again for the secrets we miss"),
             Ok(false) => {}
             Err(error) => warn!(?error, "Couldn't ask our other devices for the secrets we miss"),

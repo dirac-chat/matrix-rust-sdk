@@ -2346,6 +2346,39 @@ impl OlmMachine {
         }
     }
 
+    /// Changed for Dirac: request the local secrets we miss from our other
+    /// devices anew, like
+    /// [`OlmMachine::query_missing_secrets_from_other_sessions()`], also when
+    /// requests for them wait for the homeserver's acknowledgment.
+    ///
+    /// A request is marked as sent only once the homeserver's answer is
+    /// processed, but it may have reached our other devices already, before
+    /// they trusted this one, and they refuse it for good; sending it again
+    /// reuses its transaction ID, which the homeserver drops. Such requests
+    /// are replaced by new ones. Call this once this device is verified.
+    pub async fn request_missing_secrets_anew(&self) -> StoreResult<bool> {
+        let mut secrets = self.inner.user_identity.lock().await.get_missing_secrets().await;
+
+        if self.store().load_backup_keys().await?.decryption_key.is_none() {
+            secrets.push(SecretName::RecoveryKey);
+        }
+
+        let requests = GossipMachine::request_missing_secrets(self.user_id(), secrets);
+        if requests.is_empty() {
+            return Ok(false);
+        }
+
+        for unsent in self.store().get_unsent_secret_requests().await? {
+            if requests.iter().any(|request| request.info == unsent.info) {
+                self.store().delete_outgoing_secret_requests(&unsent.request_id).await?;
+            }
+        }
+        let changes = Changes { key_requests: requests, ..Default::default() };
+        self.store().save_changes(changes).await?;
+
+        Ok(true)
+    }
+
     /// Push a secret to all of our other verified devices.
     ///
     /// This function assumes that we already have Olm sessions with the other
