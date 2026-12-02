@@ -1790,6 +1790,72 @@ async fn test_key_change_refused_when_the_backup_changed_meanwhile() {
     client.encryption().secret_storage().open_secret_store(&old_key).await.unwrap();
 }
 
+/// Changed for Dirac: the backup a new key is made for is the one the server
+/// named in the answer it was compared with, not in a later one: another
+/// client may create a backup between the two.
+#[async_test]
+async fn test_key_change_is_made_for_the_backup_it_was_compared_with() {
+    let (client, server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    // No backup in the answer the staging compares with (a device without a
+    // backup key does not ask before that), another client's in every later
+    // one.
+    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
+    let answers = Arc::new(Mutex::new(0));
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut answers = answers.lock().unwrap();
+            *answers += 1;
+            if *answers == 1 {
+                return ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No backup" }));
+            }
+            ResponseTemplate::new(200).set_body_json(json!({
+                "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                "auth_data": { "public_key": other.megolm_v1_public_key().to_base64() },
+                "count": 0,
+                "etag": "0",
+                "version": "2",
+            }))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    assert_matches!(
+        recovery.confirm_key(&staged.key_id).await,
+        Err(RecoveryError::BackupChangedElsewhere)
+    );
+    assert_eq!(account_data.default_key(), old_id);
+}
+
+/// Changed for Dirac: another client changed the recovery key while this one
+/// showed its new key. Keeping it does not replace the other client's key.
+#[async_test]
+async fn test_key_change_refused_when_another_client_changed_the_key() {
+    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    account_data
+        .events
+        .lock()
+        .unwrap()
+        .insert("m.secret_storage.default_key".to_owned(), json!({ "key": "OTHERKEY" }));
+
+    assert_matches!(
+        recovery.confirm_key(&staged.key_id).await,
+        Err(RecoveryError::KeyChangeSuperseded)
+    );
+    assert_eq!(account_data.default_key(), "OTHERKEY");
+    let copies = account_data.master_key_copies();
+    assert!(copies.contains(&old_id), "{copies:?}");
+    assert_matches!(recovery.confirm_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
+}
+
 /// Changed for Dirac: the server's current backup, as the given version of the
 /// one this device created.
 async fn mock_current_backup(client: &Client, server: &wiremock::MockServer, version: &str) {

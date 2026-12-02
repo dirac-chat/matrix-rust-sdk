@@ -1213,11 +1213,22 @@ impl Backups {
     /// stores, the one it would put in secret storage, with the key of the
     /// homeserver's current backup.
     pub(crate) async fn compare_stored_key(&self) -> Result<StoredBackupKey, Error> {
+        Ok(self.compare_stored_key_with_version().await?.0)
+    }
+
+    /// Changed for Dirac: [`Backups::compare_stored_key()`], with the version
+    /// of the homeserver's current backup from the same answer, so that what
+    /// is compared and the version recorded with it are of one backup.
+    pub(crate) async fn compare_stored_key_with_version(
+        &self,
+    ) -> Result<(StoredBackupKey, Option<String>), Error> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
         let key = olm_machine.backup_machine().get_backup_keys().await?.decryption_key;
 
-        Ok(match (key, self.get_current_version().await?) {
+        let current = self.get_current_version().await?;
+        let version = current.as_ref().map(|current| current.version.clone());
+        let stored = match (key, current) {
             (None, None) => StoredBackupKey::NoBackup,
             (Some(_), None) => StoredBackupKey::BackupGone,
             (None, Some(_)) => StoredBackupKey::NotStored,
@@ -1227,7 +1238,8 @@ impl Backups {
                     _ => StoredBackupKey::Differs,
                 }
             }
-        })
+        };
+        Ok((stored, version))
     }
 
     /// Changed for Dirac: adopts the version a creation published if its

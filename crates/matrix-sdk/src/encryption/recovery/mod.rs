@@ -568,16 +568,18 @@ impl Recovery {
 
         // The backup key the device holds is stored under the new key: one
         // that another client replaced would take the place of the right one.
+        // The backup recorded is the one compared, from the same answer.
         let backups = self.client.encryption().backups();
-        if compare_backup {
+        let backup = if compare_backup {
             backups.follow_server().await?;
-            if matches!(
-                backups.compare_stored_key().await?,
-                StoredBackupKey::Differs | StoredBackupKey::BackupGone
-            ) {
+            let (stored, version) = backups.compare_stored_key_with_version().await?;
+            if matches!(stored, StoredBackupKey::Differs | StoredBackupKey::BackupGone) {
                 return Err(RecoveryError::BackupChangedElsewhere);
             }
-        }
+            version
+        } else {
+            backups.current_version_id().await?
+        };
 
         let secret_storage = self.client.encryption().secret_storage();
         let old = match secret_storage.fetch_default_key_id().await? {
@@ -588,7 +590,6 @@ impl Recovery {
             Some(passphrase) => SecretStorageKey::new_from_passphrase(passphrase),
             None => SecretStorageKey::new(),
         };
-        let backup = backups.current_version_id().await?;
         let change = KeyChange { old, new: key.key_id().to_owned(), backup };
         self.save_key_change(Some(&change)).await?;
         *self.client.inner.e2ee.staged_recovery_key.lock() = Some(key.clone());
@@ -602,17 +603,20 @@ impl Recovery {
     /// default one, and then removes the old key's copies of the secrets and
     /// its description, so that the old key stops working.
     ///
-    /// The new key must read every secret the old key holds, and the key
-    /// backup must be the one it was made for. Otherwise the change is
-    /// dropped and the old key stays: [`RecoveryError::StagedKeyIncomplete`]
-    /// or [`RecoveryError::BackupChangedElsewhere`].
+    /// The new key must read every secret the old key holds, the key backup
+    /// must be the one it was made for, and the default key must still be
+    /// the one it replaces. Otherwise the change is dropped and the default
+    /// key stays: [`RecoveryError::StagedKeyIncomplete`],
+    /// [`RecoveryError::BackupChangedElsewhere`] or
+    /// [`RecoveryError::KeyChangeSuperseded`].
     ///
     /// Confirming a key that is the default one already succeeds: a confirm
     /// whose answer was lost may be asked again.
     #[instrument(skip_all)]
     pub async fn confirm_key(&self, key_id: &str) -> Result<()> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
-        let in_place = self.default_key_id().await?.as_deref() == Some(key_id);
+        let default_key = self.default_key_id().await?;
+        let in_place = default_key.as_deref() == Some(key_id);
         let change = match self.key_change(key_id).await {
             // Made the default one by an earlier confirm, which stopped
             // before the old key was retired.
@@ -629,7 +633,9 @@ impl Recovery {
             .filter(|name| change.backup.is_some() || **name != SecretName::RecoveryKey)
             .cloned()
             .collect();
-        let refusal = if !store.reads_everything_of(&change.old, &secrets).await? {
+        let refusal = if default_key.as_deref() != Some(change.old.as_str()) {
+            Some(RecoveryError::KeyChangeSuperseded)
+        } else if !store.reads_everything_of(&change.old, &secrets).await? {
             Some(RecoveryError::StagedKeyIncomplete)
         } else if self.client.encryption().backups().current_version_id().await? != change.backup
         {
@@ -659,7 +665,8 @@ impl Recovery {
         let store = SecretStore::with_key(self.client.clone(), self.staged_key(&change)?);
 
         let backups = self.client.encryption().backups();
-        if backups.compare_stored_key().await? != StoredBackupKey::Matches {
+        let (stored, backup) = backups.compare_stored_key_with_version().await?;
+        if stored != StoredBackupKey::Matches {
             return Err(RecoveryError::BackupChangedElsewhere);
         }
         let olm = self.client.olm_machine().await;
@@ -673,7 +680,7 @@ impl Recovery {
         secret.zeroize();
         stored?;
 
-        change.backup = backups.current_version_id().await?;
+        change.backup = backup;
         self.save_key_change(Some(&change)).await
     }
 

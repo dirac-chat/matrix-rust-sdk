@@ -60,6 +60,12 @@ pub enum RecoveryError {
     /// the old key does; the change was dropped, and the old key stays.
     #[error("The new recovery key does not read every secret of the old one")]
     StagedKeyIncomplete,
+
+    /// Changed for Dirac: the default key is no longer the one a change was
+    /// staged to replace: another client changed the recovery key meanwhile.
+    /// The change was dropped, and the other client's key stays.
+    #[error("The recovery key was changed on another device")]
+    KeyChangeSuperseded,
 }
 
 /// Changed for Dirac: a new recovery key stored beside the one in use, see
