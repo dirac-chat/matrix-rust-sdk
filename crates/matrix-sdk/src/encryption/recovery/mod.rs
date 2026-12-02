@@ -123,7 +123,7 @@ mod types;
 pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result, StagedKey};
 use self::{
     futures::{Enable, RecoverAndReset, Reset},
-    types::{BackupDisabledContent, KeyChange, SecretStorageDisabledContent},
+    types::{BackupDisabledContent, Disabling, KeyChange, SecretStorageDisabledContent},
 };
 use crate::encryption::{
     AuthData, CrossSigningResetAuthType, CrossSigningResetHandle, backups::StoredBackupKey,
@@ -359,12 +359,17 @@ impl Recovery {
         ) {
             return Err(RecoveryError::BackupChangedElsewhere);
         }
-        // Changed for Dirac: recorded before the first write, so that a turn
-        // off that stopped half way is finished, see
+        // Changed for Dirac: recorded before the first write, with what is
+        // turned off, so that a turn off that stopped half way is finished
+        // unless another client set recovery up since, see
         // [`Recovery::resume_disable()`].
-        self.set_disabling(true).await?;
+        let disabling = Disabling {
+            key: self.default_key_id().await?,
+            backup: backups.current_version_id().await?,
+        };
+        self.save_disabling(Some(&disabling)).await?;
         self.disable_steps().await?;
-        self.set_disabling(false).await?;
+        self.save_disabling(None).await?;
         self.update_recovery_state().await?;
 
         Ok(())
@@ -373,33 +378,67 @@ impl Recovery {
     /// Changed for Dirac: whether a [`Recovery::disable()`] stopped before its
     /// last write.
     pub async fn disabling(&self) -> Result<bool> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
-        Ok(olm.store().get_custom_value(DISABLING).await.map_err(crate::Error::from)?.is_some())
+        Ok(self.load_disabling().await?.is_some())
     }
 
     /// Changed for Dirac: finishes a [`Recovery::disable()`] that stopped
-    /// before its last write. Every step can be taken again. Does nothing
-    /// otherwise.
-    pub async fn resume_disable(&self) -> Result<()> {
-        if self.disabling().await? {
-            info!("Finishing turning recovery off");
-            self.disable_steps().await?;
-            self.set_disabling(false).await?;
-            self.update_recovery_state().await?;
+    /// before its last write, and returns whether it did. Every step can be
+    /// taken again.
+    ///
+    /// Only while the default key and the key backup it turned off are still
+    /// the account's, or gone: another client may have set recovery or a
+    /// backup up since, which is left as it is, and the turn off forgotten.
+    /// Does nothing either when no turn off stopped half way.
+    pub async fn resume_disable(&self) -> Result<bool> {
+        let Some(value) = self.load_disabling().await? else { return Ok(false) };
+        let still_current = match serde_json::from_slice::<Disabling>(&value) {
+            Ok(disabling) => {
+                let key = self.default_key_id().await?;
+                let backup = self.client.encryption().backups().current_version_id().await?;
+                (key.is_none() || key == disabling.key)
+                    && (backup.is_none() || backup == disabling.backup)
+            }
+            // Recorded without what it turned off.
+            Err(_) => false,
+        };
+        if !still_current {
+            info!("Recovery changed since it was being turned off, leaving it as it is");
+            self.save_disabling(None).await?;
+            return Ok(false);
         }
 
-        Ok(())
+        info!("Finishing turning recovery off");
+        self.disable_steps().await?;
+        self.save_disabling(None).await?;
+        self.update_recovery_state().await?;
+
+        Ok(true)
     }
 
-    async fn set_disabling(&self, disabling: bool) -> Result<()> {
+    /// The ID of the default secret storage key, if there is one.
+    async fn default_key_id(&self) -> Result<Option<String>> {
+        Ok(match self.client.encryption().secret_storage().fetch_default_key_id().await? {
+            Some(raw) => raw.deserialize().ok().map(|content| content.key_id),
+            None => None,
+        })
+    }
+
+    async fn load_disabling(&self) -> Result<Option<Vec<u8>>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        Ok(olm.store().get_custom_value(DISABLING).await.map_err(crate::Error::from)?)
+    }
+
+    async fn save_disabling(&self, disabling: Option<&Disabling>) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
         let store = olm.store();
-        if disabling {
-            store.set_custom_value(DISABLING, vec![1]).await
-        } else {
-            store.remove_custom_value(DISABLING).await
+        match disabling {
+            Some(disabling) => {
+                let value = serde_json::to_vec(disabling).map_err(crate::Error::from)?;
+                store.set_custom_value(DISABLING, value).await
+            }
+            None => store.remove_custom_value(DISABLING).await,
         }
         .map_err(crate::Error::from)?;
 

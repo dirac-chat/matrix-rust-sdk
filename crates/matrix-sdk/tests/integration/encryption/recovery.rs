@@ -806,10 +806,16 @@ async fn test_recovery_disabling() {
             if let Some(content) = default_key_content.lock().unwrap().as_ref() {
                 ResponseTemplate::new(200).set_body_json(content)
             } else {
-                ResponseTemplate::new(404)
+                // Changed for Dirac: as a homeserver answers, which the
+                // turn off reads to record the key it turns off.
+                ResponseTemplate::new(404).set_body_json(json!({
+                    "errcode": "M_NOT_FOUND",
+                    "error": "Account data not found",
+                }))
             }
         })
-        .expect(3)
+        // Changed for Dirac: once more, to record the key turned off.
+        .expect(4)
         .named("m.secret_storage.default_key account data GET")
         .mount(&server)
         .await;
@@ -1893,7 +1899,63 @@ async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
     assert!(!recovery.disabling().await.unwrap());
     assert_eq!(account_data.get("m.cross_signing.master"), Some(json!({ "encrypted": {} })));
     assert_eq!(recovery.state(), RecoveryState::Disabled);
-    recovery.resume_disable().await.unwrap();
+    assert!(!recovery.resume_disable().await.unwrap(), "nothing is left to finish");
+}
+
+/// Changed for Dirac: another client sets recovery up again after a turn off
+/// stopped half way. Resuming the turn off leaves the new recovery as it is.
+#[async_test]
+async fn test_recovery_disabling_that_stopped_leaves_a_newer_recovery() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let recovery = client.encryption().recovery();
+    mock_current_backup(&client, &server, "1").await;
+    Mock::given(method("DELETE"))
+        .and(path("_matrix/client/r0/room_keys/version/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+    let account_data = AccountData::default();
+    account_data.mount(user_id, &server).await;
+    account_data.lose_the_answer_to("m.org.matrix.custom.backup_disabled");
+
+    recovery.disable().await.unwrap_err();
+    assert!(recovery.disabling().await.unwrap());
+
+    // Another client sets recovery up with a new key and a new backup.
+    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
+    {
+        let mut events = account_data.events.lock().unwrap();
+        events.insert("m.secret_storage.default_key".to_owned(), json!({ "key": "NEWKEY" }));
+        events.insert("m.cross_signing.master".to_owned(), newer.clone());
+    }
+    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": { "public_key": other.megolm_v1_public_key().to_base64() },
+            "count": 0,
+            "etag": "0",
+            "version": "2",
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let guard = Mock::given(method("DELETE"))
+        .and(path("_matrix/client/r0/room_keys/version/2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    assert!(!recovery.resume_disable().await.unwrap(), "the newer recovery stays");
+
+    assert!(!recovery.disabling().await.unwrap());
+    assert_eq!(account_data.default_key(), "NEWKEY");
+    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
+    drop(guard);
 }
 
 /// Changed for Dirac: the server has no key backup.

@@ -98,6 +98,16 @@ pub(super) struct KeyChange {
     pub backup: Option<String>,
 }
 
+/// Changed for Dirac: a turn off of recovery in progress, as the crypto store
+/// keeps it: what it turned off, see [`Recovery::resume_disable()`].
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+pub(super) struct Disabling {
+    /// The default secret storage key, if there was one.
+    pub key: Option<String>,
+    /// The version of the key backup, if there was one.
+    pub backup: Option<String>,
+}
+
 /// Enum describing the states the [`Recovery::enable()`] method can be in.
 #[derive(Debug, Default, Clone, Zeroize, ZeroizeOnDrop)]
 pub enum EnableProgress {
