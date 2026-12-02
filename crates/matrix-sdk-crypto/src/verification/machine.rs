@@ -127,6 +127,21 @@ impl VerificationMachine {
         awaiting.events.push(event.clone());
     }
 
+    /// Changed for Dirac: drop a request set aside for keys that a cancel or
+    /// done of its flow ended, sent by its sender or by another device of
+    /// ours: taken in once the keys arrive, it would ask for a verification
+    /// that is over.
+    fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
+        let FlowId::InRoom(room_id, event_id) = flow_id else { return };
+        let own = self.own_user_id();
+        self.awaiting_keys.write().events.retain(|request| {
+            let ended = request.room_id() == room_id
+                && request.event_id() == event_id
+                && (request.sender() == sender || sender == own);
+            !ended
+        });
+    }
+
     /// Changed for Dirac: the senders of requests set aside whose keys should
     /// be asked for, each once.
     pub(crate) fn take_senders_awaiting_keys(&self) -> BTreeSet<OwnedUserId> {
@@ -515,6 +530,9 @@ impl VerificationMachine {
                 }
             }
             AnyVerificationContent::Cancel(c) => {
+                // Changed for Dirac: also one still waiting for keys.
+                self.forget_awaiting(&flow_id, event.sender());
+
                 if let Some(verification) = self.get_request(event.sender(), flow_id.as_str()) {
                     verification.receive_cancel(event.sender(), c);
                 }
@@ -628,6 +646,9 @@ impl VerificationMachine {
                 }
             }
             AnyVerificationContent::Done(c) => {
+                // Changed for Dirac: also one still waiting for keys.
+                self.forget_awaiting(&flow_id, event.sender());
+
                 // Changed for Dirac: the method takes the other side's done
                 // first, and the request is done only once the method is, with
                 // what it verified stored. The other side saying so is not
@@ -1324,6 +1345,68 @@ mod tests {
         machine.store.inner.save_changes(changes).await.unwrap();
         machine.retry_requests_awaiting_keys().await.unwrap();
         assert!(machine.get_request(carol.user_id(), "$carol").is_some());
+    }
+
+    /// Changed for Dirac: a cancel or done that comes while a request waits
+    /// for the keys of its device ends it: it is not taken in once they
+    /// arrive.
+    #[async_test]
+    async fn test_a_request_ended_while_it_waits_for_keys_is_dropped() {
+        for (kind, ender) in [
+            ("m.key.verification.cancel", user_id!("@carol:example.org")),
+            ("m.key.verification.done", user_id!("@carol:example.org")),
+            ("m.key.verification.cancel", alice_id()),
+        ] {
+            let (machine, _) = verification_machine().await;
+            let carol =
+                Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+            let room_id = room_id!("!test:localhost");
+            let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+                VerificationRequest::request(carol.user_id(), carol.device_id(), alice_id(), None),
+            ));
+            let request: AnyMessageLikeEvent = EventFactory::new()
+                .room(room_id)
+                .sender(carol.user_id())
+                .event(content)
+                .event_id(event_id!("$carol"))
+                .server_ts(MilliSecondsSinceUnixEpoch::now())
+                .into_raw::<AnyMessageLikeEvent>()
+                .deserialize()
+                .unwrap();
+            machine.receive_any_event(&request).await.unwrap();
+
+            let mut content = serde_json::json!({
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$carol" },
+            });
+            if kind.ends_with("cancel") {
+                content["code"] = "m.user".into();
+                content["reason"] = "no".into();
+            }
+            let end: AnyMessageLikeEvent = serde_json::from_value(serde_json::json!({
+                "type": kind,
+                "event_id": "$end",
+                "room_id": room_id,
+                "sender": ender,
+                "origin_server_ts": 1,
+                "content": content,
+            }))
+            .unwrap();
+            machine.receive_any_event(&end).await.unwrap();
+
+            let changes = Changes {
+                devices: DeviceChanges {
+                    new: vec![DeviceData::from_account(&carol)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            machine.store.inner.save_changes(changes).await.unwrap();
+            machine.retry_requests_awaiting_keys().await.unwrap();
+            assert!(
+                machine.get_request(carol.user_id(), "$carol").is_none(),
+                "{kind} from {ender} ends the request"
+            );
+        }
     }
 
     // Changed for Dirac: a request taken in late is announced, so that the
