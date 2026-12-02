@@ -316,6 +316,21 @@ impl TimelineAction {
                 }
 
                 Some(content) => {
+                    // A poll's end updates the poll, and also shows where it
+                    // was sent, with the final results.
+                    let end_item =
+                        matches!(content, AnyMessageLikeEventContent::UnstablePollEnd(_)).then(
+                            || {
+                                Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                                    kind: MsgLikeKind::Other(OtherMessageLike {
+                                        event_type: content.event_type(),
+                                    }),
+                                    thread_root: thread_root.clone(),
+                                    in_reply_to: in_reply_to.clone(),
+                                    thread_summary: thread_summary.clone(),
+                                }))
+                            },
+                        );
                     let mut action =
                         Self::from_content(content, in_reply_to, thread_root, thread_summary);
                     if let Self::HandleAggregation {
@@ -325,7 +340,9 @@ impl TimelineAction {
                     {
                         *shortcode = reaction_shortcode(raw_event);
                     }
-                    vec![action]
+                    let mut actions = vec![action];
+                    actions.extend(end_item);
+                    actions
                 }
 
                 None => redacted_message_or_none(ev.event_type())
@@ -840,8 +857,10 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
 
     fn handle_poll_end(&mut self, poll_event_id: OwnedEventId) {
         let target = TimelineEventItemId::EventId(poll_event_id);
-        let aggregation =
-            self.new_aggregation(AggregationKind::PollEnd { end_date: self.ctx.timestamp });
+        let aggregation = self.new_aggregation(AggregationKind::PollEnd {
+            sender: self.ctx.sender.clone(),
+            end_date: self.ctx.timestamp,
+        });
         self.meta.aggregations.add(target.clone(), aggregation.clone());
         find_item_and_apply_aggregation(
             &self.meta.aggregations,
@@ -920,8 +939,10 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         // TODO: Apply local redaction of PollResponse and PollEnd events.
         // https://github.com/matrix-org/matrix-rust-sdk/pull/2381#issuecomment-1689647825
 
-        // If it's an aggregation that's being redacted, handle it here.
-        if self.handle_aggregation_redaction(redacted.clone()) {
+        // If it's an aggregation that's being redacted, handle it here. A
+        // poll's end is both an aggregation and an item: its item is redacted
+        // too.
+        if self.handle_aggregation_redaction(redacted.clone()) && !self.has_item(&redacted) {
             // When we have raw timeline items, we should not return here
             // anymore, as we might need to redact the raw item as well.
             return;
@@ -960,6 +981,13 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         };
 
         Self::maybe_update_responses(self.meta, self.items, &redacted, embedded_event);
+    }
+
+    /// Whether the event has an item of its own in the timeline.
+    fn has_item(&self, event_id: &EventId) -> bool {
+        self.items
+            .get_remote_event_by_event_id(event_id)
+            .is_some_and(|meta| meta.timeline_item_index.is_some())
     }
 
     /// The sender, sender profile and timestamp of an event being redacted,

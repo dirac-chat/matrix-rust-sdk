@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,7 +83,7 @@ pub use self::{
     message::Message,
     msg_like::{MsgLikeContent, MsgLikeKind, ThreadSummary},
     other::OtherMessageLike,
-    polls::{PollResult, PollState},
+    polls::{PollEnding, PollResult, PollState},
     reply::{EmbeddedEvent, InReplyToDetails},
 };
 use crate::timeline::{

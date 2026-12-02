@@ -1,7 +1,8 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use fakes::poll_a2;
 use matrix_sdk_test::{User, async_test};
 use ruma::{
-    EventId, OwnedEventId, event_id,
+    EventId, OwnedEventId, UserId, event_id,
     events::poll::unstable_start::{
         NewUnstablePollStartEventContent, ReplacementUnstablePollStartEventContent,
         UnstablePollStartContentBlock, UnstablePollStartEventContent,
@@ -10,7 +11,9 @@ use ruma::{
 };
 use strass::assert_let;
 
-use crate::timeline::{EventTimelineItem, event_item::PollState, tests::TestTimeline};
+use crate::timeline::{
+    EventTimelineItem, MsgLikeContent, MsgLikeKind, event_item::PollState, tests::TestTimeline,
+};
 
 #[async_test]
 async fn test_poll_is_displayed() {
@@ -183,6 +186,73 @@ async fn test_events_received_before_start_are_not_lost() {
 }
 
 #[async_test]
+async fn test_a_poll_end_has_an_item_of_its_own() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert!(items[0].content().as_poll().is_some());
+    assert_eq!(items[1].sender(), User::Alice);
+    assert_let!(
+        Some(MsgLikeContent { kind: MsgLikeKind::Other(other), .. }) =
+            items[1].content().as_msglike()
+    );
+    assert_eq!(other.event_type().to_string(), "org.matrix.msc3381.poll.end");
+    assert!(timeline.poll_state().await.results().end_time.is_some());
+}
+
+#[async_test]
+async fn test_only_the_ends_the_caller_accepts_count() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let may_end = |user_id: &UserId| User::Alice == user_id;
+
+    // Bob may not end Alice's poll: it stays open for the caller, and his
+    // vote after his end counts.
+    timeline.send_poll_end(User::Bob, "ENDED", &poll_id).await;
+    timeline.send_poll_response(User::Bob, vec!["id_up"], &poll_id).await;
+    let state = timeline.poll_state().await;
+    assert_eq!(state.ending_by(may_end), None);
+    assert_eq!(state.results_until(None).votes["id_up"], &[User::Bob]);
+
+    // Alice ends it: votes after her end don't count.
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    timeline.send_poll_response(User::Alice, vec!["id_up"], &poll_id).await;
+    let state = timeline.poll_state().await;
+    assert_let!(Some(ending) = state.ending_by(may_end));
+    assert_eq!(ending.sender, User::Alice);
+    let results = state.results_until(Some(ending.timestamp));
+    assert_eq!(results.end_time, Some(ending.timestamp));
+    assert_eq!(results.votes["id_up"], &[User::Bob]);
+
+    // A later end of Alice's changes nothing.
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    assert_eq!(timeline.poll_state().await.ending_by(may_end), Some(ending));
+}
+
+#[async_test]
+async fn test_redacting_a_poll_end_redacts_its_item() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    let end_id = timeline.event_items().await[1].event_id().unwrap().to_owned();
+
+    timeline.handle_live_event(timeline.factory.redaction(&end_id).sender(User::Alice)).await;
+
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert!(items[1].content().is_redacted());
+    // The poll itself stays ended.
+    assert!(timeline.poll_state().await.results().end_time.is_some());
+}
+
+#[async_test]
 async fn test_adding_response_doesnt_clear_latest_json_edit() {
     let timeline = TestTimeline::new().await;
 
@@ -253,11 +323,15 @@ impl TestTimeline {
     }
 
     async fn poll_event(&self) -> EventTimelineItem {
-        self.event_items().await[0].clone()
+        self.event_items()
+            .await
+            .into_iter()
+            .find(|item| item.content().as_poll().is_some())
+            .unwrap()
     }
 
     async fn poll_state(&self) -> PollState {
-        self.event_items().await[0].content().as_poll().unwrap().clone()
+        self.poll_event().await.content().as_poll().unwrap().clone()
     }
 
     async fn send_poll_start(&self, sender: User, content: UnstablePollStartContentBlock) {

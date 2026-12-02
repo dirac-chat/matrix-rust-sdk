@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -42,7 +43,21 @@ pub struct PollState {
     pub(in crate::timeline) poll_start: UnstablePollStartContentBlock,
     pub(in crate::timeline) response_data: Vec<ResponseData>,
     pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
+    /// Every end the poll received: the earliest of each sender.
+    pub(in crate::timeline) endings: Vec<PollEnding>,
     pub(in crate::timeline) has_been_edited: bool,
+}
+
+/// An end a poll received: who sent it, and when.
+///
+/// A poll may only be ended by its creator or by someone allowed to redact
+/// it, which the timeline cannot tell: see [`PollState::ending_by`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PollEnding {
+    /// The sender of the end event.
+    pub sender: OwnedUserId,
+    /// The timestamp of the end event.
+    pub timestamp: MilliSecondsSinceUnixEpoch,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +77,7 @@ impl PollState {
             poll_start,
             response_data: vec![],
             end_event_timestamp: None,
+            endings: vec![],
             has_been_edited: false,
         }
     }
@@ -122,16 +138,41 @@ impl PollState {
         }
     }
 
-    /// Marks the poll as ended.
+    /// Marks the poll as ended by `sender`.
     ///
-    /// Returns false if the poll was already ended, true otherwise.
-    pub(crate) fn end(&mut self, timestamp: MilliSecondsSinceUnixEpoch) -> bool {
+    /// The first end decides [`Self::results`]; every sender's earliest end
+    /// is kept for [`Self::ending_by`]. Returns false if nothing changed.
+    pub(crate) fn end(&mut self, sender: &UserId, timestamp: MilliSecondsSinceUnixEpoch) -> bool {
+        let mut changed = false;
         if self.end_event_timestamp.is_none() {
             self.end_event_timestamp = Some(timestamp);
-            true
-        } else {
-            false
+            changed = true;
         }
+        match self.endings.iter_mut().find(|ending| ending.sender == sender) {
+            Some(ending) if timestamp < ending.timestamp => {
+                ending.timestamp = timestamp;
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                self.endings.push(PollEnding { sender: sender.to_owned(), timestamp });
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The end that counts among those sent by the users `may_end` accepts:
+    /// the earliest one.
+    ///
+    /// MSC3381 lets the poll's creator end it, and anyone allowed to redact
+    /// it; only the caller knows the room's power levels.
+    pub fn ending_by(&self, may_end: impl Fn(&UserId) -> bool) -> Option<PollEnding> {
+        self.endings
+            .iter()
+            .filter(|ending| may_end(&ending.sender))
+            .min_by_key(|ending| ending.timestamp)
+            .cloned()
     }
 
     /// Get the text representation of the poll, for clients that don't support
@@ -142,6 +183,12 @@ impl PollState {
 
     /// Compute the current results of the poll.
     pub fn results(&self) -> PollResult {
+        self.results_until(self.end_event_timestamp)
+    }
+
+    /// Compute the results of the poll as ended at `end` (see
+    /// [`Self::ending_by`]), or as still open without one.
+    pub fn results_until(&self, end: Option<MilliSecondsSinceUnixEpoch>) -> PollResult {
         let results = compile_unstable_poll_results(
             &self.poll_start,
             self.response_data.iter().map(|response_data| PollResponseData {
@@ -149,7 +196,7 @@ impl PollState {
                 origin_server_ts: response_data.timestamp,
                 selections: &response_data.answers,
             }),
-            self.end_event_timestamp,
+            end,
         );
 
         PollResult {
@@ -168,7 +215,7 @@ impl PollState {
                     (id.to_owned(), users.into_iter().map(ToOwned::to_owned).collect())
                 })
                 .collect(),
-            end_time: self.end_event_timestamp,
+            end_time: end,
             has_been_edited: self.has_been_edited,
         }
     }
