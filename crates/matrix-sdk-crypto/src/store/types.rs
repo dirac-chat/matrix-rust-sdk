@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,6 +48,10 @@ use crate::{
             room_key_withheld::{RoomKeyWithheldContent, RoomKeyWithheldEvent},
         },
     },
+};
+use crate::{
+    ciphers::AesHmacSha2Key,
+    secret_storage::{AesHmacSha2EncryptedData, MacError},
 };
 
 /// Aggregated changes to be saved in the database.
@@ -309,6 +314,42 @@ impl BackupDecryptionKey {
     /// Export the [`BackupDecryptionKey`] as a base64 encoded string.
     pub fn to_base64(&self) -> String {
         base64_encode(self.inner.as_slice())
+    }
+
+    /// Changed for Dirac: encrypts data the application keeps for itself,
+    /// in account data for instance, so that only the devices holding this
+    /// key can read it.
+    ///
+    /// The data is encrypted the way secret storage encrypts a secret, with a
+    /// key derived from this one for `name`: data encrypted for one name does
+    /// not decrypt for another, and no name of secret storage's own reaches
+    /// the key, which is derived for `name` under a prefix of its own.
+    pub fn encrypt_app_data(&self, plaintext: Vec<u8>, name: &str) -> AesHmacSha2EncryptedData {
+        let key = self.app_data_key(name);
+        let (ciphertext, iv) = key.encrypt(plaintext);
+        let mac = key.create_mac_tag(&ciphertext).into_bytes();
+
+        AesHmacSha2EncryptedData { iv, ciphertext: ruma::serde::Base64::new(ciphertext), mac }
+    }
+
+    /// Changed for Dirac: decrypts what
+    /// [`BackupDecryptionKey::encrypt_app_data()`] encrypted for `name`. Fails
+    /// when it was encrypted with another key or for another name, or was
+    /// changed since.
+    pub fn decrypt_app_data(
+        &self,
+        data: &AesHmacSha2EncryptedData,
+        name: &str,
+    ) -> Result<Vec<u8>, MacError> {
+        let key = self.app_data_key(name);
+        let ciphertext = data.ciphertext.to_owned().into_inner();
+        key.verify_mac(&ciphertext, &data.mac)?;
+
+        Ok(key.decrypt(ciphertext, &data.iv))
+    }
+
+    fn app_data_key(&self, name: &str) -> AesHmacSha2Key {
+        AesHmacSha2Key::from_secret_storage_key(&self.inner, &format!("app_data:{name}"))
     }
 }
 
@@ -603,4 +644,36 @@ pub struct RoomPendingKeyBundleDetails {
 
     /// The user ID of the person that invited us.
     pub inviter: OwnedUserId,
+}
+
+#[cfg(test)]
+mod app_data_tests {
+    use super::BackupDecryptionKey;
+
+    #[test]
+    fn test_app_data_round_trips_for_its_name_and_key_only() {
+        let key = BackupDecryptionKey::new();
+        let plaintext = "{\"recent\":[\"\u{1F44D}\"]}".as_bytes().to_vec();
+
+        let encrypted = key.encrypt_app_data(plaintext.clone(), "com.example.recent");
+        assert_ne!(encrypted.ciphertext.as_bytes(), plaintext.as_slice());
+        assert_eq!(key.decrypt_app_data(&encrypted, "com.example.recent").unwrap(), plaintext);
+
+        // Another name, or another key, does not open it.
+        key.decrypt_app_data(&encrypted, "com.example.other").unwrap_err();
+        BackupDecryptionKey::new().decrypt_app_data(&encrypted, "com.example.recent").unwrap_err();
+
+        // Nor does the plain secret storage derivation of the same key.
+        let secret_storage = crate::ciphers::AesHmacSha2Key::from_secret_storage_key(
+            &key.inner,
+            "com.example.recent",
+        );
+        let ciphertext = encrypted.ciphertext.to_owned().into_inner();
+        secret_storage.verify_mac(&ciphertext, &encrypted.mac).unwrap_err();
+
+        // It survives a trip through JSON, as account data.
+        let json = serde_json::to_value(&encrypted).unwrap();
+        let back = serde_json::from_value(json).unwrap();
+        assert_eq!(key.decrypt_app_data(&back, "com.example.recent").unwrap(), plaintext);
+    }
 }

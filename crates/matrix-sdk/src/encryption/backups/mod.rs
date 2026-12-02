@@ -567,6 +567,16 @@ impl Backups {
         Ok(())
     }
 
+    /// Changed for Dirac: the backup key this device holds, `None` when it
+    /// holds none. For encrypting the application's own data so that every
+    /// device of the account that can open the backup can read it, with
+    /// [`BackupDecryptionKey::encrypt_app_data()`].
+    pub async fn decryption_key(&self) -> Result<Option<BackupDecryptionKey>, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm_machine.store().load_backup_keys().await?.decryption_key)
+    }
+
     /// Changed for Dirac: what this device can tell about the homeserver's
     /// current key backup, `None` when it has none.
     pub async fn current_backup(&self) -> Result<Option<CurrentBackup>, Error> {
@@ -1709,6 +1719,29 @@ mod test {
 
         // And the backup state is now enabled
         assert_eq!(backups.state(), BackupState::Enabled);
+    }
+
+    #[async_test]
+    async fn test_decryption_key_is_the_one_this_device_holds() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+        assert!(backups.decryption_key().await.unwrap().is_none());
+
+        let backup_decryption_key = BackupDecryptionKey::new();
+        let matching_public_key = derive_public_key_from(&backup_decryption_key);
+        server
+            .mock_room_keys_version()
+            .exists_with_key(&matching_public_key.to_base64())
+            .expect(1)
+            .mount()
+            .await;
+        queue_backup_decryption_key_secret(client.clone(), &backup_decryption_key.to_base64())
+            .await;
+        backups.maybe_resume_backups().await.unwrap();
+
+        let held = backups.decryption_key().await.unwrap().expect("the key is held now");
+        assert_eq!(held.to_base64(), backup_decryption_key.to_base64());
     }
 
     #[async_test]
