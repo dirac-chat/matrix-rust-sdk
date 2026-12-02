@@ -81,7 +81,7 @@ use ruma::{
     },
     assign,
     events::{
-        AnyMessageLikeEvent, AnySyncMessageLikeEvent, MessageLikeEvent,
+        AnyMessageLikeEvent, AnySyncMessageLikeEvent, MessageLikeEvent, SyncMessageLikeEvent,
         room::{
             MediaSource, ThumbnailInfo,
             member::{MembershipChange, OriginalSyncRoomMemberEvent},
@@ -113,7 +113,7 @@ use self::{
     verification::{SasVerification, Verification, VerificationRequest},
 };
 use crate::{
-    Client, Error, HttpError, Result, Room, TransmissionProgress,
+    Client, Error, HttpError, Result, Room, RoomMemberships, RoomState, TransmissionProgress,
     attachment::Thumbnail,
     client::{ClientInner, WeakClient},
     cross_process_lock::CrossProcessLockGuard,
@@ -387,6 +387,22 @@ impl CrossSigningResets {
     fn replaced(&self, master_key: &[String]) -> bool {
         master_key.iter().any(|key| self.replaced_master_keys.contains(key))
     }
+}
+
+/// Changed for Dirac: the other member of a joined room whose only active
+/// members are the user and them, see
+/// [`Encryption::receive_room_verification_event()`].
+async fn direct_chat_partner(room: &Room) -> Result<Option<OwnedUserId>> {
+    if room.state() != RoomState::Joined || room.active_members_count() > 2 {
+        return Ok(None);
+    }
+    let own = room.own_user_id();
+    let members = room.members(RoomMemberships::ACTIVE).await?;
+    let mut others = members.iter().map(|member| member.user_id()).filter(|id| *id != own);
+    Ok(match (others.next(), others.next()) {
+        (Some(other), None) => Some(other.to_owned()),
+        _ => None,
+    })
 }
 
 /// Changed for Dirac: whether the homeserver answered that it didn't accept a
@@ -1990,14 +2006,41 @@ impl Encryption {
     /// user joined it never reaches the verification machine. An application
     /// that reads the room's recent history after a join can hand such an
     /// event over here, and then find the request with
-    /// [`Encryption::get_verification_request`]. Events that are not about
-    /// verification are ignored, and so is a request that is too old, as in
-    /// a sync.
+    /// [`Encryption::get_verification_request`].
+    ///
+    /// Only a direct chat is read this way: a joined room whose only other
+    /// active member is the one who asks. Taken are a request from that
+    /// member addressed to the user, and a cancel or done of either of them,
+    /// which ends a request the same history holds. Anything else is ignored,
+    /// and a request gets the checks of one from a sync: one that is too old,
+    /// addressed to someone else or from a device whose keys are unknown is
+    /// not taken.
     pub async fn receive_room_verification_event(
         &self,
         room_id: &RoomId,
         event: &AnySyncMessageLikeEvent,
     ) -> Result<()> {
+        let Some(room) = self.client.get_room(room_id) else { return Ok(()) };
+        let Some(own) = self.client.user_id() else { return Ok(()) };
+        let Some(other) = direct_chat_partner(&room).await? else {
+            debug!(%room_id, "Not taking a verification event from the history of a group room");
+            return Ok(());
+        };
+        let sender = event.sender();
+        let allowed = match event {
+            AnySyncMessageLikeEvent::RoomMessage(SyncMessageLikeEvent::Original(message)) => {
+                matches!(
+                    &message.content.msgtype,
+                    MessageType::VerificationRequest(request) if request.to == own
+                ) && sender == other
+            }
+            AnySyncMessageLikeEvent::KeyVerificationCancel(_)
+            | AnySyncMessageLikeEvent::KeyVerificationDone(_) => sender == other || sender == own,
+            _ => false,
+        };
+        if !allowed {
+            return Ok(());
+        }
         self.receive_late_verification_event(&event.clone().into_full_event(room_id.to_owned()))
             .await
     }

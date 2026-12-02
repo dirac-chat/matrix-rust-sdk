@@ -8,7 +8,7 @@ use matrix_sdk::{
     encryption::VerificationState,
     test_utils::{logged_in_client_with_server, mocks::MatrixMockServer},
 };
-use matrix_sdk_test::async_test;
+use matrix_sdk_test::{JoinedRoomBuilder, async_test};
 use ruma::{
     MilliSecondsSinceUnixEpoch, events::AnySyncMessageLikeEvent, owned_device_id, owned_user_id,
     room_id, user_id,
@@ -286,26 +286,53 @@ async fn test_request_read_from_the_history_is_taken_in() {
     server.mock_sync().ok_and_run(&alice, |_builder| {}).await;
     assert!(alice.encryption().get_device(&bob_id, &bob_device_id).await.unwrap().is_some());
 
-    // Bob asked in the room before Alice joined it, so no sync brought it.
-    let event_id = "$request_before_the_join";
-    let request: AnySyncMessageLikeEvent = serde_json::from_value(json!({
-        "type": "m.room.message",
-        "event_id": event_id,
-        "sender": bob_id,
-        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
-        "content": {
-            "msgtype": "m.key.verification.request",
-            "body": "Bob is asking to verify your key",
-            "from_device": bob_device_id,
-            "methods": ["m.sas.v1"],
-            "to": alice_id,
-        },
-    }))
-    .unwrap();
+    // Bob asked in their direct chat before Alice joined it, so no sync
+    // brought it.
     let room_id = room_id!("!direct:example.org");
+    let member = |user: &str| -> serde_json::Value {
+        json!({
+            "type": "m.room.member",
+            "event_id": format!("$member_{}", &user[1..6]),
+            "sender": user,
+            "state_key": user,
+            "origin_server_ts": 1,
+            "content": { "membership": "join" },
+        })
+    };
+    let in_room = |users: &[&str], room_id: &ruma::RoomId| {
+        let events: Vec<serde_json::Value> = users.iter().map(|user| member(user)).collect();
+        let state = events.iter().map(|event| serde_json::from_value(event.clone()).unwrap());
+        let room = JoinedRoomBuilder::new(room_id)
+            .add_state_bulk(state.collect::<Vec<_>>())
+            .set_joined_members_count(users.len() as u32);
+        let chunk = events.into_iter().map(|event| serde_json::from_value(event).unwrap());
+        (room, chunk.collect::<Vec<_>>())
+    };
+    let (direct, members) = in_room(&[alice_id.as_str(), bob_id.as_str()], room_id);
+    server.mock_get_members().ok(members).mount().await;
+    server.sync_room(&alice, direct).await;
+
+    let request = |event_id: &str, sender: &str| -> AnySyncMessageLikeEvent {
+        serde_json::from_value(json!({
+            "type": "m.room.message",
+            "event_id": event_id,
+            "sender": sender,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": {
+                "msgtype": "m.key.verification.request",
+                "body": "Bob is asking to verify your key",
+                "from_device": bob_device_id,
+                "methods": ["m.sas.v1"],
+                "to": alice_id,
+            },
+        }))
+        .unwrap()
+    };
+    let event_id = "$request_before_the_join";
     assert!(alice.encryption().get_verification_request(&bob_id, event_id).await.is_none());
 
-    alice.encryption().receive_room_verification_event(room_id, &request).await.unwrap();
+    let asked = request(event_id, bob_id.as_str());
+    alice.encryption().receive_room_verification_event(room_id, &asked).await.unwrap();
 
     let taken = alice
         .encryption()
@@ -314,6 +341,23 @@ async fn test_request_read_from_the_history_is_taken_in() {
         .expect("the request read from the history is known");
     assert_eq!(taken.room_id(), Some(room_id));
     assert!(!taken.we_started());
+    assert!(!taken.is_cancelled());
+
+    // Bob cancelled it later in the same history: the request is over.
+    let cancel: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.key.verification.cancel",
+        "event_id": "$cancelled_before_the_join",
+        "sender": bob_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": {
+            "code": "m.user",
+            "reason": "Bob changed his mind",
+            "m.relates_to": { "rel_type": "m.reference", "event_id": event_id },
+        },
+    }))
+    .unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &cancel).await.unwrap();
+    assert!(taken.is_cancelled(), "the cancel later in the history ends the request");
 
     // A message that is not a request is not one.
     let message: AnySyncMessageLikeEvent = serde_json::from_value(json!({
@@ -326,6 +370,23 @@ async fn test_request_read_from_the_history_is_taken_in() {
     .unwrap();
     alice.encryption().receive_room_verification_event(room_id, &message).await.unwrap();
     assert!(alice.encryption().get_verification_request(&bob_id, "$hello").await.is_none());
+
+    // Nor is a request from someone who is not the other member of the
+    // direct chat.
+    let carol = "@carol:example.org";
+    let from_carol = request("$from_carol", carol);
+    alice.encryption().receive_room_verification_event(room_id, &from_carol).await.unwrap();
+    let carol_id = user_id!("@carol:example.org");
+    assert!(alice.encryption().get_verification_request(carol_id, "$from_carol").await.is_none());
+
+    // A group room's history is not read for requests.
+    let group_id = room_id!("!group:example.org");
+    let (group, members) = in_room(&[alice_id.as_str(), bob_id.as_str(), carol], group_id);
+    server.mock_get_members().ok(members).mount().await;
+    server.sync_room(&alice, group).await;
+    let in_a_group = request("$in_a_group", bob_id.as_str());
+    alice.encryption().receive_room_verification_event(group_id, &in_a_group).await.unwrap();
+    assert!(alice.encryption().get_verification_request(&bob_id, "$in_a_group").await.is_none());
 }
 
 // Changed for Dirac: a device asks again for the secrets it misses once
