@@ -599,6 +599,13 @@ impl VerificationMachine {
                 // enough: it may say so before anything was compared here, or
                 // the result may be refused.
                 let verification = self.get_verification(event.sender(), flow_id.as_str());
+                // Changed for Dirac: the method and the request are those of
+                // this flow, room included, as for the other events: the same
+                // ID sent to the device or in another room is another flow.
+                if verification.as_ref().is_some_and(|v| v.full_flow_id() != &flow_id) {
+                    flow_id_mismatch();
+                    return Ok(());
+                }
 
                 match &verification {
                     Some(Verification::SasV1(sas)) => {
@@ -627,6 +634,7 @@ impl VerificationMachine {
                 // devices answered it, ends when the other side says so.
                 if verification.as_ref().is_none_or(Verification::is_done)
                     && let Some(request) = self.get_request(event.sender(), flow_id.as_str())
+                    && request.flow_id() == &flow_id
                 {
                     request.receive_done(event.sender(), c);
                 }
@@ -659,7 +667,10 @@ mod tests {
         MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
         events::{
             AnyMessageLikeEvent, AnyToDeviceEventContent,
-            key::verification::done::ToDeviceKeyVerificationDoneEventContent,
+            key::verification::done::{
+                KeyVerificationDoneEventContent, ToDeviceKeyVerificationDoneEventContent,
+            },
+            relation::Reference,
             room::message::{MessageType, RoomMessageEventContent},
         },
         device_id, room_id, user_id,
@@ -1031,6 +1042,56 @@ mod tests {
         assert!(!request.is_done());
         assert!(!alice_sas.is_done());
         assert_matches!(alice_sas.state(), SasState::KeysExchanged { .. });
+    }
+
+    /// Changed for Dirac: a done in a room, for an event whose ID is the
+    /// transaction ID of a verification sent to the device, belongs to
+    /// another flow, and does not end the verification.
+    #[async_test]
+    async fn test_done_of_another_flow_with_the_same_id_is_ignored() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "$flow:example.org").await;
+
+        // Both say that the emoji match; Bob's done has not come yet.
+        for request in alice_sas.confirm().await.unwrap().0 {
+            let content = OutgoingContent::try_from(request).unwrap();
+            bob_sas.receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+        }
+        let mut bob_done = None;
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let content = OutgoingContent::try_from(request).unwrap();
+            if DoneContent::try_from(&content).is_ok() {
+                bob_done = Some(content);
+            } else {
+                let event = wrap_any_to_device_content(bob_id(), content);
+                machine.receive_any_event(&event).await.unwrap();
+            }
+        }
+        assert!(!alice_sas.is_done());
+
+        // A done in a room, from Bob, for an event with that ID.
+        let content = KeyVerificationDoneEventContent::new(Reference::new(
+            event_id!("$flow:example.org").to_owned(),
+        ));
+        let event: AnyMessageLikeEvent = EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(bob_id())
+            .event(content)
+            .event_id(event_id!("$done"))
+            .server_ts(MilliSecondsSinceUnixEpoch::now())
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap();
+        machine.receive_any_event(&event).await.unwrap();
+        assert!(!alice_sas.is_done());
+        assert!(!request.is_done());
+
+        // Bob's own done ends it.
+        let event = wrap_any_to_device_content(bob_id(), bob_done.expect("Bob's done"));
+        machine.receive_any_event(&event).await.unwrap();
+        assert!(alice_sas.is_done());
+        assert!(request.is_done());
     }
 
     /// Changed for Dirac: a comparison whose result cannot be stored, because

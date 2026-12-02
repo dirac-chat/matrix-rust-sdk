@@ -235,6 +235,16 @@ impl Verification {
         }
     }
 
+    /// Changed for Dirac: the whole ID of the flow, with the room of a
+    /// verification in a room, which [`Verification::flow_id()`] leaves out.
+    pub(crate) fn full_flow_id(&self) -> &FlowId {
+        match self {
+            Verification::SasV1(s) => s.flow_id(),
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(qr) => qr.flow_id(),
+        }
+    }
+
     /// Has the verification been cancelled.
     pub fn is_cancelled(&self) -> bool {
         match self {
