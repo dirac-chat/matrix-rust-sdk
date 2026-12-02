@@ -430,6 +430,48 @@ fn is_final_refusal(error: &HttpError) -> bool {
             .is_some_and(|error| matches!(error.status_code.as_u16(), 401 | 408 | 429))
 }
 
+/// Changed for Dirac: whether a `/keys/query` response serves our identity
+/// with exactly the keys of a pending reset: the master and self-signing
+/// keys, and the user-signing key if it is served, each with the owner,
+/// usage and key the reset made. Signatures aside, which the homeserver
+/// adds to. A response that names the new master key among other keys, or
+/// with other subkeys, does not.
+fn serves_reset(
+    response: &get_keys::v3::Response,
+    user_id: &UserId,
+    pending: &UncommittedCrossSigningReset,
+) -> bool {
+    fn same<T: serde::Serialize>(
+        served: &ruma::serde::Raw<ruma::encryption::CrossSigningKey>,
+        made: &T,
+    ) -> bool {
+        let (Ok(served), Ok(made)) =
+            (served.deserialize_as::<serde_json::Value>(), serde_json::to_value(made))
+        else {
+            return false;
+        };
+        ["user_id", "usage", "keys"]
+            .iter()
+            .all(|field| served.get(field).is_some() && served.get(field) == made.get(field))
+    }
+
+    let made = pending.upload_signing_keys_req();
+    let master = match (response.master_keys.get(user_id), &made.master_key) {
+        (Some(served), Some(made)) => same(served, made),
+        _ => false,
+    };
+    let self_signing = match (response.self_signing_keys.get(user_id), &made.self_signing_key) {
+        (Some(served), Some(made)) => same(served, made),
+        _ => false,
+    };
+    let user_signing = match (response.user_signing_keys.get(user_id), &made.user_signing_key) {
+        (None, _) => true,
+        (Some(served), Some(made)) => same(served, made),
+        (Some(_), None) => false,
+    };
+    master && self_signing && user_signing
+}
+
 /// Changed for Dirac: the request that uploads the signatures of a new
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
@@ -1273,10 +1315,17 @@ impl Client {
         let current = self.encryption().own_master_key(olm).await;
         let pending = olm.pending_cross_signing_reset().await?;
         let is_current = current.as_ref().is_some_and(|current| own_master_key.contains(current));
-        let is_pending = pending
+        let names_pending = pending
             .as_ref()
             .and_then(|pending| pending.master_key())
             .is_some_and(|key| own_master_key.contains(&key.to_base64()));
+        // Changed for Dirac: committed only on the keys the reset made, as a
+        // whole, before the `OlmMachine` checked the response.
+        let is_pending = names_pending
+            && match (self.user_id(), pending.as_ref()) {
+                (Some(user_id), Some(pending)) => serves_reset(&response, user_id, pending),
+                _ => false,
+            };
 
         if resets.replaced(&own_master_key) {
             // A homeserver may serve an identity we replaced for a while, and
@@ -1303,6 +1352,21 @@ impl Client {
             resets.add(olm, current, new.as_deref()).await?;
             pending.owe_signatures().await?;
             committed = Some(pending.commit().await?);
+        } else if names_pending {
+            // Changed for Dirac: the pending reset's master key, but not with
+            // the rest of the keys it made. Nothing settles on such an
+            // answer: the pending reset stays, and our own cross-signing keys
+            // are left out.
+            warn!(
+                "The /keys/query response names the master key of a pending reset \
+                 with other keys, ignoring our own cross-signing keys in it"
+            );
+
+            if let Some(user_id) = self.user_id() {
+                response.master_keys.remove(user_id);
+                response.self_signing_keys.remove(user_id);
+                response.user_signing_keys.remove(user_id);
+            }
         } else if is_current {
             // The identity we have. A pending reset whose keys may have gone
             // out stays pending: the homeserver may not serve them yet. One

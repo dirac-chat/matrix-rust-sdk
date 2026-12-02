@@ -960,6 +960,75 @@ async fn test_answers_without_our_identity_keep_an_unsettled_reset() {
     assert_ne!(own_master_key(&client).await, old_key);
 }
 
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, and after the restart the homeserver serves the new master key with
+/// a self-signing key the reset did not make. The answer settles nothing: the
+/// reset stays pending and the device keeps its identity, until the homeserver
+/// serves the keys of the reset as they were made.
+#[async_test]
+async fn test_reset_is_committed_only_on_the_keys_it_made() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    drop(client);
+
+    // The keys the homeserver holds now, with another self-signing key.
+    let body = json!({ "device_keys": { "@alice:example.org": [] } });
+    let served = reqwest::Client::new()
+        .post(format!("{}/_matrix/client/v3/keys/query", server.server().uri()))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let mut served: Value = serde_json::from_str(&served).unwrap();
+    let new_key = served["master_keys"]["@alice:example.org"]["keys"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    assert_ne!(new_key, json!(old_key));
+    let self_signing =
+        served["self_signing_keys"]["@alice:example.org"]["keys"].as_object_mut().unwrap();
+    for key in self_signing.values_mut() {
+        *key = new_key.clone();
+    }
+    let tampered = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
+        .and(tampered.matcher())
+        .respond_with(ResponseTemplate::new(200).set_body_json(served))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    let olm = client.olm_machine_for_testing().await;
+    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap();
+    assert!(pending.is_some(), "the reset should still be pending");
+    drop(olm);
+    assert_eq!(own_master_key(&client).await, old_key);
+    drop(tampered);
+
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query
