@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 Kévin Commaille
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
@@ -752,11 +753,18 @@ impl Media {
         data: Vec<u8>,
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
+        // Changed for Dirac: for an upload whose caller retries it.
+        request_config: Option<RequestConfig>,
     ) -> Result<(MediaSource, Option<(MediaSource, Box<ThumbnailInfo>)>)> {
-        let upload_thumbnail = self.upload_thumbnail(thumbnail, send_progress.clone());
+        let upload_thumbnail =
+            self.upload_thumbnail(thumbnail, send_progress.clone(), request_config);
 
         let upload_attachment = async move {
-            self.upload(content_type, data, None).with_send_progress_observable(send_progress).await
+            let request_config =
+                request_config.map(|config| config.timeout(Self::reasonable_upload_timeout(&data)));
+            self.upload(content_type, data, request_config)
+                .with_send_progress_observable(send_progress)
+                .await
         };
 
         let (thumbnail, response) = try_join(upload_thumbnail, upload_attachment).await?;
@@ -770,6 +778,7 @@ impl Media {
         &self,
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
+        request_config: Option<RequestConfig>,
     ) -> Result<Option<(MediaSource, Box<ThumbnailInfo>)>> {
         let Some(thumbnail) = thumbnail else {
             return Ok(None);
@@ -777,8 +786,10 @@ impl Media {
 
         let (data, content_type, thumbnail_info) = thumbnail.into_parts();
 
+        let request_config =
+            request_config.map(|config| config.timeout(Self::reasonable_upload_timeout(&data)));
         let response = self
-            .upload(&content_type, data, None)
+            .upload(&content_type, data, request_config)
             .with_send_progress_observable(send_progress)
             .await?;
         let url = response.content_uri;

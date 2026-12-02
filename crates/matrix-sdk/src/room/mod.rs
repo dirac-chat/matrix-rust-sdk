@@ -1142,7 +1142,7 @@ impl Room {
         self.client
             .locks()
             .encryption_state_deduplicated_handler
-            .run(self.room_id().to_owned(), self.fetch_encryption_event())
+            .run(self.room_id().to_owned(), self.fetch_encryption_event(None))
             .await
     }
 
@@ -1158,7 +1158,11 @@ impl Room {
             self.client
                 .locks()
                 .encryption_state_deduplicated_handler
-                .run(self.room_id().to_owned(), self.fetch_encryption_event())
+                // A few quick tries: what waits on it has its own budget.
+                .run(
+                    self.room_id().to_owned(),
+                    self.fetch_encryption_event(Some(RequestConfig::short_retry())),
+                )
                 .await?;
         }
         Ok(self.encryption_state())
@@ -1167,13 +1171,17 @@ impl Room {
     /// Reads the room's `m.room.encryption` state event from the homeserver
     /// and saves it. "Not found" means unencrypted; any other failure is
     /// returned, and nothing is saved.
-    async fn fetch_encryption_event(&self) -> Result<()> {
+    async fn fetch_encryption_event(&self, request_config: Option<RequestConfig>) -> Result<()> {
         let request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
             StateEventType::RoomEncryption,
             "".to_owned(),
         );
-        let response = match self.client.send(request).await {
+        let mut send = self.client.send(request);
+        if let Some(request_config) = request_config {
+            send = send.with_request_config(request_config);
+        }
+        let response = match send.await {
             Ok(response) => Some(
                 response
                     .into_content()
@@ -2877,6 +2885,7 @@ impl Room {
                 config,
                 send_progress,
                 store_in_cache,
+                None,
             )
             .await?;
 
@@ -2905,7 +2914,8 @@ impl Room {
     /// queue for instance. The configuration's transaction ID is unused.
     ///
     /// A room the store believes unencrypted is asked about first (see
-    /// [`Room::confirm_encryption_state`]).
+    /// [`Room::confirm_encryption_state`]). The upload requests are not
+    /// retried: the caller tries again as it sees fit.
     pub async fn upload_attachment(
         &self,
         filename: &str,
@@ -2926,6 +2936,8 @@ impl Room {
                 config,
                 send_progress,
                 false,
+                // The caller tries again as it sees fit: one budget, not two.
+                Some(self.client.request_config().disable_retry()),
             )
             .await?;
         let value = match merge_attachment_extra_content(&content, extra_content)? {
@@ -2938,6 +2950,7 @@ impl Room {
 
     /// Uploads the attachment and its thumbnail, and builds its event's
     /// content, with the extra content to add to it.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_attachment_impl(
         &self,
         filename: String,
@@ -2946,6 +2959,7 @@ impl Room {
         mut config: AttachmentConfig,
         send_progress: SharedObservable<TransmissionProgress>,
         store_in_cache: bool,
+        request_config: Option<RequestConfig>,
     ) -> Result<(RoomMessageEventContent, Option<serde_json::Map<String, serde_json::Value>>)> {
         self.ensure_room_joined()?;
 
@@ -2966,7 +2980,12 @@ impl Room {
         #[cfg(feature = "e2e-encryption")]
         let (media_source, thumbnail) = if self.latest_encryption_state().await?.is_encrypted() {
             self.client
-                .upload_encrypted_media_and_thumbnail(&data, thumbnail, send_progress)
+                .upload_encrypted_media_and_thumbnail(
+                    &data,
+                    thumbnail,
+                    send_progress,
+                    request_config,
+                )
                 .await?
         } else {
             self.client
@@ -2978,6 +2997,7 @@ impl Room {
                     data.clone(),
                     thumbnail,
                     send_progress,
+                    request_config,
                 )
                 .await?
         };
@@ -2986,7 +3006,13 @@ impl Room {
         let (media_source, thumbnail) = self
             .client
             .media()
-            .upload_plain_media_and_thumbnail(content_type, data.clone(), thumbnail, send_progress)
+            .upload_plain_media_and_thumbnail(
+                content_type,
+                data.clone(),
+                thumbnail,
+                send_progress,
+                request_config,
+            )
             .await?;
 
         if store_in_cache {

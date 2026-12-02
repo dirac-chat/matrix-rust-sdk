@@ -1646,14 +1646,21 @@ impl Client {
         data: &[u8],
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
+        // Changed for Dirac: for an upload whose caller retries it.
+        request_config: Option<crate::config::RequestConfig>,
     ) -> Result<(MediaSource, Option<(MediaSource, Box<ThumbnailInfo>)>)> {
-        let upload_thumbnail = self.upload_encrypted_thumbnail(thumbnail, send_progress.clone());
+        let upload_thumbnail =
+            self.upload_encrypted_thumbnail(thumbnail, send_progress.clone(), request_config);
 
         let upload_attachment = async {
             let mut cursor = Cursor::new(data);
-            self.upload_encrypted_file(&mut cursor)
-                .with_send_progress_observable(send_progress)
-                .await
+            let mut upload = self
+                .upload_encrypted_file(&mut cursor)
+                .with_send_progress_observable(send_progress);
+            if let Some(request_config) = request_config {
+                upload = upload.with_request_config(request_config);
+            }
+            upload.await
         };
 
         let (thumbnail, file) = try_join(upload_thumbnail, upload_attachment).await?;
@@ -1667,6 +1674,7 @@ impl Client {
         &self,
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
+        request_config: Option<crate::config::RequestConfig>,
     ) -> Result<Option<(MediaSource, Box<ThumbnailInfo>)>> {
         let Some(thumbnail) = thumbnail else {
             return Ok(None);
@@ -1675,10 +1683,12 @@ impl Client {
         let (data, _, thumbnail_info) = thumbnail.into_parts();
         let mut cursor = Cursor::new(data);
 
-        let file = self
-            .upload_encrypted_file(&mut cursor)
-            .with_send_progress_observable(send_progress)
-            .await?;
+        let mut upload =
+            self.upload_encrypted_file(&mut cursor).with_send_progress_observable(send_progress);
+        if let Some(request_config) = request_config {
+            upload = upload.with_request_config(request_config);
+        }
+        let file = upload.await?;
 
         Ok(Some((MediaSource::Encrypted(Box::new(file)), thumbnail_info)))
     }

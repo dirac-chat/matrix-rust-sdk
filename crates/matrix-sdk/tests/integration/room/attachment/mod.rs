@@ -890,6 +890,37 @@ async fn test_room_upload_attachment_waits_when_the_encryption_state_is_unknown(
     .unwrap_err();
 }
 
+// Changed for Dirac: an upload whose caller retries it is tried once, also by
+// a client that retries requests: one budget, not two.
+#[async_test]
+async fn test_room_upload_attachment_is_tried_once() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_upload().error500().mock_once().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://example.com/retried")).expect(0).mount().await;
+
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.request_config(matrix_sdk::config::RequestConfig::short_retry())
+        })
+        .build()
+        .await;
+    let room = mock.sync_default_joined_room(&client).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    room.upload_attachment(
+        "image.jpg",
+        &mime::IMAGE_JPEG,
+        b"Hello world".to_vec(),
+        AttachmentConfig::new(),
+        Default::default(),
+    )
+    .await
+    .unwrap_err();
+}
+
 #[async_test]
 async fn test_room_attachment_send_extra_content() {
     let mock = MatrixMockServer::new().await;
