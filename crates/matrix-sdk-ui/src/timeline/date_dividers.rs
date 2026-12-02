@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -40,13 +41,31 @@ impl Date {
 }
 
 /// Converts a timestamp since Unix Epoch to a year, month and day.
-fn timestamp_to_date(ts: MilliSecondsSinceUnixEpoch) -> Date {
+fn timestamp_to_date(ts: MilliSecondsSinceUnixEpoch, time_zone: &TimeZone) -> Date {
     let date = ZonedDateTime::new(
         Timestamp::from_millisecond(ts.0.into()).unwrap_or_else(|_| Timestamp::now()),
-        TimeZone::system(),
+        time_zone.clone(),
     );
 
     Date { month: date.month(), year: date.year(), day: date.day() }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the system time zone was looked up, for the tests.
+    static TIME_ZONE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The system time zone.
+///
+/// Looking it up is not always cheap: in a browser, `jiff` asks a new
+/// `Intl.DateTimeFormat` each time it cannot keep the answer, which is every
+/// time when it has no time zone database to find the name in. So it is
+/// looked up once per run of the adjuster, not once per event.
+fn system_time_zone() -> TimeZone {
+    #[cfg(test)]
+    TIME_ZONE_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+    TimeZone::system()
 }
 
 /// Algorithm ensuring that date dividers are adjusted correctly, according to
@@ -61,6 +80,9 @@ pub(super) struct DateDividerAdjuster {
     consumed: bool,
 
     mode: DateDividerMode,
+
+    /// The time zone dates are taken in, looked up when the adjuster runs.
+    time_zone: TimeZone,
 }
 
 impl Drop for DateDividerAdjuster {
@@ -92,6 +114,7 @@ impl DateDividerAdjuster {
             // consumed iff it's used with `mark_used`.
             consumed: true,
             mode,
+            time_zone: TimeZone::UTC,
         }
     }
 
@@ -122,6 +145,8 @@ impl DateDividerAdjuster {
         // with I<J. That would break the above invariant (that operations
         // happen in non-decreasing order of the indices), so we must record the
         // insert position for an operation related to the previous item.
+
+        self.time_zone = system_time_zone();
 
         let mut prev_item: Option<PrevItemDesc<'_>> = None;
         let mut latest_event_ts = None;
@@ -289,14 +314,14 @@ impl DateDividerAdjuster {
             }
 
             TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(prev_ts)) => {
-                let event_date = timestamp_to_date(ts);
+                let event_date = timestamp_to_date(ts, &self.time_zone);
 
                 // The event is preceded by a date divider.
-                if timestamp_to_date(*prev_ts) != event_date {
+                if timestamp_to_date(*prev_ts, &self.time_zone) != event_date {
                     // The date divider is wrong. Should we replace it with the
                     // correct value, or remove it entirely?
                     if let Some(last_event_ts) = latest_event_ts
-                        && timestamp_to_date(last_event_ts) == event_date
+                        && timestamp_to_date(last_event_ts, &self.time_zone) == event_date
                     {
                         // There's a previous event with the same date: remove
                         // the divider.
@@ -523,10 +548,11 @@ impl DateDividerAdjuster {
         rhs: MilliSecondsSinceUnixEpoch,
     ) -> bool {
         match self.mode {
-            DateDividerMode::Daily => timestamp_to_date(lhs) == timestamp_to_date(rhs),
-            DateDividerMode::Monthly => {
-                timestamp_to_date(lhs).is_same_month_as(timestamp_to_date(rhs))
+            DateDividerMode::Daily => {
+                timestamp_to_date(lhs, &self.time_zone) == timestamp_to_date(rhs, &self.time_zone)
             }
+            DateDividerMode::Monthly => timestamp_to_date(lhs, &self.time_zone)
+                .is_same_month_as(timestamp_to_date(rhs, &self.time_zone)),
         }
     }
 }
@@ -665,12 +691,14 @@ mod tests {
     };
     use strass::assert_let;
 
+    use jiff::tz::TimeZone;
+
     use super::{super::controller::ObservableItems, DateDividerAdjuster};
     use crate::timeline::{
         DateDividerMode, EventTimelineItem, MsgLikeContent, TimelineItemContent,
         VirtualTimelineItem,
         controller::TimelineMetadata,
-        date_dividers::timestamp_to_date,
+        date_dividers::{TIME_ZONE_LOOKUPS, timestamp_to_date},
         event_item::{EventTimelineItemKind, RemoteEventTimelineItem},
     };
 
@@ -762,7 +790,10 @@ mod tests {
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
             MilliSecondsSinceUnixEpoch((42 + 3600 * 24 * 1000).try_into().unwrap());
-        assert_ne!(timestamp_to_date(timestamp), timestamp_to_date(timestamp_next_day));
+        assert_ne!(
+            timestamp_to_date(timestamp, &TimeZone::UTC),
+            timestamp_to_date(timestamp_next_day, &TimeZone::UTC)
+        );
 
         let event = event_with_ts(timestamp);
         txn.push_back(meta.new_timeline_item(event.clone()), None);
@@ -800,7 +831,10 @@ mod tests {
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
             MilliSecondsSinceUnixEpoch((42 + 3600 * 24 * 1000).try_into().unwrap());
-        assert_ne!(timestamp_to_date(timestamp), timestamp_to_date(timestamp_next_day));
+        assert_ne!(
+            timestamp_to_date(timestamp, &TimeZone::UTC),
+            timestamp_to_date(timestamp_next_day, &TimeZone::UTC)
+        );
 
         txn.push_back(meta.new_timeline_item(event_with_ts(timestamp)), None);
         txn.push_back(meta.new_timeline_item(VirtualTimelineItem::DateDivider(timestamp)), None);
@@ -837,7 +871,10 @@ mod tests {
         let timestamp = MilliSecondsSinceUnixEpoch(uint!(42));
         let timestamp_next_day =
             MilliSecondsSinceUnixEpoch((42 + 3600 * 24 * 1000).try_into().unwrap());
-        assert_ne!(timestamp_to_date(timestamp), timestamp_to_date(timestamp_next_day));
+        assert_ne!(
+            timestamp_to_date(timestamp, &TimeZone::UTC),
+            timestamp_to_date(timestamp_next_day, &TimeZone::UTC)
+        );
 
         txn.push_back(meta.new_timeline_item(event_with_ts(timestamp_next_day)), None);
         txn.push_back(meta.new_timeline_item(VirtualTimelineItem::DateDivider(timestamp)), None);
@@ -938,6 +975,39 @@ mod tests {
         assert!(iter.next().unwrap().is_date_divider());
         assert!(iter.next().unwrap().is_remote_event());
         assert!(iter.next().is_none());
+    }
+
+    #[async_test]
+    async fn test_time_zone_looked_up_once_per_run() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+
+        let mut items = ObservableItems::new();
+        let mut txn = items.transaction();
+
+        let mut meta = test_metadata(&client);
+
+        // A hundred events, one every six hours: twenty-five days.
+        for i in 0..100u32 {
+            txn.push_back(
+                meta.new_timeline_item(event_with_ts(MilliSecondsSinceUnixEpoch(
+                    (u64::from(i) * 21_600_000).try_into().unwrap(),
+                ))),
+                None,
+            );
+        }
+
+        let before = TIME_ZONE_LOOKUPS.with(|lookups| lookups.get());
+        let mut adjuster = DateDividerAdjuster::new(DateDividerMode::Daily);
+        adjuster.run(&mut txn, &mut meta);
+        let lookups = TIME_ZONE_LOOKUPS.with(|lookups| lookups.get()) - before;
+
+        txn.commit();
+
+        assert_eq!(lookups, 1);
+        // Twenty-five days in UTC, one more where midnight falls elsewhere.
+        let dividers = items.iter().filter(|item| item.is_date_divider()).count();
+        assert!((25..=26).contains(&dividers), "{dividers} date dividers");
     }
 
     #[async_test]
