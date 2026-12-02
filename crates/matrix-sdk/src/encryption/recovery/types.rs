@@ -50,6 +50,11 @@ pub enum RecoveryError {
     /// waiting to be kept or dropped.
     #[error("No change of the recovery key is waiting")]
     NoKeyChange,
+
+    /// Changed for Dirac: another client deleted or replaced the key backup
+    /// this device used; it has to catch up before it changes recovery.
+    #[error("The key backup changed on another device")]
+    BackupChangedElsewhere,
 }
 
 /// Changed for Dirac: a new recovery key stored beside the one in use, see

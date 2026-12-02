@@ -1000,6 +1000,80 @@ impl Backups {
         Ok(())
     }
 
+    /// Changed for Dirac: compares the backup this device uses with the
+    /// homeserver's current one, and stops using it if another client deleted
+    /// or replaced it, so that a device with stale knowledge neither shows a
+    /// backup that is gone nor acts on it.
+    pub async fn follow_server(&self) -> Result<HeldBackup, Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let backup_machine = olm_machine.backup_machine();
+
+        let Some(version) = backup_machine.backup_version().await else {
+            // The server's current backup may be one whose key the device
+            // stores, again: another client deleted the one that replaced it.
+            let key = backup_machine.get_backup_keys().await?.decryption_key;
+            if let Some(key) = key
+                && let Some(current) = self.get_current_version().await?
+                && let Ok(info) = current.algorithm.deserialize_as::<RoomKeyBackupInfo>()
+                && key.backup_key_matches(&info)
+            {
+                info!(version = current.version, "Using the server's backup again");
+                backup_machine.disable_backup().await?;
+                let backup_key = key.megolm_v1_public_key();
+                backup_machine
+                    .save_decryption_key(Some(key), Some(current.version.clone()))
+                    .await?;
+                self.enable(olm_machine, backup_key, current.version).await?;
+                return Ok(HeldBackup::Current);
+            }
+            return Ok(HeldBackup::NotHeld);
+        };
+        let held = match self.get_current_version().await? {
+            None => HeldBackup::Deleted,
+            Some(current) => {
+                let key = backup_machine.get_backup_keys().await?.decryption_key;
+                let same_key = match current.algorithm.deserialize_as::<RoomKeyBackupInfo>() {
+                    Ok(info) => key.is_none_or(|key| key.backup_key_matches(&info)),
+                    Err(_) => false,
+                };
+                if current.version == version && same_key {
+                    HeldBackup::Current
+                } else {
+                    HeldBackup::Replaced
+                }
+            }
+        };
+        if held != HeldBackup::Current {
+            info!(?held, version, "The backup this device used is gone from the server");
+            self.handle_deleted_backup_version(olm_machine).await?;
+        }
+
+        Ok(held)
+    }
+
+    /// Changed for Dirac: compares the backup decryption key the device
+    /// stores, the one it would put in secret storage, with the key of the
+    /// homeserver's current backup.
+    pub(crate) async fn compare_stored_key(&self) -> Result<StoredBackupKey, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let key = olm_machine.backup_machine().get_backup_keys().await?.decryption_key;
+
+        Ok(match (key, self.get_current_version().await?) {
+            (None, None) => StoredBackupKey::NoBackup,
+            (Some(_), None) => StoredBackupKey::BackupGone,
+            (None, Some(_)) => StoredBackupKey::NotStored,
+            (Some(key), Some(current)) => {
+                match current.algorithm.deserialize_as::<RoomKeyBackupInfo>() {
+                    Ok(info) if key.backup_key_matches(&info) => StoredBackupKey::Matches,
+                    _ => StoredBackupKey::Differs,
+                }
+            }
+        })
+    }
+
     /// Changed for Dirac: adopts the version a creation published if its
     /// answer was lost, see [`Backups::create()`], and forgets the key kept
     /// for it otherwise.
@@ -1166,6 +1240,36 @@ impl Backups {
 
         Ok(())
     }
+}
+
+/// Changed for Dirac: the backup this device uses, compared with the
+/// homeserver's current one, see [`Backups::follow_server()`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldBackup {
+    /// The device uses the server's current backup.
+    Current,
+    /// The device uses no backup.
+    NotHeld,
+    /// The backup the device used was deleted, and the server has none.
+    Deleted,
+    /// The server's current backup is another one than the device used.
+    Replaced,
+}
+
+/// Changed for Dirac: the backup decryption key a device stores, compared
+/// with the key of the homeserver's current backup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoredBackupKey {
+    /// Neither the device nor the server has one.
+    NoBackup,
+    /// The device stores the key of the server's current backup.
+    Matches,
+    /// The device stores a key, and the server has no backup.
+    BackupGone,
+    /// The server has a backup, and the device stores no key.
+    NotStored,
+    /// The device stores the key of another backup than the server's.
+    Differs,
 }
 
 /// Changed for Dirac: the crypto store's custom value that keeps the key of a

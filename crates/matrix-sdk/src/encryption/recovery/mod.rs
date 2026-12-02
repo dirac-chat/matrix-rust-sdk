@@ -124,11 +124,17 @@ use self::{
     futures::{Enable, RecoverAndReset, Reset},
     types::{BackupDisabledContent, KeyChange, SecretStorageDisabledContent},
 };
-use crate::encryption::{AuthData, CrossSigningResetAuthType, CrossSigningResetHandle};
+use crate::encryption::{
+    AuthData, CrossSigningResetAuthType, CrossSigningResetHandle, backups::StoredBackupKey,
+};
 
 /// Changed for Dirac: the crypto store's custom value that records a change
 /// of recovery key in progress.
 const KEY_CHANGE: &str = "dirac.recovery_key_change";
+
+/// Changed for Dirac: the crypto store's custom value that records a turn off
+/// of recovery in progress.
+const DISABLING: &str = "dirac.recovery_disabling";
 
 /// The recovery manager for the [`Client`].
 #[derive(Debug)]
@@ -341,6 +347,66 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn disable(&self) -> Result<()> {
+        // Changed for Dirac: a device that missed another client's new backup
+        // would otherwise mark it as turned off and delete its key from
+        // secret storage, keeping the backup itself on the server.
+        let backups = self.client.encryption().backups();
+        backups.follow_server().await?;
+        if matches!(
+            backups.compare_stored_key().await?,
+            StoredBackupKey::Differs | StoredBackupKey::NotStored
+        ) {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        }
+        // Changed for Dirac: recorded before the first write, so that a turn
+        // off that stopped half way is finished, see
+        // [`Recovery::resume_disable()`].
+        self.set_disabling(true).await?;
+        self.disable_steps().await?;
+        self.set_disabling(false).await?;
+        self.update_recovery_state().await?;
+
+        Ok(())
+    }
+
+    /// Changed for Dirac: whether a [`Recovery::disable()`] stopped before its
+    /// last write.
+    pub async fn disabling(&self) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        Ok(olm.store().get_custom_value(DISABLING).await.map_err(crate::Error::from)?.is_some())
+    }
+
+    /// Changed for Dirac: finishes a [`Recovery::disable()`] that stopped
+    /// before its last write. Every step can be taken again. Does nothing
+    /// otherwise.
+    pub async fn resume_disable(&self) -> Result<()> {
+        if self.disabling().await? {
+            info!("Finishing turning recovery off");
+            self.disable_steps().await?;
+            self.set_disabling(false).await?;
+            self.update_recovery_state().await?;
+        }
+
+        Ok(())
+    }
+
+    async fn set_disabling(&self, disabling: bool) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        let store = olm.store();
+        if disabling {
+            store.set_custom_value(DISABLING, vec![1]).await
+        } else {
+            store.remove_custom_value(DISABLING).await
+        }
+        .map_err(crate::Error::from)?;
+
+        Ok(())
+    }
+
+    /// The writes that turn recovery off, each of which can be made again.
+    async fn disable_steps(&self) -> Result<()> {
         // Changed for Dirac: recovery set up without a key backup, because the
         // user turned the backup off, can be turned off as well.
         match self.client.encryption().backups().disable().await {
@@ -376,8 +442,6 @@ impl Recovery {
         self.client.account().set_account_data(BackupDisabledContent { disabled: true }).await?;
         // Finally, "delete" all the known secrets we have in the account data.
         self.delete_all_known_secrets().await?;
-
-        self.update_recovery_state().await?;
 
         Ok(())
     }
@@ -446,6 +510,17 @@ impl Recovery {
     pub async fn stage_key(&self, passphrase: Option<&str>) -> Result<StagedKey> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
         self.resume_key_change_locked().await?;
+
+        // The backup key the device holds is stored under the new key: one
+        // that another client replaced would take the place of the right one.
+        let backups = self.client.encryption().backups();
+        backups.follow_server().await?;
+        if matches!(
+            backups.compare_stored_key().await?,
+            StoredBackupKey::Differs | StoredBackupKey::BackupGone
+        ) {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        }
 
         let secret_storage = self.client.encryption().secret_storage();
         let old = match secret_storage.fetch_default_key_id().await? {
@@ -920,8 +995,10 @@ impl Recovery {
         client.encryption().recovery().update_recovery_state_no_fail().await;
     }
 
-    #[instrument]
-    async fn default_key_event_handler(_: SecretStorageDefaultKeyEvent, client: Client) {
+    /// Changed for Dirac: taken raw, so that an event another client emptied
+    /// to turn recovery off, which doesn't deserialize, is heard as well.
+    #[instrument(skip_all)]
+    async fn default_key_event_handler(_: Raw<SecretStorageDefaultKeyEvent>, client: Client) {
         client.encryption().recovery().update_recovery_state_no_fail().await;
     }
 
