@@ -29,7 +29,9 @@ use ruma::{
     serde::Raw,
     uint,
 };
-use tokio::sync::Mutex;
+use futures_core::Stream;
+use futures_util::stream;
+use tokio::sync::{Mutex, broadcast};
 use tracing::{Span, debug, info, instrument, trace, warn};
 
 use super::{
@@ -56,6 +58,9 @@ pub struct VerificationMachine {
     /// Changed for Dirac: in-room requests from a device whose keys we don't
     /// have yet, see [`VerificationMachine::retry_requests_awaiting_keys()`].
     awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
+    /// Changed for Dirac: every request another device sends us, see
+    /// [`VerificationMachine::incoming_requests()`].
+    incoming: broadcast::Sender<VerificationRequest>,
 }
 
 /// Changed for Dirac: in-room verification requests set aside until the
@@ -72,6 +77,9 @@ struct AwaitingKeys {
 /// make room.
 const MAX_AWAITING_KEYS: usize = 16;
 
+/// Changed for Dirac: how many incoming requests wait for a slow listener.
+const INCOMING_CAPACITY: usize = 16;
+
 impl VerificationMachine {
     pub(crate) fn new(
         account: StaticAccountData,
@@ -83,7 +91,26 @@ impl VerificationMachine {
             verifications: VerificationCache::new(),
             requests: Default::default(),
             awaiting_keys: Default::default(),
+            incoming: broadcast::Sender::new(INCOMING_CAPACITY),
         }
+    }
+
+    /// Changed for Dirac: the requests another device sends us, as they are
+    /// taken in, whichever way they came: a sync, a room's history, an event
+    /// decrypted late, or the keys of the sending device arriving after the
+    /// request. A request the machine knew already is not sent again, and
+    /// those a reader lagging too far behind missed are skipped. A request
+    /// is not `Send` on every target, so this is no `BroadcastStream`.
+    pub(crate) fn incoming_requests(&self) -> impl Stream<Item = VerificationRequest> + use<> {
+        stream::unfold(self.incoming.subscribe(), |mut receiver| async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(request) => return Some((request, receiver)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                }
+            }
+        })
     }
 
     /// Changed for Dirac: set an in-room request aside until the keys of
@@ -225,10 +252,11 @@ impl VerificationMachine {
     /// Add a new `VerificationRequest` object to the cache. If there are any
     /// existing requests with this user (and different flow_id), both the
     /// existing and new request will be cancelled.
-    fn insert_request(&self, request: VerificationRequest) {
+    // Changed for Dirac: whether the request was new.
+    fn insert_request(&self, request: VerificationRequest) -> bool {
         if let Some(r) = self.get_request(request.other_user(), request.flow_id().as_str()) {
             debug!(flow_id = r.flow_id().as_str(), "Ignoring known verification request",);
-            return;
+            return false;
         }
 
         let mut requests = self.requests.write();
@@ -264,6 +292,7 @@ impl VerificationMachine {
         // to inspect the verification object a matching
         // `m.key.verification.request` produced.
         user_requests.insert(request.flow_id().as_str().to_owned(), request);
+        true
     }
 
     pub fn get_verification(&self, user_id: &UserId, flow_id: &str) -> Option<Verification> {
@@ -477,7 +506,11 @@ impl VerificationMachine {
                     device_data,
                 );
 
-                self.insert_request(request);
+                // Changed for Dirac: the request is announced, see
+                // `incoming_requests()`.
+                if self.insert_request(request.clone()) {
+                    let _ = self.incoming.send(request);
+                }
             }
             AnyVerificationContent::Cancel(c) => {
                 if let Some(verification) = self.get_request(event.sender(), flow_id.as_str()) {
@@ -705,6 +738,7 @@ mod tests {
             verifications: VerificationCache::new(),
             requests: Default::default(),
             awaiting_keys: Default::default(),
+            incoming: tokio::sync::broadcast::Sender::new(super::INCOMING_CAPACITY),
         };
 
         (machine, bob_store)
@@ -1261,5 +1295,49 @@ mod tests {
         machine.store.inner.save_changes(changes).await.unwrap();
         machine.retry_requests_awaiting_keys().await.unwrap();
         assert!(machine.get_request(carol.user_id(), "$carol").is_some());
+    }
+
+    // Changed for Dirac: a request taken in late is announced, so that the
+    // user is asked about it.
+    #[async_test]
+    async fn test_a_request_is_announced_once_when_it_is_taken_in() {
+        use futures_util::{FutureExt, StreamExt};
+
+        let (machine, _) = verification_machine().await;
+        let mut incoming = Box::pin(machine.incoming_requests());
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(carol.user_id(), carol.device_id(), alice_id(), None),
+        ));
+        let event: AnyMessageLikeEvent = EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(carol.user_id())
+            .event(content)
+            .event_id(event_id!("$carol"))
+            .server_ts(MilliSecondsSinceUnixEpoch::now())
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap();
+
+        // Set aside until the keys of its device arrive: not announced yet.
+        machine.receive_any_event(&event).await.unwrap();
+        assert!(incoming.next().now_or_never().is_none());
+
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(&carol)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        let announced = incoming.next().now_or_never().flatten().unwrap();
+        assert_eq!(announced.flow_id().as_str(), "$carol");
+        assert_eq!(announced.other_user(), carol.user_id());
+
+        // The same request again, as a room's history brings it: known.
+        machine.receive_any_event(&event).await.unwrap();
+        assert!(incoming.next().now_or_never().is_none());
     }
 }

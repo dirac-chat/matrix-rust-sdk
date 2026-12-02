@@ -59,6 +59,7 @@ use ruma::{
 };
 use serde::Serialize;
 use serde_json::{Value, value::to_raw_value};
+use futures_core::Stream;
 use tokio::sync::Mutex;
 use tracing::{
     Span, debug, enabled, error,
@@ -1719,6 +1720,20 @@ impl OlmMachine {
     /// Get all the verification requests of a given user.
     pub fn get_verification_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.inner.verification_machine.get_requests(user_id)
+    }
+
+    // Changed for Dirac: so that no request another device sends is missed,
+    // whichever way it reaches us.
+    /// Receive the verification requests other devices send us, as they are
+    /// taken in: from a sync, from a room's history, from an event decrypted
+    /// late, or once the keys of the device that sent one arrive.
+    ///
+    /// A request that was known already is not sent again, and those a
+    /// reader lagging too far behind missed are skipped.
+    pub fn incoming_verification_requests(
+        &self,
+    ) -> impl Stream<Item = VerificationRequest> + use<> {
+        self.inner.verification_machine.incoming_requests()
     }
 
     /// Given a to-device event that has either been decrypted or arrived in

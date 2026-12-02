@@ -2014,6 +2014,28 @@ impl Encryption {
             .map(|r| VerificationRequest { inner: r, client: self.client.clone() })
     }
 
+    // Changed for Dirac: so that no request another device sends is missed,
+    // whichever way it reaches us.
+    /// Receive the verification requests other devices send us, as they are
+    /// taken in: from a sync, from a room's history, from an event decrypted
+    /// late, or once the keys of the device that sent one arrive.
+    ///
+    /// A request that was known already is not sent again, and one missed
+    /// by a reader that lagged too far behind is skipped. `None` before the
+    /// client is logged in.
+    pub async fn incoming_verification_requests(
+        &self,
+    ) -> Option<impl Stream<Item = VerificationRequest> + use<>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref()?;
+        let client = self.client.clone();
+
+        Some(
+            olm.incoming_verification_requests()
+                .map(move |inner| VerificationRequest { inner, client: client.clone() }),
+        )
+    }
+
     // Changed for Dirac: an entry for verification events that no sync
     // brings, so that a request sent to the user before they joined the room
     // can still be answered.
