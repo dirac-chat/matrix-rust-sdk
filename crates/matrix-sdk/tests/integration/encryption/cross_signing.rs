@@ -1364,3 +1364,47 @@ async fn test_newer_reset_supersedes_one_waiting_for_the_password() {
     assert!(holds_its_identity(&client).await);
     assert_ne!(own_master_key(&client).await, old_key);
 }
+
+/// Changed for Dirac: two callers wait for the initialization tasks at
+/// once, and the second one too returns only once the identity those tasks
+/// set up is there. It used to return at once, and an app that set the
+/// identity up after waiting made a second one alongside.
+#[async_test]
+async fn test_every_caller_waits_for_the_initialization_tasks() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let client = server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@alice:example.org"),
+            ruma::device_id!("ALICEDEVICE"),
+        )
+        .on_builder(|builder| {
+            builder.with_encryption_settings(matrix_sdk::encryption::EncryptionSettings {
+                auto_enable_cross_signing: true,
+                ..Default::default()
+            })
+        })
+        .build()
+        .await;
+    let encryption = client.encryption();
+
+    let identity_set_up = || async {
+        encryption.cross_signing_status().await.is_some_and(|status| status.is_complete())
+    };
+    let first = async {
+        encryption.wait_for_e2ee_initialization_tasks().await;
+        identity_set_up().await
+    };
+    let second = async {
+        encryption.wait_for_e2ee_initialization_tasks().await;
+        identity_set_up().await
+    };
+    let (first, second) = futures_util::future::join(first, second).await;
+    assert!(first, "the first caller should wait for the identity");
+    assert!(second, "the second caller should wait for the identity too");
+
+    // An app that sets the identity up after waiting keeps the one there.
+    let master_key = own_master_key(&client).await;
+    encryption.bootstrap_cross_signing_if_needed(None).await.unwrap();
+    assert_eq!(own_master_key(&client).await, master_key);
+}

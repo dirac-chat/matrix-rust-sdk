@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023-2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,7 +16,10 @@
 use std::{collections::BTreeMap, pin::pin, sync::Arc, time::Duration};
 
 use futures_core::Stream;
-use futures_util::StreamExt;
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{Map, Shared},
+};
 use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBundleDetails};
 #[cfg(feature = "experimental-encrypted-state-events")]
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
@@ -34,9 +38,25 @@ use crate::{
     Client, Room,
     client::WeakClient,
     encryption::backups::UploadState,
-    executor::{JoinHandle, spawn},
+    executor::{JoinError, JoinHandle, spawn},
     room::shared_room_history,
 };
+
+/// Changed for Dirac: the task that sets end-to-end encryption up after a
+/// login or a restore, shared so that every caller of
+/// [`crate::encryption::Encryption::wait_for_e2ee_initialization_tasks()`]
+/// waits for it, not only the first one.
+pub(crate) type SetupTask = Shared<Map<JoinHandle<()>, fn(Result<(), JoinError>)>>;
+
+/// Changed for Dirac: shares the task, see [`SetupTask`].
+pub(crate) fn share_setup_task(task: JoinHandle<()>) -> SetupTask {
+    let log_failure: fn(Result<(), JoinError>) = |result| {
+        if let Err(err) = result {
+            warn!("Error when initializing backups: {err}");
+        }
+    };
+    task.map(log_failure).shared()
+}
 
 /// A cache of room keys we already downloaded.
 type DownloadCache = FailuresCache<RoomKeyInfo>;
@@ -47,7 +67,8 @@ pub(crate) struct ClientTasks {
     pub(crate) download_room_keys: Option<BackupDownloadTask>,
     pub(crate) update_recovery_state_after_backup: Option<JoinHandle<()>>,
     pub(crate) receive_historic_room_key_bundles: Option<BundleReceiverTask>,
-    pub(crate) setup_e2ee: Option<JoinHandle<()>>,
+    // Changed for Dirac: shared, see `SetupTask`.
+    pub(crate) setup_e2ee: Option<SetupTask>,
 }
 
 pub(crate) struct BackupUploadingTask {

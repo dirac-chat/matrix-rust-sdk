@@ -109,7 +109,7 @@ use self::{
     identities::{Device, DeviceUpdates, IdentityUpdates, UserDevices, UserIdentity},
     recovery::{Recovery, RecoveryState},
     secret_storage::SecretStorage,
-    tasks::{BackupDownloadTask, BackupUploadingTask, ClientTasks},
+    tasks::{BackupDownloadTask, BackupUploadingTask, ClientTasks, share_setup_task},
     verification::{SasVerification, Verification, VerificationRequest},
 };
 use crate::{
@@ -3322,7 +3322,8 @@ impl Encryption {
 
         let this = self.clone();
 
-        tasks.setup_e2ee = Some(spawn(
+        // Changed for Dirac: shared, so that every waiter waits for it.
+        tasks.setup_e2ee = Some(share_setup_task(spawn(
             async move {
                 // Update the current state first, so we don't have to wait for
                 // the result of network requests
@@ -3346,7 +3347,7 @@ impl Encryption {
                 }
             }
             .instrument(Span::current()),
-        ));
+        )));
 
         tasks.receive_historic_room_key_bundles = bundle_receiver_task;
 
@@ -3354,14 +3355,17 @@ impl Encryption {
     }
 
     /// Waits for end-to-end encryption initialization tasks to finish, if any
-    /// was running in the background.
+    /// was running in the background. Every caller waits, also several at
+    /// once.
     pub async fn wait_for_e2ee_initialization_tasks(&self) {
-        let task = self.client.inner.e2ee.tasks.lock().setup_e2ee.take();
+        // Changed for Dirac: every caller waits for the task, not only the
+        // first one, which took it away from the others: a second caller
+        // went on at once, and could set up a cross-signing identity of its
+        // own while the task was setting one up.
+        let task = self.client.inner.e2ee.tasks.lock().setup_e2ee.clone();
 
-        if let Some(task) = task
-            && let Err(err) = task.await
-        {
-            warn!("Error when initializing backups: {err}");
+        if let Some(task) = task {
+            task.await;
         }
     }
 
