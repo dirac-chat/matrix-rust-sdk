@@ -449,6 +449,24 @@ impl VerificationRequest {
             _ => return Ok(None),
         };
 
+        Ok(self.commit_scan(new_state, qr_verification))
+    }
+
+    /// Changed for Dirac: takes up a scanned code. The request may have moved
+    /// on while the code was read, to a cancel or to a method the other side
+    /// chose: it is checked again under the lock that commits the scan, and
+    /// nothing is kept when it did.
+    #[cfg(feature = "qrcode")]
+    fn commit_scan(
+        &self,
+        new_state: RequestState<Transitioned>,
+        qr_verification: QrVerification,
+    ) -> Option<QrVerification> {
+        let mut guard = self.inner.write();
+        if !guard.open_to_our_method() {
+            return None;
+        }
+
         // We may have previously started our own QR verification (e.g. two
         // devices displaying QR code at the same time), so we need to replace
         // it with the newly scanned code.
@@ -462,10 +480,9 @@ impl VerificationRequest {
             self.verification_cache.insert_qr(qr_verification.clone());
         }
 
-        let mut guard = self.inner.write();
         ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
 
-        Ok(Some(qr_verification))
+        Some(qr_verification)
     }
 
     pub(crate) fn from_request(
@@ -819,6 +836,15 @@ impl VerificationRequest {
         content: OutgoingContent,
         other_device_id: DeviceIdOrAllDevices,
     ) -> Option<(Sas, OutgoingVerificationRequest)> {
+        // Changed for Dirac: the request may have moved on while the
+        // comparison was made, to a cancel or to a method the other side
+        // chose. It is checked again under the lock that commits the start,
+        // and nothing is kept or sent when it did.
+        let mut guard = self.inner.write();
+        if !guard.open_to_our_method() {
+            return None;
+        }
+
         // We may have previously started QR verification and generated a QR
         // code. If we now switch to SAS flow, the previous verification has to
         // be replaced
@@ -857,7 +883,6 @@ impl VerificationRequest {
             }
         };
 
-        let mut guard = self.inner.write();
         ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
 
         Some((sas, request))
@@ -915,6 +940,18 @@ impl VerificationRequest {
     /// [`VerificationRequest::changes`] method.
     pub fn state(&self) -> VerificationRequestState {
         (&*self.inner.read()).into()
+    }
+}
+
+impl InnerRequest {
+    /// Changed for Dirac: whether a method this side chooses may go ahead:
+    /// the request is ready, or shows a code nobody scanned yet.
+    fn open_to_our_method(&self) -> bool {
+        match self {
+            InnerRequest::Ready(_) => true,
+            InnerRequest::Transitioned(r) => r.open_to_another_method(),
+            _ => false,
+        }
     }
 }
 
@@ -2210,6 +2247,48 @@ mod tests {
         );
         assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
         assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: a comparison or a scan made while the request was
+    /// cancelled is not taken up: nothing goes into the cache, and the
+    /// request stays cancelled.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_local_choice_made_while_the_request_was_cancelled_is_dropped() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let methods = vec![
+            VerificationMethod::SasV1,
+            VerificationMethod::QrCodeScanV1,
+            VerificationMethod::QrCodeShowV1,
+        ];
+
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(methods.clone()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(methods));
+        let bob_qr = bob_request.generate_qr_code().await.unwrap().unwrap();
+        let bob_qr = QrVerificationData::from_bytes(bob_qr.to_bytes().unwrap()).unwrap();
+
+        // Both are made from the ready request, and the request is cancelled
+        // before either is committed.
+        let super::InnerRequest::Ready(ready) = alice_request.inner.get() else {
+            panic!("the request should be ready");
+        };
+        let handle: super::RequestHandle = alice_request.inner.clone().into();
+        let (sas_state, sas, content) =
+            ready.start_sas(alice_request.we_started, handle.clone()).await.unwrap().unwrap();
+        let (scan_state, qr) =
+            super::scan_qr_code(bob_qr, &ready, &ready.state, alice_request.we_started, handle)
+                .await
+                .unwrap();
+        let other_device_id = alice_request.inner.get().other_device_id();
+        alice_request.cancel().unwrap();
+
+        assert!(alice_request.start_sas_helper(sas_state, sas, content, other_device_id).is_none());
+        assert!(alice_request.commit_scan(scan_state, qr).is_none());
+        assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
+        assert!(alice_request.verification_cache.get_qr(bob_id(), "TEST_FLOW_ID").is_none());
+        assert_matches!(alice_request.state(), VerificationRequestState::Cancelled(_));
     }
 
     /// Changed for Dirac: once the other side started comparing emoji, this
