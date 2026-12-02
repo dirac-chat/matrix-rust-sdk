@@ -26,8 +26,8 @@ use matrix_sdk::{
 use matrix_sdk_base::{
     media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
     store::{
-        DynStateStore, IntoStateStore as _, SentMediaInfo, SentRequestKey,
-        SerializableEventContent, StateStore as _,
+        DependentQueuedRequestKind, DynStateStore, IntoStateStore as _, SentMediaInfo,
+        SentRequestKey, SerializableEventContent, StateStore as _,
     },
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
@@ -5472,6 +5472,245 @@ async fn test_clear_in_the_middle_of_an_upload() {
         );
     }
     mock.verify_and_reset().await;
+}
+
+/// A media store that fails to delete one file.
+#[derive(Debug)]
+struct FailingToRemove {
+    inner: MemoryMediaStore,
+    uri: ruma::OwnedMxcUri,
+}
+
+#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
+impl matrix_sdk_base::media::store::MediaStore for FailingToRemove {
+    type Error = matrix_sdk_base::media::store::MediaStoreError;
+
+    async fn try_take_leased_lock(
+        &self,
+        lease_duration_ms: u32,
+        key: &str,
+        holder: &str,
+    ) -> Result<Option<u64>, Self::Error> {
+        self.inner.try_take_leased_lock(lease_duration_ms, key, holder).await
+    }
+
+    async fn add_media_content(
+        &self,
+        request: &MediaRequestParameters,
+        content: Vec<u8>,
+        ignore_policy: IgnoreMediaRetentionPolicy,
+    ) -> Result<(), Self::Error> {
+        self.inner.add_media_content(request, content, ignore_policy).await
+    }
+
+    async fn replace_media_key(
+        &self,
+        from: &MediaRequestParameters,
+        to: &MediaRequestParameters,
+    ) -> Result<(), Self::Error> {
+        self.inner.replace_media_key(from, to).await
+    }
+
+    async fn get_media_content(
+        &self,
+        request: &MediaRequestParameters,
+    ) -> Result<Option<Vec<u8>>, Self::Error> {
+        self.inner.get_media_content(request).await
+    }
+
+    async fn remove_media_content(
+        &self,
+        request: &MediaRequestParameters,
+    ) -> Result<(), Self::Error> {
+        self.inner.remove_media_content(request).await
+    }
+
+    async fn remove_media_content_for_uri(&self, uri: &MxcUri) -> Result<(), Self::Error> {
+        if *uri == *self.uri {
+            return Err(Self::Error::InvalidData { details: "can't delete it".to_owned() });
+        }
+        self.inner.remove_media_content_for_uri(uri).await
+    }
+
+    async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
+        self.inner.remove_pinned_media_content().await
+    }
+
+    async fn set_media_retention_policy(
+        &self,
+        policy: matrix_sdk_base::media::store::MediaRetentionPolicy,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_media_retention_policy(policy).await
+    }
+
+    fn media_retention_policy(&self) -> matrix_sdk_base::media::store::MediaRetentionPolicy {
+        self.inner.media_retention_policy()
+    }
+
+    async fn set_ignore_media_retention_policy(
+        &self,
+        request: &MediaRequestParameters,
+        ignore_policy: IgnoreMediaRetentionPolicy,
+    ) -> Result<(), Self::Error> {
+        self.inner.set_ignore_media_retention_policy(request, ignore_policy).await
+    }
+
+    async fn clean(&self) -> Result<(), Self::Error> {
+        self.inner.clean().await
+    }
+
+    async fn close(&self) -> Result<(), Self::Error> {
+        self.inner.close().await
+    }
+
+    async fn reopen(&self) -> Result<(), Self::Error> {
+        self.inner.reopen().await
+    }
+
+    async fn optimize(&self) -> Result<(), Self::Error> {
+        self.inner.optimize().await
+    }
+
+    async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
+        self.inner.get_size().await
+    }
+
+    async fn media_sizes(
+        &self,
+        uris: &[ruma::OwnedMxcUri],
+    ) -> Result<std::collections::BTreeMap<ruma::OwnedMxcUri, u64>, Self::Error> {
+        self.inner.media_sizes(uris).await
+    }
+}
+
+/// A client stopped after an upload was done and its file renamed, before the
+/// event was queued: only the event's dependent request names the file now,
+/// which the retention policy no longer keeps. Clearing the queue deletes it,
+/// and a file that can't be deleted doesn't stop the rest.
+#[async_test]
+async fn test_clear_removes_the_files_a_dependent_request_names() {
+    let store = MemoryStore::new().into_state_store();
+    let broken = owned_mxc_uri!("mxc://sdk.rs/broken");
+    let media_store =
+        Arc::new(FailingToRemove { inner: MemoryMediaStore::new(), uri: broken.clone() });
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .state_store(store.clone())
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    client.send_queue().set_enabled(false).await;
+
+    room.send_queue()
+        .send_attachment(
+            "surprise.jpeg",
+            mime::IMAGE_JPEG,
+            b"hello world".to_vec(),
+            AttachmentConfig::new(),
+        )
+        .await
+        .unwrap();
+    let requests = store.load_send_queue_requests(room_id).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let upload_txn = requests[0].transaction_id.clone();
+    let dependents = store.load_dependent_queued_requests(room_id).await.unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_let!(DependentQueuedRequestKind::FinishUpload { local_echo, .. } = &dependents[0].kind);
+    assert_let!(MessageType::Image(image) = &local_echo.msgtype);
+    let local = MediaRequestParameters { source: image.source.clone(), format: MediaFormat::File };
+
+    // The upload was sent, as `mark_as_sent` and the promotion record it, up
+    // to renaming the file.
+    let uploaded = owned_mxc_uri!("mxc://sdk.rs/uploaded");
+    let renamed = MediaRequestParameters {
+        source: MediaSource::Plain(uploaded.clone()),
+        format: MediaFormat::File,
+    };
+    store
+        .mark_dependent_queued_requests_as_ready(
+            room_id,
+            &upload_txn,
+            SentRequestKey::Media(SentMediaInfo {
+                file: MediaSource::Plain(uploaded),
+                thumbnail: None,
+                #[cfg(feature = "unstable-msc4274")]
+                accumulated: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.remove_send_queue_request(room_id, &upload_txn).await.unwrap());
+    media_store
+        .set_ignore_media_retention_policy(&local, IgnoreMediaRetentionPolicy::No)
+        .await
+        .unwrap();
+    media_store.replace_media_key(&local, &renamed).await.unwrap();
+    assert!(media_store.get_media_content(&renamed).await.unwrap().is_some());
+
+    // Two events wait, whose files were uploaded already: the first file
+    // can't be deleted.
+    let mut kept = Vec::new();
+    for (uri, name) in
+        [(broken, "broken.jpeg"), (owned_mxc_uri!("mxc://sdk.rs/later"), "later.jpeg")]
+    {
+        let copy = MediaRequestParameters {
+            source: MediaSource::Plain(uri.clone()),
+            format: MediaFormat::File,
+        };
+        media_store
+            .add_media_content(&copy, name.as_bytes().to_vec(), IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+            RoomMessageEventContent::new(MessageType::Image(ImageMessageEventContent::plain(
+                name.to_owned(),
+                uri,
+            ))),
+        ))
+        .unwrap();
+        store
+            .save_send_queue_request(
+                room_id,
+                TransactionId::new(),
+                MilliSecondsSinceUnixEpoch::now(),
+                content.into(),
+                0,
+            )
+            .await
+            .unwrap();
+        kept.push(copy);
+    }
+
+    // A file whose request was never saved.
+    let stranded = MediaRequestParameters {
+        source: MediaSource::Plain(owned_mxc_uri!("mxc://send-queue.localhost/stranded")),
+        format: MediaFormat::File,
+    };
+    media_store
+        .add_media_content(&stranded, b"stranded".to_vec(), IgnoreMediaRetentionPolicy::Yes)
+        .await
+        .unwrap();
+
+    // The failure is reported, after everything else is deleted.
+    client.send_queue().clear().await.unwrap_err();
+
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_rooms_with_unsent_requests().await.unwrap().is_empty());
+    assert!(media_store.get_media_content(&renamed).await.unwrap().is_none());
+    assert!(media_store.get_media_content(&local).await.unwrap().is_none());
+    assert!(media_store.get_media_content(&kept[1]).await.unwrap().is_none());
+    assert!(media_store.get_media_content(&stranded).await.unwrap().is_none());
 }
 
 #[async_test]

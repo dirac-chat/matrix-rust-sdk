@@ -371,7 +371,9 @@ impl SendQueue {
     /// meanwhile, and nothing enables a room's queue again, if it wants an
     /// empty queue afterwards.
     ///
-    /// Returns how many requests and dependent requests were deleted.
+    /// Returns how many requests and dependent requests were deleted. When
+    /// something can't be deleted, the rest still is, and the first failure
+    /// is returned.
     pub async fn clear(&self) -> Result<usize, RoomSendQueueStorageError> {
         self.data().globally_enabled.store(false, Ordering::SeqCst);
 
@@ -390,7 +392,10 @@ impl SendQueue {
             }
         }
 
+        // A failure in one room, or with one file, doesn't stop the rest from
+        // being deleted: the first one is returned at the end.
         let mut removed = 0;
+        let mut first_error = None;
         for room_id in room_ids {
             // Hold the room's lock, so that the room's sending task can't
             // start a request or promote dependent requests meanwhile.
@@ -409,20 +414,11 @@ impl SendQueue {
                 }
             }
 
-            for request in store.load_send_queue_requests(&room_id).await? {
-                if let QueuedRequestKind::Event { content, .. } = &request.kind {
-                    self.remove_uploaded_media(content).await?;
-                }
-                if store.remove_send_queue_request(&room_id, &request.transaction_id).await? {
-                    removed += 1;
-                }
-            }
-            for dependent in store.load_dependent_queued_requests(&room_id).await? {
-                if store
-                    .remove_dependent_queued_request(&room_id, &dependent.own_transaction_id)
-                    .await?
-                {
-                    removed += 1;
+            match self.clear_room(&room_id).await {
+                Ok(count) => removed += count,
+                Err(error) => {
+                    warn!(%room_id, "couldn't delete everything the send queue held: {error}");
+                    first_error.get_or_insert(error);
                 }
             }
 
@@ -435,9 +431,79 @@ impl SendQueue {
         // The files of uploads that aren't done are kept out of the media
         // retention policy until they are uploaded: they are the only ones
         // kept that way.
-        self.client.media_store().lock().await?.remove_pinned_media_content().await?;
+        let pinned: Result<(), RoomSendQueueStorageError> =
+            match self.client.media_store().lock().await {
+                Ok(media_store) => {
+                    media_store.remove_pinned_media_content().await.map_err(Into::into)
+                }
+                Err(error) => Err(error.into()),
+            };
+        if let Err(error) = pinned {
+            warn!("couldn't delete the files of unfinished uploads: {error}");
+            first_error.get_or_insert(error);
+        }
 
-        Ok(removed)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
+    }
+
+    /// Deletes the requests and dependent requests of one room, with the files
+    /// they name, going on past a failure, and returns how many were deleted,
+    /// or the first failure.
+    async fn clear_room(&self, room_id: &RoomId) -> Result<usize, RoomSendQueueStorageError> {
+        let store = self.client.state_store();
+        let mut removed = 0;
+        let mut first_error = None;
+        let mut keep = |result: Result<(), RoomSendQueueStorageError>| {
+            if let Err(error) = result {
+                warn!(%room_id, "couldn't delete a queued request or its files: {error}");
+                first_error.get_or_insert(error);
+            }
+        };
+
+        match store.load_send_queue_requests(room_id).await {
+            Ok(requests) => {
+                for request in requests {
+                    if let QueuedRequestKind::Event { content, .. } = &request.kind {
+                        keep(self.remove_uploaded_media(content).await);
+                    }
+                    match store.remove_send_queue_request(room_id, &request.transaction_id).await {
+                        Ok(true) => removed += 1,
+                        Ok(false) => {}
+                        Err(error) => keep(Err(error.into())),
+                    }
+                }
+            }
+            Err(error) => keep(Err(error.into())),
+        }
+
+        match store.load_dependent_queued_requests(room_id).await {
+            Ok(dependents) => {
+                for dependent in dependents {
+                    // Once an upload is done, its file is no longer kept out
+                    // of the retention policy, and is cached under the MXC URI
+                    // it got: the dependent request is what names it until
+                    // the event is queued.
+                    keep(self.remove_media(dependent_media_sources(&dependent)).await);
+                    match store
+                        .remove_dependent_queued_request(room_id, &dependent.own_transaction_id)
+                        .await
+                    {
+                        Ok(true) => removed += 1,
+                        Ok(false) => {}
+                        Err(error) => keep(Err(error.into())),
+                    }
+                }
+            }
+            Err(error) => keep(Err(error.into())),
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(removed),
+        }
     }
 
     /// Removes the cached copies of the files an event refers to, which were
@@ -449,32 +515,40 @@ impl SendQueue {
         let Ok(AnyMessageLikeEventContent::RoomMessage(message)) = content.deserialize() else {
             return Ok(());
         };
-        let (source, thumbnail) = match &message.msgtype {
-            MessageType::Image(c) => {
-                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
-            }
-            MessageType::Video(c) => {
-                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
-            }
-            MessageType::File(c) => {
-                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
-            }
-            MessageType::Audio(c) => (c.source.clone(), None),
-            _ => return Ok(()),
-        };
+        self.remove_media(message_media_sources(&message)).await
+    }
 
+    /// Removes the cached copies of files, in every format.
+    async fn remove_media(
+        &self,
+        sources: Vec<MediaSource>,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        if sources.is_empty() {
+            return Ok(());
+        }
         let media_store = self.client.media_store().lock().await?;
-        for source in std::iter::once(source).chain(thumbnail) {
+        let mut first_error = None;
+        for source in sources {
             let uri = match &source {
                 MediaSource::Plain(uri) => uri.clone(),
                 MediaSource::Encrypted(file) => file.url.clone(),
             };
-            media_store
+            let removed = match media_store
                 .remove_media_content(&MediaRequestParameters { source, format: MediaFormat::File })
-                .await?;
-            media_store.remove_media_content_for_uri(&uri).await?;
+                .await
+            {
+                Ok(()) => media_store.remove_media_content_for_uri(&uri).await,
+                Err(error) => Err(error),
+            };
+            if let Err(error) = removed {
+                warn!(%uri, "couldn't delete a cached file: {error}");
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
     }
 
     /// Returns whether the send queue is enabled, at a client-wide granularity.
@@ -3649,6 +3723,75 @@ impl SendHandle {
             Ok(None)
         }
     }
+}
+
+/// The files a message refers to.
+fn message_media_sources(message: &RoomMessageEventContent) -> Vec<MediaSource> {
+    fn of(source: &MediaSource, thumbnail: Option<&MediaSource>) -> Vec<MediaSource> {
+        std::iter::once(source.clone()).chain(thumbnail.cloned()).collect()
+    }
+    match &message.msgtype {
+        MessageType::Image(c) => {
+            of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+        }
+        MessageType::Video(c) => {
+            of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+        }
+        MessageType::File(c) => {
+            of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+        }
+        MessageType::Audio(c) => of(&c.source, None),
+        #[cfg(feature = "unstable-msc4274")]
+        MessageType::Gallery(c) => {
+            use ruma::events::room::message::GalleryItemType;
+            c.itemtypes
+                .iter()
+                .flat_map(|item| match item {
+                    GalleryItemType::Image(c) => {
+                        of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+                    }
+                    GalleryItemType::Video(c) => {
+                        of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+                    }
+                    GalleryItemType::File(c) => {
+                        of(&c.source, c.info.as_ref().and_then(|i| i.thumbnail_source.as_ref()))
+                    }
+                    GalleryItemType::Audio(c) => of(&c.source, None),
+                    _ => Vec::new(),
+                })
+                .collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The files a dependent request names: those of its upload or its local
+/// echo, as they are cached before the upload, and those its parent request
+/// uploaded, as they are cached after it.
+fn dependent_media_sources(dependent: &DependentQueuedRequest) -> Vec<MediaSource> {
+    let mut sources = match &dependent.kind {
+        DependentQueuedRequestKind::UploadFileOrThumbnail { cache_key, .. } => {
+            vec![cache_key.source.clone()]
+        }
+        DependentQueuedRequestKind::FinishUpload { local_echo, .. } => {
+            message_media_sources(local_echo)
+        }
+        #[cfg(feature = "unstable-msc4274")]
+        DependentQueuedRequestKind::FinishGallery { local_echo, .. } => {
+            message_media_sources(local_echo)
+        }
+        _ => Vec::new(),
+    };
+    if let Some(SentRequestKey::Media(info)) = &dependent.parent_key {
+        sources.push(info.file.clone());
+        sources.extend(info.thumbnail.clone());
+        #[cfg(feature = "unstable-msc4274")]
+        for accumulated in &info.accumulated {
+            sources.push(accumulated.file.clone());
+            sources.extend(accumulated.thumbnail.clone());
+        }
+    }
+    sources
 }
 
 /// Whether a queued request is an event the user composed, as opposed to a
