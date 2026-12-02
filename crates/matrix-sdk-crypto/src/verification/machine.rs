@@ -504,7 +504,9 @@ impl VerificationMachine {
                     flow_id,
                     r,
                     device_data,
-                );
+                )
+                // Changed for Dirac: when it was sent, see `sent_at()`.
+                .sent(event.timestamp());
 
                 // Changed for Dirac: the request is announced, see
                 // `incoming_requests()`.
@@ -1239,6 +1241,33 @@ mod tests {
         machine.receive_any_event(&event).await.unwrap();
 
         assert!(machine.get_request(bob_id(), "$request").is_some());
+    }
+
+    /// Changed for Dirac: a request taken in says when it was sent, so that
+    /// one that arrived late can be told apart from a newer one.
+    #[async_test]
+    async fn test_a_request_says_when_it_was_sent() {
+        let (machine, _) = verification_machine().await;
+        let sent = MilliSecondsSinceUnixEpoch(
+            (u64::from(MilliSecondsSinceUnixEpoch::now().get()) - 60_000).try_into().unwrap(),
+        );
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(bob_id(), bob_device_id(), alice_id(), None),
+        ));
+        let event: AnyMessageLikeEvent = EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(bob_id())
+            .event(content)
+            .event_id(event_id!("$request"))
+            .server_ts(sent)
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap();
+
+        machine.receive_any_event(&event).await.unwrap();
+
+        let request = machine.get_request(bob_id(), "$request").unwrap();
+        assert_eq!(request.sent_at(), Some(sent));
     }
 
     /// Ensure that an in-room verification request that is addressed to

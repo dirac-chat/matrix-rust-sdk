@@ -105,6 +105,12 @@ impl VerificationRequest {
         self.inner.own_user_id()
     }
 
+    /// Changed for Dirac: when the request was sent, as its event says, see
+    /// [`matrix_sdk_base::crypto::VerificationRequest::sent_at()`].
+    pub fn sent_at(&self) -> Option<ruma::MilliSecondsSinceUnixEpoch> {
+        self.inner.sent_at()
+    }
+
     /// Has the verification request been answered by another device.
     pub fn is_passive(&self) -> bool {
         self.inner.is_passive()

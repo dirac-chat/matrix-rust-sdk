@@ -154,6 +154,8 @@ pub struct VerificationRequest {
     other_user_id: OwnedUserId,
     inner: SharedObservable<InnerRequest>,
     creation_time: Arc<Instant>,
+    /// Changed for Dirac: when the request was sent, as its event says.
+    sent_at: Option<MilliSecondsSinceUnixEpoch>,
     we_started: bool,
     recipient_devices: Arc<Vec<OwnedDeviceId>>,
 }
@@ -216,6 +218,7 @@ impl VerificationRequest {
             inner,
             other_user_id: other_user.into(),
             creation_time: Instant::now().into(),
+            sent_at: Some(MilliSecondsSinceUnixEpoch::now()),
             we_started: true,
             recipient_devices: recipient_devices.into(),
         }
@@ -512,8 +515,24 @@ impl VerificationRequest {
             flow_id: flow_id.into(),
             we_started: false,
             creation_time: Instant::now().into(),
+            sent_at: None,
             recipient_devices: vec![].into(),
         }
+    }
+
+    /// Changed for Dirac: records when the other side sent the request.
+    pub(crate) fn sent(mut self, at: Option<MilliSecondsSinceUnixEpoch>) -> Self {
+        self.sent_at = at;
+        self
+    }
+
+    /// Changed for Dirac: when the request was sent, as its event says: the
+    /// time the sender's device wrote in a to-device request, or the time
+    /// the homeserver took an in-room one. `None` if the event did not say.
+    /// A request that arrived late, because it could be read only later,
+    /// can be told apart from a newer one this way.
+    pub fn sent_at(&self) -> Option<MilliSecondsSinceUnixEpoch> {
+        self.sent_at
     }
 
     /// Accept the verification request signaling that our client supports the
