@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -302,6 +303,10 @@ impl RoomSendQueue {
         let MediaCacheResult { upload_thumbnail_txn, event_thumbnail_info, queue_thumbnail_info } =
             RoomSendQueue::cache_media(&room, data, config.thumbnail.take(), &file_media_request)
                 .await?;
+        // What was cached goes again if the request is not queued after all.
+        let cached: Vec<_> = std::iter::once(file_media_request.clone())
+            .chain(queue_thumbnail_info.as_ref().map(|info| info.media_request_parameters.clone()))
+            .collect();
 
         // Create the content for the media event.
         let event_content = room
@@ -317,8 +322,11 @@ impl RoomSendQueue {
                 config.mentions,
                 config.reply,
             )
-            .await
-            .map_err(|_| RoomSendQueueError::FailedToCreateAttachment)?;
+            .await;
+        let Ok(event_content) = event_content else {
+            RoomSendQueue::forget_cached_media(&room, &cached).await;
+            return Err(RoomSendQueueError::FailedToCreateAttachment);
+        };
 
         // For an edit, wrap the media content into a replacement of the edited
         // event. The upload chain doesn't care about the relation; once
@@ -334,7 +342,8 @@ impl RoomSendQueue {
         let created_at = MilliSecondsSinceUnixEpoch::now();
 
         // Save requests in the queue storage.
-        self.inner
+        let queued = self
+            .inner
             .queue
             .push_media(
                 event_content.clone(),
@@ -346,7 +355,11 @@ impl RoomSendQueue {
                 queue_thumbnail_info,
                 extra_content.clone(),
             )
-            .await?;
+            .await;
+        if queued.is_err() {
+            RoomSendQueue::forget_cached_media(&room, &cached).await;
+        }
+        queued?;
 
         trace!("manager sends a media to the background task");
 
@@ -421,6 +434,8 @@ impl RoomSendQueue {
         let mut item_types = Vec::with_capacity(gallery.len());
         let mut item_queue_infos = Vec::with_capacity(gallery.len());
         let mut media_handles = Vec::with_capacity(gallery.len());
+        // What was cached goes again if the request is not queued after all.
+        let mut cached = Vec::with_capacity(gallery.len() * 2);
 
         for item_info in gallery.items {
             let GalleryItemInfo { filename, content_type, data, .. } = item_info;
@@ -435,8 +450,24 @@ impl RoomSendQueue {
                 upload_thumbnail_txn,
                 event_thumbnail_info,
                 queue_thumbnail_info,
-            } = RoomSendQueue::cache_media(&room, data, item_info.thumbnail, &file_media_request)
-                .await?;
+            } = match RoomSendQueue::cache_media(
+                &room,
+                data,
+                item_info.thumbnail,
+                &file_media_request,
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    RoomSendQueue::forget_cached_media(&room, &cached).await;
+                    return Err(error);
+                }
+            };
+            cached.push(file_media_request.clone());
+            cached.extend(
+                queue_thumbnail_info.as_ref().map(|info| info.media_request_parameters.clone()),
+            );
 
             item_types.push(Room::make_gallery_item_type(
                 &content_type,
@@ -467,8 +498,11 @@ impl RoomSendQueue {
                 gallery.mentions,
                 gallery.reply,
             )
-            .await
-            .map_err(|_| RoomSendQueueError::FailedToCreateGallery)?;
+            .await;
+        let Ok(event_content) = event_content else {
+            RoomSendQueue::forget_cached_media(&room, &cached).await;
+            return Err(RoomSendQueueError::FailedToCreateGallery);
+        };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
 
@@ -476,7 +510,8 @@ impl RoomSendQueue {
         let item_extra_content: Vec<_> =
             item_queue_infos.iter().map(|item| item.extra_content.clone()).collect();
 
-        self.inner
+        let queued = self
+            .inner
             .queue
             .push_gallery(
                 event_content.clone(),
@@ -485,7 +520,11 @@ impl RoomSendQueue {
                 item_queue_infos,
                 extra_content.clone(),
             )
-            .await?;
+            .await;
+        if queued.is_err() {
+            RoomSendQueue::forget_cached_media(&room, &cached).await;
+        }
+        queued?;
 
         trace!("manager sends a gallery to the background task");
 
@@ -513,6 +552,25 @@ impl RoomSendQueue {
         }));
 
         Ok(send_handle)
+    }
+
+    /// Removes what [`Self::cache_media`] stored for a request that was not
+    /// queued after all. Nothing else would, as it is kept whatever the
+    /// retention policy.
+    async fn forget_cached_media(room: &Room, requests: &[MediaRequestParameters]) {
+        if requests.is_empty() {
+            return;
+        }
+        let client = room.client();
+        let Ok(media_store) = client.media_store().lock().await else {
+            warn!("could not remove the media cached for a failed attachment");
+            return;
+        };
+        for request in requests {
+            if let Err(error) = media_store.remove_media_content(request).await {
+                warn!(?error, "could not remove the media cached for a failed attachment");
+            }
+        }
     }
 
     async fn cache_media(
@@ -551,7 +609,7 @@ impl RoomSendQueue {
 
             // Cache thumbnail in the cache store.
             let thumbnail_media_request = Media::make_local_file_media_request(&txn);
-            media_store
+            if let Err(error) = media_store
                 .add_media_content(
                     &thumbnail_media_request,
                     data,
@@ -559,7 +617,14 @@ impl RoomSendQueue {
                     IgnoreMediaRetentionPolicy::Yes,
                 )
                 .await
-                .map_err(RoomSendQueueStorageError::MediaStoreError)?;
+            {
+                // The file would otherwise stay for good, as it is kept
+                // whatever the retention policy.
+                if let Err(error) = media_store.remove_media_content(file_media_request).await {
+                    warn!(?error, "could not remove the file cached for a failed attachment");
+                }
+                return Err(RoomSendQueueStorageError::MediaStoreError(error).into());
+            }
 
             Ok(MediaCacheResult {
                 upload_thumbnail_txn: Some(txn.clone()),

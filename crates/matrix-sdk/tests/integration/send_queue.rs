@@ -5748,3 +5748,218 @@ async fn test_send_raw_with_a_transaction_id() {
     let sent = requests.iter().find(|r| r.url.path().contains("/send/")).unwrap();
     assert!(sent.url.path().ends_with(txn.as_str()));
 }
+
+#[async_test]
+async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
+    use std::collections::BTreeMap;
+
+    use matrix_sdk_base::media::store::{MediaRetentionPolicy, MediaStore, MediaStoreError};
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockGeneration;
+    use ruma::OwnedMxcUri;
+
+    /// Refuses to keep one content, as a full disk would, and remembers
+    /// what it kept.
+    #[derive(Debug)]
+    struct RefusingMediaStore {
+        inner: MemoryMediaStore,
+        refused: Vec<u8>,
+        kept: std::sync::Mutex<Vec<MediaRequestParameters>>,
+    }
+
+    #[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
+    impl MediaStore for RefusingMediaStore {
+        type Error = MediaStoreError;
+
+        async fn try_take_leased_lock(
+            &self,
+            lease_duration_ms: u32,
+            key: &str,
+            holder: &str,
+        ) -> Result<Option<CrossProcessLockGeneration>, Self::Error> {
+            self.inner.try_take_leased_lock(lease_duration_ms, key, holder).await
+        }
+
+        async fn add_media_content(
+            &self,
+            request: &MediaRequestParameters,
+            content: Vec<u8>,
+            ignore_policy: IgnoreMediaRetentionPolicy,
+        ) -> Result<(), Self::Error> {
+            if content == self.refused {
+                return Err(MediaStoreError::Backend("no space left on the device".into()));
+            }
+            self.kept.lock().unwrap().push(request.clone());
+            self.inner.add_media_content(request, content, ignore_policy).await
+        }
+
+        async fn replace_media_key(
+            &self,
+            from: &MediaRequestParameters,
+            to: &MediaRequestParameters,
+        ) -> Result<(), Self::Error> {
+            self.inner.replace_media_key(from, to).await
+        }
+
+        async fn get_media_content(
+            &self,
+            request: &MediaRequestParameters,
+        ) -> Result<Option<Vec<u8>>, Self::Error> {
+            self.inner.get_media_content(request).await
+        }
+
+        async fn remove_media_content(
+            &self,
+            request: &MediaRequestParameters,
+        ) -> Result<(), Self::Error> {
+            self.inner.remove_media_content(request).await
+        }
+
+        async fn remove_media_content_for_uri(&self, uri: &MxcUri) -> Result<(), Self::Error> {
+            self.inner.remove_media_content_for_uri(uri).await
+        }
+
+        async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
+            self.inner.remove_pinned_media_content().await
+        }
+
+        async fn set_media_retention_policy(
+            &self,
+            policy: MediaRetentionPolicy,
+        ) -> Result<(), Self::Error> {
+            self.inner.set_media_retention_policy(policy).await
+        }
+
+        fn media_retention_policy(&self) -> MediaRetentionPolicy {
+            self.inner.media_retention_policy()
+        }
+
+        async fn set_ignore_media_retention_policy(
+            &self,
+            request: &MediaRequestParameters,
+            ignore_policy: IgnoreMediaRetentionPolicy,
+        ) -> Result<(), Self::Error> {
+            self.inner.set_ignore_media_retention_policy(request, ignore_policy).await
+        }
+
+        async fn clean(&self) -> Result<(), Self::Error> {
+            self.inner.clean().await
+        }
+
+        async fn close(&self) -> Result<(), Self::Error> {
+            self.inner.close().await
+        }
+
+        async fn reopen(&self) -> Result<(), Self::Error> {
+            self.inner.reopen().await
+        }
+
+        async fn optimize(&self) -> Result<(), Self::Error> {
+            self.inner.optimize().await
+        }
+
+        async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
+            self.inner.get_size().await
+        }
+
+        async fn media_sizes(
+            &self,
+            uris: &[OwnedMxcUri],
+        ) -> Result<BTreeMap<OwnedMxcUri, u64>, Self::Error> {
+            self.inner.media_sizes(uris).await
+        }
+    }
+
+    // The file fits, its thumbnail does not.
+    let media_store = Arc::new(RefusingMediaStore {
+        inner: MemoryMediaStore::new(),
+        refused: b"thumbnail".to_vec(),
+        kept: Default::default(),
+    });
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://sdk.rs/media")).expect(0).mount().await;
+    mock.mock_room_send().ok(event_id!("$msg")).expect(0).mount().await;
+
+    let thumbnail = Thumbnail {
+        data: b"thumbnail".to_vec(),
+        content_type: mime::IMAGE_JPEG,
+        height: uint!(13),
+        width: uint!(37),
+        size: uint!(42),
+    };
+    let result = room
+        .send_queue()
+        .send_attachment(
+            "surprise.jpeg",
+            mime::IMAGE_JPEG,
+            b"hello world".to_vec(),
+            AttachmentConfig::new().thumbnail(Some(thumbnail)),
+        )
+        .await;
+    assert_matches!(
+        result,
+        Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::MediaStoreError(_)))
+    );
+
+    // The file was kept for a moment, and is gone: nothing would ever remove
+    // it, as it is kept whatever the retention policy.
+    let kept = media_store.kept.lock().unwrap().clone();
+    assert_eq!(kept.len(), 1);
+    for request in &kept {
+        assert!(media_store.get_media_content(request).await.unwrap().is_none());
+    }
+    // Nor was anything queued.
+    let store = client.state_store();
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+
+    // A gallery whose second thumbnail does not fit takes back everything it
+    // kept before: the first file and its thumbnail, and the second file.
+    #[cfg(feature = "unstable-msc4274")]
+    {
+        media_store.kept.lock().unwrap().clear();
+        let item = |data: &[u8], thumbnail: &[u8]| GalleryItemInfo {
+            attachment_info: AttachmentInfo::Image(BaseImageInfo::default()),
+            content_type: mime::IMAGE_JPEG,
+            filename: "item.jpeg".into(),
+            data: data.to_vec(),
+            thumbnail: Some(Thumbnail {
+                data: thumbnail.to_vec(),
+                content_type: mime::IMAGE_JPEG,
+                height: uint!(13),
+                width: uint!(37),
+                size: uint!(42),
+            }),
+            caption: None,
+            extra_content: None,
+        };
+        let gallery = GalleryConfig::new()
+            .add_item(item(b"first", b"first thumbnail"))
+            .add_item(item(b"second", b"thumbnail"));
+        let result = room.send_queue().send_gallery(gallery).await;
+        assert_matches!(
+            result,
+            Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::MediaStoreError(_)))
+        );
+        let kept = media_store.kept.lock().unwrap().clone();
+        assert_eq!(kept.len(), 3);
+        for request in &kept {
+            assert!(media_store.get_media_content(request).await.unwrap().is_none());
+        }
+        assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    }
+}
