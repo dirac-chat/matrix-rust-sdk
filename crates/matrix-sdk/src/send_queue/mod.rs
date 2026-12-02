@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -155,7 +156,7 @@ use matrix_sdk_base::{
     cross_process_lock::CrossProcessLockError,
     deserialized_responses::{EncryptionInfo, TimelineEvent},
     event_cache::store::EventCacheStoreError,
-    media::{MediaRequestParameters, store::MediaStoreError},
+    media::{MediaFormat, MediaRequestParameters, store::MediaStoreError},
     store::{
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore,
         FinishUploadThumbnailInfo, QueueWedgeError, QueuedRequest, QueuedRequestKind,
@@ -177,7 +178,7 @@ use ruma::{
         relation::Annotation,
         room::{
             MediaSource,
-            message::{FormattedBody, RoomMessageEventContent},
+            message::{FormattedBody, MessageType, RoomMessageEventContent},
         },
     },
     serde::Raw,
@@ -356,6 +357,124 @@ impl SendQueue {
         // Reload some extra rooms that might not have been awaken yet, but
         // could have requests from previous sessions.
         self.respawn_tasks_for_rooms_with_unsent_requests().await;
+    }
+
+    /// Disables the send queue and deletes everything it holds, in every room:
+    /// the requests, the requests that depend on them, and the files of the
+    /// uploads, including those of uploads whose request was never saved and
+    /// those uploaded for an event that isn't sent yet.
+    ///
+    /// An upload in flight is cancelled. An event in flight can't be called
+    /// back and goes out; nothing that depends on it does.
+    ///
+    /// The queue stays disabled. The caller makes sure nothing is queued
+    /// meanwhile, and nothing enables a room's queue again, if it wants an
+    /// empty queue afterwards.
+    ///
+    /// Returns how many requests and dependent requests were deleted.
+    pub async fn clear(&self) -> Result<usize, RoomSendQueueStorageError> {
+        self.data().globally_enabled.store(false, Ordering::SeqCst);
+
+        let room_queues: Vec<RoomSendQueue> =
+            self.data().rooms.read().unwrap().values().cloned().collect();
+        for room_queue in &room_queues {
+            room_queue.set_enabled(false);
+        }
+
+        let store = self.client.state_store();
+        let mut room_ids = store.load_rooms_with_unsent_requests().await?;
+        for room_queue in &room_queues {
+            let room_id = &room_queue.inner.queue.room_id;
+            if !room_ids.contains(room_id) {
+                room_ids.push(room_id.clone());
+            }
+        }
+
+        let mut removed = 0;
+        for room_id in room_ids {
+            // Hold the room's lock, so that the room's sending task can't
+            // start a request or promote dependent requests meanwhile.
+            let room_queue = room_queues.iter().find(|q| q.inner.queue.room_id == room_id);
+            let mut guard = match room_queue {
+                Some(room_queue) => Some(room_queue.inner.queue.store.lock().await),
+                None => None,
+            };
+            if let Some(guard) = guard.as_mut()
+                && guard.being_sent.as_ref().is_some_and(|info| info.cancel_upload.is_some())
+            {
+                // An upload is stopped. An event can't be called back: the
+                // sending task marks it as sent.
+                if guard.being_sent.take().is_some_and(BeingSentInfo::cancel_upload) {
+                    trace!(%room_id, "cancelled an upload in flight");
+                }
+            }
+
+            for request in store.load_send_queue_requests(&room_id).await? {
+                if let QueuedRequestKind::Event { content, .. } = &request.kind {
+                    self.remove_uploaded_media(content).await?;
+                }
+                if store.remove_send_queue_request(&room_id, &request.transaction_id).await? {
+                    removed += 1;
+                }
+            }
+            for dependent in store.load_dependent_queued_requests(&room_id).await? {
+                if store
+                    .remove_dependent_queued_request(&room_id, &dependent.own_transaction_id)
+                    .await?
+                {
+                    removed += 1;
+                }
+            }
+
+            if let Some(room_queue) = room_queue {
+                room_queue.inner.queue.thumbnail_file_sizes.lock().clear();
+            }
+            drop(guard);
+        }
+
+        // The files of uploads that aren't done are kept out of the media
+        // retention policy until they are uploaded: they are the only ones
+        // kept that way.
+        self.client.media_store().lock().await?.remove_pinned_media_content().await?;
+
+        Ok(removed)
+    }
+
+    /// Removes the cached copies of the files an event refers to, which were
+    /// uploaded for it.
+    async fn remove_uploaded_media(
+        &self,
+        content: &SerializableEventContent,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        let Ok(AnyMessageLikeEventContent::RoomMessage(message)) = content.deserialize() else {
+            return Ok(());
+        };
+        let (source, thumbnail) = match &message.msgtype {
+            MessageType::Image(c) => {
+                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
+            }
+            MessageType::Video(c) => {
+                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
+            }
+            MessageType::File(c) => {
+                (c.source.clone(), c.info.as_ref().and_then(|i| i.thumbnail_source.clone()))
+            }
+            MessageType::Audio(c) => (c.source.clone(), None),
+            _ => return Ok(()),
+        };
+
+        let media_store = self.client.media_store().lock().await?;
+        for source in std::iter::once(source).chain(thumbnail) {
+            let uri = match &source {
+                MediaSource::Plain(uri) => uri.clone(),
+                MediaSource::Encrypted(file) => file.url.clone(),
+            };
+            media_store
+                .remove_media_content(&MediaRequestParameters { source, format: MediaFormat::File })
+                .await?;
+            media_store.remove_media_content_for_uri(&uri).await?;
+        }
+        Ok(())
     }
 
     /// Returns whether the send queue is enabled, at a client-wide granularity.
@@ -601,6 +720,7 @@ impl RoomSendQueue {
             content: SerializableEventContent::from_raw(content, event_type),
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
+            transaction_id: None,
         }
     }
 
@@ -609,6 +729,7 @@ impl RoomSendQueue {
         &self,
         content: SerializableEventContent,
         #[cfg(feature = "unstable-msc4354")] sticky_duration: Option<StickyDurationMs>,
+        transaction_id: Option<OwnedTransactionId>,
     ) -> Result<SendHandle, RoomSendQueueError> {
         let Some(room) = self.inner.room.get() else {
             return Err(RoomSendQueueError::RoomDisappeared);
@@ -624,7 +745,7 @@ impl RoomSendQueue {
         };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
-        let transaction_id = self.inner.queue.push(request, created_at).await?;
+        let transaction_id = self.inner.queue.push(request, created_at, transaction_id).await?;
         trace!(%transaction_id, "manager sends a raw event to the background task");
 
         self.inner.notifier.notify_one();
@@ -704,7 +825,7 @@ impl RoomSendQueue {
         };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
-        let transaction_id = self.inner.queue.push(request, created_at).await?;
+        let transaction_id = self.inner.queue.push(request, created_at, None).await?;
         trace!(%transaction_id, "manager sends a redaction event to the background task");
 
         self.inner.notifier.notify_one();
@@ -1086,7 +1207,7 @@ impl RoomSendQueue {
 
                     queue.mark_as_not_being_sent(&txn_id).await;
 
-                    match queue.cancel_event(&txn_id, None).await {
+                    match queue.cancel_event(&txn_id, None, true).await {
                         Ok(true) => send_update(
                             &global_update_sender,
                             &update_sender,
@@ -1622,8 +1743,9 @@ impl QueueStorage {
         &self,
         request: QueuedRequestKind,
         created_at: MilliSecondsSinceUnixEpoch,
+        transaction_id: Option<OwnedTransactionId>,
     ) -> Result<OwnedTransactionId, RoomSendQueueStorageError> {
-        let transaction_id = TransactionId::new();
+        let transaction_id = transaction_id.unwrap_or_else(TransactionId::new);
 
         self.store
             .lock()
@@ -1805,16 +1927,25 @@ impl QueueStorage {
     /// Returns whether the given transaction has been effectively removed. If
     /// false, this either means that the transaction id was unrelated to this
     /// queue, or that the request was sent before we cancelled it.
+    ///
+    /// If the request is being sent, the event is redacted once it's sent and
+    /// `true` is returned when `redact_if_being_sent` is set; otherwise nothing
+    /// changes and `false` is returned.
     async fn cancel_event(
         &self,
         transaction_id: &TransactionId,
         reason: Option<String>,
+        redact_if_being_sent: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
 
         if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
             == Some(transaction_id)
         {
+            if !redact_if_being_sent {
+                return Ok(false);
+            }
+
             // Save the intent to redact the event.
             guard
                 .client()?
@@ -2768,8 +2899,27 @@ impl QueueStorage {
             num_initial_dependent_requests, "starting handling of dependent requests"
         );
 
+        // A dependent request is promoted by saving a request under its own
+        // transaction id, and then removing it. If the client stopped in
+        // between, the request is there already: applying the dependent
+        // request again would queue a second upload or event.
+        let queued_requests = store
+            .load_send_queue_requests(&self.room_id)
+            .await
+            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+
         for dependent in canonicalized_dependent_requests {
             let dependent_id = dependent.own_transaction_id.clone();
+
+            if queued_requests.iter().any(|request| *request.transaction_id == *dependent_id) {
+                debug!(txn_id = ?dependent_id, "dependent request already promoted, removing it");
+                store
+                    .remove_dependent_queued_request(&self.room_id, &dependent_id)
+                    .await
+                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                num_dependent_requests -= 1;
+                continue;
+            }
 
             match self.try_apply_single_dependent_request(&client, dependent, new_updates).await {
                 Ok(should_remove) => {
@@ -3108,6 +3258,7 @@ impl<'a> IntoFuture for SendEvent<'a> {
                     serialized,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
+                    None,
                 )
                 .await
         })
@@ -3121,9 +3272,19 @@ pub struct SendRawEvent<'a> {
     content: SerializableEventContent,
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
+    transaction_id: Option<OwnedTransactionId>,
 }
 
 impl SendRawEvent<'_> {
+    /// Queue the event under the given transaction id instead of a new one.
+    ///
+    /// The caller can then tell, after a restart, whether it queued the event
+    /// already: the id must not be in use in the room's queue.
+    pub fn with_transaction_id(mut self, transaction_id: OwnedTransactionId) -> Self {
+        self.transaction_id = Some(transaction_id);
+        self
+    }
+
     /// Send the event as a sticky event for `duration`, clamped to one hour.
     ///
     /// Note that if the homeserver doesn't support sticky events, it will
@@ -3147,6 +3308,7 @@ impl<'a> IntoFuture for SendRawEvent<'a> {
                     self.content,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
+                    self.transaction_id,
                 )
                 .await
         })
@@ -3208,6 +3370,18 @@ impl SendHandle {
         self.abort_with_reason(None).await
     }
 
+    /// Aborts the sending of the event, if it wasn't sent yet and isn't being
+    /// sent.
+    ///
+    /// Unlike [`Self::abort`], an event whose request is being sent is left
+    /// alone instead of being redacted once it's sent: the caller learns that
+    /// the event goes out, and the user can still redact it then.
+    ///
+    /// Returns true if the sending could be aborted, false if not.
+    pub async fn abort_unless_being_sent(&self) -> Result<bool, RoomSendQueueStorageError> {
+        self.abort_impl(None, false).await
+    }
+
     /// Aborts the sending of the event, if it wasn't sent yet, with an optional
     /// reason.
     ///
@@ -3222,6 +3396,14 @@ impl SendHandle {
     pub async fn abort_with_reason(
         &self,
         reason: Option<String>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        self.abort_impl(reason, true).await
+    }
+
+    async fn abort_impl(
+        &self,
+        reason: Option<String>,
+        redact_if_being_sent: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         trace!("received an abort request");
 
@@ -3251,7 +3433,7 @@ impl SendHandle {
         // event hasn't been sent.
         let aborted =
             queue.remove_dependent_send_queue_request(&self.transaction_id.clone().into()).await?
-                || queue.cancel_event(&self.transaction_id, reason).await?;
+                || queue.cancel_event(&self.transaction_id, reason, redact_if_being_sent).await?;
 
         if aborted {
             trace!("successful abort");

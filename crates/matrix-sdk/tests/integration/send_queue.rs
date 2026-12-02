@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{assert_matches, ops::Not as _, sync::Arc, time::Duration};
 
 use as_variant::as_variant;
@@ -22,7 +23,13 @@ use matrix_sdk::{
         mocks::{MatrixMock, MatrixMockServer, RoomMessagesResponseTemplate},
     },
 };
-use matrix_sdk_base::media::store::MemoryMediaStore;
+use matrix_sdk_base::{
+    media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
+    store::{
+        DynStateStore, IntoStateStore as _, SentMediaInfo, SentRequestKey,
+        SerializableEventContent, StateStore as _,
+    },
+};
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, KnockedRoomBuilder, LeftRoomBuilder, TestRoom, User,
@@ -31,7 +38,8 @@ use matrix_sdk_test::{
 #[cfg(feature = "unstable-msc4274")]
 use ruma::events::room::message::GalleryItemType;
 use ruma::{
-    EventId, MxcUri, OwnedEventId, OwnedTransactionId, TransactionId, UserId, event_id,
+    EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedTransactionId, TransactionId,
+    UserId, event_id,
     events::{
         AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, Mentions,
         MessageLikeEventContent as _,
@@ -5117,4 +5125,339 @@ async fn test_cant_edit_attachment_in_non_joined_room() {
             .await,
         Err(RoomSendQueueError::RoomNotJoined)
     );
+}
+
+/// Queues an attachment while the send queue is disabled, then leaves the
+/// store as a client stopping in the middle of the upload's promotion would:
+/// the upload has been sent and removed, and the media event that depends on
+/// it is ready but still a dependent request. With `promoted`, the client
+/// stopped after saving the event's request and before removing the dependent
+/// request.
+///
+/// A new client on the same store must send the event exactly once.
+async fn check_attachment_promotion_after_restart(store: Arc<DynStateStore>, promoted: bool) {
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .state_store(store.clone())
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await;
+
+    let room = mock.sync_joined_room(&client, room_id).await;
+    client.send_queue().set_enabled(false).await;
+
+    let event_txn = TransactionId::new();
+    room.send_queue()
+        .send_attachment(
+            "surprise.jpeg",
+            mime::IMAGE_JPEG,
+            b"hello world".to_vec(),
+            AttachmentConfig::new().txn_id(event_txn.clone()),
+        )
+        .await
+        .unwrap();
+
+    // The upload is the only request; the event depends on it.
+    let requests = store.load_send_queue_requests(room_id).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let upload_txn = requests[0].transaction_id.clone();
+    let dependents = store.load_dependent_queued_requests(room_id).await.unwrap();
+    assert_eq!(dependents.len(), 1);
+    assert_eq!(*dependents[0].own_transaction_id, *event_txn);
+
+    {
+        // Kill the client, let it close background tasks, so that nothing but
+        // this test changes the store from here on.
+        drop(room);
+        drop(client);
+        sleep(Duration::from_millis(300)).await;
+    }
+
+    // The upload finished, as `mark_as_sent` records it.
+    let uploaded = owned_mxc_uri!("mxc://sdk.rs/uploaded");
+    store
+        .mark_dependent_queued_requests_as_ready(
+            room_id,
+            &upload_txn,
+            SentRequestKey::Media(SentMediaInfo {
+                file: MediaSource::Plain(uploaded.clone()),
+                thumbnail: None,
+                #[cfg(feature = "unstable-msc4274")]
+                accumulated: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.remove_send_queue_request(room_id, &upload_txn).await.unwrap());
+
+    if promoted {
+        // The event's request was saved, its dependent request not removed.
+        let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+            RoomMessageEventContent::new(MessageType::Image(ImageMessageEventContent::plain(
+                "surprise.jpeg".to_owned(),
+                uploaded.clone(),
+            ))),
+        ))
+        .unwrap();
+        store
+            .save_send_queue_request(
+                room_id,
+                event_txn.clone(),
+                MilliSecondsSinceUnixEpoch::now(),
+                content.into(),
+                0,
+            )
+            .await
+            .unwrap();
+    }
+
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$media")).mock_once().mount().await;
+
+    let new_client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .state_store(store.clone())
+                    .media_store(media_store),
+            )
+        })
+        .build()
+        .await;
+
+    // Nothing but the room's state knows about the room: it's not synced yet,
+    // so it must come from the queue's store.
+    new_client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+    sleep(Duration::from_secs(1)).await;
+
+    // The event was sent once, with the uploaded file, and nothing is left.
+    let sends: Vec<_> = mock
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().contains("/send/"))
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0].url.path().ends_with(event_txn.as_str()));
+    let body: serde_json::Value = sends[0].body_json().unwrap();
+    assert_eq!(body["url"], uploaded.as_str());
+
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_rooms_with_unsent_requests().await.unwrap().is_empty());
+}
+
+#[async_test]
+async fn test_attachment_promoted_after_restart_in_memory() {
+    let store = MemoryStore::new().into_state_store();
+    check_attachment_promotion_after_restart(store, false).await;
+}
+
+#[async_test]
+async fn test_attachment_promoted_once_after_restart_in_memory() {
+    let store = MemoryStore::new().into_state_store();
+    check_attachment_promotion_after_restart(store, true).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_attachment_promoted_after_restart_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = matrix_sdk_sqlite::SqliteStateStore::open(dir.path(), None)
+        .await
+        .unwrap()
+        .into_state_store();
+    check_attachment_promotion_after_restart(store, false).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_attachment_promoted_once_after_restart_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = matrix_sdk_sqlite::SqliteStateStore::open(dir.path(), None)
+        .await
+        .unwrap()
+        .into_state_store();
+    check_attachment_promotion_after_restart(store, true).await;
+}
+
+#[async_test]
+async fn test_clear_in_the_middle_of_an_upload() {
+    let store = Arc::new(MemoryStore::new());
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!a:b.c");
+    let other_room_id = room_id!("!d:e.f");
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .state_store(store.clone())
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.sync_joined_room(&client, other_room_id).await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    // Nothing is sent after the queue was cleared.
+    mock.mock_room_send().ok(event_id!("$msg")).expect(0).mount().await;
+    // The upload hangs until it's cancelled.
+    mock.mock_upload()
+        .with_delay(Duration::from_secs(60))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount()
+        .await;
+
+    // An attachment, with a thumbnail, that starts uploading.
+    let q = room.send_queue();
+    let (_watch_echoes, mut watch) = q.subscribe().await.unwrap();
+    queue_attachment_with_thumbnail(&q).await;
+    sleep(Duration::from_millis(300)).await;
+    let uploads = mock
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/media/v3/upload"))
+        .count();
+    assert_eq!(uploads, 1);
+    assert!(!store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(!store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+
+    // A file whose request was never saved: the client stopped between the
+    // two.
+    let stranded = MediaRequestParameters {
+        source: MediaSource::Plain(owned_mxc_uri!("mxc://send-queue.localhost/stranded")),
+        format: MediaFormat::File,
+    };
+    media_store
+        .add_media_content(&stranded, b"stranded".to_vec(), IgnoreMediaRetentionPolicy::Yes)
+        .await
+        .unwrap();
+
+    // In another room, an event waits whose file was uploaded already, and
+    // whose copy is in the media store.
+    let uploaded = owned_mxc_uri!("mxc://sdk.rs/uploaded");
+    let uploaded_copy = MediaRequestParameters {
+        source: MediaSource::Plain(uploaded.clone()),
+        format: MediaFormat::File,
+    };
+    media_store
+        .add_media_content(&uploaded_copy, b"uploaded".to_vec(), IgnoreMediaRetentionPolicy::No)
+        .await
+        .unwrap();
+    let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+        RoomMessageEventContent::new(MessageType::Image(ImageMessageEventContent::plain(
+            "uploaded.jpeg".to_owned(),
+            uploaded,
+        ))),
+    ))
+    .unwrap();
+    store
+        .save_send_queue_request(
+            other_room_id,
+            TransactionId::new(),
+            MilliSecondsSinceUnixEpoch::now(),
+            content.into(),
+            0,
+        )
+        .await
+        .unwrap();
+
+    // A file that's merely cached stays.
+    let cached = MediaRequestParameters {
+        source: MediaSource::Plain(owned_mxc_uri!("mxc://sdk.rs/cached")),
+        format: MediaFormat::File,
+    };
+    media_store
+        .add_media_content(&cached, b"cached".to_vec(), IgnoreMediaRetentionPolicy::No)
+        .await
+        .unwrap();
+
+    // Requests, dependent requests: the upload, the file after the thumbnail,
+    // the event, and the other room's event.
+    assert_eq!(client.send_queue().clear().await.unwrap(), 4);
+
+    assert!(!client.send_queue().is_enabled());
+    assert!(!q.is_enabled());
+    for room_id in [room_id, other_room_id] {
+        assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+        assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    }
+    assert!(store.load_rooms_with_unsent_requests().await.unwrap().is_empty());
+
+    // No queued file is left, and the cache is untouched.
+    let media = client.media_store().lock().await.unwrap();
+    assert!(media.get_media_content(&stranded).await.unwrap().is_none());
+    assert!(media.get_media_content(&uploaded_copy).await.unwrap().is_none());
+    assert!(media.get_media_content(&cached).await.unwrap().is_some());
+    drop(media);
+
+    // The cancelled upload doesn't bring anything back.
+    sleep(Duration::from_millis(500)).await;
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    while let Ok(update) = watch.try_recv() {
+        assert!(
+            !matches!(update, RoomSendQueueUpdate::SentEvent { .. }),
+            "nothing is sent: {update:?}"
+        );
+    }
+    mock.verify_and_reset().await;
+}
+
+#[async_test]
+async fn test_send_raw_with_a_transaction_id() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$1")).mock_once().mount().await;
+
+    let q = room.send_queue();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    let txn = TransactionId::new();
+    let content = Raw::new(&json!({ "msgtype": "m.text", "body": "hi" })).unwrap().cast_unchecked();
+    let handle = q
+        .send_raw(content, "m.room.message".to_owned())
+        .with_transaction_id(txn.clone())
+        .await
+        .unwrap();
+    assert_eq!(handle.transaction_id(), txn);
+
+    // The local echo and the request carry it.
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::NewLocalEvent(echo)) = watch.recv());
+    assert_eq!(echo.transaction_id, txn);
+    assert_let_timeout!(
+        Duration::from_secs(1),
+        Ok(RoomSendQueueUpdate::SentEvent { transaction_id, .. }) = watch.recv()
+    );
+    assert_eq!(transaction_id, txn);
+
+    let requests = mock.server().received_requests().await.unwrap();
+    let sent = requests.iter().find(|r| r.url.path().contains("/send/")).unwrap();
+    assert!(sent.url.path().ends_with(txn.as_str()));
 }

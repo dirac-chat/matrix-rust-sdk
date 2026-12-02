@@ -1,3 +1,6 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+use std::time::Duration;
+
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt as _;
@@ -15,6 +18,7 @@ use ruma::{
 };
 use strass::assert_let;
 use stream_assert::assert_pending;
+use tokio::time::sleep;
 
 fn text_edit(body: &str) -> EditedContent {
     EditedContent::RoomMessage(RoomMessageEventContentWithoutRelation::text_plain(body))
@@ -550,6 +554,50 @@ async fn test_event_target_acts_on_the_local_echo() {
     assert_matches!(&updates[0], VectorDiff::Remove { index: 1 });
     assert_matches!(&updates[1], VectorDiff::Remove { index: 0 });
     assert_pending!(stream);
+}
+
+#[async_test]
+async fn test_abort_leaves_an_event_being_sent_alone() {
+    let room_id = room_id!("!a:b.c");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room = server.sync_joined_room(&client, room_id).await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let timeline = room.timeline().await.unwrap();
+    let (_, mut stream) = timeline.subscribe().await;
+
+    // The server takes its time to answer.
+    server
+        .mock_room_send()
+        .with_delay(Duration::from_millis(500))
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_redact().ok(event_id!("$redaction")).expect(0).mount().await;
+
+    timeline.send(RoomMessageEventContent::text_plain("on its way").into()).await.unwrap();
+
+    assert_let_timeout!(Some(updates) = stream.next());
+    assert_let!(VectorDiff::PushBack { value: item } = &updates[0]);
+    let item_id = item.as_event().unwrap().identifier();
+
+    // Wait for the request to be on its way.
+    sleep(Duration::from_millis(200)).await;
+    let sends = server.server().received_requests().await.unwrap();
+    assert_eq!(sends.iter().filter(|r| r.url.path().contains("/send/")).count(), 1);
+
+    // It can't be cancelled anymore, and says so.
+    assert!(!timeline.abort_send(&item_id, SendTarget::Event).await.unwrap());
+
+    // The event is sent, and stays: no redaction follows.
+    assert_let_timeout!(Duration::from_secs(2), Some(updates) = stream.next());
+    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
+    assert_matches!(item.as_event().unwrap().send_state(), Some(EventSendState::Sent { .. }));
+
+    sleep(Duration::from_millis(300)).await;
+    server.verify_and_reset().await;
 }
 
 #[async_test]

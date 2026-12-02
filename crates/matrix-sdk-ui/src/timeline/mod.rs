@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -862,7 +863,8 @@ impl Timeline {
     /// [`SendTarget`].
     ///
     /// Returns `false` if there was nothing of that kind left to abort, e.g.
-    /// because it went out in the meantime.
+    /// because it went out in the meantime, or if it's being sent: it then
+    /// goes out, and isn't redacted behind the caller's back.
     pub async fn abort_send(
         &self,
         item_id: &TimelineEventItemId,
@@ -871,7 +873,7 @@ impl Timeline {
         let Some(handle) = self.controller.pending_send_handle(item_id, target).await? else {
             return Ok(false);
         };
-        handle.abort().await.map_err(|err| Error::SendQueueError(err.into()))
+        handle.abort_unless_being_sent().await.map_err(|err| Error::SendQueueError(err.into()))
     }
 
     /// Fetch unavailable details about the event with the given ID.
