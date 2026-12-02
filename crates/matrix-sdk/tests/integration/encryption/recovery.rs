@@ -806,17 +806,39 @@ async fn test_recovery_disabling() {
             if let Some(content) = default_key_content.lock().unwrap().as_ref() {
                 ResponseTemplate::new(200).set_body_json(content)
             } else {
-                // Changed for Dirac: as a homeserver answers, which the
-                // turn off reads to record the key it turns off.
-                ResponseTemplate::new(404).set_body_json(json!({
-                    "errcode": "M_NOT_FOUND",
-                    "error": "Account data not found",
-                }))
+                // Changed for Dirac: the key the turn off records, and
+                // turns off.
+                ResponseTemplate::new(200).set_body_json(json!({ "key": "KEYID" }))
             }
         })
-        // Changed for Dirac: once more, to record the key turned off.
-        .expect(4)
+        // Changed for Dirac: read again before every write of the turn off.
+        .expect(1..)
         .named("m.secret_storage.default_key account data GET")
+        .mount(&server)
+        .await;
+
+    // Changed for Dirac: the turn off empties the description of the key it
+    // turns off, and the secrets that key alone holds.
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "_matrix/client/r0/user/{user_id}/account_data/m.secret_storage.key.KEYID"
+        )))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!(
+            r"_matrix/client/r0/user/{user_id}/account_data/{}$",
+            r"m\.(cross_signing\..+|megolm_backup\.v1)"
+        )))
+        .and(header("authorization", "Bearer 1234"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "encrypted": { "KEYID": { "iv": "a", "ciphertext": "b", "mac": "c" } }
+        })))
+        .with_priority(1)
+        .expect(4)
         .mount(&server)
         .await;
 
@@ -1546,6 +1568,8 @@ struct AccountData {
     /// How many more writes of an event type are stored but answered with a
     /// server error, as if the answer was lost on the way back.
     lost_answers: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    /// What another client writes once an event type is written.
+    after_writes: Arc<Mutex<std::collections::HashMap<String, Vec<(String, Value)>>>>,
 }
 
 impl AccountData {
@@ -1571,12 +1595,18 @@ impl AccountData {
 
         let events = self.events.clone();
         let lost_answers = self.lost_answers.clone();
+        let after_writes = self.after_writes.clone();
         Mock::given(method("PUT"))
             .and(path_regex(format!("^{prefix}.+$")))
             .respond_with(move |request: &wiremock::Request| {
                 let event_type = request.url.path().trim_start_matches(&prefix).to_owned();
                 let content: Value = request.body_json().unwrap();
-                events.lock().unwrap().insert(event_type.clone(), content);
+                let mut events = events.lock().unwrap();
+                events.insert(event_type.clone(), content);
+                if let Some(writes) = after_writes.lock().unwrap().remove(&event_type) {
+                    events.extend(writes);
+                }
+                drop(events);
                 let mut lost_answers = lost_answers.lock().unwrap();
                 match lost_answers.get_mut(&event_type) {
                     Some(left) if *left > 0 => {
@@ -1616,6 +1646,28 @@ impl AccountData {
 
     fn lose_the_answer_to(&self, event_type: &str) {
         self.lost_answers.lock().unwrap().insert(event_type.to_owned(), 1);
+    }
+
+    /// Recovery under the key with the given ID: its description, the default
+    /// key, and the cross-signing secrets stored under it.
+    fn seed_recovery(&self, key_id: &str) {
+        let copy = json!({ "encrypted": { key_id: { "iv": "a", "ciphertext": "b", "mac": "c" } } });
+        let mut events = self.events.lock().unwrap();
+        events.insert(
+            format!("m.secret_storage.key.{key_id}"),
+            json!({ "algorithm": "m.secret_storage.v1.aes-hmac-sha2" }),
+        );
+        events.insert("m.secret_storage.default_key".to_owned(), json!({ "key": key_id }));
+        for secret in ["master", "self_signing", "user_signing"] {
+            events.insert(format!("m.cross_signing.{secret}"), copy.clone());
+        }
+    }
+
+    /// Once the given event type is written, another client writes the
+    /// given events, as if both clients wrote at the same moment.
+    fn on_write(&self, event_type: &str, writes: Vec<(&str, Value)>) {
+        let writes = writes.into_iter().map(|(t, content)| (t.to_owned(), content)).collect();
+        self.after_writes.lock().unwrap().insert(event_type.to_owned(), writes);
     }
 }
 
@@ -1956,12 +2008,13 @@ async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
         .await;
     let account_data = AccountData::default();
     account_data.mount(user_id, &server).await;
+    account_data.seed_recovery("KEYID");
     account_data.lose_the_answer_to("m.org.matrix.custom.backup_disabled");
 
     recovery.disable().await.unwrap_err();
     assert!(recovery.disabling().await.unwrap());
     assert_eq!(account_data.get("m.key_backup"), Some(json!({ "enabled": false })));
-    assert_eq!(account_data.get("m.cross_signing.master"), None, "not deleted yet");
+    assert_eq!(account_data.master_key_copies(), vec!["KEYID".to_owned()], "not deleted yet");
 
     recovery.resume_disable().await.unwrap();
 
@@ -2025,6 +2078,68 @@ async fn test_recovery_disabling_that_stopped_leaves_a_newer_recovery() {
     assert_eq!(account_data.default_key(), "NEWKEY");
     assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
     drop(guard);
+}
+
+/// Changed for Dirac: another client sets recovery up with a new key while a
+/// turn off that stopped half way is being finished. The turn off stops at
+/// the next write, and leaves the new recovery as it is.
+#[async_test]
+async fn test_recovery_disabling_being_finished_stops_for_a_newer_recovery() {
+    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+    account_data.lose_the_answer_to(&format!("m.secret_storage.key.{old_id}"));
+
+    recovery.disable().await.unwrap_err();
+    assert!(recovery.disabling().await.unwrap());
+
+    // Right after the turn off empties its key, another client's new
+    // recovery lands.
+    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
+    account_data.on_write(
+        &format!("m.secret_storage.key.{old_id}"),
+        vec![
+            ("m.secret_storage.default_key", json!({ "key": "NEWKEY" })),
+            ("m.cross_signing.master", newer.clone()),
+        ],
+    );
+    assert!(!recovery.resume_disable().await.unwrap(), "the newer recovery stays");
+
+    assert!(!recovery.disabling().await.unwrap());
+    assert_eq!(account_data.default_key(), "NEWKEY");
+    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
+    assert_eq!(account_data.get("m.key_backup"), None, "the backup is not marked as off");
+}
+
+/// Changed for Dirac: a turn off finished later empties the secrets the key
+/// it turned off holds alone, and none that another client stored under
+/// another key meanwhile.
+#[async_test]
+async fn test_recovery_disabling_being_finished_keeps_secrets_of_another_key() {
+    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+    account_data.lose_the_answer_to("m.secret_storage.default_key");
+
+    recovery.disable().await.unwrap_err();
+    assert!(recovery.disabling().await.unwrap());
+
+    // Another client, setting recovery up, stored a secret under its key
+    // before making the key the default one.
+    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
+    account_data
+        .events
+        .lock()
+        .unwrap()
+        .insert("m.cross_signing.master".to_owned(), newer.clone());
+
+    assert!(recovery.resume_disable().await.unwrap());
+
+    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
+    assert_eq!(
+        account_data.get("m.cross_signing.self_signing"),
+        Some(json!({ "encrypted": {} })),
+        "the turned off key's own copy goes"
+    );
+    assert_eq!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
 }
 
 /// Changed for Dirac: the server has no key backup.

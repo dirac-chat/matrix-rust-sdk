@@ -62,8 +62,9 @@ pub enum RecoveryError {
     StagedKeyIncomplete,
 
     /// Changed for Dirac: the default key is no longer the one a change was
-    /// staged to replace: another client changed the recovery key meanwhile.
-    /// The change was dropped, and the other client's key stays.
+    /// staged to replace, or a turn off of recovery was for: another client
+    /// changed the recovery key meanwhile. The change or the turn off was
+    /// dropped, and the other client's key stays.
     #[error("The recovery key was changed on another device")]
     KeyChangeSuperseded,
 }

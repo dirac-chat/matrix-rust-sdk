@@ -368,7 +368,15 @@ impl Recovery {
             backup: backups.current_version_id().await?,
         };
         self.save_disabling(Some(&disabling)).await?;
-        self.disable_steps().await?;
+        if let Err(error) = self.disable_steps(&disabling).await {
+            // Another client's recovery is left as it is, and the turn off
+            // forgotten.
+            if Self::changed_elsewhere(&error) {
+                self.save_disabling(None).await?;
+                self.update_recovery_state().await?;
+            }
+            return Err(error);
+        }
         self.save_disabling(None).await?;
         self.update_recovery_state().await?;
 
@@ -386,33 +394,55 @@ impl Recovery {
     /// taken again.
     ///
     /// Only while the default key and the key backup it turned off are still
-    /// the account's, or gone: another client may have set recovery or a
-    /// backup up since, which is left as it is, and the turn off forgotten.
-    /// Does nothing either when no turn off stopped half way.
+    /// the account's, or gone, which is read again before every write:
+    /// another client may have set recovery or a backup up since, even while
+    /// the turn off is being finished, which is left as it is, and the turn
+    /// off forgotten. Does nothing either when no turn off stopped half way.
     pub async fn resume_disable(&self) -> Result<bool> {
         let Some(value) = self.load_disabling().await? else { return Ok(false) };
-        let still_current = match serde_json::from_slice::<Disabling>(&value) {
+        // One recorded without what it turned off is forgotten.
+        let result = match serde_json::from_slice::<Disabling>(&value) {
             Ok(disabling) => {
-                let key = self.default_key_id().await?;
-                let backup = self.client.encryption().backups().current_version_id().await?;
-                (key.is_none() || key == disabling.key)
-                    && (backup.is_none() || backup == disabling.backup)
+                info!("Finishing turning recovery off");
+                self.disable_steps(&disabling).await
             }
-            // Recorded without what it turned off.
-            Err(_) => false,
+            Err(_) => Err(RecoveryError::KeyChangeSuperseded),
         };
-        if !still_current {
-            info!("Recovery changed since it was being turned off, leaving it as it is");
-            self.save_disabling(None).await?;
-            return Ok(false);
+        match result {
+            Ok(()) => {}
+            Err(error) if Self::changed_elsewhere(&error) => {
+                info!("Recovery changed since it was being turned off, leaving it as it is");
+                self.save_disabling(None).await?;
+                self.update_recovery_state().await?;
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
         }
-
-        info!("Finishing turning recovery off");
-        self.disable_steps().await?;
         self.save_disabling(None).await?;
         self.update_recovery_state().await?;
 
         Ok(true)
+    }
+
+    /// Whether a turn off stopped because another client set recovery or a
+    /// backup up, see [`Recovery::check_disabling()`].
+    fn changed_elsewhere(error: &RecoveryError) -> bool {
+        matches!(error, RecoveryError::KeyChangeSuperseded | RecoveryError::BackupChangedElsewhere)
+    }
+
+    /// Changed for Dirac: whether recovery is still the one a turn off is
+    /// for: its default key and its key backup, or none. Read again right
+    /// before every write of the turn off.
+    async fn check_disabling(&self, disabling: &Disabling) -> Result<()> {
+        let key = self.default_key_id().await?;
+        if key.is_some() && key != disabling.key {
+            return Err(RecoveryError::KeyChangeSuperseded);
+        }
+        let backup = self.client.encryption().backups().current_version_id().await?;
+        if backup.is_some() && backup != disabling.backup {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        }
+        Ok(())
     }
 
     /// The ID of the default secret storage key, if there is one.
@@ -446,27 +476,24 @@ impl Recovery {
     }
 
     /// The writes that turn recovery off, each of which can be made again.
-    async fn disable_steps(&self) -> Result<()> {
-        // Changed for Dirac: recovery set up without a key backup, because the
-        // user turned the backup off, can be turned off as well.
-        match self.client.encryption().backups().disable().await {
-            Ok(()) | Err(crate::Error::BackupNotEnabled) => {}
-            Err(error) => return Err(error.into()),
-        }
+    ///
+    /// Changed for Dirac: each is made only while recovery is still the one
+    /// the turn off is for, see [`Recovery::check_disabling()`], and only
+    /// touches what belongs to it: its backup version, its key, and secrets
+    /// no other key holds.
+    async fn disable_steps(&self, disabling: &Disabling) -> Result<()> {
+        // Recovery set up without a key backup, because the user turned the
+        // backup off, can be turned off as well.
+        self.check_disabling(disabling).await?;
+        self.client.encryption().backups().disable_version(disabling.backup.as_deref()).await?;
 
         // Why oh why, can't we delete account data events?
         //
-        // Alright, let's attempt to "delete" the content of our current default
-        // key, for this we first need to check if there is a default key, then
-        // deserialize the content and find out the key ID.
-        //
-        // Then we finally set the event to an empty JSON content.
-        if let Ok(Some(default_event)) =
-            self.client.encryption().secret_storage().fetch_default_key_id().await
-            && let Ok(default_event) = default_event.deserialize()
-        {
-            let key_id = default_event.key_id;
-            let event_type = GlobalAccountDataEventType::SecretStorageKey(key_id);
+        // Alright, let's attempt to "delete" the content of the default key
+        // the turn off is for, by setting the event to an empty JSON content.
+        if let Some(key_id) = &disabling.key {
+            self.check_disabling(disabling).await?;
+            let event_type = GlobalAccountDataEventType::SecretStorageKey(key_id.clone());
 
             self.client
                 .account()
@@ -475,13 +502,51 @@ impl Recovery {
         }
 
         // Now let's "delete" the actual `m.secret.storage.default_key` event.
+        self.check_disabling(disabling).await?;
         self.client.account().set_account_data(SecretStorageDisabledContent {}).await?;
         // Make sure that we don't re-enable backups automatically.
+        self.check_disabling(disabling).await?;
         self.client.account().set_account_data(KeyBackupEventContent::new(false)).await?;
         // (Unstable prefix version of `m.key_backup`)
+        self.check_disabling(disabling).await?;
         self.client.account().set_account_data(BackupDisabledContent { disabled: true }).await?;
-        // Finally, "delete" all the known secrets we have in the account data.
-        self.delete_all_known_secrets().await?;
+        // Finally, "delete" the known secrets the turn off's key holds.
+        self.delete_known_secrets_of(disabling).await?;
+
+        Ok(())
+    }
+
+    /// Changed for Dirac: "deletes" the known secrets in the account data
+    /// that no key but the one of the turn off holds; another client may
+    /// have stored them under a new one.
+    async fn delete_known_secrets_of(&self, disabling: &Disabling) -> Result<()> {
+        for secret_name in Self::KNOWN_SECRETS {
+            let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
+            self.check_disabling(disabling).await?;
+            let Some(raw) = self.client.account().fetch_account_data(event_type.clone()).await?
+            else {
+                continue;
+            };
+            let copies = raw
+                .deserialize_as::<serde_json::Value>()
+                .ok()
+                .and_then(|content| content.get("encrypted")?.as_object().cloned())
+                .unwrap_or_default();
+            if copies.is_empty() {
+                continue;
+            }
+            let ours = copies.keys().all(|key_id| Some(key_id) == disabling.key.as_ref());
+            if disabling.key.is_some() && !ours {
+                info!(?secret_name, "Keeping a secret another key holds");
+                continue;
+            }
+            let content = SecretEventContent::new(Default::default());
+            let secret_content = Raw::from_json(
+                to_raw_value(&content)
+                    .expect("We should be able to serialize a raw empty secret event content"),
+            );
+            self.client.account().set_account_data_raw(event_type, secret_content).await?;
+        }
 
         Ok(())
     }
@@ -1044,28 +1109,6 @@ impl Recovery {
             if let Err(e) = self.enable_backup().await {
                 warn!("Could not automatically enable backups: {e:?}");
             }
-        }
-
-        Ok(())
-    }
-
-    /// Delete all the known secrets we are keeping in secret storage.
-    ///
-    /// The exact list of secrets is defined in [`Recovery::KNOWN_SECRETS`] and
-    /// might change over time.
-    ///
-    /// Since account data events can't actually be deleted, due to a missing
-    /// DELETE API, we're replacing the events with an empty
-    /// [`SecretEventContent`].
-    async fn delete_all_known_secrets(&self) -> Result<()> {
-        for secret_name in Self::KNOWN_SECRETS {
-            let event_type = GlobalAccountDataEventType::from(secret_name.to_owned());
-            let content = SecretEventContent::new(Default::default());
-            let secret_content = Raw::from_json(
-                to_raw_value(&content)
-                    .expect("We should be able to serialize a raw empty secret event content"),
-            );
-            self.client.account().set_account_data_raw(event_type, secret_content).await?;
         }
 
         Ok(())

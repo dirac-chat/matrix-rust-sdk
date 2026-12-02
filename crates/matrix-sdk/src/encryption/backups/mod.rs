@@ -318,6 +318,32 @@ impl Backups {
         result
     }
 
+    /// Changed for Dirac: stops backing up on this device and deletes the
+    /// given version of the backup from the server, and no other: the one a
+    /// turn off of recovery is for, see [`Recovery::disable()`].
+    ///
+    /// [`Recovery::disable()`]: crate::encryption::recovery::Recovery::disable
+    pub(crate) async fn disable_version(&self, version: Option<&str>) -> Result<(), Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+        self.set_state(BackupState::Disabling);
+
+        let result = async {
+            if let Some(version) = version {
+                info!(version, "Deleting the backup");
+                self.delete_backup_from_server(version.to_owned()).await?;
+            }
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            olm_machine.backup_machine().disable_backup().await?;
+            Ok(())
+        }
+        .await;
+
+        self.set_state(BackupState::Unknown);
+
+        result
+    }
+
     /// Completely disable and delete all backup versions, both locally and from
     /// the server, no matter if they were previously setup locally or not.
     ///
