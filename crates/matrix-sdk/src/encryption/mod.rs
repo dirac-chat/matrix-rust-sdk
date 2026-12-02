@@ -2493,6 +2493,7 @@ impl Encryption {
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
         let generation = activity.next_generation();
+        self.settle_before_reset(olm).await?;
         let mut replaced_master_key = self.own_master_key(olm).await;
         if replaced_master_key.is_none() || olm.pending_cross_signing_reset().await?.is_some() {
             self.query_own_keys(olm).await;
@@ -2645,6 +2646,41 @@ impl Encryption {
             Ok(None) => {}
             Err(error) => warn!("Couldn't read the signatures a reset owes: {error:?}"),
         }
+    }
+
+    /// Changed for Dirac: settles a pending reset whose keys may have reached
+    /// the homeserver, before a new reset saves its own identity in its
+    /// place: the pending one may hold the only private keys of the identity
+    /// the homeserver has.
+    ///
+    /// Our own keys are queried, which commits it if the homeserver serves
+    /// its keys. It is forgotten only once the homeserver has served another
+    /// identity twice, a little apart, as one that just took the keys may
+    /// still answer from before. A query that fails, such as offline, fails
+    /// the new reset, and the pending one stays.
+    async fn settle_before_reset(&self, olm: &OlmMachine) -> Result<()> {
+        const SETTLE_DELAY: Duration = Duration::from_secs(2);
+
+        for attempt in 0..2 {
+            let Some(pending) = olm.pending_cross_signing_reset().await? else { return Ok(()) };
+            if !pending.may_have_been_sent().await? {
+                return Ok(());
+            }
+            if attempt > 0 {
+                sleep(SETTLE_DELAY).await;
+            }
+            let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
+            self.client.keys_query(&request_id, request.device_keys).await?;
+        }
+
+        if let Some(pending) = olm.pending_cross_signing_reset().await?
+            && pending.may_have_been_sent().await?
+        {
+            info!("The homeserver serves another identity than a pending reset's, forgetting it");
+            pending.discard().await?;
+        }
+
+        Ok(())
     }
 
     /// The master key of our own identity as we know it, unpadded base64.

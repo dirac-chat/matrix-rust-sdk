@@ -3535,7 +3535,9 @@ impl UncommittedCrossSigningReset {
     /// [`OlmMachine::pending_cross_signing_reset()`] gets it back.
     ///
     /// This replaces the identity of any earlier reset that was saved and
-    /// neither committed nor discarded.
+    /// neither committed nor discarded: one whose keys may have reached the
+    /// homeserver is to be settled first, as `Encryption::reset_cross_signing()`
+    /// in the `matrix-sdk` crate does.
     pub async fn save_pending(&self) -> Result<(), CryptoStoreError> {
         let value = serde_json::to_vec(&self.identity.pickle().await)?;
 
