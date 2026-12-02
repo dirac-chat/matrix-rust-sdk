@@ -61,7 +61,10 @@ thread_local! {
 /// Looking it up is not always cheap: in a browser, `jiff` asks a new
 /// `Intl.DateTimeFormat` each time it cannot keep the answer, which is every
 /// time when it has no time zone database to find the name in. So it is
-/// looked up once per run of the adjuster, not once per event.
+/// looked up once per run of the adjuster, not once per event. The rest of
+/// the adjuster gets the zone from the field this fills, which `clippy.toml`
+/// enforces.
+#[allow(clippy::disallowed_methods)]
 fn system_time_zone() -> TimeZone {
     #[cfg(test)]
     TIME_ZONE_LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
@@ -1001,13 +1004,23 @@ mod tests {
         let mut adjuster = DateDividerAdjuster::new(DateDividerMode::Daily);
         adjuster.run(&mut txn, &mut meta);
         let lookups = TIME_ZONE_LOOKUPS.with(|lookups| lookups.get()) - before;
+        assert_eq!(lookups, 1);
+
+        // One divider per day, in the zone the run used.
+        let days = (0..100u32)
+            .map(|i| {
+                let ts =
+                    MilliSecondsSinceUnixEpoch((u64::from(i) * 21_600_000).try_into().unwrap());
+                let date = timestamp_to_date(ts, &adjuster.time_zone);
+                (date.year, date.month, date.day)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
 
         txn.commit();
 
-        assert_eq!(lookups, 1);
-        // Twenty-five days in UTC, one more where midnight falls elsewhere.
         let dividers = items.iter().filter(|item| item.is_date_divider()).count();
-        assert!((25..=26).contains(&dividers), "{dividers} date dividers");
+        assert_eq!(dividers, days);
     }
 
     #[async_test]

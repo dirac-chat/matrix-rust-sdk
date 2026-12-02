@@ -1,4 +1,7 @@
 disallowed-methods = [
     # See https://github.com/element-hq/element-x-android/issues/7848.
     { path = "tempfile::NamedTempFile::reopen", reason = "it calls the `statx` syscall on 32-bit platforms, which kills the app on Android 8 to 10; use `as_file().try_clone()` instead" },
+    # Looking the system time zone up is slow in a browser; the date divider
+    # adjuster does it once per run, in `system_time_zone`.
+    { path = "jiff::tz::TimeZone::system", reason = "slow in a browser; take the zone the date divider adjuster looked up once per run" },
 ]
