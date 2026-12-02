@@ -546,7 +546,10 @@ impl IndexeddbStateStore {
 }
 
 /// The dependent requests of a room, as stored.
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// Deserialized by hand: an untagged enum buffers its input, which the raw
+/// JSON of the requests' events can't be read back from.
+#[derive(Debug, Serialize)]
 #[serde(untagged)]
 enum PersistedDependentQueue {
     /// With the room's id, so that rooms with dependent requests only can be
@@ -554,6 +557,42 @@ enum PersistedDependentQueue {
     WithRoom { room_id: OwnedRoomId, requests: Vec<DependentQueuedRequest> },
     /// Saved before the room's id was stored with the requests.
     Bare(Vec<DependentQueuedRequest>),
+}
+
+impl<'de> Deserialize<'de> for PersistedDependentQueue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{
+            MapAccess, SeqAccess,
+            value::{MapAccessDeserializer, SeqAccessDeserializer},
+        };
+
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PersistedDependentQueue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("dependent requests, with or without their room's id")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                Vec::deserialize(SeqAccessDeserializer::new(seq)).map(PersistedDependentQueue::Bare)
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                #[derive(Deserialize)]
+                struct WithRoom {
+                    room_id: OwnedRoomId,
+                    requests: Vec<DependentQueuedRequest>,
+                }
+                let WithRoom { room_id, requests } =
+                    WithRoom::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(PersistedDependentQueue::WithRoom { room_id, requests })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 impl PersistedDependentQueue {
