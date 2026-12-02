@@ -4,19 +4,26 @@ use std::sync::Arc;
 use eyeball_im::VectorDiff;
 use fakes::poll_a2;
 use imbl::{Vector, vector};
-use matrix_sdk_test::{User, async_test};
+use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk_test::{User, async_test, sync_timeline_event};
 use ruma::{
-    EventId, OwnedEventId, UserId, event_id,
-    events::poll::unstable_start::{
-        NewUnstablePollStartEventContent, ReplacementUnstablePollStartEventContent,
-        UnstablePollStartContentBlock, UnstablePollStartEventContent,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, UserId, event_id,
+    events::{
+        AnyMessageLikeEventContent,
+        poll::{
+            unstable_end::UnstablePollEndEventContent,
+            unstable_start::{
+                NewUnstablePollStartEventContent, ReplacementUnstablePollStartEventContent,
+                UnstablePollStartContentBlock, UnstablePollStartEventContent,
+            },
+        },
     },
-    server_name,
+    server_name, uint,
 };
 use strass::assert_let;
 
 use crate::timeline::{
-    EventTimelineItem, MsgLikeContent, MsgLikeKind, TimelineItem,
+    EventSendState, EventTimelineItem, MsgLikeContent, MsgLikeKind, TimelineItem,
     event_item::{PollState, RemoteEventOrigin},
     tests::TestTimeline,
 };
@@ -254,8 +261,225 @@ async fn test_redacting_a_poll_end_redacts_its_item() {
     let items = timeline.event_items().await;
     assert_eq!(items.len(), 2);
     assert!(items[1].content().is_redacted());
-    // The poll itself stays ended.
-    assert!(timeline.poll_state().await.results().end_time.is_some());
+    // The poll is open again, as it is for a timeline built after the
+    // redaction, where the end has no relation left.
+    let state = timeline.poll_state().await;
+    assert!(state.results().end_time.is_none());
+    assert_eq!(state.ending_by(|_| true), None);
+}
+
+#[async_test]
+async fn test_our_redaction_of_a_poll_end_opens_the_poll_again() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    let end_id = timeline.event_items().await[1].event_id().unwrap().to_owned();
+
+    // We redact the end: first our local echo, then the homeserver's.
+    let txn_id = timeline.handle_local_redaction(end_id.clone(), None).await;
+    let redaction_id = event_id!("$redaction");
+    timeline
+        .controller
+        .update_event_send_state(
+            &txn_id,
+            EventSendState::Sent { event_id: redaction_id.to_owned() },
+        )
+        .await;
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .redaction(&end_id)
+                .sender(User::Alice)
+                .event_id(redaction_id)
+                .unsigned_transaction_id(&txn_id),
+        )
+        .await;
+
+    assert!(timeline.event_items().await[1].content().is_redacted());
+    assert_eq!(timeline.poll_state().await.ending_by(|_| true), None);
+}
+
+#[async_test]
+async fn test_a_poll_end_the_event_cache_redacts_in_place_opens_the_poll_again() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    let end = timeline.event_items().await[1].clone();
+    let end_id = end.event_id().unwrap().to_owned();
+
+    // The event cache replaces the end with its redacted copy; the redaction
+    // itself may come later, or not at all.
+    let redacted = TimelineEvent::from_plaintext(sync_timeline_event!({
+        "content": {},
+        "event_id": end_id.clone(),
+        "origin_server_ts": end.timestamp(),
+        "sender": end.sender(),
+        "type": "org.matrix.msc3381.poll.end",
+        "unsigned": {
+            "redacted_because": {
+                "content": {},
+                "event_id": "$redaction",
+                "origin_server_ts": 1,
+                "redacts": end_id.clone(),
+                "sender": end.sender(),
+                "type": "m.room.redaction",
+            },
+        },
+    }));
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Set { index: 1, value: redacted }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    assert!(timeline.event_items().await[1].content().is_redacted());
+    assert_eq!(timeline.poll_state().await.ending_by(|_| true), None);
+
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .redaction(&end_id)
+                .sender(User::Alice)
+                .event_id(event_id!("$redaction")),
+        )
+        .await;
+
+    assert!(timeline.event_items().await[1].content().is_redacted());
+    assert_eq!(timeline.poll_state().await.ending_by(|_| true), None);
+}
+
+#[async_test]
+async fn test_redacting_one_of_two_ends_keeps_the_poll_ended_by_the_other() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    let first_id = timeline.event_items().await[1].event_id().unwrap().to_owned();
+    timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
+    let second = timeline.event_items().await[2].clone();
+
+    timeline.handle_live_event(timeline.factory.redaction(&first_id).sender(User::Alice)).await;
+
+    let state = timeline.poll_state().await;
+    assert_let!(Some(ending) = state.ending_by(|_| true));
+    assert_eq!(ending.timestamp, second.timestamp());
+    assert_eq!(state.results().end_time, Some(second.timestamp()));
+}
+
+#[async_test]
+async fn test_our_poll_end_is_timed_by_the_homeserver_once_it_echoes() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id.clone()),
+        ))
+        .await;
+    assert_let!(Some(local) = timeline.poll_state().await.ending_by(|_| true));
+
+    // This device's clock is behind the homeserver's.
+    let server_ts = MilliSecondsSinceUnixEpoch(local.timestamp.0 + uint!(60_000));
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .poll_end("ENDED", &*poll_id)
+                .sender(User::Alice)
+                .server_ts(server_ts)
+                .unsigned_transaction_id(&txn_id),
+        )
+        .await;
+
+    let state = timeline.poll_state().await;
+    assert_let!(Some(ending) = state.ending_by(|_| true));
+    assert_eq!(ending.timestamp, server_ts);
+    assert_eq!(state.results().end_time, Some(server_ts));
+}
+
+#[async_test]
+async fn test_our_poll_end_rebuilt_while_sent_is_still_replaced_by_its_echo() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let start = f
+        .event(UnstablePollStartEventContent::from(NewUnstablePollStartEventContent::new(
+            fakes::poll_a(),
+        )))
+        .sender(User::Alice)
+        .into_event();
+    let poll_id = start.event_id().unwrap().to_owned();
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Append { values: vector![start.clone()] }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id.clone()),
+        ))
+        .await;
+    let end_id = event_id!("$our_end");
+    timeline
+        .controller
+        .update_event_send_state(&txn_id, EventSendState::Sent { event_id: end_id.to_owned() })
+        .await;
+    assert_let!(Some(local) = timeline.poll_state().await.ending_by(|_| true));
+
+    // The event cache moves the poll before our end comes back: its item is
+    // built again, with our end as it stands.
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Remove { index: 0 }, VectorDiff::Insert { index: 0, value: start }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+
+    let server_ts = MilliSecondsSinceUnixEpoch(local.timestamp.0 + uint!(60_000));
+    timeline
+        .handle_live_event(
+            f.poll_end("ENDED", &*poll_id)
+                .sender(User::Alice)
+                .event_id(end_id)
+                .server_ts(server_ts)
+                .unsigned_transaction_id(&txn_id),
+        )
+        .await;
+    assert_let!(Some(ending) = timeline.poll_state().await.ending_by(|_| true));
+    assert_eq!(ending.timestamp, server_ts);
+
+    // Redacting it leaves nothing that ends the poll.
+    timeline.handle_live_event(f.redaction(end_id).sender(User::Alice)).await;
+    assert_eq!(timeline.poll_state().await.ending_by(|_| true), None);
+}
+
+#[async_test]
+async fn test_discarding_our_unsent_poll_end_opens_the_poll_again() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id),
+        ))
+        .await;
+    assert!(timeline.poll_state().await.ending_by(|_| true).is_some());
+
+    assert!(timeline.controller.discard_local_echo(&txn_id).await);
+
+    let state = timeline.poll_state().await;
+    assert_eq!(state.ending_by(|_| true), None);
+    assert!(state.results().end_time.is_none());
 }
 
 #[async_test]

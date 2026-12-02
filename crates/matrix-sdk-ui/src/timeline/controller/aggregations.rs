@@ -321,7 +321,10 @@ impl Aggregation {
 
             AggregationKind::PollEnd { sender, end_date } => match poll_state_from_item(event) {
                 Ok(state) => {
-                    if !state.end(sender, *end_date) {
+                    // Until the homeserver's echo, even once sent, our end
+                    // is timed by this device's clock.
+                    let echoed = self.send_state.is_none();
+                    if !state.end(sender, *end_date, !echoed) {
                         return ApplyAggregationResult::Error(AggregationError::PollAlreadyEnded);
                     }
                     ApplyAggregationResult::UpdatedItem
@@ -413,9 +416,13 @@ impl Aggregation {
                 ApplyAggregationResult::UpdatedItem
             }
 
-            AggregationKind::PollEnd { .. } => {
-                // Assume we can't undo a poll end event at the moment.
-                ApplyAggregationResult::Error(AggregationError::CantUndoPollEnd)
+            AggregationKind::PollEnd { sender, .. } => {
+                let state = match poll_state_from_item(event) {
+                    Ok(state) => state,
+                    Err(err) => return ApplyAggregationResult::Error(err),
+                };
+                state.unend(sender);
+                ApplyAggregationResult::UpdatedItem
             }
 
             AggregationKind::Redaction { .. } => {
@@ -722,6 +729,21 @@ impl Aggregations {
                                 shortcode: shortcode.clone(),
                             },
                         );
+                    }
+
+                    // The poll ends the sender sent that remain end it again.
+                    if let AggregationKind::PollEnd { sender, .. } = &aggregation.kind
+                        && let Some(remaining) = self.related_events.get(found)
+                        && let Ok(state) = poll_state_from_item(&mut cowed)
+                    {
+                        for other in remaining {
+                            if let AggregationKind::PollEnd { sender: other_sender, end_date } =
+                                &other.kind
+                                && other_sender == sender
+                            {
+                                state.end(sender, *end_date, other.send_state.is_some());
+                            }
+                        }
                     }
 
                     items.replace(
@@ -1321,9 +1343,6 @@ enum ApplyAggregationResult {
 pub(crate) enum AggregationError {
     #[error("trying to end a poll twice")]
     PollAlreadyEnded,
-
-    #[error("a poll end can't be unapplied")]
-    CantUndoPollEnd,
 
     #[error("a redaction can't be unapplied")]
     CantUndoRedaction,

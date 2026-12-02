@@ -43,7 +43,7 @@ pub struct PollState {
     pub(in crate::timeline) poll_start: UnstablePollStartContentBlock,
     pub(in crate::timeline) response_data: Vec<ResponseData>,
     pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
-    /// Every end the poll received: the earliest of each sender.
+    /// Every end the poll received and that was not taken back.
     pub(in crate::timeline) endings: Vec<PollEnding>,
     pub(in crate::timeline) has_been_edited: bool,
 }
@@ -58,6 +58,9 @@ pub struct PollEnding {
     pub sender: OwnedUserId,
     /// The timestamp of the end event.
     pub timestamp: MilliSecondsSinceUnixEpoch,
+    /// The end is our own local echo, timed by this device's clock until the
+    /// homeserver's echo replaces it.
+    pub(in crate::timeline) local: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -140,26 +143,55 @@ impl PollState {
 
     /// Marks the poll as ended by `sender`.
     ///
-    /// The first end decides [`Self::results`]; every sender's earliest end
-    /// is kept for [`Self::ending_by`]. Returns false if nothing changed.
-    pub(crate) fn end(&mut self, sender: &UserId, timestamp: MilliSecondsSinceUnixEpoch) -> bool {
-        let mut changed = false;
+    /// The first end decides [`Self::results`]; every end is kept for
+    /// [`Self::ending_by`]. The homeserver's echo of an end of our own
+    /// replaces its local echo, timed by this device's clock. Returns false if
+    /// nothing changed.
+    pub(crate) fn end(
+        &mut self,
+        sender: &UserId,
+        timestamp: MilliSecondsSinceUnixEpoch,
+        local: bool,
+    ) -> bool {
+        if self.endings.iter().any(|ending| {
+            ending.sender == sender && ending.timestamp == timestamp && ending.local == local
+        }) {
+            return false;
+        }
+        if !local {
+            let replaced: Vec<_> = self
+                .endings
+                .iter()
+                .filter(|ending| ending.local && ending.sender == sender)
+                .map(|ending| ending.timestamp)
+                .collect();
+            self.endings.retain(|ending| !(ending.local && ending.sender == sender));
+            if self.end_event_timestamp.is_some_and(|first| replaced.contains(&first)) {
+                self.end_event_timestamp = Some(timestamp);
+            }
+        }
+        self.endings.push(PollEnding { sender: sender.to_owned(), timestamp, local });
         if self.end_event_timestamp.is_none() {
             self.end_event_timestamp = Some(timestamp);
-            changed = true;
         }
-        match self.endings.iter_mut().find(|ending| ending.sender == sender) {
-            Some(ending) if timestamp < ending.timestamp => {
-                ending.timestamp = timestamp;
-                changed = true;
-            }
-            Some(_) => {}
-            None => {
-                self.endings.push(PollEnding { sender: sender.to_owned(), timestamp });
-                changed = true;
-            }
+        true
+    }
+
+    /// Takes back every end `sender` sent, because one was redacted or its
+    /// local echo was dropped; the caller ends the poll again with those of
+    /// the sender's ends that remain. The poll is open again once no end is
+    /// left.
+    pub(crate) fn unend(&mut self, sender: &UserId) {
+        let removed: Vec<_> = self
+            .endings
+            .iter()
+            .filter(|ending| ending.sender == sender)
+            .map(|ending| ending.timestamp)
+            .collect();
+        self.endings.retain(|ending| ending.sender != sender);
+        if self.end_event_timestamp.is_some_and(|first| removed.contains(&first)) {
+            self.end_event_timestamp = self.endings.iter().map(|ending| ending.timestamp).min();
         }
-        changed
     }
 
     /// The end that counts among those sent by the users `may_end` accepts:

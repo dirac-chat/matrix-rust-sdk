@@ -700,6 +700,17 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         timeline_action: TimelineAction,
         recycled_timeline_id: Option<TimelineUniqueId>,
     ) -> bool {
+        // The event cache redacts an event in place: one that aggregated on
+        // another (a poll's end, a vote) no longer does, whether or not the
+        // redaction itself reaches the timeline.
+        if let TimelineAction::AddItem { content } = &timeline_action
+            && content.is_redacted()
+            && let Flow::Remote { event_id, .. } = &self.ctx.flow
+        {
+            let event_id = event_id.clone();
+            self.handle_aggregation_redaction(event_id);
+        }
+
         match timeline_action {
             TimelineAction::AddItem { content } => {
                 if self.ctx.should_add_new_items {
