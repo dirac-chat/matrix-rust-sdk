@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -226,6 +227,17 @@ impl<'a> IndexeddbMediaStoreTransaction<'a> {
             self.delete_media_content_by_id(key.content_id()).await?;
         }
         self.delete_media_metadata_by_content_size(ignore_policy, range).await
+    }
+
+    /// Delete all [`MediaMetadata`] and [`MediaContent`] stored with
+    /// [`IgnoreMediaRetentionPolicy::Yes`] from IndexedDB
+    pub async fn delete_pinned_media(&self) -> Result<(), TransactionError> {
+        let ignore_policy = IgnoreMediaRetentionPolicy::Yes;
+        let (_, lower, _) =
+            IndexedMediaMetadataContentSizeKey::lower_key_components_with_prefix(ignore_policy);
+        let (_, upper, _) =
+            IndexedMediaMetadataContentSizeKey::upper_key_components_with_prefix(ignore_policy);
+        self.delete_media_by_content_size(ignore_policy, (lower, upper)).await
     }
 
     /// Delete [`MediaMetadata`] and [`MediaContent`] that matches the given

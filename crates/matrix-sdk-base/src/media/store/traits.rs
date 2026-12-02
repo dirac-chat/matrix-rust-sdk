@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 Kévin Commaille
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -111,6 +112,14 @@ pub trait MediaStore: AsyncTraitDeps {
     ///
     /// - `uri` - The `MxcUri` of the media files.
     async fn remove_media_content_for_uri(&self, uri: &MxcUri) -> Result<(), Self::Error>;
+
+    /// Remove the content of every media file that was stored, or later
+    /// marked, with [`IgnoreMediaRetentionPolicy::Yes`].
+    ///
+    /// The send queue keeps the files it hasn't uploaded yet that way, so this
+    /// removes the files of every queued upload, including those whose
+    /// request was never saved.
+    async fn remove_pinned_media_content(&self) -> Result<(), Self::Error>;
 
     /// Set the `MediaRetentionPolicy` to use for deciding whether to store or
     /// keep media content.
@@ -344,6 +353,10 @@ impl<T: MediaStore> MediaStore for EraseMediaStoreError<T> {
 
     async fn remove_media_content_for_uri(&self, uri: &MxcUri) -> Result<(), Self::Error> {
         self.0.remove_media_content_for_uri(uri).await.map_err(Into::into)
+    }
+
+    async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
+        self.0.remove_pinned_media_content().await.map_err(Into::into)
     }
 
     async fn set_media_retention_policy(

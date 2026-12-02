@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -423,6 +424,16 @@ impl MediaStore for SqliteMediaStore {
 
         let conn = self.write().await?;
         conn.execute("DELETE FROM media WHERE uri = ?", (uri,)).await?;
+
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
+    async fn remove_pinned_media_content(&self) -> Result<()> {
+        let _timer = timer!("method");
+
+        let conn = self.write().await?;
+        conn.execute("DELETE FROM media WHERE ignore_policy IS TRUE", ()).await?;
 
         Ok(())
     }

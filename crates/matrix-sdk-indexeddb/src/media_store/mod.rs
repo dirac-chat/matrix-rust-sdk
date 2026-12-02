@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -226,6 +227,18 @@ impl MediaStore for IndexeddbMediaStore {
             TransactionMode::Readwrite,
         )?;
         transaction.delete_media_by_uri(uri).await?;
+        transaction.commit().await.map_err(Into::into)
+    }
+
+    #[instrument(skip_all)]
+    async fn remove_pinned_media_content(&self) -> Result<(), IndexeddbMediaStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(
+            &[MediaMetadata::OBJECT_STORE, MediaContent::OBJECT_STORE],
+            TransactionMode::Readwrite,
+        )?;
+        transaction.delete_pinned_media().await?;
         transaction.commit().await.map_err(Into::into)
     }
 

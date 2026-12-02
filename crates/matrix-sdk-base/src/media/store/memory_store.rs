@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -188,6 +189,11 @@ impl MediaStore for MemoryMediaStore {
             inner.media.remove(position);
         }
 
+        Ok(())
+    }
+
+    async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
+        self.inner.write().unwrap().media.retain(|media_content| !media_content.ignore_policy);
         Ok(())
     }
 
