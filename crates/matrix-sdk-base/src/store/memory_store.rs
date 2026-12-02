@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -974,7 +975,17 @@ impl StateStore for MemoryStore {
     }
 
     async fn load_rooms_with_unsent_requests(&self) -> Result<Vec<OwnedRoomId>, Self::Error> {
-        Ok(self.inner.read().unwrap().send_queue_events.keys().cloned().collect())
+        let inner = self.inner.read().unwrap();
+        let requests = inner.send_queue_events.iter().map(|(room, list)| (room, list.is_empty()));
+        let dependents =
+            inner.dependent_send_queue_events.iter().map(|(room, list)| (room, list.is_empty()));
+        Ok(requests
+            .chain(dependents)
+            .filter(|(_, empty)| !empty)
+            .map(|(room, _)| room.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
     }
 
     async fn save_dependent_queued_request(

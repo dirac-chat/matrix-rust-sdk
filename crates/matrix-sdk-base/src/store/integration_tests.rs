@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! Trait and macro of integration tests for StateStore implementations.
 
 use std::{
@@ -121,6 +122,9 @@ pub trait StateStoreIntegrationTests {
     async fn test_send_queue_sticky_events(&self) -> TestResult;
     /// Test an update to a send queue dependent request.
     async fn test_update_send_queue_dependent(&self) -> TestResult;
+    /// Test that rooms with dependent requests only are listed as rooms with
+    /// unsent requests.
+    async fn test_send_queue_rooms_with_dependents_only(&self) -> TestResult;
     /// Test saving/restoring the supported versions of the server.
     async fn test_supported_versions_saving(&self) -> TestResult;
     /// Test saving/restoring the well-known info of the server.
@@ -1878,6 +1882,84 @@ impl StateStoreIntegrationTests for DynStateStore {
         Ok(())
     }
 
+    async fn test_send_queue_rooms_with_dependents_only(&self) -> TestResult {
+        let room_id = room_id!("!test_send_queue_dependents_only:localhost");
+        let other_room_id = room_id!("!test_send_queue_dependents_only_other:localhost");
+
+        // A request and a request that depends on it.
+        let txn = TransactionId::new();
+        let event =
+            SerializableEventContent::new(&RoomMessageEventContent::text_plain("hey").into())?;
+        self.save_send_queue_request(
+            room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            event.clone().into(),
+            0,
+        )
+        .await?;
+
+        let child_txn = ChildTransactionId::new();
+        self.save_dependent_queued_request(
+            room_id,
+            &txn,
+            child_txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            DependentQueuedRequestKind::ReactEvent { key: "👍".to_owned() },
+        )
+        .await?;
+
+        // A room with a request whose dependents are all gone isn't listed.
+        let other_txn = TransactionId::new();
+        let other_event =
+            SerializableEventContent::new(&RoomMessageEventContent::text_plain("ho").into())?;
+        self.save_send_queue_request(
+            other_room_id,
+            other_txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            other_event.into(),
+            0,
+        )
+        .await?;
+        let other_child_txn = ChildTransactionId::new();
+        self.save_dependent_queued_request(
+            other_room_id,
+            &other_txn,
+            other_child_txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            DependentQueuedRequestKind::RedactEventWithReason { reason: None },
+        )
+        .await?;
+        assert!(self.remove_dependent_queued_request(other_room_id, &other_child_txn).await?);
+        assert!(self.remove_send_queue_request(other_room_id, &other_txn).await?);
+
+        // The parent was sent and removed, as the send queue does it, before
+        // the dependent request was promoted: as if the client had stopped in
+        // between.
+        self.mark_dependent_queued_requests_as_ready(
+            room_id,
+            &txn,
+            SentRequestKey::Event {
+                event_id: owned_event_id!("$1"),
+                event: event.raw().0.clone(),
+                event_type: event.raw().1.to_owned(),
+            },
+        )
+        .await?;
+        assert!(self.remove_send_queue_request(room_id, &txn).await?);
+        assert!(self.load_send_queue_requests(room_id).await?.is_empty());
+
+        // The room is still listed, so that the dependent request is sent.
+        let rooms = self.load_rooms_with_unsent_requests().await?;
+        assert_eq!(rooms, vec![room_id.to_owned()]);
+
+        // Once the dependent request is gone, the room isn't listed anymore.
+        assert!(self.remove_dependent_queued_request(room_id, &child_txn).await?);
+        assert!(self.load_rooms_with_unsent_requests().await?.is_empty());
+
+        Ok(())
+    }
+
     async fn test_send_queue_dependents(&self) -> TestResult {
         let room_id = room_id!("!test_send_queue_dependents:localhost");
 
@@ -2731,6 +2813,12 @@ macro_rules! statestore_integration_tests {
             async fn test_update_send_queue_dependent() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_update_send_queue_dependent().await
+            }
+
+            #[async_test]
+            async fn test_send_queue_rooms_with_dependents_only() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_send_queue_rooms_with_dependents_only().await
             }
 
             #[async_test]

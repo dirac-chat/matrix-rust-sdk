@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -525,6 +526,22 @@ impl SqliteStateStore {
         }
 
         if to == Some(17) {
+            return Ok(());
+        }
+
+        if from < 18 {
+            debug!("Upgrading database to version 18");
+            conn.with_immediate_transaction(move |txn| {
+                // Run the migration.
+                txn.execute_batch(include_str!(
+                    "../migrations/state_store/016_dependent_send_queue_room_id.sql"
+                ))?;
+                txn.set_db_version(18)
+            })
+            .await?;
+        }
+
+        if to == Some(18) {
             return Ok(());
         }
 
@@ -2341,9 +2358,14 @@ impl StateStore for SqliteStateStore {
         let res: Vec<Vec<u8>> = self
             .read()
             .await?
-            .prepare("SELECT room_id_val FROM send_queue_events", |mut stmt| {
-                stmt.query(())?.mapped(|row| row.get(0)).collect()
-            })
+            .prepare(
+                // Rooms with dependent requests only are listed too; see the
+                // trait's documentation.
+                "SELECT room_id_val FROM send_queue_events
+                 UNION ALL
+                 SELECT room_id_val FROM dependent_send_queue_events WHERE room_id_val IS NOT NULL",
+                |mut stmt| stmt.query(())?.mapped(|row| row.get(0)).collect(),
+            )
             .await?;
 
         // So we collect the results into a `BTreeSet` to perform the
@@ -2364,6 +2386,7 @@ impl StateStore for SqliteStateStore {
         created_at: MilliSecondsSinceUnixEpoch,
         content: DependentQueuedRequestKind,
     ) -> Result<()> {
+        let room_id_value = self.serialize_value(&room_id.to_owned())?;
         let room_id = self.encode_key(keys::DEPENDENTS_SEND_QUEUE, room_id);
         let content = self.serialize_json(&content)?;
 
@@ -2377,11 +2400,12 @@ impl StateStore for SqliteStateStore {
             .with_immediate_transaction(move |txn| {
                 txn.prepare_cached(
                     r#"INSERT INTO dependent_send_queue_events
-                         (room_id, parent_transaction_id, own_transaction_id, content, created_at)
-                       VALUES (?, ?, ?, ?, ?)"#,
+                         (room_id, room_id_val, parent_transaction_id, own_transaction_id, content, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?)"#,
                 )?
                 .execute((
                     room_id,
+                    room_id_value,
                     parent_txn_id,
                     own_txn_id,
                     content,

@@ -403,6 +403,23 @@ impl IndexeddbStateStore {
         deserialize_value(self.store_cipher.as_deref(), event)
     }
 
+    /// Deserialize the dependent requests of a room.
+    fn deserialize_dependents(&self, value: &JsValue) -> Result<Vec<DependentQueuedRequest>> {
+        Ok(self.deserialize_value::<PersistedDependentQueue>(value)?.into_requests())
+    }
+
+    /// Serialize the dependent requests of a room, with the room's id.
+    fn serialize_dependents(
+        &self,
+        room_id: &RoomId,
+        requests: Vec<DependentQueuedRequest>,
+    ) -> Result<JsValue> {
+        self.serialize_value(&PersistedDependentQueue::WithRoom {
+            room_id: room_id.to_owned(),
+            requests,
+        })
+    }
+
     fn encode_key<T>(&self, table_name: &str, key: T) -> JsValue
     where
         T: SafeEncode,
@@ -524,6 +541,25 @@ impl IndexeddbStateStore {
             StateStoreDataKey::RetentionConfiguration => {
                 self.encode_key(keys::KV, StateStoreDataKey::RETENTION_CONFIGURATION)
             }
+        }
+    }
+}
+
+/// The dependent requests of a room, as stored.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+enum PersistedDependentQueue {
+    /// With the room's id, so that rooms with dependent requests only can be
+    /// listed (see [`StateStore::load_rooms_with_unsent_requests`]).
+    WithRoom { room_id: OwnedRoomId, requests: Vec<DependentQueuedRequest> },
+    /// Saved before the room's id was stored with the requests.
+    Bare(Vec<DependentQueuedRequest>),
+}
+
+impl PersistedDependentQueue {
+    fn into_requests(self) -> Vec<DependentQueuedRequest> {
+        match self {
+            Self::WithRoom { requests, .. } | Self::Bare(requests) => requests,
         }
     }
 }
@@ -1829,13 +1865,13 @@ impl_state_store!({
     async fn load_rooms_with_unsent_requests(&self) -> Result<Vec<OwnedRoomId>> {
         let tx = self
             .inner
-            .transaction(keys::ROOM_SEND_QUEUE)
-            .with_mode(TransactionMode::Readwrite)
+            .transaction([keys::ROOM_SEND_QUEUE, keys::DEPENDENT_SEND_QUEUE])
+            .with_mode(TransactionMode::Readonly)
             .build()?;
 
         let obj = tx.object_store(keys::ROOM_SEND_QUEUE)?;
 
-        let all_entries = obj
+        let mut all_entries = obj
             .get_all()
             .await?
             .map(|item| self.deserialize_value::<Vec<PersistedQueuedRequest>>(&item?))
@@ -1843,6 +1879,19 @@ impl_state_store!({
             .into_iter()
             .flat_map(|vec| vec.into_iter().map(|item| item.room_id))
             .collect::<BTreeSet<_>>();
+
+        // Rooms with dependent requests only are listed too; see the trait's
+        // documentation. Requests saved before the room's id was stored with
+        // them can't be listed.
+        let dependents = tx.object_store(keys::DEPENDENT_SEND_QUEUE)?;
+        for item in dependents.get_all().await? {
+            if let PersistedDependentQueue::WithRoom { room_id, requests } =
+                self.deserialize_value(&item?)?
+                && !requests.is_empty()
+            {
+                all_entries.insert(room_id);
+            }
+        }
 
         Ok(all_entries.into_iter().collect())
     }
@@ -1869,10 +1918,8 @@ impl_state_store!({
         // previous vector for this room, or create an empty one.
         let prev = obj.get(&encoded_key).await?;
 
-        let mut prev = prev.map_or_else(
-            || Ok(Vec::new()),
-            |val| self.deserialize_value::<Vec<DependentQueuedRequest>>(&val),
-        )?;
+        let mut prev =
+            prev.map_or_else(|| Ok(Vec::new()), |val| self.deserialize_dependents(&val))?;
 
         // Push the new request.
         prev.push(DependentQueuedRequest {
@@ -1884,7 +1931,7 @@ impl_state_store!({
         });
 
         // Save the new vector into db.
-        obj.put(&self.serialize_value(&prev)?).with_key(encoded_key).build()?;
+        obj.put(&self.serialize_dependents(room_id, prev)?).with_key(encoded_key).build()?;
 
         tx.commit().await?;
 
@@ -1911,10 +1958,8 @@ impl_state_store!({
         // previous vector for this room, or create an empty one.
         let prev = obj.get(&encoded_key).await?;
 
-        let mut prev = prev.map_or_else(
-            || Ok(Vec::new()),
-            |val| self.deserialize_value::<Vec<DependentQueuedRequest>>(&val),
-        )?;
+        let mut prev =
+            prev.map_or_else(|| Ok(Vec::new()), |val| self.deserialize_dependents(&val))?;
 
         // Modify the dependent request, if found.
         let mut found = false;
@@ -1927,7 +1972,7 @@ impl_state_store!({
         }
 
         if found {
-            obj.put(&self.serialize_value(&prev)?).with_key(encoded_key).build()?;
+            obj.put(&self.serialize_dependents(room_id, prev)?).with_key(encoded_key).build()?;
             tx.commit().await?;
         }
 
@@ -1954,10 +1999,8 @@ impl_state_store!({
         // previous vector for this room, or create an empty one.
         let prev = obj.get(&encoded_key).await?;
 
-        let mut prev = prev.map_or_else(
-            || Ok(Vec::new()),
-            |val| self.deserialize_value::<Vec<DependentQueuedRequest>>(&val),
-        )?;
+        let mut prev =
+            prev.map_or_else(|| Ok(Vec::new()), |val| self.deserialize_dependents(&val))?;
 
         // Modify all requests that match.
         let mut num_updated = 0;
@@ -1967,7 +2010,7 @@ impl_state_store!({
         }
 
         if num_updated > 0 {
-            obj.put(&self.serialize_value(&prev)?).with_key(encoded_key).build()?;
+            obj.put(&self.serialize_dependents(room_id, prev)?).with_key(encoded_key).build()?;
             tx.commit().await?;
         }
 
@@ -1992,14 +2035,16 @@ impl_state_store!({
         // We store an encoded vector of the dependent requests. Reload the
         // previous vector for this room.
         if let Some(val) = obj.get(&encoded_key).await? {
-            let mut prev = self.deserialize_value::<Vec<DependentQueuedRequest>>(&val)?;
+            let mut prev = self.deserialize_dependents(&val)?;
             if let Some(pos) = prev.iter().position(|item| item.own_transaction_id == *txn_id) {
                 prev.remove(pos);
 
                 if prev.is_empty() {
                     obj.delete(&encoded_key).build()?;
                 } else {
-                    obj.put(&self.serialize_value(&prev)?).with_key(encoded_key).build()?;
+                    obj.put(&self.serialize_dependents(room_id, prev)?)
+                        .with_key(encoded_key)
+                        .build()?;
                 }
 
                 tx.commit().await?;
@@ -2026,10 +2071,7 @@ impl_state_store!({
             .get(&encoded_key)
             .await?;
 
-        prev.map_or_else(
-            || Ok(Vec::new()),
-            |val| self.deserialize_value::<Vec<DependentQueuedRequest>>(&val),
-        )
+        prev.map_or_else(|| Ok(Vec::new()), |val| self.deserialize_dependents(&val))
     }
 
     async fn upsert_thread_subscriptions(

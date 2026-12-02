@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -425,7 +426,12 @@ pub trait StateStore: AsyncTraitDeps {
         error: Option<QueueWedgeError>,
     ) -> Result<(), Self::Error>;
 
-    /// Loads all the rooms which have any pending requests in their send queue.
+    /// Loads all the rooms which have any pending requests in their send queue,
+    /// or any dependent requests.
+    ///
+    /// A room can be left with dependent requests only, when the client stops
+    /// between the end of a request and the promotion of the requests that
+    /// depend on it; it must still be listed, so that they are sent.
     async fn load_rooms_with_unsent_requests(&self) -> Result<Vec<OwnedRoomId>, Self::Error>;
 
     /// Add a new entry to the list of dependent send queue requests for a
