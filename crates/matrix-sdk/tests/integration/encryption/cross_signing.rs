@@ -783,7 +783,7 @@ async fn test_refused_reset_keeps_the_identity() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(refusal.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(403).set_body_json(
+            .respond_with(ResponseTemplate::new(403).set_body_json(
                 serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "No." }),
             ))
             .with_priority(1)
@@ -815,7 +815,7 @@ async fn test_reset_that_never_arrived_is_not_committed_after_a_restart() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(lost.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
             .with_priority(1)
             .mount(server.server())
             .await;
@@ -866,7 +866,7 @@ async fn test_second_reset_fails_while_an_earlier_one_is_unsettled() {
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
         .and(offline.matcher())
-        .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+        .respond_with(ResponseTemplate::new(400).set_body_json(
             serde_json::json!({ "errcode": "M_UNKNOWN", "error": "offline" }),
         ))
         .with_priority(1)
@@ -876,7 +876,7 @@ async fn test_second_reset_fails_while_an_earlier_one_is_unsettled() {
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
         .and(password.matcher())
-        .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "flows": [{ "stages": ["m.login.password"] }],
             "params": {},
             "session": "second",
@@ -960,7 +960,7 @@ async fn test_reset_that_failed_before_arriving_is_an_error() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(unreachable.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(502))
+            .respond_with(ResponseTemplate::new(502))
             .with_priority(1)
             .mount(server.server())
             .await;
@@ -1034,7 +1034,7 @@ async fn test_pending_reset_is_forgotten_when_another_device_reset() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(lost.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
             .with_priority(1)
             .mount(server.server())
             .await;
@@ -1075,7 +1075,7 @@ async fn test_identity_replaced_while_the_user_approved_is_ignored() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(approval.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
                 "flows": [{ "stages": ["m.login.password"] }],
                 "params": {},
                 "session": "dummy",
@@ -1128,7 +1128,7 @@ async fn test_cancelled_reset_whose_upload_may_have_arrived_is_kept() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
             .and(approval.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
                 "flows": [{ "stages": ["m.login.password"] }],
                 "params": {},
                 "session": "dummy",
@@ -1167,7 +1167,7 @@ async fn reset_waiting_for_the_password(
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
         .and(approval.matcher())
-        .respond_with(wiremock::ResponseTemplate::new(401).set_body_json(serde_json::json!({
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
             "flows": [{ "stages": ["m.login.password"] }],
             "params": {},
             "session": "dummy",
@@ -1335,7 +1335,7 @@ async fn test_signatures_of_a_reset_go_out_after_a_restart() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/signatures/upload"))
             .and(lost.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
             .with_priority(1)
             .mount(server.server())
             .await;
@@ -1368,7 +1368,7 @@ async fn test_rate_limited_signatures_of_a_reset_go_out_after_a_restart() {
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/signatures/upload"))
             .and(limited.matcher())
-            .respond_with(wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
                 "errcode": "M_LIMIT_EXCEEDED",
                 "error": "Too many requests",
                 "retry_after_ms": 2000,
