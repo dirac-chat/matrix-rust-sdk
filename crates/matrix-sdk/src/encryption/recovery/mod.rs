@@ -106,6 +106,7 @@ use ruma::{
 };
 use serde_json::{json, value::to_raw_value};
 use tracing::{error, info, instrument, warn};
+use zeroize::Zeroize;
 
 #[cfg(doc)]
 use crate::encryption::{backups::Backups, secret_storage::SecretStorage};
@@ -508,18 +509,35 @@ impl Recovery {
     /// that an exit interrupted.
     #[instrument(skip_all)]
     pub async fn stage_key(&self, passphrase: Option<&str>) -> Result<StagedKey> {
+        self.stage(passphrase, true).await
+    }
+
+    /// Changed for Dirac: [`Recovery::stage_key()`] for the new identity of
+    /// a reset, while the old key, its secrets and the key backup stay as
+    /// they are. The backup this device knows is not compared with the
+    /// server's: [`Recovery::restage_backup_key()`] stores the key of the
+    /// backup made for the new identity under the new key, before it is
+    /// confirmed.
+    #[instrument(skip_all)]
+    pub async fn stage_key_after_reset(&self, passphrase: Option<&str>) -> Result<StagedKey> {
+        self.stage(passphrase, false).await
+    }
+
+    async fn stage(&self, passphrase: Option<&str>, compare_backup: bool) -> Result<StagedKey> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
         self.resume_key_change_locked().await?;
 
         // The backup key the device holds is stored under the new key: one
         // that another client replaced would take the place of the right one.
         let backups = self.client.encryption().backups();
-        backups.follow_server().await?;
-        if matches!(
-            backups.compare_stored_key().await?,
-            StoredBackupKey::Differs | StoredBackupKey::BackupGone
-        ) {
-            return Err(RecoveryError::BackupChangedElsewhere);
+        if compare_backup {
+            backups.follow_server().await?;
+            if matches!(
+                backups.compare_stored_key().await?,
+                StoredBackupKey::Differs | StoredBackupKey::BackupGone
+            ) {
+                return Err(RecoveryError::BackupChangedElsewhere);
+            }
         }
 
         let secret_storage = self.client.encryption().secret_storage();
@@ -554,14 +572,14 @@ impl Recovery {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
         let change = self.key_change(key_id).await?;
 
-        // Only the client that made the key holds it; another one's change is
-        // not this one's to confirm.
-        let key = self.client.inner.e2ee.staged_recovery_key.lock().clone();
-        let Some(key) = key.filter(|key| key.key_id() == change.new) else {
-            return Err(RecoveryError::NoKeyChange);
-        };
-        let store = SecretStore::with_key(self.client.clone(), key);
-        let refusal = if !store.reads_everything_of(&change.old, Self::KNOWN_SECRETS).await? {
+        let store = SecretStore::with_key(self.client.clone(), self.staged_key(&change)?);
+        // The key of a backup that is gone recovers nothing.
+        let secrets: Vec<_> = Self::KNOWN_SECRETS
+            .iter()
+            .filter(|name| change.backup.is_some() || **name != SecretName::RecoveryKey)
+            .cloned()
+            .collect();
+        let refusal = if !store.reads_everything_of(&change.old, &secrets).await? {
             Some(RecoveryError::StagedKeyIncomplete)
         } else if self.client.encryption().backups().current_version_id().await? != change.backup
         {
@@ -577,6 +595,43 @@ impl Recovery {
 
         self.client.encryption().secret_storage().make_default(&change.new).await?;
         self.finish_key_change(&change).await
+    }
+
+    /// Changed for Dirac: stores the backup key this device holds under the
+    /// new key of the change in progress, in place of the one staged with it,
+    /// and records the current backup as the one the change is for: for the
+    /// new key backup of an identity reset, see
+    /// [`Recovery::stage_key_after_reset()`].
+    #[instrument(skip_all)]
+    pub async fn restage_backup_key(&self, key_id: &str) -> Result<()> {
+        let _guard = self.client.locks().recovery_key_change_lock.lock().await;
+        let mut change = self.key_change(key_id).await?;
+        let store = SecretStore::with_key(self.client.clone(), self.staged_key(&change)?);
+
+        let backups = self.client.encryption().backups();
+        if backups.compare_stored_key().await? != StoredBackupKey::Matches {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        }
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
+        let keys = olm.backup_machine().get_backup_keys().await.map_err(crate::Error::from)?;
+        let Some(decryption_key) = keys.decryption_key else {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        };
+        let mut secret = decryption_key.to_base64();
+        let stored = store.put_secret(SecretName::RecoveryKey, &secret).await;
+        secret.zeroize();
+        stored?;
+
+        change.backup = backups.current_version_id().await?;
+        self.save_key_change(Some(&change)).await
+    }
+
+    /// The key of the change, which only the client that made it holds:
+    /// another one's change is not this one's to confirm.
+    fn staged_key(&self, change: &KeyChange) -> Result<SecretStorageKey> {
+        let key = self.client.inner.e2ee.staged_recovery_key.lock().clone();
+        key.filter(|key| key.key_id() == change.new).ok_or(RecoveryError::NoKeyChange)
     }
 
     /// Changed for Dirac: drops the key [`Recovery::stage_key()`] made: its

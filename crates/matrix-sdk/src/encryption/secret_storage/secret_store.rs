@@ -478,10 +478,20 @@ impl SecretStore {
         self.client.keys_query(&request_id, request.device_keys).await?;
 
         // Let's now try to import our private cross-signing keys.
-        let status = olm_machine
-            .import_cross_signing_keys(export)
-            .await
-            .map_err(SecretStorageError::from_secret_import_error)?;
+        let status = match olm_machine.import_cross_signing_keys(export).await {
+            Ok(status) => status,
+            Err(error) => {
+                // Changed for Dirac: the backup key is read all the same. The
+                // cross-signing keys the store holds can be stale while its
+                // backup key is not: after an identity reset whose new
+                // recovery key was not saved yet, the old key still recovers
+                // the room keys of the backup.
+                if let Err(backup_error) = self.maybe_enable_backups().await {
+                    warn!("Could not enable backups after a failed import: {backup_error:?}");
+                }
+                return Err(SecretStorageError::from_secret_import_error(error));
+            }
+        };
 
         Span::current().record("cross_signing_status", debug(&status));
 
