@@ -420,6 +420,16 @@ fn is_refusal(error: &HttpError) -> bool {
     error.as_client_api_error().is_some_and(|error| error.status_code.is_client_error())
 }
 
+/// Changed for Dirac: whether a refusal is for good: not a rate limit, a
+/// timeout or a lost login, after which the same request may still go
+/// through.
+fn is_final_refusal(error: &HttpError) -> bool {
+    is_refusal(error)
+        && !error
+            .as_client_api_error()
+            .is_some_and(|error| matches!(error.status_code.as_u16(), 401 | 408 | 429))
+}
+
 /// Changed for Dirac: the request that uploads the signatures of a new
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
@@ -2596,7 +2606,8 @@ impl Encryption {
     ///
     /// Until they went out, the store has them as owed, and the next start
     /// sends them, see [`OlmMachine::owed_reset_signatures()`]. A refusal
-    /// ends that too: the same signatures would be refused again.
+    /// for good ends that too: the same signatures would be refused again.
+    /// A rate limit, a timeout or a lost login does not.
     async fn upload_reset_signatures(
         &self,
         olm: &OlmMachine,
@@ -2604,7 +2615,7 @@ impl Encryption {
     ) -> Result<()> {
         match self.client.send(upload_signatures_req).await {
             Ok(_) => olm.reset_signatures_uploaded().await?,
-            Err(error) if is_refusal(&error) => {
+            Err(error) if is_final_refusal(&error) => {
                 olm.reset_signatures_uploaded().await?;
                 return Err(error.into());
             }

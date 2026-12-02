@@ -1353,6 +1353,38 @@ async fn test_signatures_of_a_reset_go_out_after_a_restart() {
     assert!(holds_its_identity(&client).await);
 }
 
+/// The homeserver takes the keys of a reset and turns the signatures of the
+/// new identity away for now, under its rate limit. They stay owed, and go
+/// out after a restart.
+#[async_test]
+async fn test_rate_limited_signatures_of_a_reset_go_out_after_a_restart() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let limited = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/signatures/upload"))
+            .and(limited.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 2000,
+            })))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().reset_cross_signing().await.expect_err("the signatures wait");
+    }
+    drop(client);
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    assert_ne!(own_master_key(&client).await, old_key);
+    assert!(holds_its_identity(&client).await);
+}
+
 /// A reset started while another one uploads its keys waits for that upload:
 /// the store keeps the new identity of one reset. The homeserver took the
 /// first reset's keys, and the second one replaces that identity.
