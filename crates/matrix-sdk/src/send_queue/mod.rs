@@ -1563,6 +1563,14 @@ impl RoomSendQueue {
         self.inner.locally_enabled.load(Ordering::SeqCst)
     }
 
+    /// Changed for Dirac: makes the next media or gallery request fail at its
+    /// `write`th write to the queue, counting from zero. For tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_media_write(&self, write: usize) {
+        *self.inner.queue.fail_media_write.lock() = Some(write);
+    }
+
     /// Set the locally enabled flag for this room queue.
     pub fn set_enabled(&self, enabled: bool) {
         self.inner.locally_enabled.store(enabled, Ordering::SeqCst);
@@ -1795,6 +1803,76 @@ struct QueueStorage {
     /// others do. Since we access the thumbnails by their index within the
     /// gallery, the vector needs to hold optional usize's.
     thumbnail_file_sizes: Arc<SyncMutex<HashMap<OwnedTransactionId, Vec<Option<usize>>>>>,
+
+    /// Changed for Dirac: for tests, the write of a media or gallery request
+    /// that fails, counting from zero.
+    #[cfg(any(test, feature = "testing"))]
+    fail_media_write: Arc<SyncMutex<Option<usize>>>,
+}
+
+/// Changed for Dirac: a media or gallery request that could not be queued.
+pub(super) struct PushMediaError {
+    pub(super) error: RoomSendQueueStorageError,
+    /// Some of the rows it wrote could not be taken back: the media they
+    /// name must stay, as a queued request may still need it.
+    pub(super) rows_left: bool,
+}
+
+/// Changed for Dirac: the rows a media or gallery request writes, recorded
+/// before each write, so that they can be taken back when a later one
+/// fails.
+#[derive(Default)]
+struct MediaRows {
+    requests: Vec<OwnedTransactionId>,
+    dependents: Vec<ChildTransactionId>,
+    #[cfg(any(test, feature = "testing"))]
+    fail_at: Option<usize>,
+}
+
+impl MediaRows {
+    #[cfg(any(test, feature = "testing"))]
+    fn check(&self) -> Result<(), RoomSendQueueStorageError> {
+        if self.fail_at == Some(self.requests.len() + self.dependents.len()) {
+            return Err(StoreError::Backend("a write failed, as the test asked".into()).into());
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    fn check(&self) -> Result<(), RoomSendQueueStorageError> {
+        Ok(())
+    }
+
+    fn request(&mut self, txn: &TransactionId) -> Result<(), RoomSendQueueStorageError> {
+        self.check()?;
+        self.requests.push(txn.to_owned());
+        Ok(())
+    }
+
+    fn dependent(&mut self, txn: &ChildTransactionId) -> Result<(), RoomSendQueueStorageError> {
+        self.check()?;
+        self.dependents.push(txn.clone());
+        Ok(())
+    }
+
+    /// Removes every recorded row, the dependents first. Says whether all
+    /// of them are gone (a row that was never written counts as gone).
+    async fn take_back(&self, store: &DynStateStore, room_id: &RoomId) -> bool {
+        let mut all = true;
+        for txn in self.dependents.iter().rev() {
+            if let Err(error) = store.remove_dependent_queued_request(room_id, txn).await {
+                warn!(?error, "could not take back a dependent request of a failed attachment");
+                all = false;
+            }
+        }
+        for txn in self.requests.iter().rev() {
+            if let Err(error) = store.remove_send_queue_request(room_id, txn).await {
+                warn!(?error, "could not take back a request of a failed attachment");
+                all = false;
+            }
+        }
+        all
+    }
 }
 
 impl QueueStorage {
@@ -1810,6 +1888,18 @@ impl QueueStorage {
             room_id: room,
             store: StoreLock { client, being_sent: Default::default() },
             thumbnail_file_sizes: Default::default(),
+            #[cfg(any(test, feature = "testing"))]
+            fail_media_write: Default::default(),
+        }
+    }
+
+    /// Changed for Dirac: what records the rows of a media or gallery
+    /// request.
+    fn media_rows(&self) -> MediaRows {
+        MediaRows {
+            #[cfg(any(test, feature = "testing"))]
+            fail_at: self.fail_media_write.lock().take(),
+            ..Default::default()
         }
     }
 
@@ -2137,42 +2227,56 @@ impl QueueStorage {
         file_media_request: MediaRequestParameters,
         thumbnail: Option<QueueThumbnailInfo>,
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<(), RoomSendQueueStorageError> {
+    ) -> Result<(), PushMediaError> {
         let guard = self.store.lock().await;
-        let client = guard.client()?;
+        let client = guard.client().map_err(|error| PushMediaError { error, rows_left: false })?;
         let store = client.state_store();
 
         // There's only a single media to be sent, so it has at most one
         // thumbnail.
         let thumbnail_file_sizes = vec![thumbnail.as_ref().map(|t| t.file_size)];
 
-        let thumbnail_info = self
-            .push_thumbnail_and_media_uploads(
-                store,
-                &content_type,
-                send_event_txn.clone(),
-                created_at,
-                upload_file_txn.clone(),
-                file_media_request,
-                thumbnail,
-            )
-            .await?;
+        // Changed for Dirac: a failed write takes back the rows written
+        // before it, so that no request is left without the others.
+        let mut rows = self.media_rows();
+        let written = async {
+            let thumbnail_info = self
+                .push_thumbnail_and_media_uploads(
+                    store,
+                    &mut rows,
+                    &content_type,
+                    send_event_txn.clone(),
+                    created_at,
+                    upload_file_txn.clone(),
+                    file_media_request,
+                    thumbnail,
+                )
+                .await?;
 
-        // Push the dependent request for the event itself.
-        store
-            .save_dependent_queued_request(
-                &self.room_id,
-                &upload_file_txn,
-                send_event_txn.clone().into(),
-                created_at,
-                DependentQueuedRequestKind::FinishUpload {
-                    local_echo: Box::new(event),
-                    file_upload: upload_file_txn.clone(),
-                    thumbnail_info,
-                    extra_content,
-                },
-            )
-            .await?;
+            // Push the dependent request for the event itself.
+            let send_event_child: ChildTransactionId = send_event_txn.clone().into();
+            rows.dependent(&send_event_child)?;
+            store
+                .save_dependent_queued_request(
+                    &self.room_id,
+                    &upload_file_txn,
+                    send_event_child,
+                    created_at,
+                    DependentQueuedRequestKind::FinishUpload {
+                        local_echo: Box::new(event),
+                        file_upload: upload_file_txn.clone(),
+                        thumbnail_info,
+                        extra_content,
+                    },
+                )
+                .await?;
+            Ok::<_, RoomSendQueueStorageError>(())
+        }
+        .await;
+        if let Err(error) = written {
+            let rows_left = !rows.take_back(store, &self.room_id).await;
+            return Err(PushMediaError { error, rows_left });
+        }
 
         self.thumbnail_file_sizes.lock().insert(send_event_txn, thumbnail_file_sizes);
 
@@ -2191,131 +2295,153 @@ impl QueueStorage {
         created_at: MilliSecondsSinceUnixEpoch,
         item_queue_infos: Vec<GalleryItemQueueInfo>,
         extra_content: Option<serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<(), RoomSendQueueStorageError> {
+    ) -> Result<(), PushMediaError> {
         let guard = self.store.lock().await;
-        let client = guard.client()?;
+        let client = guard.client().map_err(|error| PushMediaError { error, rows_left: false })?;
         let store = client.state_store();
-
-        let mut finish_item_infos = Vec::with_capacity(item_queue_infos.len());
-        let mut thumbnail_file_sizes = Vec::with_capacity(item_queue_infos.len());
 
         let Some((first, rest)) = item_queue_infos.split_first() else {
             return Ok(());
         };
 
-        let GalleryItemQueueInfo {
-            content_type,
-            upload_file_txn,
-            file_media_request,
-            thumbnail,
-            extra_content: item_extra_content,
-        } = first;
+        // Changed for Dirac: a failed write takes back the rows written
+        // before it, so that no request is left without the others.
+        let mut rows = self.media_rows();
+        let written = async {
+            let mut finish_item_infos = Vec::with_capacity(item_queue_infos.len());
+            let mut thumbnail_file_sizes = Vec::with_capacity(item_queue_infos.len());
 
-        let thumbnail_info = self
-            .push_thumbnail_and_media_uploads(
-                store,
-                content_type,
-                send_event_txn.clone(),
-                created_at,
-                upload_file_txn.clone(),
-                file_media_request.clone(),
-                thumbnail.clone(),
-            )
-            .await?;
-
-        finish_item_infos.push(FinishGalleryItemInfo {
-            file_upload: upload_file_txn.clone(),
-            thumbnail_info,
-            extra_content: item_extra_content.clone(),
-        });
-        thumbnail_file_sizes.push(thumbnail.as_ref().map(|t| t.file_size));
-
-        let mut last_upload_file_txn = upload_file_txn.clone();
-
-        for item_queue_info in rest {
             let GalleryItemQueueInfo {
                 content_type,
                 upload_file_txn,
                 file_media_request,
                 thumbnail,
                 extra_content: item_extra_content,
-            } = item_queue_info;
+            } = first;
 
-            let thumbnail_info = if let Some(QueueThumbnailInfo {
-                finish_upload_thumbnail_info: thumbnail_info,
-                media_request_parameters: thumbnail_media_request,
-                content_type: thumbnail_content_type,
-                ..
-            }) = thumbnail
-            {
-                let upload_thumbnail_txn = thumbnail_info.txn.clone();
-
-                // Save the thumbnail upload request as a dependent request of
-                // the last file upload.
-                store
-                    .save_dependent_queued_request(
-                        &self.room_id,
-                        &last_upload_file_txn,
-                        upload_thumbnail_txn.clone().into(),
-                        created_at,
-                        DependentQueuedRequestKind::UploadFileOrThumbnail {
-                            content_type: thumbnail_content_type.to_string(),
-                            cache_key: thumbnail_media_request.clone(),
-                            related_to: send_event_txn.clone(),
-                            parent_is_thumbnail_upload: false,
-                        },
-                    )
-                    .await?;
-
-                last_upload_file_txn = upload_thumbnail_txn;
-
-                Some(thumbnail_info)
-            } else {
-                None
-            };
-
-            // Save the file upload as a dependent request of the previous
-            // upload.
-            store
-                .save_dependent_queued_request(
-                    &self.room_id,
-                    &last_upload_file_txn,
-                    upload_file_txn.clone().into(),
+            let thumbnail_info = self
+                .push_thumbnail_and_media_uploads(
+                    store,
+                    &mut rows,
+                    content_type,
+                    send_event_txn.clone(),
                     created_at,
-                    DependentQueuedRequestKind::UploadFileOrThumbnail {
-                        content_type: content_type.to_string(),
-                        cache_key: file_media_request.clone(),
-                        related_to: send_event_txn.clone(),
-                        parent_is_thumbnail_upload: thumbnail.is_some(),
-                    },
+                    upload_file_txn.clone(),
+                    file_media_request.clone(),
+                    thumbnail.clone(),
                 )
                 .await?;
 
             finish_item_infos.push(FinishGalleryItemInfo {
                 file_upload: upload_file_txn.clone(),
-                thumbnail_info: thumbnail_info.cloned(),
+                thumbnail_info,
                 extra_content: item_extra_content.clone(),
             });
             thumbnail_file_sizes.push(thumbnail.as_ref().map(|t| t.file_size));
 
-            last_upload_file_txn = upload_file_txn.clone();
-        }
+            let mut last_upload_file_txn = upload_file_txn.clone();
 
-        // Push the request for the event itself as a dependent request of the
-        // last file upload.
-        store
-            .save_dependent_queued_request(
-                &self.room_id,
-                &last_upload_file_txn,
-                send_event_txn.clone().into(),
-                created_at,
-                DependentQueuedRequestKind::FinishGallery {
-                    local_echo: Box::new(event),
-                    item_infos: finish_item_infos,
-                    extra_content,
-                },
-            )
-            .await?;
+            for item_queue_info in rest {
+                let GalleryItemQueueInfo {
+                    content_type,
+                    upload_file_txn,
+                    file_media_request,
+                    thumbnail,
+                    extra_content: item_extra_content,
+                } = item_queue_info;
+
+                let thumbnail_info = if let Some(QueueThumbnailInfo {
+                    finish_upload_thumbnail_info: thumbnail_info,
+                    media_request_parameters: thumbnail_media_request,
+                    content_type: thumbnail_content_type,
+                    ..
+                }) = thumbnail
+                {
+                    let upload_thumbnail_txn = thumbnail_info.txn.clone();
+
+                    // Save the thumbnail upload request as a dependent request of
+                    // the last file upload.
+                    let upload_thumbnail_child: ChildTransactionId =
+                        upload_thumbnail_txn.clone().into();
+                    rows.dependent(&upload_thumbnail_child)?;
+                    store
+                        .save_dependent_queued_request(
+                            &self.room_id,
+                            &last_upload_file_txn,
+                            upload_thumbnail_child,
+                            created_at,
+                            DependentQueuedRequestKind::UploadFileOrThumbnail {
+                                content_type: thumbnail_content_type.to_string(),
+                                cache_key: thumbnail_media_request.clone(),
+                                related_to: send_event_txn.clone(),
+                                parent_is_thumbnail_upload: false,
+                            },
+                        )
+                        .await?;
+
+                    last_upload_file_txn = upload_thumbnail_txn;
+
+                    Some(thumbnail_info)
+                } else {
+                    None
+                };
+
+                // Save the file upload as a dependent request of the previous
+                // upload.
+                let upload_file_child: ChildTransactionId = upload_file_txn.clone().into();
+                rows.dependent(&upload_file_child)?;
+                store
+                    .save_dependent_queued_request(
+                        &self.room_id,
+                        &last_upload_file_txn,
+                        upload_file_child,
+                        created_at,
+                        DependentQueuedRequestKind::UploadFileOrThumbnail {
+                            content_type: content_type.to_string(),
+                            cache_key: file_media_request.clone(),
+                            related_to: send_event_txn.clone(),
+                            parent_is_thumbnail_upload: thumbnail.is_some(),
+                        },
+                    )
+                    .await?;
+
+                finish_item_infos.push(FinishGalleryItemInfo {
+                    file_upload: upload_file_txn.clone(),
+                    thumbnail_info: thumbnail_info.cloned(),
+                    extra_content: item_extra_content.clone(),
+                });
+                thumbnail_file_sizes.push(thumbnail.as_ref().map(|t| t.file_size));
+
+                last_upload_file_txn = upload_file_txn.clone();
+            }
+
+            // Push the request for the event itself as a dependent request of the
+            // last file upload.
+            let send_event_child: ChildTransactionId = send_event_txn.clone().into();
+            rows.dependent(&send_event_child)?;
+            store
+                .save_dependent_queued_request(
+                    &self.room_id,
+                    &last_upload_file_txn,
+                    send_event_child,
+                    created_at,
+                    DependentQueuedRequestKind::FinishGallery {
+                        local_echo: Box::new(event),
+                        item_infos: finish_item_infos,
+                        extra_content,
+                    },
+                )
+                .await?;
+            Ok::<_, RoomSendQueueStorageError>(thumbnail_file_sizes)
+        }
+        .await;
+        let thumbnail_file_sizes = match written {
+            Ok(sizes) => sizes,
+            Err(error) => {
+                let rows_left = !rows.take_back(store, &self.room_id).await;
+                return Err(PushMediaError { error, rows_left });
+            }
+        };
 
         self.thumbnail_file_sizes.lock().insert(send_event_txn, thumbnail_file_sizes);
 
@@ -2330,6 +2456,7 @@ impl QueueStorage {
     async fn push_thumbnail_and_media_uploads(
         &self,
         store: &DynStateStore,
+        rows: &mut MediaRows,
         content_type: &Mime,
         send_event_txn: OwnedTransactionId,
         created_at: MilliSecondsSinceUnixEpoch,
@@ -2347,6 +2474,7 @@ impl QueueStorage {
             let upload_thumbnail_txn = thumbnail_info.txn.clone();
 
             // Save the thumbnail upload request.
+            rows.request(&upload_thumbnail_txn)?;
             store
                 .save_send_queue_request(
                     &self.room_id,
@@ -2366,11 +2494,13 @@ impl QueueStorage {
 
             // Save the file upload request as a dependent request of the
             // thumbnail upload.
+            let upload_file_child: ChildTransactionId = upload_file_txn.into();
+            rows.dependent(&upload_file_child)?;
             store
                 .save_dependent_queued_request(
                     &self.room_id,
                     &upload_thumbnail_txn,
-                    upload_file_txn.into(),
+                    upload_file_child,
                     created_at,
                     DependentQueuedRequestKind::UploadFileOrThumbnail {
                         content_type: content_type.to_string(),
@@ -2384,6 +2514,7 @@ impl QueueStorage {
             Ok(Some(thumbnail_info))
         } else {
             // Save the file upload as its own request, not a dependent one.
+            rows.request(&upload_file_txn)?;
             store
                 .save_send_queue_request(
                     &self.room_id,

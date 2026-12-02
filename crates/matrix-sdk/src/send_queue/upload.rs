@@ -356,10 +356,14 @@ impl RoomSendQueue {
                 extra_content.clone(),
             )
             .await;
-        if queued.is_err() {
-            RoomSendQueue::forget_cached_media(&room, &cached).await;
+        if let Err(failed) = queued {
+            // Changed for Dirac: the media goes only once no row of the
+            // request is left that would need it.
+            if !failed.rows_left {
+                RoomSendQueue::forget_cached_media(&room, &cached).await;
+            }
+            return Err(failed.error.into());
         }
-        queued?;
 
         trace!("manager sends a media to the background task");
 
@@ -521,10 +525,14 @@ impl RoomSendQueue {
                 extra_content.clone(),
             )
             .await;
-        if queued.is_err() {
-            RoomSendQueue::forget_cached_media(&room, &cached).await;
+        if let Err(failed) = queued {
+            // Changed for Dirac: the media goes only once no row of the
+            // request is left that would need it.
+            if !failed.rows_left {
+                RoomSendQueue::forget_cached_media(&room, &cached).await;
+            }
+            return Err(failed.error.into());
         }
-        queued?;
 
         trace!("manager sends a gallery to the background task");
 

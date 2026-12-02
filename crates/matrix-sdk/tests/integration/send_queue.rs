@@ -5808,8 +5808,10 @@ async fn test_send_raw_with_a_transaction_id() {
     assert!(sent.url.path().ends_with(txn.as_str()));
 }
 
-#[async_test]
-async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
+/// Changed for Dirac: a media store that refuses one content, as a full disk
+/// would, and remembers what it kept.
+mod refusing_media_store {
+    use super::*;
     use std::collections::BTreeMap;
 
     use matrix_sdk_base::media::store::{MediaRetentionPolicy, MediaStore, MediaStoreError};
@@ -5819,10 +5821,10 @@ async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
     /// Refuses to keep one content, as a full disk would, and remembers
     /// what it kept.
     #[derive(Debug)]
-    struct RefusingMediaStore {
-        inner: MemoryMediaStore,
-        refused: Vec<u8>,
-        kept: std::sync::Mutex<Vec<MediaRequestParameters>>,
+    pub(super) struct RefusingMediaStore {
+        pub(super) inner: MemoryMediaStore,
+        pub(super) refused: Vec<u8>,
+        pub(super) kept: std::sync::Mutex<Vec<MediaRequestParameters>>,
     }
 
     #[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
@@ -5928,6 +5930,11 @@ async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
             self.inner.media_sizes(uris).await
         }
     }
+}
+
+#[async_test]
+async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
+    use refusing_media_store::RefusingMediaStore;
 
     // The file fits, its thumbnail does not.
     let media_store = Arc::new(RefusingMediaStore {
@@ -6021,4 +6028,110 @@ async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
         }
         assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
     }
+}
+
+// Changed for Dirac: an attachment whose queueing fails after its first write
+// to the queue leaves no row and no media behind, and the queue goes on.
+#[async_test]
+async fn test_attachment_failing_after_its_first_queue_write_leaves_nothing() {
+    use refusing_media_store::RefusingMediaStore;
+
+    // The media store keeps everything, and says what it kept.
+    let media_store = Arc::new(RefusingMediaStore {
+        inner: MemoryMediaStore::new(),
+        refused: Vec::new(),
+        kept: Default::default(),
+    });
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://sdk.rs/media")).expect(0).mount().await;
+    mock.mock_room_send().ok(event_id!("$later")).mock_once().mount().await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    let thumbnail = Thumbnail {
+        data: b"thumbnail".to_vec(),
+        content_type: mime::IMAGE_JPEG,
+        height: uint!(13),
+        width: uint!(37),
+        size: uint!(42),
+    };
+    // The thumbnail's upload is written, and the file's, which depends on it,
+    // fails.
+    q.fail_next_media_write(1);
+    let result = q
+        .send_attachment(
+            "surprise.jpeg",
+            mime::IMAGE_JPEG,
+            b"hello world".to_vec(),
+            AttachmentConfig::new().thumbnail(Some(thumbnail)),
+        )
+        .await;
+    assert_matches!(
+        result,
+        Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::StateStoreError(_)))
+    );
+
+    // No row is left, and then no media: the file and the thumbnail were kept
+    // for a moment, and are gone.
+    let store = client.state_store();
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    let kept = media_store.kept.lock().unwrap().clone();
+    assert_eq!(kept.len(), 2);
+    for request in &kept {
+        assert!(media_store.get_media_content(request).await.unwrap().is_none());
+    }
+
+    // A gallery failing after its first write leaves nothing either.
+    #[cfg(feature = "unstable-msc4274")]
+    {
+        media_store.kept.lock().unwrap().clear();
+        let item = |data: &[u8]| GalleryItemInfo {
+            attachment_info: AttachmentInfo::Image(BaseImageInfo::default()),
+            content_type: mime::IMAGE_JPEG,
+            filename: "item.jpeg".into(),
+            data: data.to_vec(),
+            thumbnail: None,
+            caption: None,
+            extra_content: None,
+        };
+        q.fail_next_media_write(1);
+        let result = q
+            .send_gallery(GalleryConfig::new().add_item(item(b"first")).add_item(item(b"second")))
+            .await;
+        assert_matches!(
+            result,
+            Err(RoomSendQueueError::StorageError(RoomSendQueueStorageError::StateStoreError(_)))
+        );
+        assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+        assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+        let kept = media_store.kept.lock().unwrap().clone();
+        assert_eq!(kept.len(), 2);
+        for request in &kept {
+            assert!(media_store.get_media_content(request).await.unwrap().is_none());
+        }
+    }
+
+    // A later message is sent.
+    q.send(RoomMessageEventContent::text_plain("later").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "later" });
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$later") });
+    assert!(watch.is_empty());
 }
