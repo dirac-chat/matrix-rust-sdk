@@ -130,6 +130,9 @@ pub trait StateStoreIntegrationTests {
     /// the upload it depends on is still saved, as a client that stopped
     /// while marking the upload as sent leaves them.
     async fn test_send_queue_ready_media_dependent_with_its_parent(&self) -> TestResult;
+    /// Test that a room holds one request under a transaction ID: a second
+    /// one is refused, and the first kept.
+    async fn test_send_queue_one_request_per_transaction_id(&self) -> TestResult;
     /// Test saving/restoring the supported versions of the server.
     async fn test_supported_versions_saving(&self) -> TestResult;
     /// Test saving/restoring the well-known info of the server.
@@ -1965,6 +1968,52 @@ impl StateStoreIntegrationTests for DynStateStore {
         Ok(())
     }
 
+    async fn test_send_queue_one_request_per_transaction_id(&self) -> TestResult {
+        let room_id = room_id!("!test_send_queue_txn:localhost");
+        let other_room_id = room_id!("!test_send_queue_txn_other:localhost");
+        let txn = TransactionId::new();
+        let text = |body: &str| {
+            SerializableEventContent::new(&RoomMessageEventContent::text_plain(body).into())
+        };
+
+        self.save_send_queue_request(
+            room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            text("first")?.into(),
+            0,
+        )
+        .await?;
+        self.save_send_queue_request(
+            room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            text("second")?.into(),
+            0,
+        )
+        .await
+        .unwrap_err();
+
+        let pending = self.load_send_queue_requests(room_id).await?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].transaction_id, txn);
+        let deserialized = pending[0].as_event().unwrap().deserialize()?;
+        assert_let!(AnyMessageLikeEventContent::RoomMessage(content) = deserialized);
+        assert_eq!(content.body(), "first");
+
+        // Another room has its own transaction IDs.
+        self.save_send_queue_request(
+            other_room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            text("elsewhere")?.into(),
+            0,
+        )
+        .await?;
+        assert_eq!(self.load_send_queue_requests(other_room_id).await?.len(), 1);
+        Ok(())
+    }
+
     async fn test_send_queue_ready_media_dependent_with_its_parent(&self) -> TestResult {
         let room_id = room_id!("!test_send_queue_ready_media_dependent:localhost");
 
@@ -2904,6 +2953,12 @@ macro_rules! statestore_integration_tests {
             async fn test_send_queue_ready_media_dependent_with_its_parent() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_send_queue_ready_media_dependent_with_its_parent().await
+            }
+
+            #[async_test]
+            async fn test_send_queue_one_request_per_transaction_id() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_send_queue_one_request_per_transaction_id().await
             }
 
             #[async_test]

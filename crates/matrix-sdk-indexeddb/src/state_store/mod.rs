@@ -1740,6 +1740,14 @@ impl_state_store!({
             |val| self.deserialize_value::<Vec<PersistedQueuedRequest>>(&val),
         )?;
 
+        // A room holds one request under a transaction ID, as in the other
+        // stores.
+        if prev.iter().any(|request| request.transaction_id == transaction_id) {
+            return Err(IndexeddbStateStoreError::StoreError(StoreError::Backend(
+                "a request with this transaction ID is queued already".into(),
+            )));
+        }
+
         // Push the new request.
         prev.push(PersistedQueuedRequest {
             room_id: room_id.to_owned(),

@@ -877,13 +877,16 @@ impl StateStore for MemoryStore {
         kind: QueuedRequestKind,
         priority: usize,
     ) -> Result<(), Self::Error> {
-        self.inner
-            .write()
-            .unwrap()
-            .send_queue_events
-            .entry(room_id.to_owned())
-            .or_default()
-            .push(QueuedRequest { kind, transaction_id, error: None, priority, created_at });
+        let mut inner = self.inner.write().unwrap();
+        let requests = inner.send_queue_events.entry(room_id.to_owned()).or_default();
+        // A room holds one request under a transaction ID, as in the other
+        // stores.
+        if requests.iter().any(|request| request.transaction_id == transaction_id) {
+            return Err(StoreError::Backend(
+                "a request with this transaction ID is queued already".into(),
+            ));
+        }
+        requests.push(QueuedRequest { kind, transaction_id, error: None, priority, created_at });
         Ok(())
     }
 
