@@ -1,5 +1,9 @@
 // Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+use std::sync::Arc;
+
+use eyeball_im::VectorDiff;
 use fakes::poll_a2;
+use imbl::{Vector, vector};
 use matrix_sdk_test::{User, async_test};
 use ruma::{
     EventId, OwnedEventId, UserId, event_id,
@@ -12,7 +16,9 @@ use ruma::{
 use strass::assert_let;
 
 use crate::timeline::{
-    EventTimelineItem, MsgLikeContent, MsgLikeKind, event_item::PollState, tests::TestTimeline,
+    EventTimelineItem, MsgLikeContent, MsgLikeKind, TimelineItem,
+    event_item::{PollState, RemoteEventOrigin},
+    tests::TestTimeline,
 };
 
 #[async_test]
@@ -249,6 +255,48 @@ async fn test_redacting_a_poll_end_redacts_its_item() {
     assert_eq!(items.len(), 2);
     assert!(items[1].content().is_redacted());
     // The poll itself stays ended.
+    assert!(timeline.poll_state().await.results().end_time.is_some());
+}
+
+#[async_test]
+async fn test_a_poll_end_moved_by_the_event_cache_keeps_its_item() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let start = f
+        .event(UnstablePollStartEventContent::from(NewUnstablePollStartEventContent::new(
+            fakes::poll_a(),
+        )))
+        .sender(User::Alice)
+        .into_event();
+    let poll_id = start.event_id().unwrap().to_owned();
+    let end = f.poll_end("ENDED", &poll_id).sender(User::Alice).into_event();
+    let end_id = end.event_id().unwrap().to_owned();
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Append { values: vector![start, end.clone()] }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    let end_item_id = |items: Vector<Arc<TimelineItem>>| {
+        items
+            .iter()
+            .find(|item| item.as_event().and_then(|event| event.event_id()) == Some(&*end_id))
+            .map(|item| item.unique_id().clone())
+    };
+    let before = end_item_id(timeline.controller.items().await).unwrap();
+
+    // The event cache removes the end and inserts it again, as it does when
+    // it deduplicates events: the end keeps its item.
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Remove { index: 1 }, VectorDiff::Insert { index: 1, value: end }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+
+    assert_eq!(end_item_id(timeline.controller.items().await), Some(before));
     assert!(timeline.poll_state().await.results().end_time.is_some());
 }
 

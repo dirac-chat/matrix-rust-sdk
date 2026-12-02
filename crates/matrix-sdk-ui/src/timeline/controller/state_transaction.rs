@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -990,10 +991,15 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             // previously removed item (see VectorDiff::Remove), so that when
             // the same event is re-added in the same diff batch the UI sees a
             // stable identifier. It is only applicable when the event produces
-            // a single AddItem action; with multiple actions (e.g. beacon
-            // replace) there is no single item to associate it with, so it's
-            // safe to ignore.
-            let recycled_timeline_id = recycled_timeline_id.filter(|_| timeline_actions.len() == 1);
+            // a single AddItem action, possibly beside aggregations (e.g. a
+            // poll end, which also has an item of its own); with several
+            // AddItem actions (e.g. beacon replace) there is no single item to
+            // associate it with, so it's safe to ignore.
+            let added_items = timeline_actions
+                .iter()
+                .filter(|action| matches!(action, TimelineAction::AddItem { .. }))
+                .count();
+            let recycled_timeline_id = recycled_timeline_id.filter(|_| added_items == 1);
 
             for action in timeline_actions {
                 item_added |= TimelineEventHandler::new(self, &ctx)
