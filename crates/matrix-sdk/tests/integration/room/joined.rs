@@ -61,6 +61,27 @@ async fn test_invite_user_by_id() {
 }
 
 #[async_test]
+async fn test_invite_user_by_id_with_reason() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    server
+        .mock_invite_user_by_id()
+        .body_json(json!({
+            "user_id": "@carol:other.server",
+            "reason": "for the planning",
+        }))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+
+    let room = server.sync_default_joined_room(&client).await;
+
+    room.invite_user_by_id_with_reason(User::Carol.into(), Some("for the planning")).await.unwrap();
+}
+
+#[async_test]
 async fn test_invite_user_by_3pid() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
