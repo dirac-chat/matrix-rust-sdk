@@ -1231,6 +1231,17 @@ impl Client {
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     ) -> Result<get_keys::v3::Response> {
+        Ok(self.keys_query_served(request_id, device_keys).await?.0)
+    }
+
+    /// Changed for Dirac: [`Client::keys_query()`], which also says whether
+    /// the homeserver served an identity of our own in its response: one
+    /// without settles nothing about our identity.
+    pub(crate) async fn keys_query_served(
+        &self,
+        request_id: &TransactionId,
+        device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+    ) -> Result<(get_keys::v3::Response, bool)> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
         let activity = self.inner.e2ee.reset_activity.clone();
@@ -1250,7 +1261,7 @@ impl Client {
             self.mark_request_as_sent(request_id, &response).await?;
             drop(resets);
             self.encryption().update_state_after_keys_query(&response).await;
-            return Ok(response);
+            return Ok((response, false));
         };
 
         let mut resets = self.inner.e2ee.cross_signing_resets.write().await;
@@ -1347,7 +1358,7 @@ impl Client {
             Box::pin(encryption.query_own_keys(olm)).await;
         }
 
-        Ok(response)
+        Ok((response, true))
     }
 
     /// Construct a [`EncryptedFile`][ruma::events::room::EncryptedFile] by
@@ -2689,11 +2700,13 @@ impl Encryption {
     /// Our own keys are queried, which commits it if the homeserver serves
     /// its keys. It is forgotten only once the homeserver has served another
     /// identity twice, a little apart, as one that just took the keys may
-    /// still answer from before. A query that fails, such as offline, fails
-    /// the new reset, and the pending one stays.
+    /// still answer from before. A query that fails, such as offline, or
+    /// whose answer has no identity of ours, fails the new reset, and the
+    /// pending one stays.
     async fn settle_before_reset(&self, olm: &OlmMachine) -> Result<()> {
         const SETTLE_DELAY: Duration = Duration::from_secs(2);
 
+        let mut served_another = 0;
         for attempt in 0..2 {
             let Some(pending) = olm.pending_cross_signing_reset().await? else { return Ok(()) };
             if !pending.may_have_been_sent().await? {
@@ -2703,12 +2716,25 @@ impl Encryption {
                 sleep(SETTLE_DELAY).await;
             }
             let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
-            self.client.keys_query(&request_id, request.device_keys).await?;
+            let (_, served) =
+                self.client.keys_query_served(&request_id, request.device_keys).await?;
+            // An answer that has the pending identity commits it; one that has
+            // none of ours settles nothing.
+            if served {
+                served_another += 1;
+            }
         }
 
         if let Some(pending) = olm.pending_cross_signing_reset().await?
             && pending.may_have_been_sent().await?
         {
+            if served_another < 2 {
+                return Err(Error::UnknownError(
+                    "the homeserver did not say which identity it has; a reset that may \
+                     have reached it is still pending"
+                        .into(),
+                ));
+            }
             info!("The homeserver serves another identity than a pending reset's, forgetting it");
             pending.discard().await?;
         }

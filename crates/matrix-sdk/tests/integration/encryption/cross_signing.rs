@@ -894,6 +894,72 @@ async fn test_second_reset_fails_while_an_earlier_one_is_unsettled() {
     assert_ne!(own_master_key(&client).await, old_key);
 }
 
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, and the answers to the key queries after the restart leave our
+/// identity out. They settle nothing: a second reset fails rather than
+/// forget the first one, whose keys the homeserver may hold, and once the
+/// homeserver answers in full, the first one is committed.
+#[async_test]
+async fn test_answers_without_our_identity_keep_an_unsettled_reset() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+
+    {
+        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+        let reset = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.encryption().reset_cross_signing(),
+        )
+        .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    drop(client);
+
+    // Two answers of 200 without our master key. A second reset would wait
+    // for the password, and the user gives up on it.
+    let silent = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
+        .and(silent.matcher())
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_keys": {},
+            "failures": {},
+            "master_keys": {},
+            "self_signing_keys": {},
+            "user_signing_keys": {},
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    let password = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(password.matcher())
+        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+            "flows": [{ "stages": ["m.login.password"] }],
+            "params": {},
+            "session": "second",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    let client = alice_on_disk(&server, dir.path()).await;
+    let second = client.encryption().reset_cross_signing().await;
+    assert!(second.is_err(), "the second reset should fail: {second:?}");
+    let olm = client.olm_machine_for_testing().await;
+    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap();
+    assert!(pending.is_some(), "the first reset should still be pending");
+    drop(olm);
+    drop(password);
+    drop(silent);
+
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(own_master_key(&client).await, old_key);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query
