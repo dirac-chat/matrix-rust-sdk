@@ -5127,15 +5127,28 @@ async fn test_cant_edit_attachment_in_non_joined_room() {
     );
 }
 
+/// Where a client stopped after an attachment's upload was sent.
+#[derive(Clone, Copy, PartialEq)]
+enum StoppedBefore {
+    /// After readying the event's dependent request, before removing the
+    /// upload's request.
+    UploadRemoved,
+    /// After removing the upload's request, before promoting the event.
+    Promotion,
+    /// After saving the event's request, before removing its dependent
+    /// request.
+    DependentRemoved,
+}
+
 /// Queues an attachment while the send queue is disabled, then leaves the
-/// store as a client stopping in the middle of the upload's promotion would:
-/// the upload has been sent and removed, and the media event that depends on
-/// it is ready but still a dependent request. With `promoted`, the client
-/// stopped after saving the event's request and before removing the dependent
-/// request.
+/// store as a client stopping at `stopped` would.
 ///
-/// A new client on the same store must send the event exactly once.
-async fn check_attachment_promotion_after_restart(store: Arc<DynStateStore>, promoted: bool) {
+/// A new client on the same store must send the event exactly once, leave
+/// nothing queued, and send what is queued after it.
+async fn check_attachment_promotion_after_restart(
+    store: Arc<DynStateStore>,
+    stopped: StoppedBefore,
+) {
     let media_store = Arc::new(MemoryMediaStore::new());
     let mock = MatrixMockServer::new().await;
     let room_id = room_id!("!a:b.c");
@@ -5197,9 +5210,11 @@ async fn check_attachment_promotion_after_restart(store: Arc<DynStateStore>, pro
         )
         .await
         .unwrap();
-    assert!(store.remove_send_queue_request(room_id, &upload_txn).await.unwrap());
+    if stopped != StoppedBefore::UploadRemoved {
+        assert!(store.remove_send_queue_request(room_id, &upload_txn).await.unwrap());
+    }
 
-    if promoted {
+    if stopped == StoppedBefore::DependentRemoved {
         // The event's request was saved, its dependent request not removed.
         let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
             RoomMessageEventContent::new(MessageType::Image(ImageMessageEventContent::plain(
@@ -5257,18 +5272,51 @@ async fn check_attachment_promotion_after_restart(store: Arc<DynStateStore>, pro
     assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
     assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
     assert!(store.load_rooms_with_unsent_requests().await.unwrap().is_empty());
+
+    // What is queued after it goes out.
+    mock.mock_room_send().ok(event_id!("$text")).mock_once().mount().await;
+    let room = new_client.get_room(room_id).expect("the room is in the store");
+    room.send_queue().send(RoomMessageEventContent::text_plain("after").into()).await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let sends = mock
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().contains("/send/"))
+        .count();
+    assert_eq!(sends, 2);
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+}
+
+#[async_test]
+async fn test_attachment_sent_before_restart_with_its_upload_in_memory() {
+    let store = MemoryStore::new().into_state_store();
+    check_attachment_promotion_after_restart(store, StoppedBefore::UploadRemoved).await;
+}
+
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_attachment_sent_before_restart_with_its_upload_in_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = matrix_sdk_sqlite::SqliteStateStore::open(dir.path(), None)
+        .await
+        .unwrap()
+        .into_state_store();
+    check_attachment_promotion_after_restart(store, StoppedBefore::UploadRemoved).await;
 }
 
 #[async_test]
 async fn test_attachment_promoted_after_restart_in_memory() {
     let store = MemoryStore::new().into_state_store();
-    check_attachment_promotion_after_restart(store, false).await;
+    check_attachment_promotion_after_restart(store, StoppedBefore::Promotion).await;
 }
 
 #[async_test]
 async fn test_attachment_promoted_once_after_restart_in_memory() {
     let store = MemoryStore::new().into_state_store();
-    check_attachment_promotion_after_restart(store, true).await;
+    check_attachment_promotion_after_restart(store, StoppedBefore::DependentRemoved).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -5279,7 +5327,7 @@ async fn test_attachment_promoted_after_restart_in_sqlite() {
         .await
         .unwrap()
         .into_state_store();
-    check_attachment_promotion_after_restart(store, false).await;
+    check_attachment_promotion_after_restart(store, StoppedBefore::Promotion).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -5290,7 +5338,7 @@ async fn test_attachment_promoted_once_after_restart_in_sqlite() {
         .await
         .unwrap()
         .into_state_store();
-    check_attachment_promotion_after_restart(store, true).await;
+    check_attachment_promotion_after_restart(store, StoppedBefore::DependentRemoved).await;
 }
 
 #[async_test]

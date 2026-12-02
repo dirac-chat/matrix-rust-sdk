@@ -2899,14 +2899,37 @@ impl QueueStorage {
             num_initial_dependent_requests, "starting handling of dependent requests"
         );
 
+        // A request is marked as sent by readying its dependent requests and
+        // then removing it. If the client stopped in between, a ready
+        // dependent request proves that its parent was sent: the parent's row
+        // is removed now, or it would be sent again (and an upload would no
+        // longer find its file, which the dependent request moved).
+        let mut queued_requests = store
+            .load_send_queue_requests(&self.room_id)
+            .await
+            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.clone());
+        for dependent in &canonicalized_dependent_requests {
+            let parent = &dependent.parent_transaction_id;
+            if dependent.parent_key.is_none()
+                || being_sent.as_ref() == Some(parent)
+                || !queued_requests.iter().any(|request| request.transaction_id == *parent)
+            {
+                continue;
+            }
+            warn!(txn_id = %parent, "removing a request that was sent before the client stopped");
+            store
+                .remove_send_queue_request(&self.room_id, parent)
+                .await
+                .map_err(RoomSendQueueStorageError::StateStoreError)?;
+            self.thumbnail_file_sizes.lock().remove(parent);
+            queued_requests.retain(|request| request.transaction_id != *parent);
+        }
+
         // A dependent request is promoted by saving a request under its own
         // transaction id, and then removing it. If the client stopped in
         // between, the request is there already: applying the dependent
         // request again would queue a second upload or event.
-        let queued_requests = store
-            .load_send_queue_requests(&self.room_id)
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
 
         for dependent in canonicalized_dependent_requests {
             let dependent_id = dependent.own_transaction_id.clone();

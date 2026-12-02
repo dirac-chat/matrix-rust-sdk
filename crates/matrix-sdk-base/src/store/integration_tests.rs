@@ -27,11 +27,12 @@ use ruma::{
         presence::PresenceEvent,
         receipt::{ReceiptThread, ReceiptType},
         room::{
+            MediaSource,
             member::{
                 MembershipState, RoomMemberEventContent, StrippedRoomMemberEvent,
                 SyncRoomMemberEvent,
             },
-            message::RoomMessageEventContent,
+            message::{ImageMessageEventContent, MessageType, RoomMessageEventContent},
             power_levels::RoomPowerLevelsEventContent,
             redaction::SyncRoomRedactionEvent,
             topic::RoomTopicEventContent,
@@ -60,8 +61,8 @@ use crate::{
     RoomInfo, RoomMemberships, RoomState, StateChanges, StateStoreDataKey, StateStoreDataValue,
     deserialized_responses::MemberEvent,
     store::{
-        ChildTransactionId, QueueWedgeError, SerializableEventContent, StateStoreExt,
-        StoredThreadSubscription, ThreadSubscriptionStatus,
+        ChildTransactionId, QueueWedgeError, SentMediaInfo, SerializableEventContent,
+        StateStoreExt, StoredThreadSubscription, ThreadSubscriptionStatus,
     },
     utils::RawStateEventWithKeys,
 };
@@ -125,6 +126,10 @@ pub trait StateStoreIntegrationTests {
     /// Test that rooms with dependent requests only are listed as rooms with
     /// unsent requests.
     async fn test_send_queue_rooms_with_dependents_only(&self) -> TestResult;
+    /// Test that a media event that's ready to be sent can be read back while
+    /// the upload it depends on is still saved, as a client that stopped
+    /// while marking the upload as sent leaves them.
+    async fn test_send_queue_ready_media_dependent_with_its_parent(&self) -> TestResult;
     /// Test saving/restoring the supported versions of the server.
     async fn test_supported_versions_saving(&self) -> TestResult;
     /// Test saving/restoring the well-known info of the server.
@@ -1960,6 +1965,80 @@ impl StateStoreIntegrationTests for DynStateStore {
         Ok(())
     }
 
+    async fn test_send_queue_ready_media_dependent_with_its_parent(&self) -> TestResult {
+        let room_id = room_id!("!test_send_queue_ready_media_dependent:localhost");
+
+        // The upload, and the media event that depends on it.
+        let upload_txn = TransactionId::new();
+        let upload =
+            SerializableEventContent::new(&RoomMessageEventContent::text_plain("upload").into())?;
+        self.save_send_queue_request(
+            room_id,
+            upload_txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            upload.into(),
+            0,
+        )
+        .await?;
+        let event_txn = ChildTransactionId::new();
+        let local_echo =
+            RoomMessageEventContent::new(MessageType::Image(ImageMessageEventContent::plain(
+                "surprise.jpeg".to_owned(),
+                owned_mxc_uri!("mxc://send-queue.localhost/surprise"),
+            )));
+        self.save_dependent_queued_request(
+            room_id,
+            &upload_txn,
+            event_txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            DependentQueuedRequestKind::FinishUpload {
+                local_echo: Box::new(local_echo),
+                file_upload: upload_txn.clone(),
+                thumbnail_info: None,
+                extra_content: None,
+            },
+        )
+        .await?;
+
+        // The upload was sent: its dependent is ready, and it is still saved.
+        let uploaded = owned_mxc_uri!("mxc://localhost/uploaded");
+        self.mark_dependent_queued_requests_as_ready(
+            room_id,
+            &upload_txn,
+            SentRequestKey::Media(SentMediaInfo {
+                file: MediaSource::Plain(uploaded.clone()),
+                thumbnail: None,
+                #[cfg(feature = "unstable-msc4274")]
+                accumulated: Vec::new(),
+            }),
+        )
+        .await?;
+
+        // Both read back as they were left.
+        let requests = self.load_send_queue_requests(room_id).await?;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].transaction_id, upload_txn);
+        let dependents = self.load_dependent_queued_requests(room_id).await?;
+        assert_eq!(dependents.len(), 1);
+        assert_eq!(dependents[0].own_transaction_id, event_txn);
+        assert_eq!(dependents[0].parent_transaction_id, upload_txn);
+        assert_matches!(dependents[0].kind, DependentQueuedRequestKind::FinishUpload { .. });
+        assert_let!(Some(SentRequestKey::Media(info)) = &dependents[0].parent_key);
+        assert_let!(MediaSource::Plain(file) = &info.file);
+        assert_eq!(*file, uploaded);
+        assert_eq!(self.load_rooms_with_unsent_requests().await?, vec![room_id.to_owned()]);
+
+        // The upload's request can be removed then, and the event stays ready.
+        assert!(self.remove_send_queue_request(room_id, &upload_txn).await?);
+        assert!(self.load_send_queue_requests(room_id).await?.is_empty());
+        let dependents = self.load_dependent_queued_requests(room_id).await?;
+        assert_eq!(dependents.len(), 1);
+        assert!(dependents[0].parent_key.is_some());
+        assert!(self.remove_dependent_queued_request(room_id, &event_txn).await?);
+
+        Ok(())
+    }
+
     async fn test_send_queue_dependents(&self) -> TestResult {
         let room_id = room_id!("!test_send_queue_dependents:localhost");
 
@@ -2819,6 +2898,12 @@ macro_rules! statestore_integration_tests {
             async fn test_send_queue_rooms_with_dependents_only() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_send_queue_rooms_with_dependents_only().await
+            }
+
+            #[async_test]
+            async fn test_send_queue_ready_media_dependent_with_its_parent() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_send_queue_ready_media_dependent_with_its_parent().await
             }
 
             #[async_test]
