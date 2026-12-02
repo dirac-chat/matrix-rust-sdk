@@ -459,7 +459,9 @@ impl Recovery {
     ///         CrossSigningResetAuthType::Uiaa(uiaa) => {
     ///             let password = "1234".to_owned();
     ///
-    ///             handle.reset(uiaa.as_password_auth_data(user_id, password)).await?;
+    ///             if let Some(auth) = uiaa.as_password_auth_data(user_id, password) {
+    ///                 handle.reset(auth).await?;
+    ///             }
     ///         }
     ///         CrossSigningResetAuthType::OAuth(oauth) => {
     ///             println!(

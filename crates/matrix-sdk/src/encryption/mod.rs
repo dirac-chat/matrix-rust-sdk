@@ -422,16 +422,18 @@ impl CrossSigningResetHandle {
             return Ok(false);
         }
 
-        let mut upload_signing_keys_req: upload_signing_keys::v3::Request = {
+        let upload_signing_keys_req = {
             let inner = self.inner.lock().await;
             // Make sure that we don't continue with the reset if someone else
             // has already completed it.
             let Some(handle) = inner.as_ref() else {
                 return Ok(false);
             };
-            handle.upload_signing_keys_req().into()
+            answered_signing_keys_upload::Request::new(
+                handle.upload_signing_keys_req().into(),
+                &auth,
+            )?
         };
-        upload_signing_keys_req.auth = Some(auth);
 
         // Someone waits on a user-interactive authentication's answer: a limit
         // the homeserver sets comes back at once instead of being waited out.
@@ -463,16 +465,16 @@ impl CrossSigningResetHandle {
                     }
 
                     match e.as_uiaa_response() {
-                        Some(uiaa_info) => {
-                            // Return the error except if we are at the
-                            // `m.oauth` stage where we want to keep polling.
-                            if !matches!(self.auth_type, CrossSigningResetAuthType::OAuth(_))
-                                && uiaa_info.auth_error.is_some()
-                            {
-                                return Err(e.into());
-                            }
-                        }
-                        None => return Err(e.into()),
+                        // Only the OAuth 2.0 approval is polled: the
+                        // homeserver answers it with the same question
+                        // until the user approved. A user-interactive
+                        // authentication's question goes back to the
+                        // caller, whether it says what was wrong or asks
+                        // for the next stage: sending the same answer again
+                        // would not change it.
+                        Some(_)
+                            if matches!(self.auth_type, CrossSigningResetAuthType::OAuth(_)) => {}
+                        _ => return Err(e.into()),
                     }
 
                     debug!(
@@ -537,6 +539,106 @@ impl CrossSigningResetHandle {
     /// Cancel the ongoing identity reset process
     pub async fn cancel(&self) {
         *self.is_cancelled.lock().await = true;
+    }
+}
+
+// Changed for Dirac.
+/// `keys/device_signing/upload` as ruma has it, with the answer to the
+/// homeserver's question sent as given: ruma's password answer has no way to
+/// leave out a session the homeserver did not give, and sends `null`.
+mod answered_signing_keys_upload {
+    use bytes::BufMut;
+    use ruma::{
+        api::{
+            Metadata, OutgoingBody, OutgoingRequest,
+            auth_scheme::AccessToken,
+            client::{
+                keys::upload_signing_keys,
+                uiaa::{AuthData, UiaaResponse},
+            },
+            error::IntoHttpError,
+            path_builder::PathBuilder,
+        },
+        exports::http,
+        metadata,
+    };
+    use serde_json::{Map, Value};
+
+    metadata! {
+        @for Request,
+        method: POST,
+        rate_limited: false,
+        authentication: AccessToken,
+        history: {
+            unstable => "/_matrix/client/unstable/keys/device_signing/upload",
+            1.1 => "/_matrix/client/v3/keys/device_signing/upload",
+        }
+    }
+
+    /// The upload of the new signing keys, with the answer to the
+    /// homeserver's question.
+    #[derive(Clone, Debug)]
+    pub struct Request {
+        body: Map<String, Value>,
+    }
+
+    impl Request {
+        /// The upload, with `auth` as its answer, leaving out a session that
+        /// is not there.
+        pub fn new(
+            upload: upload_signing_keys::v3::Request,
+            auth: &AuthData,
+        ) -> serde_json::Result<Self> {
+            let mut answer = serde_json::to_value(auth)?;
+            if let Some(fields) = answer.as_object_mut()
+                && fields.get("session").is_some_and(Value::is_null)
+            {
+                fields.remove("session");
+            }
+            let mut body = Map::new();
+            body.insert("auth".to_owned(), answer);
+            for (name, key) in [
+                ("master_key", upload.master_key),
+                ("self_signing_key", upload.self_signing_key),
+                ("user_signing_key", upload.user_signing_key),
+            ] {
+                if let Some(key) = key {
+                    body.insert(name.to_owned(), serde_json::to_value(key)?);
+                }
+            }
+            Ok(Self { body })
+        }
+    }
+
+    pub struct Body(Map<String, Value>);
+
+    impl OutgoingBody for Body {
+        type Error = serde_json::Error;
+
+        fn content_type(&self) -> Option<http::HeaderValue> {
+            Some(http::HeaderValue::from_static("application/json"))
+        }
+
+        fn try_into_buf<T: Default + BufMut + AsRef<[u8]>>(self) -> Result<T, Self::Error> {
+            let mut writer = T::default().writer();
+            serde_json::to_writer(&mut writer, &self.0)?;
+            Ok(writer.into_inner())
+        }
+    }
+
+    impl OutgoingRequest for Request {
+        type Body = Body;
+        type EndpointError = UiaaResponse;
+        type IncomingResponse = upload_signing_keys::v3::Response;
+
+        fn try_into_http_request_inner(
+            self,
+            base_url: &str,
+            path_builder_input: <Self::PathBuilder as PathBuilder>::Input<'_>,
+        ) -> Result<http::Request<Self::Body>, IntoHttpError> {
+            let url = Self::make_endpoint_url(path_builder_input, base_url, &[], "")?;
+            Ok(http::Request::builder().method(Self::METHOD).uri(url).body(Body(self.body))?)
+        }
     }
 }
 
@@ -616,14 +718,21 @@ impl UiaaCrossSigningResetInfo {
     }
 
     /// Create `m.login.password` UIAA [`AuthData`] to continue this reset
-    /// session.
-    ///
-    /// Only use this if the homeserver offers the `m.login.password` stage,
-    /// see [`UiaaCrossSigningResetInfo::auth_info`] for the available flows.
-    pub fn as_password_auth_data(&self, identifier: UserIdentifier, password: String) -> AuthData {
-        AuthData::Password(assign!(Password::new(identifier, password), {
-            session: self.auth_info.session.clone(),
-        }))
+    /// session, or `None` when the homeserver does not ask for the
+    /// `m.login.password` stage: no flow has it, or it was completed already.
+    /// See [`UiaaCrossSigningResetInfo::auth_info`] for the available flows.
+    pub fn as_password_auth_data(
+        &self,
+        identifier: UserIdentifier,
+        password: String,
+    ) -> Option<AuthData> {
+        let asked = !self.auth_info.completed.contains(&AuthType::Password)
+            && self.auth_info.flows.iter().any(|flow| flow.stages.contains(&AuthType::Password));
+        asked.then(|| {
+            AuthData::Password(assign!(Password::new(identifier, password), {
+                session: self.auth_info.session.clone(),
+            }))
+        })
     }
 }
 
@@ -1782,7 +1891,9 @@ impl Encryption {
     ///         CrossSigningResetAuthType::Uiaa(uiaa) => {
     ///             let password = "1234".to_owned();
     ///
-    ///             handle.auth(uiaa.as_password_auth_data(user_id, password)).await?;
+    ///             if let Some(auth) = uiaa.as_password_auth_data(user_id, password) {
+    ///                 handle.auth(auth).await?;
+    ///             }
     ///         }
     ///         CrossSigningResetAuthType::OAuth(oauth) => {
     ///             println!(
@@ -1806,10 +1917,12 @@ impl Encryption {
 
         // Upload the signing keys first, since if the user bails out of the
         // reset flow, we don't want to have overwritten our identity in
-        // the store.
+        // the store. Someone waits on this: a limit the homeserver sets comes
+        // back at once instead of being waited out.
         if let Err(error) = self
             .client
             .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
+            .with_request_config(Some(self.client.request_config().disable_retry()))
             .await
         {
             if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {

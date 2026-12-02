@@ -61,7 +61,9 @@ async fn test_reset_legacy_auth() {
     assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
 
     reset_handle
-        .auth(uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()))
+        .auth(
+            uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap(),
+        )
         .await
         .expect("We should be able to reset the cross-signing keys using the reset handle");
 
@@ -103,15 +105,12 @@ async fn test_reset_legacy_auth_without_session() {
             .expect("We should have received a reset handle")
     };
 
-    // The password goes back without a session. Ruma's `Password` has no
-    // way to leave the member out, so it is there as `null`, which the
-    // specification's optional string allows homeservers to read as absent;
-    // nothing else may be in the answer.
+    // The password goes back without a session: the member is left out,
+    // not sent as `null`, and nothing else is in the answer.
     let expected_auth = json!({
         "type": "m.login.password",
         "identifier": { "type": "m.id.user", "user": user_id },
         "password": "1234",
-        "session": null,
     });
     server
         .mock_upload_cross_signing_keys()
@@ -137,7 +136,9 @@ async fn test_reset_legacy_auth_without_session() {
     assert_eq!(uiaa_info.auth_info().flows[0].stages, vec![uiaa::AuthType::Password]);
 
     reset_handle
-        .auth(uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()))
+        .auth(
+            uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap(),
+        )
         .await
         .expect("We should be able to reset the cross-signing keys without a session");
 
@@ -249,12 +250,135 @@ async fn test_reset_legacy_auth_limited_answers_at_once() {
         .await;
 
     assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
-    let auth = uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned());
-    let answered =
-        tokio::time::timeout(std::time::Duration::from_secs(10), reset_handle.auth(auth))
+    let auth =
+        uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(10), reset_handle.auth(auth))
+        .await
+        .expect("The limit was waited out");
+    answered.expect_err("The limit is an error");
+}
+
+#[async_test]
+async fn test_reset_legacy_auth_first_upload_limited_answers_at_once() {
+    let server = MatrixMockServer::new().await;
+    // With the retries a client has by default, unlike the other tests'.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(matrix_sdk::config::RequestConfig::new()))
+        .build()
+        .await;
+
+    server.mock_upload_keys().ok().mount().await;
+    // The very first upload, before any question, meets a limit of a minute:
+    // the reset fails at once, for the user to see.
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            429,
+            json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Too many requests",
+                "retry_after_ms": 60_000,
+            }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    let started =
+        tokio::time::timeout(Duration::from_secs(10), client.encryption().reset_cross_signing())
             .await
             .expect("The limit was waited out");
-    answered.expect_err("The limit is an error");
+    started.expect_err("The limit is an error");
+}
+
+#[async_test]
+async fn test_reset_legacy_auth_next_stage_goes_back_to_the_caller() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().expect("We should be able to access the user ID by now");
+
+    server.mock_upload_keys().ok().mount().await;
+
+    let flows = json!([{ "stages": ["m.login.password", "m.login.terms"] }]);
+    let reset_handle = {
+        let _guard = server
+            .mock_upload_cross_signing_keys()
+            .respond_with_code_and_json(
+                401,
+                json!({ "session": "s", "flows": flows, "params": {} }),
+            )
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        client
+            .encryption()
+            .reset_cross_signing()
+            .await
+            .unwrap()
+            .expect("We should have received a reset handle")
+    };
+
+    // The password is taken, and the homeserver asks for the next stage,
+    // with no complaint: that question goes back to the caller once, not
+    // the same answer to the homeserver again and again.
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            401,
+            json!({
+                "session": "s",
+                "flows": flows,
+                "completed": ["m.login.password"],
+                "params": {},
+            }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
+    let auth =
+        uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap();
+    let answered = tokio::time::timeout(Duration::from_secs(5), reset_handle.auth(auth))
+        .await
+        .expect("The next question went back to the homeserver instead of the caller");
+    let error = answered.expect_err("The next stage is the caller's to answer");
+    let info = error.as_uiaa_response().expect("The homeserver's question");
+    assert_eq!(info.completed, vec![uiaa::AuthType::Password]);
+}
+
+#[async_test]
+async fn test_reset_legacy_auth_offers_no_password_answer_without_the_stage() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().expect("We should be able to access the user ID by now");
+
+    server.mock_upload_keys().ok().mount().await;
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            401,
+            json!({
+                "session": "s",
+                "flows": [{ "stages": ["m.login.recaptcha"] }],
+                "params": {},
+            }),
+        )
+        .mount()
+        .await;
+
+    let reset_handle = client
+        .encryption()
+        .reset_cross_signing()
+        .await
+        .unwrap()
+        .expect("We should have received a reset handle");
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
+    assert!(
+        uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).is_none(),
+        "No password answer for a homeserver that does not ask for one",
+    );
 }
 
 #[async_test]
@@ -292,7 +416,9 @@ async fn test_reset_legacy_auth_invalid_password() {
 
     reset_handle
         .auth(
-            uiaa_info.as_password_auth_data(user_id.to_owned().into(), "wrong-password".to_owned()),
+            uiaa_info
+                .as_password_auth_data(user_id.to_owned().into(), "wrong-password".to_owned())
+                .unwrap(),
         )
         .await
         .expect_err("Resetting with the wrong password should return the error");
@@ -450,23 +576,43 @@ async fn test_reset_cancel_during_auth_does_not_commit() {
     let client = server.client_builder().build().await;
     let user_id = client.user_id().unwrap();
 
-    // Mock a UIAA response for the cross-signing keys upload, which will get us
-    // a reset handle.
-    server.mock_upload_cross_signing_keys().error_uiaa_password().mount().await;
-
     // Assert that nothing may be committed or uploaded after cancellation.
     server.mock_upload_cross_signing_signatures().ok().expect(0).mount().await;
     server.mock_upload_keys().ok().expect(0).mount().await;
 
-    let reset_handle = client
-        .encryption()
-        .reset_cross_signing()
-        .await
-        .unwrap()
-        .expect("We should have received a reset handle");
+    // Mock a UIAA response for the cross-signing keys upload, which will get us
+    // a reset handle.
+    let reset_handle = {
+        let _guard =
+            server.mock_upload_cross_signing_keys().error_uiaa_password().mount_as_scoped().await;
+        client
+            .encryption()
+            .reset_cross_signing()
+            .await
+            .unwrap()
+            .expect("We should have received a reset handle")
+    };
+
+    // The answer takes a while to come back: the reset is cancelled
+    // meanwhile. (A question the homeserver asks again goes back to the
+    // caller at once, so the cancellation has to meet a request in flight.)
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({
+                    "session": "s",
+                    "flows": [{ "stages": ["m.login.password"] }],
+                    "params": {},
+                }))
+                .set_delay(Duration::from_secs(2)),
+        )
+        .mount()
+        .await;
 
     assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
-    let auth_data = uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned());
+    let auth_data =
+        uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap();
 
     // Spawn a task that will try to authenticate and reset the cross-signing
     // keys.
