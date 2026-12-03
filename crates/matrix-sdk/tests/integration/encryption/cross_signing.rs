@@ -1181,10 +1181,10 @@ async fn test_reset_is_not_committed_on_keys_whose_signatures_do_not_hold() {
 /// Changed for Dirac: an account without an identity resets it, and the app
 /// stops while the homeserver takes the keys. Started again, with the
 /// identity set up automatically, the homeserver's answers leave our identity
-/// out for a while. No first identity is set up meanwhile: it would replace
-/// the pending one, which holds the only private keys of the identity the
-/// homeserver has. Once the homeserver answers in full, the reset is
-/// committed.
+/// out for a while. No new first identity is set up meanwhile: it would
+/// replace the pending one, which holds the only private keys of the identity
+/// the homeserver has. The pending one's keys are uploaded again instead, and
+/// the reset is committed.
 #[async_test]
 async fn test_first_identity_waits_for_an_unsettled_reset() {
     let server = MatrixMockServer::new().await;
@@ -1228,11 +1228,62 @@ async fn test_first_identity_waits_for_an_unsettled_reset() {
         .build()
         .await;
     client.encryption().wait_for_e2ee_initialization_tasks().await;
-    assert!(has_pending_reset(&client).await, "the reset should still be pending");
+    assert!(!has_pending_reset(&client).await, "the reset should be committed");
     drop(silent);
 
     assert!(holds_its_identity(&client).await);
     assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
+/// Changed for Dirac: an account without an identity resets it, and the app
+/// stops before the keys reach the homeserver, after it noted that they may
+/// have. Started again, with the identity set up automatically, the device
+/// uploads the pending reset's keys again, as the homeserver has no identity
+/// of ours, and commits it: without it, the device would wait for good for
+/// an identity the homeserver never received.
+#[async_test]
+async fn test_first_identity_uploads_a_reset_that_never_arrived_again() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pending = {
+        let client = alice_on_disk(&server, dir.path()).await;
+        server.mock_sync().ok_and_run(&client, |_| {}).await;
+        let lost = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(lost.matcher())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+        pending_master_key(&client).await.expect("the reset should be pending")
+    };
+
+    let client = server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@alice:example.org"),
+            ruma::device_id!("ALICEDEVICE"),
+        )
+        .on_builder(|builder| {
+            builder.sqlite_store(dir.path(), None).with_encryption_settings(
+                matrix_sdk::encryption::EncryptionSettings {
+                    auto_enable_cross_signing: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .build()
+        .await;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+
+    assert!(holds_its_identity(&client).await, "the pending reset should be uploaded again");
+    assert_eq!(own_master_key(&client).await, pending);
+    assert!(!has_pending_reset(&client).await);
 }
 
 /// A homeserver keeps serving the identity a reset replaced for a while,

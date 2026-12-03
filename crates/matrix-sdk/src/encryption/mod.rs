@@ -499,8 +499,9 @@ pub(crate) enum Settled {
     Nothing,
     /// A pending reset whose keys may have gone out, while the homeserver
     /// serves no identity of ours: its keys never arrived, or not yet. The
-    /// setup of a first identity sets up none meanwhile.
-    Resume,
+    /// setup of a first identity uploads them again instead of making new
+    /// ones.
+    Resume(UncommittedCrossSigningReset),
 }
 
 /// Changed for Dirac: the request that uploads the signatures of a new
@@ -2599,13 +2600,13 @@ impl Encryption {
         // holds the only private keys of the identity it may have. It is
         // settled first, as before a new reset: an identity set up or
         // uploaded in the meantime would replace it in the store, and on the
-        // homeserver. If it doesn't settle, nothing is set up.
+        // homeserver. If it doesn't settle, nothing is set up. If the
+        // homeserver has no identity of ours, its keys are uploaded again:
+        // the app may have stopped before they went out.
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
-        if let Settled::Resume = self.settle_before_reset(olm, false).await? {
-            return Err(Error::UnknownError(
-                "a reset whose keys may have reached the homeserver is still pending".into(),
-            ));
+        if let Settled::Resume(pending) = self.settle_before_reset(olm, false).await? {
+            return self.resume_reset_upload(olm, pending, auth_data).await;
         }
 
         let CrossSigningBootstrapRequests {
@@ -2742,6 +2743,37 @@ impl Encryption {
         }
     }
 
+    /// Changed for Dirac: upload the keys of a pending reset again, while the
+    /// homeserver has no identity of ours, with `auth_data` if the homeserver
+    /// asked for it, and commit the reset once it takes them.
+    ///
+    /// A question of the homeserver goes back to the caller, and the reset
+    /// stays pending, to be uploaded again with the answer. A refusal for
+    /// good notes that the homeserver took none of its keys, so that a new
+    /// identity can be set up. Without an answer, the reset stays pending.
+    async fn resume_reset_upload(
+        &self,
+        olm: &OlmMachine,
+        pending: UncommittedCrossSigningReset,
+        auth_data: Option<AuthData>,
+    ) -> Result<()> {
+        info!("Uploading the keys of a pending reset again, the homeserver has no identity of ours");
+        let mut request: upload_signing_keys::v3::Request = pending.upload_signing_keys_req().into();
+        request.auth = auth_data;
+
+        let upload = self.client.inner.e2ee.reset_activity.upload();
+        match self.client.send(request).await {
+            Ok(_) => self.commit_reset(olm, pending, None, upload).await,
+            Err(error) => {
+                drop(upload);
+                if error.as_uiaa_response().is_none() && is_final_refusal(&error) {
+                    pending.mark_refused().await?;
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     /// Changed for Dirac: commit a reset whose keys the homeserver accepted,
     /// which replaced the identity with the given master key, and upload the
     /// signatures of the new identity.
@@ -2858,8 +2890,9 @@ impl Encryption {
     ///
     /// A reset the user starts, `replace`, then goes on and replaces the
     /// pending one with its own. The setup of a first identity doesn't: it
-    /// fails, leaving it pending. A query that fails, such as offline, fails
-    /// both.
+    /// uploads the pending one's keys again if the homeserver has no identity
+    /// of ours, see [`Settled::Resume`], and fails otherwise, leaving it
+    /// pending. A query that fails, such as offline, fails both.
     async fn settle_before_reset(&self, olm: &OlmMachine, replace: bool) -> Result<Settled> {
         let Some(pending) = olm.pending_cross_signing_reset().await? else {
             return Ok(Settled::Nothing);
@@ -2884,7 +2917,7 @@ impl Encryption {
             return Ok(Settled::Nothing);
         }
         if served == ServedIdentity::None {
-            return Ok(Settled::Resume);
+            return Ok(Settled::Resume(pending));
         }
         Err(Error::UnknownError(
             "the homeserver did not say which identity it has; a reset that may have reached \
