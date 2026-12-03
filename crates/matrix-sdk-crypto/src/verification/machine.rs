@@ -16,17 +16,19 @@
 use std::{
     collections::{BTreeSet, HashMap},
     sync::Arc,
+    time::Duration,
 };
 
 use matrix_sdk_common::locks::RwLock as StdRwLock;
 use ruma::{
-    DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId,
-    SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
+    DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId,
+    OwnedUserId, RoomId, SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyMessageLikeEvent, AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
         key::verification::VerificationMethod,
     },
     serde::Raw,
+    time::Instant,
     uint,
 };
 use futures_core::Stream;
@@ -71,11 +73,21 @@ struct AwaitingKeys {
     events: Vec<AnyMessageLikeEvent>,
     /// Their senders whose keys haven't been asked for yet.
     to_query: BTreeSet<OwnedUserId>,
+    /// The in-room requests a cancel or done ended, by room, event ID and
+    /// the user who ended it, and when that came: a request taken out to be
+    /// retried while its end came is not taken in after it.
+    ended: Vec<(OwnedRoomId, OwnedEventId, OwnedUserId, Instant)>,
 }
 
 /// Changed for Dirac: how many requests wait for keys at most; the oldest
 /// make room.
 const MAX_AWAITING_KEYS: usize = 16;
+
+/// Changed for Dirac: how many ends of requests are kept at most, the
+/// oldest making room, and for how long: a request is taken in up to ten
+/// minutes after it was sent, and up to five before, by its clock.
+const MAX_ENDED: usize = 64;
+const ENDED_KEPT: Duration = Duration::from_secs(15 * 60);
 
 /// Changed for Dirac: how many incoming requests wait for a slow listener.
 const INCOMING_CAPACITY: usize = 16;
@@ -136,12 +148,34 @@ impl VerificationMachine {
     /// in a room, such an event may be one the homeserver made up.
     fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
         let FlowId::InRoom(room_id, event_id) = flow_id else { return };
-        self.awaiting_keys.write().events.retain(|request| {
+        let mut awaiting = self.awaiting_keys.write();
+        awaiting.events.retain(|request| {
             let ended = request.room_id() == room_id
                 && request.event_id() == event_id
                 && request.sender() == sender;
             !ended
         });
+        // Also one a retry took out meanwhile, see `ended_while_away()`.
+        awaiting.ended.retain(|(.., at)| at.elapsed() < ENDED_KEPT);
+        if awaiting.ended.len() == MAX_ENDED {
+            awaiting.ended.remove(0);
+        }
+        awaiting.ended.push((
+            room_id.clone(),
+            event_id.clone(),
+            sender.to_owned(),
+            Instant::now(),
+        ));
+    }
+
+    /// Changed for Dirac: whether a cancel or done from the user who asked
+    /// ended an in-room request before it was taken in, see
+    /// `forget_awaiting()`.
+    fn ended_while_away(&self, flow_id: &FlowId, sender: &UserId) -> bool {
+        let FlowId::InRoom(room_id, event_id) = flow_id else { return false };
+        self.awaiting_keys.read().ended.iter().any(|(room, event, by, at)| {
+            room == room_id && event == event_id && by == sender && at.elapsed() < ENDED_KEPT
+        })
     }
 
     /// Changed for Dirac: the senders of requests set aside whose keys should
@@ -490,6 +524,13 @@ impl VerificationMachine {
                         ?to,
                         "The received verification request isn't intended for us, ignoring it",
                     );
+                    return Ok(());
+                }
+
+                // Changed for Dirac: a request that ended while it waited for
+                // keys, also one a retry had taken out when its end came.
+                if self.ended_while_away(&flow_id, event.sender()) {
+                    debug!("The verification request has ended already, ignoring it");
                     return Ok(());
                 }
 
@@ -1413,6 +1454,60 @@ mod tests {
                 "{kind} from {ender}"
             );
         }
+    }
+
+    /// Changed for Dirac: a request a retry took out of the queue when its
+    /// end came, which therefore found nothing to drop, is not taken in after
+    /// it.
+    #[async_test]
+    async fn test_a_request_ended_during_its_retry_is_not_taken_in() {
+        let (machine, _) = verification_machine().await;
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        let room_id = room_id!("!test:localhost");
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(carol.user_id(), carol.device_id(), alice_id(), None),
+        ));
+        let request: AnyMessageLikeEvent = EventFactory::new()
+            .room(room_id)
+            .sender(carol.user_id())
+            .event(content)
+            .event_id(event_id!("$carol"))
+            .server_ts(MilliSecondsSinceUnixEpoch::now())
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap();
+        machine.receive_any_event(&request).await.unwrap();
+
+        // The retry takes the queue, and the end comes meanwhile.
+        let taken = std::mem::take(&mut machine.awaiting_keys.write().events);
+        assert_eq!(taken.len(), 1);
+        let end: AnyMessageLikeEvent = serde_json::from_value(serde_json::json!({
+            "type": "m.key.verification.cancel",
+            "event_id": "$end",
+            "room_id": room_id,
+            "sender": carol.user_id(),
+            "origin_server_ts": 1,
+            "content": {
+                "code": "m.user",
+                "reason": "no",
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$carol" },
+            },
+        }))
+        .unwrap();
+        machine.receive_any_event(&end).await.unwrap();
+
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(&carol)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        for event in &taken {
+            machine.receive_any_event(event).await.unwrap();
+        }
+        assert!(machine.get_request(carol.user_id(), "$carol").is_none());
     }
 
     // Changed for Dirac: a request taken in late is announced, so that the
