@@ -587,3 +587,62 @@ async fn test_join_remembers_an_inviter_whose_member_event_is_missing() {
         .expect("the accepted invite should be remembered");
     assert_eq!(details.inviter, alice_user_id);
 }
+
+// Changed for Dirac: a join by alias that lands in another room than the one
+// the alias pointed at keeps nothing of the first room's invite.
+#[async_test]
+async fn test_join_by_alias_into_another_room_keeps_no_inviter() {
+    let room_a = room_id!("!first:localhost");
+    let room_b = room_id!("!second:localhost");
+    let alias = ruma::room_alias_id!("#moving:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let eve_user_id = user_id!("@eve:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+
+    // Alice invited Bob to the first room, Eve to the second.
+    let fa = EventFactory::new().room(room_a).sender(alice_user_id);
+    let fb = EventFactory::new().room(room_b).sender(eve_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder
+                .add_invited_room(
+                    InvitedRoomBuilder::new(room_a)
+                        .add_state_event(fa.member(alice_user_id))
+                        .add_state_event(fa.member(alice_user_id).invited(bob_user_id)),
+                )
+                .add_invited_room(
+                    InvitedRoomBuilder::new(room_b)
+                        .add_state_event(fb.member(eve_user_id))
+                        .add_state_event(fb.member(eve_user_id).invited(bob_user_id)),
+                );
+        })
+        .await;
+
+    // The alias points at the first room when asked, and the join by alias
+    // lands in the second.
+    server
+        .mock_room_directory_resolve_alias()
+        .ok(room_a.as_str(), vec!["localhost".to_owned()])
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_join_by_id_or_alias(alias).ok(room_b).mock_once().mount().await;
+
+    let room = bob.join_room_by_id_or_alias(alias.into(), &[]).await.unwrap();
+    assert_eq!(room.room_id(), room_b);
+
+    let details = bob.get_pending_key_bundle_details_for_room(room_b).await.unwrap();
+    assert!(
+        details.as_ref().is_none_or(|d| d.inviter != alice_user_id),
+        "the second room must not be taken as an invite from Alice: {details:?}"
+    );
+}

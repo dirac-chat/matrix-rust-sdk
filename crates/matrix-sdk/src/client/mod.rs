@@ -2168,7 +2168,7 @@ impl Client {
             }
         };
 
-        Some(PreJoinRoomInfo { inviter_id })
+        Some(PreJoinRoomInfo { room_id: room_id.to_owned(), inviter_id })
     }
 
     /// Finish joining a room.
@@ -2189,6 +2189,16 @@ impl Client {
         pre_join_room_info: Option<PreJoinRoomInfo>,
     ) -> Result<Room> {
         info!(?room_id, ?pre_join_room_info, "Completing room join");
+        // Changed for Dirac: what was learned before the join holds only for
+        // the room that was looked at. A join by alias can land in another
+        // room, if the alias moved meanwhile.
+        let pre_join_room_info = pre_join_room_info.filter(|info| {
+            let same = info.room_id == room_id;
+            if !same {
+                warn!(prepared = %info.room_id, "Joined another room than the one prepared for");
+            }
+            same
+        });
         let mark_as_dm = if let Some(room) = self.get_room(room_id) {
             room.state() == RoomState::Invited
                 && room.is_direct().await.unwrap_or_else(|e| {
@@ -4807,6 +4817,8 @@ impl WeakClient {
 /// Information about the state of a room before we joined it.
 #[derive(Debug, Clone)]
 struct PreJoinRoomInfo {
+    /// Changed for Dirac: the room these details are about.
+    pub room_id: OwnedRoomId,
     /// The user who invited us to the room, if any. Changed for Dirac: their
     /// ID, from our own invite event, also when their member event is not
     /// known here.
