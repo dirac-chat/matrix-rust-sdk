@@ -663,8 +663,9 @@ pub struct CrossSigningResetHandle {
 /// Changed for Dirac: how the uploads of [`CrossSigningResetHandle::auth()`]
 /// ended.
 enum KeysUpload {
-    /// The homeserver took the keys: the reset is to be committed.
-    Taken,
+    /// The homeserver took the keys: the reset is to be committed, before the
+    /// upload counts as over, see [`Encryption::commit_reset()`].
+    Taken(ResetGuard),
     /// The homeserver took the keys without us hearing of it, and a query
     /// committed the reset.
     Committed,
@@ -698,11 +699,14 @@ impl CrossSigningResetHandle {
     /// homeserver may take them, and after a refusal that it took none, if no
     /// earlier upload is unsettled. `None` if the reset was cancelled or
     /// completed elsewhere before the upload went out.
+    ///
+    /// The upload counts as under way until the returned guard is dropped:
+    /// after an upload the homeserver took, once the reset is committed.
     async fn upload_keys(
         &self,
         request: answered_signing_keys_upload::Request,
         config: Option<crate::config::RequestConfig>,
-    ) -> Result<Option<Result<(), HttpError>>> {
+    ) -> Result<Option<(Result<(), HttpError>, ResetGuard)>> {
         {
             let inner = self.inner.lock().await;
             let Some(handle) = inner.as_ref() else { return Ok(None) };
@@ -711,10 +715,8 @@ impl CrossSigningResetHandle {
         }
 
         let activity = self.client.inner.e2ee.reset_activity.clone();
-        let result = {
-            let _upload = activity.upload();
-            self.client.send(request).with_request_config(config).await
-        };
+        let upload = activity.upload();
+        let result = self.client.send(request).with_request_config(config).await;
 
         match &result {
             Ok(_) => {
@@ -732,7 +734,7 @@ impl CrossSigningResetHandle {
             Err(_) => {}
         }
 
-        Ok(Some(result.map(|_| ())))
+        Ok(Some((result.map(|_| ()), upload)))
     }
 
     /// Get the [`CrossSigningResetAuthType`] this cross-signing reset process
@@ -813,12 +815,15 @@ impl CrossSigningResetHandle {
                     or we hit a permanent failure."
                 );
                 loop {
-                    let Some(result) =
+                    let Some((result, upload)) =
                         self.upload_keys(upload_signing_keys_req.clone(), request_config).await?
                     else {
                         return Ok(KeysUpload::Stopped);
                     };
-                    let Err(e) = result else { return Ok(KeysUpload::Taken) };
+                    let Err(e) = result else { return Ok(KeysUpload::Taken(upload)) };
+                    // The upload is over: a query from now on, such as the
+                    // one that settles it, isn't answered from before it.
+                    drop(upload);
                     // If the cross-signing reset has been cancelled or if
                     // someone else has already completed
                     // it, then we have nothing to do.
@@ -862,7 +867,7 @@ impl CrossSigningResetHandle {
             Err(Error::Timeout)
         })?;
 
-        match uploaded {
+        let upload = match uploaded {
             // We must not continue with the reset if the signing keys weren't
             // uploaded, since would leave the client and the server in an
             // inconsistent state.
@@ -870,8 +875,8 @@ impl CrossSigningResetHandle {
             // Changed for Dirac: the query that found the new keys on the
             // homeserver committed the reset; this call completed it.
             KeysUpload::Committed => return Ok(true),
-            KeysUpload::Taken => {}
-        }
+            KeysUpload::Taken(upload) => upload,
+        };
 
         // Make sure that we don't continue with the reset if someone else has
         // already completed it.
@@ -883,7 +888,10 @@ impl CrossSigningResetHandle {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        self.client.encryption().commit_reset(olm, handle, self.replaced_master_key.clone()).await?;
+        self.client
+            .encryption()
+            .commit_reset(olm, handle, self.replaced_master_key.clone(), upload)
+            .await?;
 
         // We've already replaced `guard` with `None` above, so we don't need to
         // tidy that up now.
@@ -2690,14 +2698,14 @@ impl Encryption {
         // reset flow, we don't want to have overwritten our identity in
         // the store. Someone waits on this: a limit the homeserver sets comes
         // back at once instead of being waited out.
-        let uploaded = {
-            let _upload = activity.upload();
-            self.client
-                .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
-                .with_request_config(Some(self.client.request_config().disable_retry()))
-                .await
-        };
+        let upload = activity.upload();
+        let uploaded = self
+            .client
+            .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
+            .with_request_config(Some(self.client.request_config().disable_retry()))
+            .await;
         if let Err(error) = uploaded {
+            drop(upload);
             if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
                 // The homeserver took nothing yet.
                 handle.mark_refused().await?;
@@ -2728,7 +2736,7 @@ impl Encryption {
                 }
             }
         } else {
-            self.commit_reset(olm, handle, replaced_master_key).await?;
+            self.commit_reset(olm, handle, replaced_master_key, upload).await?;
 
             Ok(None)
         }
@@ -2741,23 +2749,33 @@ impl Encryption {
     /// The replaced identity is noted first: from now on, a `/keys/query`
     /// response that has it is outdated. A response processed after the
     /// commit would otherwise remove the new private keys.
+    ///
+    /// The upload the homeserver took counts as under way until the reset is
+    /// committed, `upload`: a response processed before then leaves our own
+    /// identity out and is asked again, see [`Client::keys_query()`]. The
+    /// identity we have at the commit was taken before the upload went out,
+    /// and only it is noted as replaced; one another device made after the
+    /// upload is taken by the query that follows the commit.
     async fn commit_reset(
         &self,
         olm: &OlmMachine,
         handle: UncommittedCrossSigningReset,
         replaced: Option<String>,
+        upload: ResetGuard,
     ) -> Result<()> {
         let upload_signatures_req = {
             let mut resets = self.client.inner.e2ee.cross_signing_resets.write().await;
             let new = handle.master_key().map(|key| key.to_base64());
             resets.add(olm, replaced, new.as_deref()).await?;
-            // Another device may have reset the identity while the keys went
-            // out: ours replaced that one too. A query may also have committed
-            // ours already.
+            // Another device may have reset the identity while the user
+            // approved ours, and we took that identity before the keys went
+            // out: ours replaced it too. A query may also have committed ours
+            // already.
             resets.add(olm, self.own_master_key(olm).await, new.as_deref()).await?;
             handle.owe_signatures().await?;
             handle.commit().await?
         };
+        drop(upload);
 
         self.upload_reset_signatures(olm, upload_signatures_req).await?;
 
@@ -4273,6 +4291,117 @@ mod tests {
                 },
             }
         })
+    }
+
+    /// Changed for Dirac: the master key of the client's own identity as the
+    /// client knows it.
+    async fn own_master_key(client: &Client) -> String {
+        client
+            .encryption()
+            .get_user_identity(client.user_id().unwrap())
+            .await
+            .unwrap()
+            .expect("the client should know its own identity")
+            .master_key()
+            .get_first_key()
+            .unwrap()
+            .to_base64()
+    }
+
+    /// Changed for Dirac: another device resets the identity after the
+    /// homeserver took the keys of ours, and the response with its identity
+    /// is processed before ours is committed. The commit doesn't note that
+    /// identity as replaced, since nothing shows that ours is newer, and the
+    /// device takes it.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_identity_reset_elsewhere_before_our_commit_is_not_replaced() {
+        use std::time::Duration;
+
+        use ruma::device_id;
+
+        use crate::{
+            encryption::CrossSigningResetAuthType,
+            test_utils::mocks::{MatrixMockServer, encryption::MockSwitch},
+        };
+
+        const UPLOAD: &str = r"^/_matrix/client/.*/keys/device_signing/upload";
+
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let alice_id = user_id!("@alice:example.org");
+        let alice = server
+            .client_builder_for_crypto_end_to_end(alice_id, device_id!("ALICEDEVICE"))
+            .build()
+            .await;
+        alice.encryption().wait_for_e2ee_initialization_tasks().await;
+        server.mock_sync().ok_and_run(&alice, |_| {}).await;
+        alice.encryption().bootstrap_cross_signing(None).await.unwrap();
+
+        let handle = {
+            let approval = MockSwitch::new();
+            Mock::given(method("POST"))
+                .and(path_regex(UPLOAD))
+                .and(approval.matcher())
+                .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                    "flows": [{ "stages": ["m.login.password"] }],
+                    "params": {},
+                    "session": "dummy",
+                })))
+                .with_priority(1)
+                .mount(server.server())
+                .await;
+            Arc::new(alice.encryption().reset_cross_signing().await.unwrap().expect("a handle"))
+        };
+
+        // The approved upload is taken a little later, which tells when it
+        // went out.
+        let sent = Arc::new(AtomicBool::new(false));
+        let went_out = sent.clone();
+        Mock::given(method("POST"))
+            .and(path_regex(UPLOAD))
+            .and(move |_: &Request| {
+                went_out.store(true, Ordering::SeqCst);
+                true
+            })
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(1)),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+
+        let CrossSigningResetAuthType::Uiaa(uiaa_info) = handle.auth_type() else {
+            panic!("the reset should ask for a password");
+        };
+        let auth_data =
+            uiaa_info.as_password_auth_data(alice_id.to_owned().into(), "1234".to_owned()).unwrap();
+        let approved = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.auth(auth_data).await }
+        });
+
+        // The upload went out: the commit waits once it returned.
+        while !sent.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let held = handle.inner.lock().await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        let other = server
+            .client_builder_for_crypto_end_to_end(alice_id, device_id!("OTHERDEVICE"))
+            .build()
+            .await;
+        server.mock_sync().ok_and_run(&other, |_| {}).await;
+        assert!(other.encryption().reset_cross_signing().await.unwrap().is_none());
+        let their_key = own_master_key(&other).await;
+        alice.encryption().request_user_identity(alice_id).await.unwrap();
+
+        drop(held);
+        assert!(approved.await.unwrap().unwrap(), "the reset should be committed");
+        alice.encryption().request_user_identity(alice_id).await.unwrap();
+        assert_eq!(own_master_key(&alice).await, their_key);
     }
 
     #[async_test]
