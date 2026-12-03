@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1762,6 +1763,10 @@ impl_crypto_store! {
         Ok(if let Some(lease) = lease {
             object_store.put(&self.serializer.serialize_value(&lease)?).with_key(key).build()?;
 
+            // A transaction that is dropped unfinished is aborted: the lease is
+            // only ours once it is committed.
+            txn.commit().await?;
+
             Some(lease.generation)
         } else {
             None
@@ -2266,7 +2271,8 @@ mod wasm_unit_tests {
 
 #[cfg(all(test, target_family = "wasm"))]
 mod tests {
-    use matrix_sdk_crypto::cryptostore_integration_tests;
+    use matrix_sdk_crypto::{cryptostore_integration_tests, store::CryptoStore as _};
+    use matrix_sdk_test::async_test;
 
     use super::IndexeddbCryptoStore;
 
@@ -2291,6 +2297,21 @@ mod tests {
     }
 
     cryptostore_integration_tests!();
+
+    /// A lease that was taken is in the database for whoever asks next, in this
+    /// store or in another one opened on the same database.
+    #[async_test]
+    async fn test_a_taken_lease_is_in_the_database() {
+        let name = "test_a_taken_lease_is_in_the_database";
+        let store = get_store(name, None, true).await;
+
+        assert_eq!(store.try_take_leased_lock(60_000, "key", "alice").await.unwrap(), Some(1));
+        assert_eq!(store.try_take_leased_lock(60_000, "key", "bob").await.unwrap(), None);
+
+        let other = get_store(name, None, false).await;
+        assert_eq!(other.try_take_leased_lock(60_000, "key", "bob").await.unwrap(), None);
+        assert_eq!(other.try_take_leased_lock(60_000, "key", "alice").await.unwrap(), Some(1));
+    }
 }
 
 #[cfg(all(test, target_family = "wasm"))]
