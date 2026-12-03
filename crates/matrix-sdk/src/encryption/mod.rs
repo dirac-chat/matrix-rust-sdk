@@ -27,7 +27,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -98,7 +98,7 @@ use ruma::{
 };
 use serde::{Deserialize, de::Error as _};
 use tasks::BundleReceiverTask;
-use tokio::sync::{Mutex, OwnedMutexGuard, RwLock, RwLockReadGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLockReadGuard};
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tracing::{Instrument, Span, debug, error, info, instrument, warn};
 use url::Url;
@@ -236,13 +236,6 @@ pub(crate) struct EncryptionData {
     /// [`Recovery::stage_key()`]: recovery::Recovery::stage_key
     pub staged_recovery_key: StdMutex<Option<SecretStorageKey>>,
 
-    /// Changed for Dirac: the identities our resets replaced.
-    ///
-    /// A `/keys/query` response without our own identity is processed under a
-    /// read lock; one with it, and the commit of a reset, under a write lock,
-    /// see [`Client::keys_query()`].
-    pub cross_signing_resets: RwLock<CrossSigningResets>,
-
     /// Changed for Dirac: the identity resets under way on this device, see
     /// [`ResetActivity`].
     pub reset_activity: Arc<ResetActivity>,
@@ -252,28 +245,21 @@ pub(crate) struct EncryptionData {
     pub secrets_retry_cap: StdMutex<Duration>,
 }
 
-/// Changed for Dirac: the identity resets under way on this device, and the
-/// uploads of their keys, see [`Client::keys_query()`]. They don't outlive
-/// the app, so they are kept in memory.
+/// Changed for Dirac: the identity resets and setups on this device, and the
+/// `/keys/query` answers that may settle the kept identities, see
+/// `matrix_sdk_base::crypto::identities::kept` (the keyring). They don't
+/// outlive the app, so they are kept in memory.
 #[derive(Debug, Default)]
 pub(crate) struct ResetActivity {
-    /// Resets started and neither committed nor given up.
-    open: AtomicU32,
-    /// Uploads of new cross-signing keys waiting for their answer.
-    uploading: AtomicU32,
-    /// Changes whenever an upload starts or ends, and whenever a query
-    /// commits a reset.
-    uploads: AtomicU64,
     /// The number of `/keys/query` requests sent, see
     /// [`ResetActivity::next_query()`].
     queries: AtomicU64,
-    /// The master key of a pending reset a response served while we had
-    /// another identity, and the number of the last query sent then: only
-    /// an answer to a later query commits it, see [`Client::keys_query()`].
-    confirming: StdMutex<Option<(String, u64)>>,
-    /// Held while a reset is started or its keys uploaded: one at a time, so
-    /// that a reset replaces only the identity the homeserver had before it
-    /// started, see [`UncommittedCrossSigningReset::save_pending()`].
+    /// An identity this device completed that an answer served, with the
+    /// number of queries sent when that answer was read: an answer to a
+    /// query sent later that still serves it settles the kept identities.
+    served: StdMutex<Option<(String, u64)>>,
+    /// Held while a reset or a setup is started or its keys uploaded: one at
+    /// a time on this device.
     serial: Arc<Mutex<()>>,
     /// The number of the latest reset started: a reset waiting for the user
     /// is superseded by a newer one.
@@ -281,7 +267,7 @@ pub(crate) struct ResetActivity {
 }
 
 impl ResetActivity {
-    /// Wait until no other reset on this device is being started or
+    /// Wait until no other reset or setup on this device is being started or
     /// uploading its keys, see [`CrossSigningResetHandle::auth()`].
     async fn take_turn(&self) -> OwnedMutexGuard<()> {
         self.serial.clone().lock_owned().await
@@ -297,146 +283,34 @@ impl ResetActivity {
         self.generation.load(Ordering::SeqCst) == generation
     }
 
-    /// Note that a reset is under way until the returned guard is dropped.
-    fn open(self: &Arc<Self>) -> ResetGuard {
-        self.open.fetch_add(1, Ordering::SeqCst);
-        ResetGuard { activity: self.clone(), upload: false }
-    }
-
-    /// Note that keys of a reset are being uploaded until the returned guard
-    /// is dropped.
-    fn upload(self: &Arc<Self>) -> ResetGuard {
-        self.uploading.fetch_add(1, Ordering::SeqCst);
-        self.uploads.fetch_add(1, Ordering::SeqCst);
-        ResetGuard { activity: self.clone(), upload: true }
-    }
-
-    /// A mark to compare with [`ResetActivity::upload_overlapped()`] later.
-    fn mark(&self) -> u64 {
-        self.uploads.load(Ordering::SeqCst)
-    }
-
-    /// Whether an upload was under way at any time since the given mark, or a
-    /// query committed a reset since: the homeserver may have answered a
-    /// request sent since from before or after the new keys.
-    fn upload_overlapped(&self, mark: u64) -> bool {
-        self.uploading.load(Ordering::SeqCst) > 0 || self.uploads.load(Ordering::SeqCst) != mark
-    }
-
-    fn is_open(&self) -> bool {
-        self.open.load(Ordering::SeqCst) > 0
-    }
-
     /// Number a `/keys/query` request about to be sent.
     fn next_query(&self) -> u64 {
         self.queries.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Note that a response served the identity of the pending reset with the
-    /// given master key while we had another one: an answer to a query sent
-    /// from now on settles it.
-    fn confirm(&self, master_key: String) {
-        let sent = self.queries.load(Ordering::SeqCst);
-        *self.confirming.lock() = Some((master_key, sent));
-    }
-
-    /// Whether the query with the given number was sent after a response
-    /// served the identity of the pending reset with the given master key
-    /// while we had another one, see [`ResetActivity::confirm()`].
-    fn confirms(&self, master_key: &str, query: u64) -> bool {
-        self.confirming
-            .lock()
-            .as_ref()
-            .is_some_and(|(key, sent)| key == master_key && query > *sent)
-    }
-
-    /// Note that a query committed a reset: a response to a request sent
-    /// before then is outdated, see [`ResetActivity::upload_overlapped()`].
-    fn committed(&self) {
-        *self.confirming.lock() = None;
-        self.uploads.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Changed for Dirac: a reset under way, or an upload of its keys, until
-/// dropped, see [`ResetActivity`].
-#[derive(Debug)]
-pub(crate) struct ResetGuard {
-    activity: Arc<ResetActivity>,
-    upload: bool,
-}
-
-impl Drop for ResetGuard {
-    fn drop(&mut self) {
-        if self.upload {
-            self.activity.uploading.fetch_sub(1, Ordering::SeqCst);
-            self.activity.uploads.fetch_add(1, Ordering::SeqCst);
-        } else {
-            self.activity.open.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-}
-
-/// Changed for Dirac: the crypto store's custom value that holds
-/// [`CrossSigningResets::replaced_master_keys`].
-const REPLACED_MASTER_KEYS: &str = "dirac.replaced_master_keys";
-
-/// Changed for Dirac: the master keys of the identities our resets replaced,
-/// once we heard the homeserver accept their new keys, see
-/// [`Encryption::commit_reset()`] and [`Client::keys_query()`].
-/// They are kept in the crypto store: a replaced identity never comes back,
-/// and a homeserver may serve it for a while after a reset, also after a
-/// restart.
-#[derive(Debug, Default)]
-pub(crate) struct CrossSigningResets {
-    /// Whether `replaced_master_keys` was read from the store.
-    loaded: bool,
-    /// The master keys, unpadded base64.
-    replaced_master_keys: Vec<String>,
-}
-
-impl CrossSigningResets {
-    /// Read the replaced master keys from the store, once.
-    async fn load(&mut self, olm: &OlmMachine) -> Result<(), CryptoStoreError> {
-        if !self.loaded {
-            if let Some(value) = olm.store().get_custom_value(REPLACED_MASTER_KEYS).await? {
-                self.replaced_master_keys = serde_json::from_slice(&value)?;
+    /// An answer to the query with the given number served the completed
+    /// identity with the given master key. Whether an earlier answer served
+    /// it, read before this query was sent: then the kept identities are
+    /// settled. Otherwise this answer is the first.
+    fn served_twice(&self, master_key: &str, query: u64) -> bool {
+        let mut served = self.served.lock();
+        match served.as_ref() {
+            Some((key, read_at)) if key == master_key && query > *read_at => {
+                *served = None;
+                true
             }
-            self.loaded = true;
+            Some((key, _)) if key == master_key => false,
+            _ => {
+                *served = Some((master_key.to_owned(), self.queries.load(Ordering::SeqCst)));
+                false
+            }
         }
-
-        Ok(())
     }
 
-    /// Note that a reset replaced the identity with the given master key, in
-    /// the store before anything else learns of the new identity, whose
-    /// master key is `new`. A reset committed a second time, after an exit
-    /// between the two writes of a commit or after a query committed it
-    /// first, finds its own identity in place: that one is not replaced.
-    async fn add(
-        &mut self,
-        olm: &OlmMachine,
-        replaced: Option<String>,
-        new: Option<&str>,
-    ) -> Result<(), CryptoStoreError> {
-        self.load(olm).await?;
-
-        if let Some(replaced) = replaced
-            && Some(replaced.as_str()) != new
-            && !self.replaced_master_keys.contains(&replaced)
-        {
-            self.replaced_master_keys.push(replaced);
-            let value = serde_json::to_vec(&self.replaced_master_keys)?;
-            olm.store().set_custom_value(REPLACED_MASTER_KEYS, value).await?;
-        }
-
-        Ok(())
-    }
-
-    /// Does the given master key in a `/keys/query` response belong to an
-    /// identity a reset replaced?
-    fn replaced(&self, master_key: &[String]) -> bool {
-        master_key.iter().any(|key| self.replaced_master_keys.contains(key))
+    /// An answer served something else than the completed identity noted by
+    /// [`ResetActivity::served_twice()`]: the count starts again.
+    fn served_other(&self) {
+        *self.served.lock() = None;
     }
 }
 
@@ -473,95 +347,6 @@ fn is_final_refusal(error: &HttpError) -> bool {
             .is_some_and(|error| matches!(error.status_code.as_u16(), 401 | 408 | 429))
 }
 
-/// Changed for Dirac: whether a `/keys/query` response serves our identity
-/// with exactly the keys of a pending reset: the master and self-signing
-/// keys, and the user-signing key if it is served, each with the owner,
-/// usage and key the reset made. Signatures aside, which the homeserver
-/// adds to. A response that names the new master key among other keys, or
-/// with other subkeys, does not.
-fn serves_reset(
-    response: &get_keys::v3::Response,
-    user_id: &UserId,
-    pending: &UncommittedCrossSigningReset,
-) -> bool {
-    fn same<T: serde::Serialize>(
-        served: &ruma::serde::Raw<ruma::encryption::CrossSigningKey>,
-        made: &T,
-    ) -> bool {
-        let (Ok(served), Ok(made)) =
-            (served.deserialize_as::<serde_json::Value>(), serde_json::to_value(made))
-        else {
-            return false;
-        };
-        ["user_id", "usage", "keys"]
-            .iter()
-            .all(|field| served.get(field).is_some() && served.get(field) == made.get(field))
-    }
-
-    let made = pending.upload_signing_keys_req();
-    let master = match (response.master_keys.get(user_id), &made.master_key) {
-        (Some(served), Some(made)) => same(served, made),
-        _ => false,
-    };
-    let self_signing = match (response.self_signing_keys.get(user_id), &made.self_signing_key) {
-        (Some(served), Some(made)) => same(served, made),
-        _ => false,
-    };
-    let user_signing = match (response.user_signing_keys.get(user_id), &made.user_signing_key) {
-        (None, _) => true,
-        (Some(served), Some(made)) => same(served, made),
-        (Some(_), None) => false,
-    };
-    master && self_signing && user_signing
-}
-
-/// Changed for Dirac: what a `/keys/query` response served of our own
-/// identity, as far as a pending identity reset is concerned.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ServedIdentity {
-    /// No identity of ours: the response settles nothing.
-    None,
-    /// An identity that settles nothing: the master key of a pending reset
-    /// with other keys than it made, keys whose signatures don't hold, or an
-    /// identity the homeserver may have served from before an upload of ours
-    /// or a commit. Also a pending reset's identity while we have another
-    /// one, when asking again failed.
-    Inconclusive,
-    /// The identity of the pending reset, which was committed.
-    Committed,
-    /// Another identity than a pending reset's, neither one a reset replaced
-    /// nor the one we have, which passes the checks the `OlmMachine` makes
-    /// before it takes one of ours. A pending reset stays even then: those
-    /// checks prove neither that the identity is newer than the reset's nor
-    /// that the account made it, see [`Encryption::settle_before_reset()`].
-    Another,
-}
-
-/// Changed for Dirac: the latest pending reset whose keys may have reached the
-/// homeserver, if any.
-async fn sent_pending_reset(
-    olm: &OlmMachine,
-) -> Result<Option<UncommittedCrossSigningReset>, CryptoStoreError> {
-    for pending in olm.pending_cross_signing_resets().await?.into_iter().rev() {
-        if pending.may_have_been_sent().await? {
-            return Ok(Some(pending));
-        }
-    }
-    Ok(None)
-}
-
-/// Changed for Dirac: what [`Encryption::settle_before_reset()`] left to do.
-pub(crate) enum Settled {
-    /// No pending reset whose keys may have reached the homeserver is left,
-    /// or one the caller replaces.
-    Nothing,
-    /// A pending reset whose keys may have gone out, while the homeserver
-    /// serves no identity of ours: its keys never arrived, or not yet. The
-    /// setup of a first identity uploads them again instead of making new
-    /// ones.
-    Resume(UncommittedCrossSigningReset),
-}
-
 /// Changed for Dirac: the request that uploads the signatures of a new
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
@@ -589,7 +374,6 @@ impl EncryptionData {
             recovery_state: Default::default(),
             dehydrated_devices_state: Default::default(),
             staged_recovery_key: StdMutex::new(None),
-            cross_signing_resets: Default::default(),
             reset_activity: Default::default(),
             secrets_retry_cap: StdMutex::new(Duration::MAX),
         }
@@ -705,16 +489,6 @@ pub struct CrossSigningResetHandle {
     inner: Mutex<Option<UncommittedCrossSigningReset>>,
     auth_type: CrossSigningResetAuthType,
     is_cancelled: Mutex<bool>,
-    /// The master key of the identity the reset replaces, if we knew it when
-    /// the reset started, unpadded base64.
-    replaced_master_key: Option<String>,
-    /// Changed for Dirac: the reset is under way while the handle lives.
-    _open: ResetGuard,
-    /// Changed for Dirac: uploads of the keys whose outcome no answer
-    /// settled: the homeserver may still take them. The store notes the
-    /// same, see [`UncommittedCrossSigningReset::mark_sent()`], also for an
-    /// upload the app stopped in the middle of.
-    unsettled: AtomicU32,
     /// Changed for Dirac: the number of this reset, see
     /// [`ResetActivity::is_latest()`].
     generation: u64,
@@ -723,12 +497,12 @@ pub struct CrossSigningResetHandle {
 /// Changed for Dirac: how the uploads of [`CrossSigningResetHandle::auth()`]
 /// ended.
 enum KeysUpload {
-    /// The homeserver took the keys: the reset is to be committed, before the
-    /// upload counts as over, see [`Encryption::commit_reset()`].
-    Taken(ResetGuard),
-    /// The homeserver took the keys without us hearing of it, and a query
-    /// committed the reset.
-    Committed,
+    /// The homeserver took the keys: the reset is to be committed, see
+    /// [`Encryption::commit_reset()`].
+    Taken,
+    /// The answer was lost, and the query that followed served the new
+    /// identity, whose kept keys are in use.
+    InUse,
     /// Cancelled, or someone else completed the reset.
     Stopped,
 }
@@ -739,8 +513,6 @@ impl CrossSigningResetHandle {
         client: Client,
         inner: UncommittedCrossSigningReset,
         auth_type: CrossSigningResetAuthType,
-        replaced_master_key: Option<String>,
-        open: ResetGuard,
         generation: u64,
     ) -> Self {
         Self {
@@ -748,53 +520,26 @@ impl CrossSigningResetHandle {
             inner: Mutex::new(Some(inner)),
             auth_type,
             is_cancelled: Mutex::new(false),
-            replaced_master_key,
-            _open: open,
-            unsettled: AtomicU32::new(0),
             generation,
         }
     }
 
-    /// Changed for Dirac: upload the new keys, noting first that the
-    /// homeserver may take them, and after a refusal that it took none, if no
-    /// earlier upload is unsettled. `None` if the reset was cancelled or
-    /// completed elsewhere before the upload went out.
-    ///
-    /// The upload counts as under way until the returned guard is dropped:
-    /// after an upload the homeserver took, once the reset is committed.
+    /// Changed for Dirac: upload the new keys, after keeping them, see
+    /// `matrix_sdk_base::crypto::identities::kept`. `None` if the reset was
+    /// cancelled or completed elsewhere before the upload went out.
     async fn upload_keys(
         &self,
         request: answered_signing_keys_upload::Request,
         config: Option<crate::config::RequestConfig>,
-    ) -> Result<Option<(Result<(), HttpError>, ResetGuard)>> {
+    ) -> Result<Option<Result<(), HttpError>>> {
         {
             let inner = self.inner.lock().await;
             let Some(handle) = inner.as_ref() else { return Ok(None) };
-            handle.mark_sent().await?;
-            self.unsettled.fetch_add(1, Ordering::SeqCst);
+            handle.keep().await?;
         }
 
-        let activity = self.client.inner.e2ee.reset_activity.clone();
-        let upload = activity.upload();
         let result = self.client.send(request).with_request_config(config).await;
-
-        match &result {
-            Ok(_) => {
-                self.unsettled.fetch_sub(1, Ordering::SeqCst);
-            }
-            Err(error) if is_refusal(error) || error.as_uiaa_response().is_some() => {
-                if self.unsettled.fetch_sub(1, Ordering::SeqCst) == 1
-                    && let Some(handle) = self.inner.lock().await.as_ref()
-                {
-                    handle.mark_refused().await?;
-                }
-            }
-            // No answer, or a server error: the homeserver may have taken
-            // the keys, and the upload stays unsettled.
-            Err(_) => {}
-        }
-
-        Ok(Some((result.map(|_| ()), upload)))
+        Ok(Some(result.map(|_| ())))
     }
 
     /// Get the [`CrossSigningResetAuthType`] this cross-signing reset process
@@ -827,18 +572,12 @@ impl CrossSigningResetHandle {
             return Ok(false);
         }
 
-        // Changed for Dirac: a newer reset replaced this one, whose new
-        // identity is no longer the pending one.
+        // Changed for Dirac: a newer reset replaced this one. Its keys, if an
+        // upload of them went out, stay kept.
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
         if !activity.is_latest(self.generation) {
-            if let Some(handle) = mem::take(&mut *self.inner.lock().await) {
-                // Unless keys of this one may have reached the homeserver,
-                // which the queries settle.
-                if !handle.may_have_been_sent().await? {
-                    handle.discard().await?;
-                }
-            }
+            self.inner.lock().await.take();
             return Ok(false);
         }
 
@@ -849,9 +588,6 @@ impl CrossSigningResetHandle {
             let Some(handle) = inner.as_ref() else {
                 return Ok(false);
             };
-            // Changed for Dirac: saved again, in case a query discarded it
-            // while we waited for the user.
-            handle.save_pending().await?;
             answered_signing_keys_upload::Request::new(
                 handle.upload_signing_keys_req().into(),
                 &auth,
@@ -875,15 +611,12 @@ impl CrossSigningResetHandle {
                     or we hit a permanent failure."
                 );
                 loop {
-                    let Some((result, upload)) =
+                    let Some(result) =
                         self.upload_keys(upload_signing_keys_req.clone(), request_config).await?
                     else {
                         return Ok(KeysUpload::Stopped);
                     };
-                    let Err(e) = result else { return Ok(KeysUpload::Taken(upload)) };
-                    // The upload is over: a query from now on, such as the
-                    // one that settles it, isn't answered from before it.
-                    drop(upload);
+                    let Err(e) = result else { return Ok(KeysUpload::Taken) };
                     // If the cross-signing reset has been cancelled or if
                     // someone else has already completed
                     // it, then we have nothing to do.
@@ -906,7 +639,7 @@ impl CrossSigningResetHandle {
                         // the keys without us hearing of it.
                         None => {
                             return match self.settle_failed_upload(&e).await {
-                                Ok(true) => Ok(KeysUpload::Committed),
+                                Ok(true) => Ok(KeysUpload::InUse),
                                 _ => Err(e.into()),
                             };
                         }
@@ -927,16 +660,19 @@ impl CrossSigningResetHandle {
             Err(Error::Timeout)
         })?;
 
-        let upload = match uploaded {
+        match uploaded {
             // We must not continue with the reset if the signing keys weren't
             // uploaded, since would leave the client and the server in an
             // inconsistent state.
             KeysUpload::Stopped => return Ok(false),
-            // Changed for Dirac: the query that found the new keys on the
-            // homeserver committed the reset; this call completed it.
-            KeysUpload::Committed => return Ok(true),
-            KeysUpload::Taken(upload) => upload,
-        };
+            // Changed for Dirac: the query that followed the lost answer put
+            // the new keys in use; this call completed the reset.
+            KeysUpload::InUse => {
+                self.inner.lock().await.take();
+                return Ok(true);
+            }
+            KeysUpload::Taken => {}
+        }
 
         // Make sure that we don't continue with the reset if someone else has
         // already completed it.
@@ -948,10 +684,7 @@ impl CrossSigningResetHandle {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        self.client
-            .encryption()
-            .commit_reset(olm, handle, self.replaced_master_key.clone(), upload)
-            .await?;
+        self.client.encryption().commit_reset(olm, handle).await?;
 
         // We've already replaced `guard` with `None` above, so we don't need to
         // tidy that up now.
@@ -961,57 +694,33 @@ impl CrossSigningResetHandle {
 
     /// Changed for Dirac: the upload of the new keys failed with `error`.
     /// Unless the homeserver refused it, it may have accepted the keys: ask
-    /// it, and finish the reset if it did. Says whether the reset is done.
+    /// it. If it serves the new identity, the query put its kept keys in use.
+    /// Says whether it did. A refusal leaves the keys kept all the same: an
+    /// earlier attempt of the same keys may still have reached it.
     async fn settle_failed_upload(&self, error: &HttpError) -> Result<bool> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-        let encryption = self.client.encryption();
-
         if is_refusal(error) {
-            // Unless an earlier upload may still have arrived.
-            if self.unsettled.load(Ordering::SeqCst) == 0
-                && let Some(handle) = mem::take(&mut *self.inner.lock().await)
-            {
-                handle.discard().await?;
-            }
             return Ok(false);
         }
 
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
         let Some(expected) =
             self.inner.lock().await.as_ref().and_then(|handle| handle.master_key())
         else {
             return Ok(false);
         };
-        encryption.query_own_keys(olm).await;
+        self.client.encryption().query_own_keys(olm).await;
 
-        if encryption.own_master_key(olm).await == Some(expected.to_base64()) {
-            // The query committed the reset.
-            self.inner.lock().await.take();
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        Ok(olm.installed_master_key().await == Some(expected.to_base64()))
     }
 
     /// Cancel the ongoing identity reset process
+    ///
+    /// Changed for Dirac: the keys won't be uploaded again. Those of an upload
+    /// that went out stay kept, see `matrix_sdk_base::crypto::identities::kept`.
     pub async fn cancel(&self) {
         *self.is_cancelled.lock().await = true;
-
-        // Changed for Dirac: the keys won't be uploaded again. Unless an
-        // upload went out that the homeserver may take, also one still under
-        // way, the new identity is forgotten; otherwise a `/keys/query`
-        // response settles it, see [`Client::keys_query()`].
-        if let Some(handle) = mem::take(&mut *self.inner.lock().await) {
-            match handle.may_have_been_sent().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    if let Err(error) = handle.discard().await {
-                        warn!("Couldn't forget the identity of a cancelled reset: {error:?}");
-                    }
-                }
-                Err(error) => warn!("Couldn't read whether a reset's keys went out: {error:?}"),
-            }
-        }
+        self.inner.lock().await.take();
     }
 }
 
@@ -1366,237 +1075,36 @@ impl Client {
     /// # Panics
     ///
     /// Panics if no key query needs to be done.
+    ///
+    /// Changed for Dirac: what the answer serves of our own identity decides
+    /// which private keys are in use, in the `OlmMachine`, on this answer
+    /// alone, see `matrix_sdk_base::crypto::identities::kept`. Two answers,
+    /// the second to a query sent after the first was read, that serve an
+    /// identity this device completed settle the kept identities, and the
+    /// signatures a kept identity put in use owes go out.
     #[instrument(skip(self, device_keys))]
     pub(crate) async fn keys_query(
         &self,
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     ) -> Result<get_keys::v3::Response> {
-        Ok(self.keys_query_served(request_id, device_keys).await?.0)
-    }
-
-    /// Changed for Dirac: [`Client::keys_query()`], which also says what the
-    /// homeserver served of our own identity in its response, see
-    /// [`ServedIdentity`].
-    pub(crate) async fn keys_query_served(
-        &self,
-        request_id: &TransactionId,
-        device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
-    ) -> Result<(get_keys::v3::Response, ServedIdentity)> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
         let activity = self.inner.e2ee.reset_activity.clone();
-        let mark = activity.mark();
         let query = activity.next_query();
-        let mut response = self.send(request).await?;
+        let response = self.send(request).await?;
 
-        // Changed for Dirac: a response with our own identity is checked
-        // against our identity resets under the write lock, which a reset
-        // holds to commit; a response may be processed before or after a
-        // commit, never during it.
-        let own_master_key = self
-            .user_id()
-            .and_then(|user_id| response.master_keys.get(user_id))
-            .map(master_key_values);
-        let Some(own_master_key) = own_master_key else {
-            let resets = self.inner.e2ee.cross_signing_resets.read().await;
-            self.mark_request_as_sent(request_id, &response).await?;
-            drop(resets);
-            self.encryption().update_state_after_keys_query(&response).await;
-            return Ok((response, ServedIdentity::None));
-        };
-
-        let mut resets = self.inner.e2ee.cross_signing_resets.write().await;
-        let olm = self.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-        resets.load(olm).await?;
-        let mut committed = None;
-        let mut query_again = false;
-        let current = self.encryption().own_master_key(olm).await;
-        // Changed for Dirac: the pending reset whose master key the response
-        // names, if any, and the other pending resets.
-        let mut others = olm.pending_cross_signing_resets().await?;
-        let named = others.iter().rposition(|pending| {
-            pending.master_key().is_some_and(|key| own_master_key.contains(&key.to_base64()))
-        });
-        let pending = named.map(|position| others.remove(position));
-        let is_current = current.as_ref().is_some_and(|current| own_master_key.contains(current));
-        let names_pending = pending.is_some();
-        // Changed for Dirac: committed only on the keys the reset made, as a
-        // whole, before the `OlmMachine` checked the response.
-        let is_pending = names_pending
-            && match (self.user_id(), pending.as_ref()) {
-                (Some(user_id), Some(pending)) => serves_reset(&response, user_id, pending),
-                _ => false,
-            };
-        // Changed for Dirac: whether the identity passes the checks the
-        // `OlmMachine` makes before it takes one of ours. One that doesn't is
-        // neither committed nor taken as another identity than a pending
-        // reset's.
-        let is_valid = olm.valid_own_identity(&response).is_some();
-        // Changed for Dirac: the response serves a pending reset's identity
-        // while we have another one. Nothing in it shows which of the two is
-        // newer: the homeserver may have answered from before another device
-        // reset the identity. It is committed only on the answer to a query
-        // sent after this one was seen.
-        let pending_key =
-            pending.as_ref().and_then(|pending| pending.master_key()).map(|key| key.to_base64());
-        let to_confirm = is_pending
-            && is_valid
-            && current.is_some()
-            && current != pending_key
-            && pending_key.as_ref().is_some_and(|key| !activity.confirms(key, query));
-        let mut ask_again_now = false;
-        let mut served = ServedIdentity::Inconclusive;
-
-        if resets.replaced(&own_master_key) {
-            // A homeserver may serve an identity we replaced for a while, and
-            // the response to a request sent before a reset has it. The
-            // `OlmMachine` would take it as our identity having been rotated
-            // and remove the private parts of the new keys: leave our own
-            // cross-signing keys out.
-            debug!(
-                "The /keys/query response has an identity a reset replaced, \
-                 ignoring our own cross-signing keys in it"
-            );
-
-            if let Some(user_id) = self.user_id() {
-                response.master_keys.remove(user_id);
-                response.self_signing_keys.remove(user_id);
-                response.user_signing_keys.remove(user_id);
-            }
-        } else if to_confirm && let Some(key) = pending_key {
-            // Changed for Dirac: the pending reset's identity, while we have
-            // another one. Our own cross-signing keys are left out of this
-            // response, and the homeserver is asked again at once.
-            info!(
-                "The /keys/query response has the identity of a pending reset while we have \
-                 another one, asking again"
-            );
-            activity.confirm(key);
-
-            if let Some(user_id) = self.user_id() {
-                response.master_keys.remove(user_id);
-                response.self_signing_keys.remove(user_id);
-                response.user_signing_keys.remove(user_id);
-            }
-            query_again = true;
-            ask_again_now = true;
-        } else if is_pending
-            && is_valid
-            && let Some(pending) = pending
-        {
-            // The homeserver accepted the keys of a reset we didn't hear the
-            // answer of: the app stopped, or the answer was lost. Commit it
-            // before the response, which has its identity.
-            //
-            // Changed for Dirac: the identity we had is not noted as
-            // replaced: nothing shows that the homeserver took it before the
-            // reset's. Only an upload whose answer we heard knows that, see
-            // [`Encryption::commit_reset()`]. A response to a request sent
-            // before the commit that has another identity is asked again.
-            info!("The homeserver has the identity of a pending reset, committing it");
-            pending.owe_signatures().await?;
-            committed = Some(pending.commit().await?);
-            activity.committed();
-            served = ServedIdentity::Committed;
-        } else if names_pending {
-            // Changed for Dirac: the pending reset's master key, but not with
-            // the rest of the keys it made, or with signatures that don't
-            // hold. Nothing settles on such an answer: the pending reset
-            // stays, and our own cross-signing keys are left out.
-            warn!(
-                "The /keys/query response names the master key of a pending reset \
-                 with other keys, or keys that don't pass the checks, ignoring our own \
-                 cross-signing keys in it"
-            );
-            served = ServedIdentity::Inconclusive;
-
-            if let Some(user_id) = self.user_id() {
-                response.master_keys.remove(user_id);
-                response.self_signing_keys.remove(user_id);
-                response.user_signing_keys.remove(user_id);
-            }
-        } else if is_current {
-            // The identity we have. A pending reset whose keys may have gone
-            // out stays pending: the homeserver may not serve them yet. One
-            // whose keys never went out, or were refused, is forgotten, once
-            // no reset waits for it anymore.
-            if !activity.is_open() {
-                for pending in pending.into_iter().chain(others) {
-                    if !pending.may_have_been_sent().await? {
-                        debug!("Forgetting a pending reset whose keys the homeserver never took");
-                        pending.discard().await?;
-                    }
-                }
-            }
-        } else if activity.upload_overlapped(mark) {
-            // A third identity, in the answer to a request that overlapped
-            // the upload of a reset's keys: the homeserver may have answered
-            // from before the upload, and the upload replaced it, or from
-            // after it, and another device reset the identity since. Leave
-            // our own cross-signing keys out, and ask again once the
-            // homeserver has settled.
-            debug!(
-                "The /keys/query response has a third identity and overlapped \
-                 the upload of a reset, asking again"
-            );
-
-            if let Some(user_id) = self.user_id() {
-                response.master_keys.remove(user_id);
-                response.self_signing_keys.remove(user_id);
-                response.user_signing_keys.remove(user_id);
-            }
-            query_again = true;
-            served = ServedIdentity::Inconclusive;
-        } else if !is_valid {
-            // Changed for Dirac: a third identity that doesn't pass the
-            // checks, which the `OlmMachine` doesn't take either. It settles
-            // nothing about a pending reset.
-            debug!("The /keys/query response has a third identity that doesn't pass the checks");
-        } else {
-            // Changed for Dirac: a third identity, and no upload was under
-            // way: another device may have reset it, which the `OlmMachine`
-            // takes. A pending reset is kept even then: nothing in the
-            // response shows that its identity is older than this one, and
-            // its keys may be the only private keys of the identity the
-            // homeserver settles on. Only a commit, or a reset the user
-            // starts, replaces it.
-            if pending.is_some() || !others.is_empty() {
-                info!(
-                    "The homeserver serves another identity than a pending reset's, \
-                     keeping the pending reset"
-                );
-            }
-            served = ServedIdentity::Another;
-        }
-
+        let serves_own =
+            self.user_id().is_some_and(|user_id| response.master_keys.contains_key(user_id));
         self.mark_request_as_sent(request_id, &response).await?;
-        drop(resets);
-
-        if query_again {
-            olm.mark_own_keys_as_outdated().await?;
-        }
-
         self.encryption().update_state_after_keys_query(&response).await;
 
-        if ask_again_now {
-            let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
-            match Box::pin(self.keys_query_served(&request_id, request.device_keys)).await {
-                Ok((_, fresh)) => served = fresh,
-                Err(error) => warn!("Couldn't ask for our own keys again: {error:?}"),
-            }
-        }
-
-        if let Some(upload_signatures_req) = committed {
-            // As after a reset that heard its answer: the signatures, and our
-            // own keys again, with them.
+        if serves_own {
             let encryption = self.encryption();
-            Box::pin(encryption.upload_reset_signatures(olm, upload_signatures_req)).await?;
-            Box::pin(encryption.query_own_keys(olm)).await;
+            Box::pin(encryption.after_own_keys_served(&response, query)).await;
         }
 
-        Ok((response, served))
+        Ok(response)
     }
 
     /// Construct a [`EncryptedFile`][ruma::events::room::EncryptedFile] by
@@ -2853,24 +2361,20 @@ impl Encryption {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        // Changed for Dirac: a reset whose keys the homeserver may have taken
-        // holds the only private keys of the identity it may have. It is
-        // settled first, as before a new reset: an identity set up or
-        // uploaded in the meantime would replace it in the store, and on the
-        // homeserver. If it doesn't settle, nothing is set up. If the
-        // homeserver has no identity of ours, its keys are uploaded again:
-        // the app may have stopped before they went out.
+        // Changed for Dirac: one reset or setup at a time on this device. The
+        // identity is kept before its upload goes out, and its completion
+        // noted once the homeserver took it, see
+        // `matrix_sdk_base::crypto::identities::kept`.
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
-        if let Settled::Resume(pending) = self.settle_before_reset(olm, false).await? {
-            return self.resume_reset_upload(olm, pending, auth_data).await;
-        }
 
         let CrossSigningBootstrapRequests {
             upload_signing_keys_req,
             upload_keys_req,
             upload_signatures_req,
         } = olm.bootstrap_cross_signing(false).await?;
+        olm.keep_own_identity().await?;
+        let master_key = olm.installed_master_key().await;
 
         let mut upload_signing_keys_req: upload_signing_keys::v3::Request =
             upload_signing_keys_req.into();
@@ -2880,6 +2384,9 @@ impl Encryption {
             self.client.send_outgoing_request(req).await?;
         }
         self.client.send::<upload_signing_keys::v3::Request>(upload_signing_keys_req).await?;
+        if let Some(master_key) = master_key {
+            olm.identity_uploaded(&master_key).await?;
+        }
         self.client.send(upload_signatures_req).await?;
         self.query_own_keys(olm).await;
 
@@ -2925,167 +2432,71 @@ impl Encryption {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        // Changed for Dirac: the identity the reset replaces is noted, so
-        // that a response that still has it is recognized as outdated. If we
-        // don't know it yet, the homeserver says.
-        //
-        // One reset at a time is started or uploads its keys, and a new one
-        // supersedes an earlier one that waits for the user, see
-        // `CrossSigningResetHandle::auth()`. An earlier reset whose keys the
-        // homeserver may have taken is settled first, so that the identity
-        // this one replaces is the one the homeserver has.
+        // Changed for Dirac: one reset or setup at a time is started or
+        // uploads its keys on this device, and a new reset supersedes an
+        // earlier one that waits for the user, see
+        // `CrossSigningResetHandle::auth()`. The new identity is kept before
+        // its keys go out, so that it isn't lost if the homeserver accepts
+        // them and we never hear of it: the first answer that serves it puts
+        // its keys in use, see `matrix_sdk_base::crypto::identities::kept`.
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
         let generation = activity.next_generation();
-        self.settle_before_reset(olm, true).await?;
-        let mut replaced_master_key = self.own_master_key(olm).await;
-        if replaced_master_key.is_none() || olm.pending_cross_signing_reset().await?.is_some() {
-            self.query_own_keys(olm).await;
-            replaced_master_key = self.own_master_key(olm).await;
-        }
-        let open = activity.open();
         let handle = olm.reset_cross_signing().await?;
-
-        // Changed for Dirac: the new identity is saved before its keys go out,
-        // so that it isn't lost if the homeserver accepts them and we never
-        // hear of it, and the store notes that they may have reached it.
-        handle.save_pending().await?;
-        handle.mark_sent().await?;
+        handle.keep().await?;
 
         // Upload the signing keys first, since if the user bails out of the
         // reset flow, we don't want to have overwritten our identity in
         // the store. Someone waits on this: a limit the homeserver sets comes
         // back at once instead of being waited out.
-        let upload = activity.upload();
         let uploaded = self
             .client
             .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
             .with_request_config(Some(self.client.request_config().disable_retry()))
             .await;
-        if let Err(error) = uploaded {
-            drop(upload);
-            if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
-                // The homeserver took nothing yet.
-                handle.mark_refused().await?;
-                let client = self.client.clone();
-
-                Ok(Some(CrossSigningResetHandle::new(
-                    client,
-                    handle,
-                    auth_type,
-                    replaced_master_key,
-                    open,
-                    generation,
-                )))
-            } else if is_refusal(&error) {
-                handle.discard().await?;
-                Err(error.into())
-            } else {
-                // Changed for Dirac: the homeserver may have accepted the keys
-                // without us hearing of it. Asking it commits the reset if so.
-                let expected = handle.master_key().map(|key| key.to_base64());
-                drop(open);
-                self.query_own_keys(olm).await;
-
-                if expected.is_some() && self.own_master_key(olm).await == expected {
-                    Ok(None)
-                } else {
-                    Err(error.into())
-                }
+        match uploaded {
+            Ok(_) => {
+                self.commit_reset(olm, handle).await?;
+                Ok(None)
             }
-        } else {
-            self.commit_reset(olm, handle, replaced_master_key, upload).await?;
-
-            Ok(None)
-        }
-    }
-
-    /// Changed for Dirac: upload the keys of a pending reset again, while the
-    /// homeserver has no identity of ours, with `auth_data` if the homeserver
-    /// asked for it, and commit the reset once it takes them.
-    ///
-    /// The homeserver is asked right before the upload, which goes out only if
-    /// it serves no identity of ours and we know of none: one another device
-    /// set up since is never replaced. The upload goes out once, without the
-    /// client's retries, which would send it again later without asking.
-    ///
-    /// A question of the homeserver goes back to the caller, and the reset
-    /// stays pending, to be uploaded again with the answer. A refusal of this
-    /// upload says nothing of the earlier one, which may have reached the
-    /// homeserver all the same: the reset stays pending as it was, also
-    /// without an answer.
-    async fn resume_reset_upload(
-        &self,
-        olm: &OlmMachine,
-        pending: UncommittedCrossSigningReset,
-        auth_data: Option<AuthData>,
-    ) -> Result<()> {
-        let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
-        let (_, served) = self.client.keys_query_served(&request_id, request.device_keys).await?;
-        match served {
-            ServedIdentity::Committed => return Ok(()),
-            ServedIdentity::None if self.own_master_key(olm).await.is_none() => {}
-            _ => {
-                return Err(Error::UnknownError(
-                    "the homeserver has an identity of ours now; a reset that may have reached \
-                     it is still pending"
-                        .into(),
-                ));
-            }
-        }
-
-        info!(
-            "Uploading the keys of a pending reset again, the homeserver has no identity of ours"
-        );
-        let mut request: upload_signing_keys::v3::Request =
-            pending.upload_signing_keys_req().into();
-        request.auth = auth_data;
-
-        let upload = self.client.inner.e2ee.reset_activity.upload();
-        let config = self.client.request_config().disable_retry();
-        match self.client.send(request).with_request_config(Some(config)).await {
-            Ok(_) => self.commit_reset(olm, pending, None, upload).await,
             Err(error) => {
-                drop(upload);
-                Err(error.into())
+                if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
+                    let client = self.client.clone();
+                    Ok(Some(CrossSigningResetHandle::new(client, handle, auth_type, generation)))
+                } else if is_refusal(&error) {
+                    Err(error.into())
+                } else {
+                    // Changed for Dirac: the homeserver may have accepted the
+                    // keys without us hearing of it. If it serves them, the
+                    // query put them in use.
+                    let expected = handle.master_key().map(|key| key.to_base64());
+                    self.query_own_keys(olm).await;
+
+                    if expected.is_some() && olm.installed_master_key().await == expected {
+                        Ok(None)
+                    } else {
+                        Err(error.into())
+                    }
+                }
             }
         }
     }
 
     /// Changed for Dirac: commit a reset whose keys the homeserver accepted,
-    /// which replaced the identity with the given master key, and upload the
-    /// signatures of the new identity.
-    ///
-    /// The replaced identity is noted first: from now on, a `/keys/query`
-    /// response that has it is outdated. A response processed after the
-    /// commit would otherwise remove the new private keys.
-    ///
-    /// The upload the homeserver took counts as under way until the reset is
-    /// committed, `upload`: a response processed before then leaves our own
-    /// identity out and is asked again, see [`Client::keys_query()`]. The
-    /// identity we have at the commit was taken before the upload went out,
-    /// and only it is noted as replaced; one another device made after the
-    /// upload is taken by the query that follows the commit.
+    /// note it as completed in the kept set, and upload the signatures of the
+    /// new identity. The identity in use until now stays kept, see
+    /// `matrix_sdk_base::crypto::identities::kept`.
     async fn commit_reset(
         &self,
         olm: &OlmMachine,
         handle: UncommittedCrossSigningReset,
-        replaced: Option<String>,
-        upload: ResetGuard,
     ) -> Result<()> {
-        let upload_signatures_req = {
-            let mut resets = self.client.inner.e2ee.cross_signing_resets.write().await;
-            let new = handle.master_key().map(|key| key.to_base64());
-            resets.add(olm, replaced, new.as_deref()).await?;
-            // Another device may have reset the identity while the user
-            // approved ours, and we took that identity before the keys went
-            // out: ours replaced it too. A query may also have committed ours
-            // already.
-            resets.add(olm, self.own_master_key(olm).await, new.as_deref()).await?;
-            handle.owe_signatures().await?;
-            handle.commit().await?
-        };
-        drop(upload);
+        let master_key = handle.master_key().map(|key| key.to_base64());
+        handle.owe_signatures().await?;
+        let upload_signatures_req = handle.commit().await?;
+        if let Some(master_key) = master_key {
+            olm.identity_uploaded(&master_key).await?;
+        }
 
         self.upload_reset_signatures(olm, upload_signatures_req).await?;
 
@@ -3101,9 +2512,10 @@ impl Encryption {
     /// sync, while a failed signatures upload is not.
     ///
     /// Until they went out, the store has them as owed, and the next start
-    /// sends them, see [`OlmMachine::owed_reset_signatures()`]. A refusal
-    /// for good ends that too: the same signatures would be refused again.
-    /// A rate limit, a timeout or a lost login does not.
+    /// or own keys query sends them, see
+    /// [`OlmMachine::owed_reset_signatures()`]. A refusal for good ends that
+    /// too: the same signatures would be refused again. A rate limit, a
+    /// timeout or a lost login does not.
     async fn upload_reset_signatures(
         &self,
         olm: &OlmMachine,
@@ -3125,29 +2537,51 @@ impl Encryption {
         Ok(())
     }
 
-    /// Changed for Dirac: settle a reset whose new identity was saved and
-    /// neither committed nor discarded, because the app stopped while it
-    /// waited for the homeserver: our own keys are queried, and the query
-    /// commits it if the homeserver has its keys, see [`Client::keys_query()`].
-    ///
-    /// The signatures of a reset that were not sent before the app stopped
-    /// are sent then.
-    pub(crate) async fn settle_pending_reset(&self) {
+    /// Changed for Dirac: after an answer to the query with the given number
+    /// served our own identity, which the `OlmMachine` took: note whether it
+    /// serves an identity this device completed, and settle the kept
+    /// identities on the second such answer, see [`ResetActivity`]. Then send
+    /// the signatures a kept identity put in use owes, if any.
+    async fn after_own_keys_served(&self, response: &get_keys::v3::Response, query: u64) {
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else { return };
+        let activity = self.client.inner.e2ee.reset_activity.clone();
 
-        match olm.pending_cross_signing_reset().await {
-            Ok(Some(_)) => self.query_own_keys(olm).await,
-            Ok(None) => {}
-            Err(error) => warn!("Couldn't read the pending identity reset: {error:?}"),
+        let served = self
+            .client
+            .user_id()
+            .and_then(|user_id| response.master_keys.get(user_id))
+            .map(master_key_values)
+            .unwrap_or_default();
+        let installed = olm.installed_master_key().await.filter(|key| served.contains(key));
+        match installed {
+            Some(master_key) => match olm.kept_identity(&master_key).await {
+                Ok(Some(true)) => {
+                    if activity.served_twice(&master_key, query)
+                        && let Err(error) = olm.settle_kept_identities(&master_key).await
+                    {
+                        warn!("Couldn't settle the kept identities: {error:?}");
+                    }
+                }
+                Ok(_) => activity.served_other(),
+                Err(error) => warn!("Couldn't read the kept identities: {error:?}"),
+            },
+            None => activity.served_other(),
         }
 
+        self.send_owed_reset_signatures(olm).await;
+    }
+
+    /// Changed for Dirac: send the signatures of this device that an identity
+    /// owes, see [`OlmMachine::owed_reset_signatures()`]: a reset committed
+    /// before the app stopped, or a kept identity a query put in use.
+    async fn send_owed_reset_signatures(&self, olm: &OlmMachine) {
         match olm.owed_reset_signatures().await {
             Ok(Some(request)) => {
                 if let Err(error) = self.upload_reset_signatures(olm, request).await {
                     warn!("Couldn't upload the signatures of a reset: {error:?}");
                 } else {
-                    self.query_own_keys(olm).await;
+                    Box::pin(self.query_own_keys(olm)).await;
                 }
             }
             Ok(None) => {}
@@ -3155,55 +2589,20 @@ impl Encryption {
         }
     }
 
-    /// Changed for Dirac: settles a pending reset whose keys may have reached
-    /// the homeserver, before a reset or the setup of a first identity: the
-    /// pending one may hold the only private keys of the identity the
-    /// homeserver has.
-    ///
-    /// Our own keys are queried, which commits it if the homeserver serves
-    /// its keys, see [`Client::keys_query()`]. What else the homeserver
-    /// serves never forgets it: an identity that passes the checks the
-    /// `OlmMachine` makes is not shown to be newer than the pending one, nor
-    /// made by the account, however often it is served.
-    ///
-    /// A reset the user starts, `replace`, then goes on, and replaces the
-    /// pending one once it is committed: until then, both are pending. The
-    /// setup of a first identity doesn't: it uploads the latest pending one's
-    /// keys again if the homeserver has no identity of ours, see
-    /// [`Settled::Resume`], and fails otherwise, leaving it pending. A query
-    /// that fails, such as offline, fails both.
-    async fn settle_before_reset(&self, olm: &OlmMachine, replace: bool) -> Result<Settled> {
-        if sent_pending_reset(olm).await?.is_none() {
-            return Ok(Settled::Nothing);
+    /// Changed for Dirac: at start, ask for our own keys if an identity other
+    /// than the installed one is kept: the homeserver may serve it, as after a
+    /// reset whose answer never came, and the answer puts its keys in use.
+    /// Then send the signatures a reset owes if the app stopped before they
+    /// went out.
+    pub(crate) async fn settle_pending_reset(&self) {
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return };
+        match olm.has_other_kept_identities().await {
+            Ok(true) => self.query_own_keys(olm).await,
+            Ok(false) => {}
+            Err(error) => warn!("Couldn't read the kept identities: {error:?}"),
         }
-        let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
-        let (_, served) = self.client.keys_query_served(&request_id, request.device_keys).await?;
-
-        let Some(pending) = sent_pending_reset(olm).await? else {
-            return Ok(Settled::Nothing);
-        };
-        if replace {
-            info!(
-                "A reset the user started replaces a pending one whose keys may have reached \
-                 the homeserver"
-            );
-            return Ok(Settled::Nothing);
-        }
-        if served == ServedIdentity::None {
-            return Ok(Settled::Resume(pending));
-        }
-        Err(Error::UnknownError(
-            "the homeserver did not say which identity it has; a reset that may have reached \
-             it is still pending"
-                .into(),
-        ))
-    }
-
-    /// The master key of our own identity as we know it, unpadded base64.
-    async fn own_master_key(&self, olm: &OlmMachine) -> Option<String> {
-        let identity = olm.get_identity(olm.user_id(), None).await.ok().flatten()?;
-
-        identity.own()?.master_key().get_first_key().map(|key| key.to_base64())
+        self.send_owed_reset_signatures(olm).await;
     }
 
     /// Query the user's own device keys, so that the signatures we just

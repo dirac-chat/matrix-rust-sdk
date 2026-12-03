@@ -2383,23 +2383,40 @@ async fn test_verification_requests_leave_a_key_query_in_flight() {
 }
 
 // Changed for Dirac: a first identity set up while the identity of a reset is
-// pending, whose keys may have reached the homeserver, leaves it pending: it
-// may hold the only private keys of the identity the homeserver has.
+// kept, whose keys may have reached the homeserver, keeps it: it may hold the
+// only private keys of the identity the homeserver has.
 #[async_test]
-async fn test_first_identity_leaves_a_pending_reset_alone() {
+async fn test_first_identity_keeps_the_keys_of_an_earlier_reset() {
     let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
     let reset = machine.reset_cross_signing().await.unwrap();
-    let pending_key = reset.master_key();
-    reset.save_pending().await.unwrap();
-    reset.mark_sent().await.unwrap();
+    let kept_key = reset.master_key().unwrap().to_base64();
+    reset.keep().await.unwrap();
 
     machine.bootstrap_cross_signing(false).await.unwrap();
+    machine.keep_own_identity().await.unwrap();
 
-    let pending = machine
-        .pending_cross_signing_reset()
-        .await
-        .unwrap()
-        .expect("the reset should still be pending");
-    assert_eq!(pending.master_key(), pending_key);
-    assert!(pending.may_have_been_sent().await.unwrap());
+    let installed = machine.installed_master_key().await.unwrap();
+    assert_ne!(installed, kept_key);
+    assert_eq!(machine.kept_identity(&kept_key).await.unwrap(), Some(false));
+    assert_eq!(machine.kept_identity(&installed).await.unwrap(), Some(false));
+    assert!(machine.has_other_kept_identities().await.unwrap());
+}
+
+// Changed for Dirac: keys imported over an installed identity of another
+// identity keep the installed one: an answer may still serve it.
+#[async_test]
+async fn test_imported_keys_keep_the_identity_they_replace() {
+    let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
+    machine.bootstrap_cross_signing(false).await.unwrap();
+    let replaced = machine.installed_master_key().await.unwrap();
+
+    let other = OlmMachine::new(user_id!("@alice:example.org"), device_id!("OTHERDEVICE")).await;
+    other.bootstrap_cross_signing(false).await.unwrap();
+    let bundle = other.store().export_secrets_bundle().await.unwrap();
+    let imported = other.installed_master_key().await.unwrap();
+
+    machine.store().import_secrets_bundle(&bundle).await.unwrap();
+    assert_eq!(machine.installed_master_key().await.unwrap(), imported);
+    assert_eq!(machine.kept_identity(&replaced).await.unwrap(), Some(false));
+    assert_eq!(machine.kept_identity(&imported).await.unwrap(), None);
 }

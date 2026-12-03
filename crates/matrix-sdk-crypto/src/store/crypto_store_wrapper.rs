@@ -60,6 +60,9 @@ pub(crate) struct CryptoStoreWrapper {
 
     /// Changed for Dirac: see [`CryptoStoreWrapper::lock_secret_requests()`].
     secret_requests: Mutex<()>,
+
+    /// Changed for Dirac: see [`CryptoStoreWrapper::lock_kept_identities()`].
+    kept_identities: Mutex<()>,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -96,6 +99,7 @@ impl CryptoStoreWrapper {
             identities_broadcaster,
             historic_room_key_bundles_broadcaster,
             secret_requests: Mutex::new(()),
+            kept_identities: Mutex::new(()),
         }
     }
 
@@ -106,6 +110,13 @@ impl CryptoStoreWrapper {
     /// newer one would be overwritten by the old one.
     pub(crate) async fn lock_secret_requests(&self) -> MutexGuard<'_, ()> {
         self.secret_requests.lock().await
+    }
+
+    /// Changed for Dirac: held while the kept cross-signing identities are
+    /// read and written, see `identities::kept`. Taken after the private
+    /// identity's lock where both are held, and never across a network call.
+    pub(crate) async fn lock_kept_identities(&self) -> MutexGuard<'_, ()> {
+        self.kept_identities.lock().await
     }
 
     /// Save the set of changes to the store.

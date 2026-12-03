@@ -37,7 +37,7 @@ use crate::types::requests::OutgoingRequest;
 use crate::{
     CryptoStoreError, LocalTrust, OwnUserIdentity, SignatureError, UserIdentity,
     error::OlmResult,
-    identities::{DeviceData, OtherUserIdentityData, OwnUserIdentityData, UserIdentityData},
+    identities::{DeviceData, OtherUserIdentityData, OwnUserIdentityData, UserIdentityData, kept},
     olm::{
         InboundGroupSession, PrivateCrossSigningIdentity, SenderDataFinder, SenderDataType,
         sender_data_finder::SessionDeviceCheckError,
@@ -455,6 +455,12 @@ impl IdentityManager {
     /// Otherwise, assuming we do have a private master cross-signing key, we
     /// mark the public identity as verified.
     ///
+    /// Changed for Dirac: decided on this answer alone, with the kept set,
+    /// see `identities::kept`. Keys of the served identity that are kept are
+    /// put in use, after the installed ones are kept; installed keys are kept
+    /// before they are cleared; and if the kept set cannot be read, nothing
+    /// changes.
+    ///
     /// # Returns
     ///
     /// If the private identity needs updating (because it does not match the
@@ -467,7 +473,51 @@ impl IdentityManager {
         identity: &OwnUserIdentityData,
     ) -> Option<PrivateCrossSigningIdentity> {
         let private_identity = self.store.private_identity();
-        let private_identity = private_identity.lock().await;
+        let mut private_identity = private_identity.lock().await;
+
+        // Changed for Dirac: the keys in use for the served identity are those
+        // with the most of its private keys, installed or kept.
+        let served = kept::Parts::served(identity);
+        let installed = kept::Parts::of(&private_identity).await;
+        let installed_serve = installed.serve(&served);
+        let found = match kept::find(&self.store, identity).await {
+            Ok(found) => found,
+            Err(error) => {
+                warn!(?error, "Couldn't read the kept identities, leaving ours as it is");
+                return None;
+            }
+        };
+        let in_use = if installed_serve { installed.count() } else { 0 };
+        if let Some(found) = found.filter(|found| found.parts.count() > in_use) {
+            if let Err(error) = kept::keep(&self.store, &private_identity).await {
+                warn!(?error, "Couldn't keep our identity before another one, leaving it");
+                return None;
+            }
+            if !found.completed
+                && let Some(master_key) = found.parts.master()
+                && let Err(error) = kept::owe_signatures(&self.store, master_key).await
+            {
+                warn!(?error, "Couldn't note the signatures a kept identity owes");
+            }
+            info!(
+                master_key = ?found.parts.master(),
+                "The homeserver serves an identity whose keys are kept, using them"
+            );
+            *private_identity = found.identity;
+            if private_identity.has_master_key().await && !identity.is_verified() {
+                identity.mark_as_verified();
+            }
+            return Some((*private_identity).clone());
+        }
+
+        if !installed_serve && installed.count() > 0 {
+            // Changed for Dirac: kept before upstream clears them.
+            if let Err(error) = kept::keep(&self.store, &private_identity).await {
+                warn!(?error, "Couldn't keep our identity before clearing it, leaving it");
+                return None;
+            }
+        }
+
         let result = private_identity.clear_if_differs(identity).await;
 
         if result.any_differ() {
@@ -665,27 +715,6 @@ impl IdentityManager {
                 None
             }
         }
-    }
-
-    /// Changed for Dirac: the master key of our own identity in a
-    /// `/keys/query` response, if it passes the checks made before an identity
-    /// of ours in a response is taken, see [`Self::handle_new_identity()`]:
-    /// master and self-signing keys of ours with their usages, a user-signing
-    /// key of ours, and both subkeys signed by the master key.
-    pub(crate) fn valid_own_identity(
-        &self,
-        response: &KeysQueryResponse,
-    ) -> Option<vodozemac::Ed25519PublicKey> {
-        let master_key = response.master_keys.get(self.user_id())?;
-        let (master_key, self_signing) =
-            Self::get_minimal_set_of_keys(master_key.cast_ref(), response)?;
-        if master_key.user_id() != self.user_id() {
-            return None;
-        }
-        let user_signing = self.get_user_signing_key_from_response(response).ok()?;
-        let identity = OwnUserIdentityData::new(master_key, self_signing, user_signing).ok()?;
-
-        identity.master_key().get_first_key()
     }
 
     /// Try to deserialize the our user-signing key from a `/keys/query`

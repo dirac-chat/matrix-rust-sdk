@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -74,7 +75,7 @@ use self::types::{
 use crate::{
     CrossSigningStatus, OwnUserIdentityData, RoomKeyImportResult,
     gossiping::GossippedSecret,
-    identities::{Device, DeviceData, UserDevices, UserIdentityData, user::UserIdentity},
+    identities::{Device, DeviceData, UserDevices, UserIdentityData, kept, user::UserIdentity},
     olm::{
         Account, ExportedRoomKey, ForwarderData, InboundGroupSession, PrivateCrossSigningIdentity,
         SenderData, Session, StaticAccountData,
@@ -1039,6 +1040,8 @@ impl Store {
             self.get_identity(self.user_id()).await?.and_then(|i| i.own())
         {
             let identity = self.inner.identity.lock().await;
+            // Changed for Dirac: see `identities::kept`.
+            kept::keep_before_import(self, &identity, Some(&public_identity.inner)).await?;
 
             identity
                 .import_secrets(
@@ -1150,6 +1153,8 @@ impl Store {
         }
 
         let identity = self.inner.identity.lock().await;
+        // Changed for Dirac: see `identities::kept`.
+        kept::keep_before_import(self, &identity, None).await?;
 
         identity
             .import_secrets_unchecked(
@@ -1180,6 +1185,9 @@ impl Store {
                     self.get_identity(self.user_id()).await?.and_then(|i| i.own())
                 {
                     let identity = self.inner.identity.lock().await;
+                    // Changed for Dirac: see `identities::kept`.
+                    kept::keep_before_import(self, &identity, Some(&public_identity.inner))
+                        .await?;
 
                     identity
                         .import_secret(
