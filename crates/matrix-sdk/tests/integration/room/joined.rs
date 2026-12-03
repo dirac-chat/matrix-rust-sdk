@@ -680,8 +680,8 @@ async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
 async fn test_room_message_send_encrypts_in_a_listed_room_the_homeserver_says_is_encrypted() {
     use matrix_sdk::SlidingSyncList;
     use ruma::{
-        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType,
-        room_id, user_id,
+        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType, room_id,
+        user_id,
     };
 
     let alice = user_id!("@alice:localhost");
@@ -759,8 +759,8 @@ async fn test_room_message_send_encrypts_in_a_listed_room_the_homeserver_says_is
 async fn test_room_message_send_waits_for_an_encrypted_create_in_flight() {
     use matrix_sdk::SlidingSyncList;
     use ruma::{
-        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType,
-        room_id, user_id,
+        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType, room_id,
+        user_id,
     };
 
     let alice = user_id!("@alice:localhost");

@@ -899,9 +899,8 @@ async fn test_room_send_attachment_asks_whether_the_room_is_encrypted() {
     }));
     // Sending the event itself needs more than this mock answers; what went
     // up is what counts here.
-    let _ = room
-        .send_attachment("image.jpg", &mime::IMAGE_JPEG, b"Hello world".to_vec(), config)
-        .await;
+    let _ =
+        room.send_attachment("image.jpg", &mime::IMAGE_JPEG, b"Hello world".to_vec(), config).await;
 
     let uploaded = uploaded.lock().unwrap().clone();
     assert_eq!(uploaded.len(), 2, "the file and its thumbnail");

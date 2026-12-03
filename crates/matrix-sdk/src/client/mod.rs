@@ -7341,4 +7341,3 @@ pub(crate) mod tests {
         assert_pending!(stream);
     }
 }
-
