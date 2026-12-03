@@ -2642,11 +2642,9 @@ impl Room {
     /// Does nothing if no room key needs to be shared.
     // TODO: expose this publicly so people can pre-share a group session if
     // e.g. a user starts to type a message for a room.
-    // Changed for Dirac: used by verification requests, see
-    // `VerificationRequest::send_unless_ended()`.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all, fields(room_id = ?self.room_id()))]
-    pub(crate) async fn preshare_room_key(&self) -> Result<()> {
+    async fn preshare_room_key(&self) -> Result<()> {
         self.ensure_room_joined()?;
 
         // Take and release the lock on the store, if needs be.

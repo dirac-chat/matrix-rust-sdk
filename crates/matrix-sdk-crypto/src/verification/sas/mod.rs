@@ -837,7 +837,16 @@ impl Sas {
         let content = {
             let mut guard = self.inner.write();
             let sas: InnerSas = (*guard).clone();
-            let (sas, content) = sas.receive_any_event(sender, content);
+            let (sas, content) = match (sas, content) {
+                // Changed for Dirac: a flow that reached its end but whose
+                // result is not stored yet is cancelled by the other side's
+                // cancel too, as by ours in `cancel_alone()`: storing it
+                // then finds it cancelled, see `Sas::mark_as_done()`.
+                (InnerSas::Done(s), AnyVerificationContent::Cancel(c)) if !self.committed.get() => {
+                    (InnerSas::Cancelled(s.cancel(false, c.cancel_code().to_owned())), None)
+                }
+                (sas, content) => sas.receive_any_event(sender, content),
+            };
 
             ObservableWriteGuard::set(&mut guard, sas);
 
@@ -940,7 +949,9 @@ mod tests {
     use matrix_sdk_test::async_test;
     use ruma::{
         DeviceId, TransactionId, UserId, device_id,
-        events::key::verification::{ShortAuthenticationString, accept::AcceptMethod},
+        events::key::verification::{
+            ShortAuthenticationString, accept::AcceptMethod, cancel::CancelCode,
+        },
         user_id,
     };
     use strass::assert_let;
@@ -953,7 +964,9 @@ mod tests {
         store::{CryptoStoreWrapper, MemoryStore},
         verification::{
             VerificationStore,
-            event_enums::{AcceptContent, KeyContent, MacContent, OutgoingContent, StartContent},
+            event_enums::{
+                AcceptContent, CancelContent, KeyContent, MacContent, OutgoingContent, StartContent,
+            },
         },
     };
 
@@ -1006,6 +1019,88 @@ mod tests {
         };
 
         (alice_store, alice_device, bob_store, bob_device)
+    }
+
+    /// Changed for Dirac: the other side cancels after the flow reached its
+    /// end but before its result is stored: the flow is cancelled, and
+    /// storing the result sends and uploads nothing for it.
+    #[async_test]
+    async fn test_a_cancel_while_the_result_is_stored_stays() {
+        let (alice_store, alice_device, bob_store, bob_device) = machine_pair_test_helper();
+
+        let identities = alice_store.get_identities(bob_device).await.unwrap();
+
+        let (alice, content) = Sas::start(identities, TransactionId::new(), true, None, None);
+
+        assert_matches!(alice.state(), SasState::Created { .. });
+
+        let flow_id = alice.flow_id().to_owned();
+        let content = StartContent::try_from(&content).unwrap();
+
+        let identities = bob_store.get_identities(alice_device).await.unwrap();
+        let bob = Sas::from_start_event(flow_id, &content, identities, None, false).unwrap();
+
+        assert_matches!(bob.state(), SasState::Started { .. });
+
+        let request = bob.accept().unwrap();
+
+        let content = OutgoingContent::try_from(request).unwrap();
+        let content = AcceptContent::try_from(&content).unwrap();
+
+        let (content, request_info) =
+            alice.receive_any_event(bob.user_id(), &content.into()).unwrap();
+
+        assert_matches!(alice.state(), SasState::Accepted { .. });
+        assert_matches!(bob.state(), SasState::Accepted { .. });
+        assert!(!alice.can_be_presented());
+        assert!(!bob.can_be_presented());
+
+        alice.mark_request_as_sent(&request_info.unwrap().request_id);
+
+        let content = KeyContent::try_from(&content).unwrap();
+        let (content, request_info) =
+            bob.receive_any_event(alice.user_id(), &content.into()).unwrap();
+        assert!(!bob.can_be_presented());
+        assert_matches!(bob.state(), SasState::Accepted { .. });
+        bob.mark_request_as_sent(&request_info.unwrap().request_id);
+
+        assert!(bob.can_be_presented());
+        assert_matches!(bob.state(), SasState::KeysExchanged { .. });
+
+        let content = KeyContent::try_from(&content).unwrap();
+        alice.receive_any_event(bob.user_id(), &content.into());
+        assert_matches!(alice.state(), SasState::KeysExchanged { .. });
+        assert!(alice.can_be_presented());
+
+        assert_eq!(alice.emoji().unwrap(), bob.emoji().unwrap());
+        assert_eq!(alice.decimals().unwrap(), bob.decimals().unwrap());
+
+        let mut requests = alice.confirm().await.unwrap().0;
+        assert_matches!(alice.state(), SasState::Confirmed);
+        assert!(requests.len() == 1);
+        let request = requests.pop().unwrap();
+        let content = OutgoingContent::try_from(request).unwrap();
+        let content = MacContent::try_from(&content).unwrap();
+        bob.receive_any_event(alice.user_id(), &content.into());
+        assert_matches!(bob.state(), SasState::KeysExchanged { .. });
+
+        let mut requests = bob.confirm().await.unwrap().0;
+        assert_matches!(bob.state(), SasState::Done { .. });
+        assert!(requests.len() == 1);
+        let request = requests.pop().unwrap();
+        let content = OutgoingContent::try_from(request).unwrap();
+        let content = MacContent::try_from(&content).unwrap();
+        alice.receive_any_event(bob.user_id(), &content.into());
+        assert_matches!(alice.state(), SasState::Confirmed);
+
+        let cancel =
+            super::super::Cancelled::new(false, CancelCode::User).as_content(alice.flow_id());
+        let cancel = CancelContent::try_from(&cancel).unwrap();
+        alice.receive_any_event(bob.user_id(), &cancel.into());
+
+        assert!(alice.mark_as_done().await.unwrap().is_none());
+        assert!(alice.is_cancelled());
+        assert!(!alice.is_done());
     }
 
     #[async_test]

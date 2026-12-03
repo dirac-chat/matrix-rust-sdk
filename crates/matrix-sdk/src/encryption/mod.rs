@@ -1992,10 +1992,16 @@ impl Encryption {
                     | AnySyncMessageLikeEvent::KeyVerificationDone(_)
             );
         if own_answer {
-            // Changed for Dirac: what the sync told of the room, without
-            // asking the homeserver: a room whose state is not known yet is
-            // not known to be unencrypted.
-            let state = room.encryption_state();
+            // Changed for Dirac: what the sync told of the room, else what
+            // the homeserver says; a room whose state cannot be told is not
+            // known to be unencrypted, and its plaintext events name no
+            // device.
+            let state = match room.encryption_state() {
+                crate::EncryptionState::Unknown => {
+                    room.latest_encryption_state().await.unwrap_or(crate::EncryptionState::Unknown)
+                }
+                state => state,
+            };
             let plaintext_room = !state.is_encrypted() && !state.is_unknown();
             return self
                 .receive_late_verification_event(
@@ -2909,12 +2915,12 @@ impl Encryption {
 
         let keys = olm.store().export_room_keys(predicate).await?;
 
-        matrix_sdk_base::crypto::encrypt_room_key_export_with(&keys, 500_000, derive)
-            .await
-            .map_err(|error| match error {
+        matrix_sdk_base::crypto::encrypt_room_key_export_with(&keys, 500_000, derive).await.map_err(
+            |error| match error {
                 KeyExportError::Json(error) => Error::SerdeJson(error),
                 error => Error::UnknownError(Box::new(error)),
-            })
+            },
+        )
     }
 
     /// Import E2EE keys from the given file path.
@@ -4207,7 +4213,9 @@ mod tests {
                 true
             })
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(1)),
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({}))
+                    .set_delay(Duration::from_secs(1)),
             )
             .up_to_n_times(1)
             .with_priority(1)
@@ -4250,7 +4258,7 @@ mod tests {
     async fn test_room_keys_travel_with_a_derivation_of_the_callers() {
         // A key export the crypto crate's tests use, made with the passphrase
         // "1234".
-    const TEST_EXPORT: &str = "\
+        const TEST_EXPORT: &str = "\
         -----BEGIN MEGOLM SESSION DATA-----\n\
         Af7mGhlzQ+eGvHu93u0YXd3D/+vYMs3E7gQqOhuCtkvGAAAAASH7pEdWvFyAP1JUisAcpEo\n\
         Xke2Q7Kr9hVl/SCc6jXBNeJCZcrUbUV4D/tRQIl3E9L4fOk928YI1J+3z96qiH0uE7hpsCI\n\
@@ -4312,9 +4320,7 @@ mod tests {
             .await;
         assert_matches::assert_matches!(
             failed,
-            Err(crate::error::RoomKeyImportError::Export(
-                super::KeyExportError::KeyDerivation(_)
-            ))
+            Err(crate::error::RoomKeyImportError::Export(super::KeyExportError::KeyDerivation(_)))
         );
     }
 

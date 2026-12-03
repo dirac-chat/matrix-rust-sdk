@@ -157,25 +157,31 @@ impl VerificationRequest {
 
     /// Changed for Dirac: sends what answers this request or begins a method
     /// of it, unless the request ended for this device meanwhile, for example
-    /// because another device of ours answered it first. In an encrypted
-    /// room, the room key is shared first, which can take a while, and the
-    /// request is looked at again after that: what is left is the time to
-    /// encrypt and send. A room is taken as the sync told of it.
-    async fn send_unless_ended(&self, request: OutgoingVerificationRequest) -> Result<()> {
+    /// because another device of ours answered it first. Returns whether it
+    /// was sent. In an encrypted room, the room is first made ready as a send
+    /// makes it ready: its members synced, their keys asked for and the room
+    /// key shared, which can take a while. The request is looked at again
+    /// after that, and the send finds the room ready: what is left is the
+    /// time to encrypt and send, and to share the room key with a device that
+    /// turned up meanwhile.
+    async fn send_unless_ended(&self, request: OutgoingVerificationRequest) -> Result<bool> {
         if let OutgoingVerificationRequest::InRoom(in_room) = &request
             && let Some(room) = self.client.get_room(&in_room.room_id)
-            && room.encryption_state().is_encrypted()
+            && room.latest_encryption_state().await?.is_encrypted()
         {
-            room.preshare_room_key().await?;
+            // Boxed: the future is large, and this one is awaited deep in an
+            // application's own.
+            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room)).await?;
         }
         if self.inner.is_cancelled() || self.inner.is_done() {
             debug!(
                 flow_id = self.inner.flow_id().as_str(),
                 "The verification request ended before what continues it went out, not sending it"
             );
-            return Ok(());
+            return Ok(false);
         }
-        self.client.send_verification_request(request).await
+        self.client.send_verification_request(request).await?;
+        Ok(true)
     }
 
     /// Accept the verification request.
@@ -229,6 +235,9 @@ impl VerificationRequest {
     /// in the ready state or we don't support QR code verification, otherwise a
     /// newly created `QrVerification` object which will be used for the
     /// remainder of the verification flow.
+    ///
+    /// Changed for Dirac: also `None` if the request ended before the
+    /// reciprocation went out, which is then not sent.
     #[cfg(feature = "qrcode")]
     pub async fn scan_qr_code(&self, data: QrVerificationData) -> Result<Option<QrVerification>> {
         let qr = match self.inner.scan_qr_code(data).await {
@@ -247,17 +256,28 @@ impl VerificationRequest {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(request) = qr.reciprocate() {
-            self.send_unless_ended(request).await?;
+        if let Some(request) = qr.reciprocate()
+            && !self.send_unless_ended(request).await?
+        {
+            // Changed for Dirac: the request ended meanwhile, and the other
+            // side was told nothing: there is no verification to go on with.
+            return Ok(None);
         }
 
         Ok(Some(QrVerification { inner: Box::new(qr), client: self.client.clone() }))
     }
 
     /// Transition from this verification request into a SAS verification flow.
+    ///
+    /// Changed for Dirac: `None` also if the request ended before the start
+    /// went out, which is then not sent.
     pub async fn start_sas(&self) -> Result<Option<SasVerification>> {
         let Some((sas, request)) = self.inner.start_sas().await? else { return Ok(None) };
-        self.send_unless_ended(request).await?;
+        // Changed for Dirac: none if the request ended meanwhile, and the
+        // other side was told nothing.
+        if !self.send_unless_ended(request).await? {
+            return Ok(None);
+        }
 
         Ok(Some(SasVerification { inner: Box::new(sas), client: self.client.clone() }))
     }

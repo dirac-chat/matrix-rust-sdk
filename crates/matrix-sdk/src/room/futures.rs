@@ -798,8 +798,11 @@ impl<'a> IntoFuture for SendStateEvent<'a> {
 }
 
 /// Ensures the room is ready for encrypted events to be sent.
+///
+/// Changed for Dirac: also used by verification requests, see
+/// `VerificationRequest::send_unless_ended()`.
 #[cfg(feature = "e2e-encryption")]
-async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
+pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     if !room.are_members_synced() {
         room.sync_members().await?;
     }
