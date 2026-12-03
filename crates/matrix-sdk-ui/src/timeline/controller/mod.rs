@@ -366,7 +366,9 @@ pub fn default_event_filter(event: &AnySyncTimelineEvent, rules: &RoomVersionRul
 
                         // A poll's end updates the poll, and has an item of
                         // its own where it was sent.
-                        AnyMessageLikeEventContent::UnstablePollEnd(_) => true,
+                        AnyMessageLikeEventContent::UnstablePollEnd(_)
+                        | AnyMessageLikeEventContent::PollStart(_)
+                        | AnyMessageLikeEventContent::PollEnd(_) => true,
 
                         // Beacon location-update events are aggregated onto
                         // their parent `beacon_info` state event's timeline

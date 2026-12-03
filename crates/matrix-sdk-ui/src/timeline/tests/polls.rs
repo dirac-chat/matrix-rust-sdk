@@ -710,6 +710,70 @@ async fn test_references_loaded_from_the_homeserver_count_once() {
 }
 
 #[async_test]
+async fn test_a_poll_with_the_stable_event_types_is_shown() {
+    let timeline = TestTimeline::new().await;
+    let event = |json: serde_json::Value| {
+        TimelineEvent::from_plaintext(serde_json::from_value(json).unwrap())
+    };
+    let text = |body: &str| serde_json::json!([{ "body": body }]);
+    timeline
+        .handle_live_event(event(serde_json::json!({
+            "type": "m.poll.start",
+            "event_id": "$stable",
+            "sender": "@alice:server.name",
+            "origin_server_ts": 1,
+            "content": {
+                "m.text": text("Up or down?"),
+                "m.poll": {
+                    "kind": "m.disclosed",
+                    "max_selections": 1,
+                    "question": { "m.text": text("Up or down?") },
+                    "answers": [
+                        { "m.id": "up", "m.text": text("Up") },
+                        { "m.id": "down", "m.text": text("Down") },
+                    ],
+                },
+            },
+        })))
+        .await;
+    let relates_to = serde_json::json!({ "rel_type": "m.reference", "event_id": "$stable" });
+    timeline
+        .handle_live_event(event(serde_json::json!({
+            "type": "m.poll.response",
+            "event_id": "$vote",
+            "sender": "@bob:other.server",
+            "origin_server_ts": 2,
+            "content": { "m.selections": ["down"], "m.relates_to": relates_to },
+        })))
+        .await;
+    timeline
+        .handle_live_event(event(serde_json::json!({
+            "type": "m.poll.end",
+            "event_id": "$end",
+            "sender": "@alice:server.name",
+            "origin_server_ts": 3,
+            "content": { "m.text": text("Ended"), "m.relates_to": relates_to },
+        })))
+        .await;
+
+    let state = timeline.poll_state().await;
+    assert_eq!(state.poll_start.question.text, "Up or down?");
+    assert_eq!(state.poll_start.answers.len(), 2);
+    assert_let!(Some(ending) = state.ending_by(|_| true));
+    assert_eq!(ending.event_id.as_deref(), Some(event_id!("$end")));
+    let results = state.results_until(Some(ending.timestamp));
+    assert_eq!(results.votes["down"], &[User::Bob]);
+    // The end has its item, as one with the unstable type does.
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert_let!(
+        Some(MsgLikeContent { kind: MsgLikeKind::Other(other), .. }) =
+            items[1].content().as_msglike()
+    );
+    assert_eq!(other.event_type().to_string(), "m.poll.end");
+}
+
+#[async_test]
 async fn test_a_poll_end_moved_by_the_event_cache_keeps_its_item() {
     let timeline = TestTimeline::new().await;
     let f = &timeline.factory;

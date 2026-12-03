@@ -30,8 +30,12 @@ use ruma::{
         AnySyncTimelineEvent, MessageLikeEventContent, MessageLikeEventType,
         StateEventContentChange, StateEventType, SyncStateEvent,
         beacon_info::BeaconInfoEventContent,
-        poll::unstable_start::{
-            NewUnstablePollStartEventContentWithoutRelation, UnstablePollStartEventContent,
+        poll::{
+            start::PollStartEventContent,
+            unstable_start::{
+                NewUnstablePollStartEventContentWithoutRelation, UnstablePollAnswer,
+                UnstablePollAnswers, UnstablePollStartContentBlock, UnstablePollStartEventContent,
+            },
         },
         receipt::Receipt,
         relation::Replacement,
@@ -224,6 +228,26 @@ pub(super) enum TimelineAction {
     },
 }
 
+/// The state of a poll started with the stable event type of MSC3381, as one
+/// started with the unstable one; `None` if its answers are out of bounds.
+fn stable_poll_start(content: &PollStartEventContent) -> Option<PollState> {
+    let answers: Vec<_> = content
+        .poll
+        .answers
+        .iter()
+        .map(|answer| {
+            UnstablePollAnswer::new(answer.id.clone(), answer.text.find_plain().unwrap_or_default())
+        })
+        .collect();
+    let mut block = UnstablePollStartContentBlock::new(
+        content.poll.question.text.find_plain().unwrap_or_default(),
+        UnstablePollAnswers::try_from(answers).ok()?,
+    );
+    block.kind = content.poll.kind.clone();
+    block.max_selections = content.poll.max_selections;
+    Some(PollState::new(block, content.text.find_plain().map(ToOwned::to_owned)))
+}
+
 impl TimelineAction {
     /// Create a new [`TimelineEventKind::AddItem`].
     pub(in crate::timeline) fn add_item(content: TimelineItemContent) -> Self {
@@ -318,19 +342,21 @@ impl TimelineAction {
                 Some(content) => {
                     // A poll's end updates the poll, and also shows where it
                     // was sent, with the final results.
-                    let end_item =
-                        matches!(content, AnyMessageLikeEventContent::UnstablePollEnd(_)).then(
-                            || {
-                                Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
-                                    kind: MsgLikeKind::Other(OtherMessageLike {
-                                        event_type: content.event_type(),
-                                    }),
-                                    thread_root: thread_root.clone(),
-                                    in_reply_to: in_reply_to.clone(),
-                                    thread_summary: thread_summary.clone(),
-                                }))
-                            },
-                        );
+                    let end_item = matches!(
+                        content,
+                        AnyMessageLikeEventContent::UnstablePollEnd(_)
+                            | AnyMessageLikeEventContent::PollEnd(_)
+                    )
+                    .then(|| {
+                        Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                            kind: MsgLikeKind::Other(OtherMessageLike {
+                                event_type: content.event_type(),
+                            }),
+                            thread_root: thread_root.clone(),
+                            in_reply_to: in_reply_to.clone(),
+                            thread_summary: thread_summary.clone(),
+                        }))
+                    });
                     let mut action =
                         Self::from_content(content, in_reply_to, thread_root, thread_summary);
                     if let Self::HandleAggregation {
@@ -489,6 +515,35 @@ impl TimelineAction {
             AnyMessageLikeEventContent::UnstablePollEnd(c) => Self::HandleAggregation {
                 related_event: c.relates_to.event_id,
                 kind: HandleAggregationKind::PollEnd,
+            },
+
+            // Polls with the stable event types of MSC3381, which some clients
+            // send, are shown as those with the unstable ones.
+            AnyMessageLikeEventContent::PollResponse(c) => Self::HandleAggregation {
+                related_event: c.relates_to.event_id,
+                kind: HandleAggregationKind::PollResponse { answers: c.selections.to_vec() },
+            },
+
+            AnyMessageLikeEventContent::PollEnd(c) => Self::HandleAggregation {
+                related_event: c.relates_to.event_id,
+                kind: HandleAggregationKind::PollEnd,
+            },
+
+            AnyMessageLikeEventContent::PollStart(c) => match stable_poll_start(&c) {
+                Some(poll_state) => Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Poll(poll_state),
+                    thread_root,
+                    in_reply_to,
+                    thread_summary,
+                })),
+                None => Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Other(OtherMessageLike {
+                        event_type: AnyMessageLikeEventContent::PollStart(c).event_type(),
+                    }),
+                    thread_root,
+                    in_reply_to,
+                    thread_summary,
+                })),
             },
 
             AnyMessageLikeEventContent::CallInvite(_) => {
