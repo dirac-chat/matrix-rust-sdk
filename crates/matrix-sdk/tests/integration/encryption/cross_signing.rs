@@ -1453,6 +1453,136 @@ async fn test_pending_reset_is_kept_when_another_device_reset() {
     );
 }
 
+/// Changed for Dirac: the homeserver answers the next key query with
+/// `served`, after the given delay, as long as the switch lives.
+async fn serve_keys_once(server: &MatrixMockServer, served: Value, delay: Duration) -> MockSwitch {
+    let switch = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
+        .and(switch.matcher())
+        .respond_with(ResponseTemplate::new(200).set_body_json(served).set_delay(delay))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    switch
+}
+
+/// Changed for Dirac: the homeserver takes the keys of a reset whose answer
+/// never comes, and another device resets the identity after it, which this
+/// device takes. A late answer that still has the reset's identity comes
+/// next. Nothing in it shows which identity is newer: the device asks again,
+/// and the homeserver serves the other device's identity. The reset is not
+/// committed, and the other device's identity is neither noted as replaced
+/// nor left out of later answers.
+#[async_test]
+async fn test_late_answer_with_a_pending_reset_after_another_identity_is_asked_again() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    stop_while_a_reset_goes_out(&server, dir.path()).await;
+    let late = served_keys(&server).await;
+    let reset_key = first_key(&late, "master_keys");
+    let their_key = reset_on_another_device(&server).await;
+    assert_ne!(json!(their_key), reset_key);
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    let user_id = client.user_id().unwrap().to_owned();
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert_eq!(pending_master_key(&client).await.map(|key| json!(key)), Some(reset_key.clone()));
+
+    let _late = serve_keys_once(&server, late, Duration::ZERO).await;
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert_eq!(pending_master_key(&client).await.map(|key| json!(key)), Some(reset_key));
+
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+}
+
+/// Changed for Dirac: as above, and the homeserver serves the reset's
+/// identity again when asked again: the reset is committed. The identity the
+/// device had is not noted as replaced, and the device takes it once the
+/// homeserver serves it again.
+#[async_test]
+async fn test_pending_reset_served_again_when_asked_again_is_committed() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    stop_while_a_reset_goes_out(&server, dir.path()).await;
+    let late = served_keys(&server).await;
+    let reset_key = first_key(&late, "master_keys");
+    let their_key = reset_on_another_device(&server).await;
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    let user_id = client.user_id().unwrap().to_owned();
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+
+    // The late answer, the one to asking again, and the one to the query
+    // after the commit.
+    let _late = serve_keys_once(&server, late.clone(), Duration::ZERO).await;
+    let _again = serve_keys_once(&server, late.clone(), Duration::ZERO).await;
+    let _after = serve_keys_once(&server, late, Duration::ZERO).await;
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(json!(own_master_key(&client).await), reset_key);
+    assert!(!has_pending_reset(&client).await, "the reset should be committed");
+
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, their_key);
+}
+
+/// Changed for Dirac: a query goes out while the homeserver serves the old
+/// identity, and its answer comes after another query committed a reset
+/// whose answer never came. The old identity is not noted as replaced: the
+/// device asks again instead of taking it, which would remove the private
+/// keys of the identity the homeserver has.
+#[async_test]
+async fn test_answer_from_before_a_pending_reset_was_committed_is_asked_again() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let old = served_keys(&server).await;
+    let user_id = client.user_id().unwrap().to_owned();
+    {
+        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    let reset_key = pending_master_key(&client).await.expect("the reset should be pending");
+
+    let queries = || async {
+        let requests = server.received_requests().await.unwrap();
+        requests.iter().filter(|request| request.url.path().ends_with("/keys/query")).count()
+    };
+    let slow = serve_keys_once(&server, old, Duration::from_secs(2)).await;
+    let before = queries().await;
+    let asking = tokio::spawn({
+        let client = client.clone();
+        let user_id = user_id.clone();
+        async move {
+            client.encryption().request_user_identity(&user_id).await.unwrap();
+        }
+    });
+    while queries().await == before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    client.encryption().request_user_identity(&user_id).await.unwrap();
+    assert_eq!(own_master_key(&client).await, reset_key);
+    assert!(!has_pending_reset(&client).await, "the reset should be committed");
+    asking.await.unwrap();
+    drop(slow);
+
+    assert_ne!(own_master_key(&client).await, old_key);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, reset_key);
+}
+
 /// Another device resets the identity while this one waits for the user to
 /// approve its own reset, and this one learns of it. The homeserver keeps
 /// serving the other device's identity for a while after this reset. The
@@ -1706,9 +1836,9 @@ async fn test_reset_committed_again_after_a_restart_is_not_replaced() {
     let olm = client.olm_machine_for_testing().await;
     let store = olm.as_ref().unwrap().store();
     assert!(store.get_custom_value(PENDING).await.unwrap().is_none());
-    let replaced = store.get_custom_value("dirac.replaced_master_keys").await.unwrap().unwrap();
-    let replaced: Vec<String> = serde_json::from_slice(&replaced).unwrap();
-    assert!(replaced.contains(&old_key));
+    let replaced = store.get_custom_value("dirac.replaced_master_keys").await.unwrap();
+    let replaced: Vec<String> =
+        replaced.map(|value| serde_json::from_slice(&value).unwrap()).unwrap_or_default();
     assert!(!replaced.contains(&new_key), "the identity in place should not count as replaced");
     drop(olm);
     assert!(holds_its_identity(&client).await);
