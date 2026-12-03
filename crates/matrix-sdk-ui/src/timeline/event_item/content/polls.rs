@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedUserId, UserId,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
     events::poll::{
         PollResponseData, compile_unstable_poll_results,
         start::PollKind,
@@ -48,7 +48,7 @@ pub struct PollState {
     pub(in crate::timeline) has_been_edited: bool,
 }
 
-/// An end a poll received: who sent it, and when.
+/// An end a poll received: which event, who sent it, and when.
 ///
 /// A poll may only be ended by its creator or by someone allowed to redact
 /// it, which the timeline cannot tell: see [`PollState::ending_by`].
@@ -58,9 +58,12 @@ pub struct PollEnding {
     pub sender: OwnedUserId,
     /// The timestamp of the end event.
     pub timestamp: MilliSecondsSinceUnixEpoch,
+    /// The end event's ID; `None` for our own end the homeserver hasn't
+    /// acknowledged yet.
+    pub event_id: Option<OwnedEventId>,
     /// The end is our own local echo, timed by this device's clock until the
     /// homeserver's echo replaces it.
-    pub(in crate::timeline) local: bool,
+    pub local: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -151,10 +154,14 @@ impl PollState {
         &mut self,
         sender: &UserId,
         timestamp: MilliSecondsSinceUnixEpoch,
+        event_id: Option<OwnedEventId>,
         local: bool,
     ) -> bool {
         if self.endings.iter().any(|ending| {
-            ending.sender == sender && ending.timestamp == timestamp && ending.local == local
+            ending.sender == sender
+                && ending.timestamp == timestamp
+                && ending.local == local
+                && ending.event_id == event_id
         }) {
             return false;
         }
@@ -170,7 +177,7 @@ impl PollState {
                 self.end_event_timestamp = Some(timestamp);
             }
         }
-        self.endings.push(PollEnding { sender: sender.to_owned(), timestamp, local });
+        self.endings.push(PollEnding { sender: sender.to_owned(), timestamp, event_id, local });
         if self.end_event_timestamp.is_none() {
             self.end_event_timestamp = Some(timestamp);
         }
@@ -194,17 +201,22 @@ impl PollState {
         }
     }
 
-    /// The end that counts among those sent by the users `may_end` accepts:
-    /// the earliest one.
+    /// The end that counts among those `may_end` accepts: the earliest one,
+    /// and of ends sent at the same time the one with the lowest event ID.
     ///
     /// MSC3381 lets the poll's creator end it, and anyone allowed to redact
     /// it; only the caller knows the room's power levels.
-    pub fn ending_by(&self, may_end: impl Fn(&UserId) -> bool) -> Option<PollEnding> {
+    pub fn ending_by(&self, may_end: impl Fn(&PollEnding) -> bool) -> Option<PollEnding> {
         self.endings
             .iter()
-            .filter(|ending| may_end(&ending.sender))
-            .min_by_key(|ending| ending.timestamp)
+            .filter(|ending| may_end(ending))
+            .min_by(|a, b| (a.timestamp, &a.event_id).cmp(&(b.timestamp, &b.event_id)))
             .cloned()
+    }
+
+    /// Every end the poll received and that was not taken back.
+    pub fn endings(&self) -> &[PollEnding] {
+        &self.endings
     }
 
     /// Get the text representation of the poll, for clients that don't support

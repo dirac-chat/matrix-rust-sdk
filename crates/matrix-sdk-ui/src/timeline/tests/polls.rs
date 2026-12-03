@@ -7,7 +7,7 @@ use imbl::{Vector, vector};
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk_test::{User, async_test, sync_timeline_event};
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, UserId, event_id,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, event_id,
     events::{
         AnyMessageLikeEventContent,
         poll::{
@@ -23,7 +23,7 @@ use ruma::{
 use strass::assert_let;
 
 use crate::timeline::{
-    EventSendState, EventTimelineItem, MsgLikeContent, MsgLikeKind, TimelineItem,
+    EventSendState, EventTimelineItem, MsgLikeContent, MsgLikeKind, PollEnding, TimelineItem,
     event_item::{PollState, RemoteEventOrigin},
     tests::TestTimeline,
 };
@@ -223,7 +223,7 @@ async fn test_only_the_ends_the_caller_accepts_count() {
     let timeline = TestTimeline::new().await;
     timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
     let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
-    let may_end = |user_id: &UserId| User::Alice == user_id;
+    let may_end = |ending: &PollEnding| User::Alice == &*ending.sender;
 
     // Bob may not end Alice's poll: it stays open for the caller, and his
     // vote after his end counts.
@@ -246,6 +246,34 @@ async fn test_only_the_ends_the_caller_accepts_count() {
     // A later end of Alice's changes nothing.
     timeline.send_poll_end(User::Alice, "ENDED", &poll_id).await;
     assert_eq!(timeline.poll_state().await.ending_by(may_end), Some(ending));
+}
+
+#[async_test]
+async fn test_the_end_that_counts_is_told_apart_by_its_event_id() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let at = MilliSecondsSinceUnixEpoch(uint!(1_000_000));
+
+    // Two ends sent at the same time: the one with the lowest event ID
+    // counts, in whichever order they are received.
+    for end_id in [event_id!("$z_end"), event_id!("$a_end")] {
+        timeline
+            .handle_live_event(
+                timeline
+                    .factory
+                    .poll_end("ENDED", &poll_id)
+                    .sender(User::Alice)
+                    .event_id(end_id)
+                    .server_ts(at),
+            )
+            .await;
+    }
+    let state = timeline.poll_state().await;
+    let ids: Vec<_> = state.endings().iter().map(|ending| ending.event_id.clone()).collect();
+    assert_eq!(ids, [Some(event_id!("$z_end").to_owned()), Some(event_id!("$a_end").to_owned())]);
+    assert_let!(Some(ending) = state.ending_by(|_| true));
+    assert_eq!(ending.event_id.as_deref(), Some(event_id!("$a_end")));
 }
 
 #[async_test]

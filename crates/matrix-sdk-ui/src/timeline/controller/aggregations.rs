@@ -324,7 +324,7 @@ impl Aggregation {
                     // Until the homeserver's echo, even once sent, our end
                     // is timed by this device's clock.
                     let echoed = self.send_state.is_none();
-                    if !state.end(sender, *end_date, !echoed) {
+                    if !state.end(sender, *end_date, end_event_id(&self.own_id), !echoed) {
                         return ApplyAggregationResult::Error(AggregationError::PollAlreadyEnded);
                     }
                     ApplyAggregationResult::UpdatedItem
@@ -741,7 +741,12 @@ impl Aggregations {
                                 &other.kind
                                 && other_sender == sender
                             {
-                                state.end(sender, *end_date, other.send_state.is_some());
+                                state.end(
+                                    sender,
+                                    *end_date,
+                                    end_event_id(&other.own_id),
+                                    other.send_state.is_some(),
+                                );
                             }
                         }
                     }
@@ -1140,6 +1145,14 @@ fn resolve_edits(
 ///
 /// Returns true if the edit was applied, false otherwise (because the edit and
 /// original timeline item types didn't match, for instance).
+/// The event ID of a poll end, once the homeserver acknowledged it.
+fn end_event_id(own_id: &TimelineEventItemId) -> Option<OwnedEventId> {
+    match own_id {
+        TimelineEventItemId::EventId(event_id) => Some(event_id.clone()),
+        TimelineEventItemId::TransactionId(_) => None,
+    }
+}
+
 fn edit_item(
     item: &mut Cow<'_, EventTimelineItem>,
     edit: PendingEdit,
