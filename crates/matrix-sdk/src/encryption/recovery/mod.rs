@@ -89,6 +89,39 @@
 //! # anyhow::Ok(()) };
 //! ```
 //!
+//! # Turning recovery off
+//!
+//! Changed for Dirac: turning recovery off deletes the homeserver's key
+//! backup, which nothing brings back, so it deletes only the backup the user
+//! was told of. One read of the homeserver's current backup decides
+//! everything a turn off does, see [`Recovery::disable_plan()`]:
+//!
+//! - When a turn off stopped before its last write, and the homeserver's
+//!   backup is the one it recorded, or none, it is finished: the backup
+//!   deleted is the one read, which is the recorded one, and none at all when
+//!   the homeserver has none any more. No delete is sent for a backup that is
+//!   gone.
+//! - Otherwise a turn off that stopped is overtaken: another client set a
+//!   backup up since. It is forgotten, and a turn off from the start deletes
+//!   the backup read, if recovery is not turned off already, and only if the
+//!   backup key this device stores is that backup's, from the same answer.
+//!
+//! The caller shows the user that plan, and hands it back to
+//! [`Recovery::disable_as_planned()`], which reads once more and decides
+//! again from that one answer: the plan the user was told, the turn off it
+//! finishes and the version it deletes are then of one read, or nothing is
+//! written and [`RecoveryError::BackupNotExpected`] is returned, and the
+//! caller reads the plan again to show what is there now. Every later write
+//! reads the default key and the backup again first, and stops when another
+//! client set either up meanwhile; the delete names the version decided on,
+//! so a backup made since is never deleted. What stays open is the time
+//! between a read and the homeserver's handling of the write after it, which
+//! no client can close.
+//!
+//! [`Recovery::resume_disable()`], at start, finishes a turn off that stopped
+//! by the same rule, without a plan: the user confirmed the deletion of the
+//! backup it recorded, and it deletes that one or none.
+//!
 //! [`Recovery key`]: https://spec.matrix.org/v1.8/client-server-api/#recovery-key
 
 use futures_core::{Future, Stream};
@@ -120,7 +153,9 @@ use crate::{
 
 pub mod futures;
 mod types;
-pub use self::types::{EnableProgress, RecoveryError, RecoveryState, Result, StagedKey};
+pub use self::types::{
+    DisablePlan, EnableProgress, RecoveryError, RecoveryState, Result, StagedKey,
+};
 use self::{
     futures::{Enable, RecoverAndReset, Reset},
     types::{BackupDisabledContent, Disabling, KeyChange, SecretStorageDisabledContent},
@@ -141,6 +176,36 @@ const DISABLING: &str = "dirac.recovery_disabling";
 #[derive(Debug)]
 pub struct Recovery {
     pub(super) client: Client,
+}
+
+/// Changed for Dirac: what a turn off of recovery does, see
+/// [`Recovery::decide()`].
+#[derive(Debug)]
+enum Decision {
+    /// Recovery is turned off already, and no turn off stopped half way:
+    /// nothing is done. With the backup read and how the stored key compares
+    /// with it, for a [`Recovery::disable()`], which turns it off anyway.
+    Off { backup: Option<String>, stored: StoredBackupKey },
+    /// A turn off from the start, which deletes the backup read, if any.
+    Fresh { backup: Option<String>, stored: StoredBackupKey },
+    /// The finishing of a turn off that stopped half way, with the backup
+    /// read: the one it recorded, or none.
+    Finishing(Disabling),
+}
+
+impl Decision {
+    /// What the user is told of it.
+    fn plan(&self) -> DisablePlan {
+        match self {
+            Decision::Off { .. } => DisablePlan::default(),
+            Decision::Fresh { backup, .. } => {
+                DisablePlan { backup: backup.clone(), finishing: false }
+            }
+            Decision::Finishing(disabling) => {
+                DisablePlan { backup: disabling.backup.clone(), finishing: true }
+            }
+        }
+    }
 }
 
 /// What [`Recovery::create_backup_if_missing`] found or did.
@@ -348,61 +413,103 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn disable(&self) -> Result<()> {
-        self.disable_checked(None).await
+        self.turn_off(None).await
     }
 
-    /// Changed for Dirac: [`Recovery::disable()`], deleting the key backup
-    /// the user was told would be deleted, or none: `expected_backup` is
-    /// the version of the backup the homeserver had then, `None` if it had
-    /// none. If the homeserver has another backup now, or one where it had
-    /// none, nothing is turned off, and [`RecoveryError::BackupNotExpected`]
-    /// is returned: another client set it up since.
+    /// Changed for Dirac: what turning recovery off would do now, decided
+    /// from one read of the homeserver's key backup, see the
+    /// [module docs](self#turning-recovery-off). Show it to the user, and
+    /// hand it to [`Recovery::disable_as_planned()`].
+    pub async fn disable_plan(&self) -> Result<DisablePlan> {
+        let recorded = self.recorded_disabling().await?;
+        let (stored, backup) =
+            self.client.encryption().backups().compare_stored_key_with_version().await?;
+        Ok(self.decide(recorded.as_ref().and_then(Option::as_ref), backup, stored).plan())
+    }
+
+    /// Changed for Dirac: turns recovery off as `plan` says, the
+    /// [`Recovery::disable_plan()`] the user was told: deletes the key backup
+    /// it names, or none, and finishes the turn off that stopped if it says
+    /// so. Reads the homeserver's backup once and decides again from that
+    /// answer; if that is not `plan`, nothing is turned off, and
+    /// [`RecoveryError::BackupNotExpected`] is returned: read the plan again
+    /// and show it.
     #[instrument(skip_all)]
-    pub async fn disable_expecting(&self, expected_backup: Option<&str>) -> Result<()> {
-        self.disable_checked(Some(expected_backup)).await
+    pub async fn disable_as_planned(&self, plan: &DisablePlan) -> Result<()> {
+        self.turn_off(Some(plan)).await
     }
 
-    async fn disable_checked(&self, expected_backup: Option<Option<&str>>) -> Result<()> {
-        // Changed for Dirac: a device that missed another client's new backup
-        // would otherwise mark it as turned off and delete its key from
-        // secret storage, keeping the backup itself on the server.
+    /// Turns recovery off, as `plan` says if there is one, see the
+    /// [module docs](self#turning-recovery-off).
+    async fn turn_off(&self, plan: Option<&DisablePlan>) -> Result<()> {
+        // Changed for Dirac: a device that missed another client's change to
+        // the backup stops using the old one. It decides nothing: what is
+        // deleted comes from the read below.
         let backups = self.client.encryption().backups();
         backups.follow_server().await?;
-        // Changed for Dirac: the key compared and the version deleted are of
-        // one answer of the homeserver: one read for each could compare the
-        // key of one backup and delete another.
+        let recorded = self.recorded_disabling().await?;
+        // Changed for Dirac: the one read everything is decided from: the key
+        // compared and the version deleted are of one answer, and of the one
+        // the plan is checked with.
         let (stored, backup) = backups.compare_stored_key_with_version().await?;
-        if matches!(stored, StoredBackupKey::Differs | StoredBackupKey::NotStored) {
-            return Err(RecoveryError::BackupChangedElsewhere);
-        }
-        // Changed for Dirac: the backup the homeserver has, as the read
-        // above found it, is the one deleted, and only if it is the one the
-        // caller expects.
-        if let Some(expected) = expected_backup
-            && backup.as_deref() != expected
+        let decision = self.decide(recorded.as_ref().and_then(Option::as_ref), backup, stored);
+        if let Some(plan) = plan
+            && decision.plan() != *plan
         {
-            info!(?backup, ?expected, "Not turning recovery off, the backup changed since");
+            info!(?plan, now = ?decision.plan(), "Not turning recovery off, it changed since");
             return Err(RecoveryError::BackupNotExpected);
         }
-        // Changed for Dirac: recorded before the first write, with what is
-        // turned off, so that a turn off that stopped half way is finished
-        // unless another client set recovery up since, see
-        // [`Recovery::resume_disable()`].
-        let disabling = Disabling { key: self.default_key_id().await?, backup };
-        self.save_disabling(Some(&disabling)).await?;
-        if let Err(error) = self.disable_steps(&disabling).await {
-            // Another client's recovery is left as it is, and the turn off
-            // forgotten.
-            if Self::changed_elsewhere(&error) {
-                self.save_disabling(None).await?;
-                self.update_recovery_state().await?;
+        let decision = match decision {
+            // Without a plan, recovery is turned off whatever this device sees
+            // of it.
+            Decision::Off { backup, stored } if plan.is_none() => {
+                Decision::Fresh { backup, stored }
             }
-            return Err(error);
-        }
-        self.save_disabling(None).await?;
-        self.update_recovery_state().await?;
+            decision => decision,
+        };
+        let disabling = match decision {
+            Decision::Finishing(disabling) => {
+                info!("Finishing turning recovery off");
+                disabling
+            }
+            // Recovery is off already, and what was planned is done.
+            Decision::Off { .. } => {
+                if recorded.is_some() {
+                    self.forget_disabling().await?;
+                }
+                return Ok(());
+            }
+            Decision::Fresh { backup, stored } => {
+                if matches!(stored, StoredBackupKey::Differs | StoredBackupKey::NotStored) {
+                    if recorded.is_some() {
+                        self.forget_disabling().await?;
+                    }
+                    return Err(RecoveryError::BackupChangedElsewhere);
+                }
+                Disabling { key: self.default_key_id().await?, backup }
+            }
+        };
+        self.run_disabling(&disabling).await
+    }
 
-        Ok(())
+    /// Changed for Dirac: what a turn off does, decided from one read: the
+    /// turn off that stopped, as recorded, if any, and the homeserver's
+    /// current backup with how the stored backup key compares with it.
+    fn decide(
+        &self,
+        recorded: Option<&Disabling>,
+        backup: Option<String>,
+        stored: StoredBackupKey,
+    ) -> Decision {
+        if let Some(recorded) = recorded
+            && (backup.is_none() || backup == recorded.backup)
+        {
+            return Decision::Finishing(Disabling { key: recorded.key.clone(), backup });
+        }
+        if self.state() == RecoveryState::Disabled {
+            return Decision::Off { backup, stored };
+        }
+        Decision::Fresh { backup, stored }
     }
 
     /// Changed for Dirac: whether a [`Recovery::disable()`] stopped before its
@@ -415,56 +522,67 @@ impl Recovery {
     /// before its last write, and returns whether it did. Every step can be
     /// taken again.
     ///
-    /// Only while the default key and the key backup it turned off are still
-    /// the account's, or gone, which is read again before every write:
-    /// another client may have set recovery or a backup up since, even while
-    /// the turn off is being finished, which is left as it is, and the turn
-    /// off forgotten. Does nothing either when no turn off stopped half way.
+    /// Only while the homeserver's key backup is the one it recorded, which
+    /// is then deleted, or none, which nothing is then deleted for, as one
+    /// read finds it, see the [module docs](self#turning-recovery-off). The
+    /// default key and the backup are read again before every write: another
+    /// client may have set recovery or a backup up since, even while the turn
+    /// off is being finished, which is left as it is, and the turn off
+    /// forgotten. Does nothing either when no turn off stopped half way.
     pub async fn resume_disable(&self) -> Result<bool> {
-        self.resume_checked(None).await
-    }
-
-    /// Changed for Dirac: [`Recovery::resume_disable()`], only when the
-    /// homeserver's backup is still the one the user was told would be
-    /// deleted, or none, as for [`Recovery::disable_expecting()`]: the turn
-    /// off then deletes that one, or none. Otherwise nothing is done, the
-    /// turn off is kept for later, and [`RecoveryError::BackupNotExpected`]
-    /// is returned.
-    pub async fn resume_disable_expecting(&self, expected_backup: Option<&str>) -> Result<bool> {
-        self.resume_checked(Some(expected_backup)).await
-    }
-
-    async fn resume_checked(&self, expected_backup: Option<Option<&str>>) -> Result<bool> {
-        let Some(value) = self.load_disabling().await? else { return Ok(false) };
-        if let Some(expected) = expected_backup {
-            let backup = self.client.encryption().backups().current_version_id().await?;
-            if backup.as_deref() != expected {
-                info!(?backup, ?expected, "Not finishing turning recovery off, the backup changed");
-                return Err(RecoveryError::BackupNotExpected);
-            }
-        }
+        let Some(recorded) = self.recorded_disabling().await? else { return Ok(false) };
+        let (stored, backup) =
+            self.client.encryption().backups().compare_stored_key_with_version().await?;
         // One recorded without what it turned off is forgotten.
-        let result = match serde_json::from_slice::<Disabling>(&value) {
-            Ok(disabling) => {
-                info!("Finishing turning recovery off");
-                self.disable_steps(&disabling).await
-            }
-            Err(_) => Err(RecoveryError::KeyChangeSuperseded),
+        let Some(Decision::Finishing(disabling)) =
+            recorded.map(|recorded| self.decide(Some(&recorded), backup, stored))
+        else {
+            info!("Recovery changed since it was being turned off, leaving it as it is");
+            self.forget_disabling().await?;
+            return Ok(false);
         };
-        match result {
-            Ok(()) => {}
+        info!("Finishing turning recovery off");
+        match self.run_disabling(&disabling).await {
+            Ok(()) => Ok(true),
             Err(error) if Self::changed_elsewhere(&error) => {
                 info!("Recovery changed since it was being turned off, leaving it as it is");
-                self.save_disabling(None).await?;
-                self.update_recovery_state().await?;
-                return Ok(false);
+                Ok(false)
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Changed for Dirac: records `disabling` and makes its writes, see
+    /// [`Recovery::disable_steps()`]. When another client set recovery or a
+    /// backup up meanwhile, that is left as it is, and the turn off
+    /// forgotten; when a write fails, it is kept, to be finished later.
+    async fn run_disabling(&self, disabling: &Disabling) -> Result<()> {
+        // Recorded before the first write, with what is turned off.
+        self.save_disabling(Some(disabling)).await?;
+        if let Err(error) = self.disable_steps(disabling).await {
+            if Self::changed_elsewhere(&error) {
+                self.forget_disabling().await?;
+            }
+            return Err(error);
+        }
+        self.forget_disabling().await
+    }
+
+    /// Changed for Dirac: forgets the turn off that stopped, and reads the
+    /// recovery state again.
+    async fn forget_disabling(&self) -> Result<()> {
         self.save_disabling(None).await?;
         self.update_recovery_state().await?;
+        Ok(())
+    }
 
-        Ok(true)
+    /// Changed for Dirac: the turn off that stopped half way, if one did:
+    /// `Some(None)` when what it turned off cannot be read.
+    async fn recorded_disabling(&self) -> Result<Option<Option<Disabling>>> {
+        Ok(self
+            .load_disabling()
+            .await?
+            .map(|value| serde_json::from_slice::<Disabling>(&value).ok()))
     }
 
     /// Whether a turn off stopped because another client set recovery or a

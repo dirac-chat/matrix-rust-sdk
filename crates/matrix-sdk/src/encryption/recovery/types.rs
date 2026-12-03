@@ -111,6 +111,23 @@ pub(super) struct KeyChange {
     pub backup: Option<String>,
 }
 
+/// Changed for Dirac: what turning recovery off does, decided from one read
+/// of the homeserver's key backup, see [`Recovery::disable_plan()`]. It is
+/// what the user is told, and handed back to
+/// [`Recovery::disable_as_planned()`], which does it only if its own read
+/// decides the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DisablePlan {
+    /// The version of the key backup deleted from the homeserver: its
+    /// current one when it was read. `None` when none is deleted, because it
+    /// has none or because recovery is turned off already.
+    pub backup: Option<String>,
+    /// Whether the turn off finishes one that stopped before its last write.
+    /// Its backup is the one that turn off recorded, if the homeserver still
+    /// has it, or none when it is gone.
+    pub finishing: bool,
+}
+
 /// Changed for Dirac: a turn off of recovery in progress, as the crypto store
 /// keeps it: what it turned off, see [`Recovery::resume_disable()`].
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
