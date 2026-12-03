@@ -352,19 +352,6 @@ fn is_final_refusal(error: &HttpError) -> bool {
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
 
-/// Changed for Dirac: the keys of a master key in a `/keys/query` response,
-/// unpadded base64.
-fn master_key_values(
-    master_key: &ruma::serde::Raw<ruma::encryption::CrossSigningKey>,
-) -> Vec<String> {
-    master_key
-        .get_field::<BTreeMap<String, String>>("keys")
-        .ok()
-        .flatten()
-        .map(|keys| keys.into_values().collect())
-        .unwrap_or_default()
-}
-
 impl EncryptionData {
     pub fn new(encryption_settings: EncryptionSettings) -> Self {
         Self {
@@ -2444,8 +2431,14 @@ impl Encryption {
             upload_keys_req,
             upload_signatures_req,
         } = olm.bootstrap_cross_signing(false).await?;
-        olm.keep_own_identity().await?;
-        let master_key = olm.installed_master_key().await;
+        // Changed for Dirac: the identity the upload carries, which the
+        // `OlmMachine` kept before handing it out; an answer may have put
+        // another one in use by now.
+        let master_key = upload_signing_keys_req
+            .master_key
+            .as_ref()
+            .and_then(|key| key.get_first_key_and_id())
+            .map(|(_, key)| key.to_base64());
 
         let mut upload_signing_keys_req: upload_signing_keys::v3::Request =
             upload_signing_keys_req.into();
@@ -2618,13 +2611,10 @@ impl Encryption {
         let Some(olm) = olm.as_ref() else { return };
         let activity = self.client.inner.e2ee.reset_activity.clone();
 
-        let served = self
-            .client
-            .user_id()
-            .and_then(|user_id| response.master_keys.get(user_id))
-            .map(master_key_values)
-            .unwrap_or_default();
-        let installed = olm.installed_master_key().await.filter(|key| served.contains(key));
+        // Changed for Dirac: only an identity the answer serves validly is
+        // counted; one the `OlmMachine` skipped as invalid served nothing.
+        let served = olm.served_own_master_key(response);
+        let installed = olm.installed_master_key().await.filter(|key| served.as_ref() == Some(key));
         match installed {
             Some(master_key) => match olm.kept_identity(&master_key).await {
                 Ok(Some(true)) => {

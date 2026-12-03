@@ -668,6 +668,22 @@ impl IdentityManager {
         }
     }
 
+    /// Changed for Dirac: our own identity as the given answer serves it, if
+    /// it passes the checks an identity in an answer has to pass to be taken
+    /// in, see [`IdentityManager::handle_new_identity()`]; `None` otherwise.
+    pub(crate) fn valid_own_identity(
+        &self,
+        response: &KeysQueryResponse,
+    ) -> Option<OwnUserIdentityData> {
+        let master_key = response.master_keys.get(self.user_id())?;
+        let (master_key, self_signing) = Self::get_minimal_set_of_keys(master_key.cast_ref(), response)?;
+        if master_key.user_id() != self.user_id() {
+            return None;
+        }
+        let user_signing = self.get_user_signing_key_from_response(response).ok()?;
+        OwnUserIdentityData::new(master_key, self_signing, user_signing).ok()
+    }
+
     /// Try to deserialize the master key and self-signing key of an identity
     /// from a `/keys/query` response.
     ///

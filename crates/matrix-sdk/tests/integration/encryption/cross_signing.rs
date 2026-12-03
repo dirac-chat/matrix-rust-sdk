@@ -1281,6 +1281,32 @@ async fn test_an_answer_in_between_starts_the_count_again() {
     assert_eq!(kept(&client, &old_key).await, None);
 }
 
+/// An answer whose identity of ours the device skips as invalid, here one
+/// without its self-signing key, serves nothing: it neither counts toward
+/// settling the kept set nor settles it, and starts the count again.
+#[async_test]
+async fn test_an_invalid_answer_settles_nothing() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    let new_key = own_master_key(&client).await;
+
+    let mut invalid = served_keys(&server).await;
+    invalid["self_signing_keys"] = json!({});
+    {
+        let _invalid = serve_keys(&server, invalid).await;
+        ask(&client).await;
+    }
+    assert_eq!(in_use(&client).await, Some(new_key));
+    assert_eq!(kept(&client, &old_key).await, Some(true), "an invalid answer settles nothing");
+    ask(&client).await;
+    assert_eq!(kept(&client, &old_key).await, Some(true), "the count started again");
+    ask(&client).await;
+    assert_eq!(kept(&client, &old_key).await, None);
+}
+
 /// Kept identities go after 90 days.
 #[async_test]
 async fn test_kept_identities_go_by_age() {

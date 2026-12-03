@@ -816,6 +816,10 @@ impl OlmMachine {
 
         let mut requests = if reset || identity.is_empty().await {
             let handle = self.reset_cross_signing().await?;
+            // Changed for Dirac: the identity uploaded is kept before the
+            // upload goes out, this one and no other an answer may have put
+            // in use meanwhile, see `identities::kept`.
+            handle.keep().await?;
             let upload_signing_keys_req = handle.upload_signing_keys_req().clone();
             let upload_signatures_req = handle.commit().await?;
 
@@ -826,6 +830,8 @@ impl OlmMachine {
             }
         } else {
             info!("Trying to upload the existing cross signing identity");
+            // Changed for Dirac: kept as well, see above.
+            kept::keep(&self.inner.store, &identity).await?;
             let upload_signing_keys_req = identity.as_upload_request().await;
 
             // TODO remove this expect.
@@ -919,6 +925,17 @@ impl OlmMachine {
     pub async fn has_other_kept_identities(&self) -> Result<bool, CryptoStoreError> {
         let installed = self.installed_master_key().await;
         kept::others(&self.inner.store, installed.as_deref()).await
+    }
+
+    /// Changed for Dirac: the master key of our own identity the given
+    /// `/keys/query` answer serves, unpadded base64, only if that identity
+    /// passes the checks it has to pass to be taken in: an answer whose
+    /// identity is skipped as invalid serves none.
+    pub fn served_own_master_key(&self, response: &KeysQueryResponse) -> Option<String> {
+        self.inner
+            .identity_manager
+            .valid_own_identity(response)
+            .and_then(|identity| identity.master_key().get_first_key().map(|key| key.to_base64()))
     }
 
     /// Changed for Dirac: the master key of the installed private identity,

@@ -2384,7 +2384,8 @@ async fn test_verification_requests_leave_a_key_query_in_flight() {
 
 // Changed for Dirac: a first identity set up while the identity of a reset is
 // kept, whose keys may have reached the homeserver, keeps it: it may hold the
-// only private keys of the identity the homeserver has.
+// only private keys of the identity the homeserver has. The setup keeps the
+// identity it hands out for upload itself, before the upload goes out.
 #[async_test]
 async fn test_first_identity_keeps_the_keys_of_an_earlier_reset() {
     let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
@@ -2392,10 +2393,12 @@ async fn test_first_identity_keeps_the_keys_of_an_earlier_reset() {
     let kept_key = reset.master_key().unwrap().to_base64();
     reset.keep().await.unwrap();
 
-    machine.bootstrap_cross_signing(false).await.unwrap();
-    machine.keep_own_identity().await.unwrap();
+    let requests = machine.bootstrap_cross_signing(false).await.unwrap();
+    let uploaded = requests.upload_signing_keys_req.master_key.as_ref().unwrap();
+    let uploaded = uploaded.get_first_key_and_id().unwrap().1.to_base64();
 
     let installed = machine.installed_master_key().await.unwrap();
+    assert_eq!(installed, uploaded);
     assert_ne!(installed, kept_key);
     assert_eq!(machine.kept_identity(&kept_key).await.unwrap(), Some(false));
     assert_eq!(machine.kept_identity(&installed).await.unwrap(), Some(false));
