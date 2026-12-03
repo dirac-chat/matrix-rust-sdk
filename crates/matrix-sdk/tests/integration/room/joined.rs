@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     collections::BTreeSet,
     pin::pin,
@@ -646,13 +647,6 @@ async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
     // What the sync made of it: known, and not encrypted.
     assert_matches!(room.encryption_state(), EncryptionState::NotEncrypted);
 
-    // The homeserver says it is: what is sent is encrypted.
-    {
-        let _encrypted =
-            server.mock_room_state_encryption().encrypted().expect(1).mount_as_scoped().await;
-        assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
-    }
-
     // Another room listed the same way that the homeserver says is not
     // encrypted: it is asked about once, and then the messages go out.
     let other_id = room_id!("!plain:example.com");
@@ -676,6 +670,83 @@ async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
     server.mock_room_send().ok(event_id!("$sent:example.com")).expect(2).mount().await;
     other.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
     other.send(RoomMessageEventContent::text_plain("again")).await.unwrap();
+}
+
+// Changed for Dirac: a room that a sync listed without its encryption event,
+// which the homeserver says is encrypted, gets the message encrypted on the
+// wire, with nothing of its text in clear.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_message_send_encrypts_in_a_listed_room_the_homeserver_says_is_encrypted() {
+    use matrix_sdk::SlidingSyncList;
+    use ruma::{
+        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType,
+        room_id, user_id,
+    };
+
+    let alice = user_id!("@alice:localhost");
+    let room_id = room_id!("!new:localhost");
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let client =
+        server.client_builder_for_crypto_end_to_end(alice, device_id!("ALICEDEVICE")).build().await;
+
+    let mut response = msc4186::Response::new("0".to_owned());
+    response.rooms.insert(room_id.to_owned(), msc4186::response::Room::default());
+    server
+        .mock_sliding_sync()
+        .ok_and_run(
+            &client,
+            |builder| {
+                builder.add_list(
+                    SlidingSyncList::builder("rooms")
+                        .required_state(vec![(StateEventType::RoomEncryption, "".to_owned())]),
+                )
+            },
+            response,
+        )
+        .await;
+    let room = client.get_room(room_id).unwrap();
+    assert_matches!(room.encryption_state(), EncryptionState::NotEncrypted);
+
+    server
+        .mock_room_state_encryption()
+        .expect_any_access_token()
+        .encrypted()
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_get_members()
+        .ok(vec![EventFactory::new().sender(alice).room(room_id).member(alice).into_raw()])
+        .mount()
+        .await;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = sent.clone();
+    server
+        .mock_room_send()
+        .for_type(MessageLikeEventType::RoomEncrypted)
+        .respond_with(move |req: &wiremock::Request| {
+            sent_clone.lock().unwrap().push(String::from_utf8_lossy(&req.body).into_owned());
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({ "event_id": "$sent:localhost" }))
+        })
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_room_send()
+        .for_type(MessageLikeEventType::RoomMessage)
+        .ok(event_id!("$plain:localhost"))
+        .never()
+        .mount()
+        .await;
+
+    room.send(RoomMessageEventContent::text_plain("meet at the north gate")).await.unwrap();
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("ciphertext"), "{}", sent[0]);
+    assert!(!sent[0].contains("north gate"), "{}", sent[0]);
 }
 
 #[async_test]

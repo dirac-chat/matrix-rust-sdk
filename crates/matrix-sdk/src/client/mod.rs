@@ -4161,10 +4161,12 @@ impl Client {
     }
 
     /// Resolves once the next sync response has been received and
-    /// processed, counting from the call. Only a running sliding sync loop
-    /// completes it; a failed request does not.
+    /// processed, counting from the call: any response, of the classic sync
+    /// or of any sliding sync connection, also one that carries nothing; a
+    /// failed request does not. It says that this device heard from the
+    /// homeserver again, not that a particular room has caught up.
     ///
-    /// Changed for Dirac: for what must wait until this device has caught up
+    /// Changed for Dirac: for what must wait until this device is in touch
     /// with the homeserver again after being offline.
     pub fn next_sync_response(&self) -> impl Future<Output = ()> + Send + 'static {
         self.inner.sync_beat.listen()
