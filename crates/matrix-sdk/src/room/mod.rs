@@ -1190,16 +1190,12 @@ impl Room {
             Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
             Err(err) => return Err(err.into()),
         };
-        let known = self.encryption_state().is_encrypted();
-
         // Persist the event and the fact that we requested it from the
-        // server in `RoomInfo`.
+        // server in `RoomInfo`. An answer that there is none never clears an
+        // event sync brought meanwhile (see `RoomInfo::set_encryption_event`).
         self.update_and_save_room_info(|mut room_info| {
             room_info.mark_encryption_state_synced();
-            // Encryption is never turned off: what the store knows stays.
-            if response.is_some() || !known {
-                room_info.set_encryption_event(response);
-            }
+            room_info.set_encryption_event(response);
             (room_info, RoomInfoNotableUpdateReasons::empty())
         })
         .await?;

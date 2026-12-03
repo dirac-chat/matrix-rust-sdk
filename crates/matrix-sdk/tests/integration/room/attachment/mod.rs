@@ -921,6 +921,45 @@ async fn test_room_upload_attachment_is_tried_once() {
     .unwrap_err();
 }
 
+// Changed for Dirac: a lookup answering that the room has no encryption, after
+// sync brought the event that turned it on, leaves the room encrypted:
+// encryption is never turned off.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_a_late_lookup_never_turns_encryption_off() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room_id = ruma::room_id!("!late:example.org");
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    // The homeserver read its answer before the room turned encryption on,
+    // and it arrives late.
+    mock.mock_room_state_encryption()
+        .respond_with(
+            wiremock::ResponseTemplate::new(404)
+                .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "not found" }))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .mount()
+        .await;
+    let lookup = tokio::spawn({
+        let room = room.clone();
+        async move { room.request_encryption_state().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Meanwhile sync brings the event.
+    mock.sync_room(
+        &client,
+        matrix_sdk_test::JoinedRoomBuilder::new(room_id)
+            .add_state_event(EventFactory::new().sender(User::Alice).room_encryption()),
+    )
+    .await;
+
+    lookup.await.unwrap().unwrap();
+    assert!(room.latest_encryption_state().await.unwrap().is_encrypted());
+}
+
 #[async_test]
 async fn test_room_attachment_send_extra_content() {
     let mock = MatrixMockServer::new().await;

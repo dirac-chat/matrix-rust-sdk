@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -824,11 +825,18 @@ impl RoomInfo {
     }
 
     /// Set the encryption event content in this room.
+    ///
+    /// Changed for Dirac: `None` never clears a known event. A room's
+    /// encryption cannot be turned off, so an answer that there is none
+    /// (such as a lookup that crossed the sync that brought the event) is
+    /// older than what is known.
     pub fn set_encryption_event(
         &mut self,
         event: Option<PossiblyRedactedRoomEncryptionEventContent>,
     ) {
-        self.base_info.encryption = event;
+        if event.is_some() || self.base_info.encryption.is_none() {
+            self.base_info.encryption = event;
+        }
     }
 
     /// Handle the encryption state.
@@ -2232,6 +2240,23 @@ mod tests {
                 .expect("task completes successfully")
                 .expect("update and save room info");
         });
+    }
+
+    // Changed for Dirac: encryption, once known, is never cleared.
+    #[test]
+    fn test_no_encryption_event_never_clears_a_known_one() {
+        let mut info = RoomInfo::new(room_id!("!enc:server.tld"), RoomState::Joined);
+        let content: ruma::events::room::encryption::PossiblyRedactedRoomEncryptionEventContent =
+            serde_json::from_value(serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" }))
+                .unwrap();
+        info.mark_encryption_state_synced();
+        info.set_encryption_event(None);
+        assert!(!info.encryption_state().is_encrypted());
+
+        info.set_encryption_event(Some(content));
+        assert!(info.encryption_state().is_encrypted());
+        info.set_encryption_event(None);
+        assert!(info.encryption_state().is_encrypted(), "a room's encryption was turned off");
     }
 
     #[test]
