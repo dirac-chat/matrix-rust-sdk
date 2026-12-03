@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -314,10 +315,9 @@ impl StateLock {
         // Remove the state.
         guard.state.by_room.remove(room_id);
 
-        if EventCacheStoreLockGuard::is_dirty(&guard.store) {
-            // All good because everything has been removed.
-            EventCacheStoreLockGuard::clear_dirty(&guard.store);
-        }
+        // The lock stays dirty if it was: only this room's state was dealt
+        // with, the other rooms' are still to be reloaded, which the next
+        // `read` or `write` does.
 
         Ok(())
     }

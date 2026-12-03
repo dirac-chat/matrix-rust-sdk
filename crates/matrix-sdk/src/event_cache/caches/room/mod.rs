@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -2682,6 +2683,69 @@ mod timed_tests {
 
         // The only way to test this behaviour is to see that the dirty block in
         // `RoomEventCacheStateLock` is covered by this test.
+    }
+
+    #[async_test]
+    async fn test_forgetting_a_room_keeps_the_others_to_be_reloaded() {
+        let room_id_0 = room_id!("!raclette:patate.ch");
+        let room_id_1 = room_id!("!morbiflette:patate.ch");
+        let event_id = event_id!("$ev_0");
+        let event = EventFactory::new()
+            .room(room_id_0)
+            .sender(user_id!("@mnt_io:matrix.org"))
+            .text_msg("comté")
+            .event_id(event_id)
+            .into_event();
+
+        // The storage shared by the two clients.
+        let event_cache_store = MemoryStore::new();
+
+        let client = |name: &'static str| {
+            let event_cache_store = event_cache_store.clone();
+            MockClientBuilder::new(None)
+                .on_builder(move |builder| {
+                    builder.store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process(name))
+                            .event_cache_store(event_cache_store),
+                    )
+                })
+                .build()
+        };
+        let client_p0 = client("process #0").await;
+        let client_p1 = client("process #1").await;
+
+        for client in [&client_p0, &client_p1] {
+            client.base_client().get_or_create_room(room_id_0, RoomState::Joined);
+            client.base_client().get_or_create_room(room_id_1, RoomState::Joined);
+        }
+
+        // The process 0 knows both rooms; it knows no event of the first.
+        let (room_event_cache_0_p0, _drop_handles) =
+            client_p0.event_cache().unwrap().room(room_id_0).await.unwrap();
+        let (_room_event_cache_1_p0, _drop_handles) =
+            client_p0.event_cache().unwrap().room(room_id_1).await.unwrap();
+        assert!(event_loaded(&room_event_cache_0_p0, event_id).await.not());
+
+        // The process 1 receives an event of the first room.
+        let (room_event_cache_0_p1, _drop_handles) =
+            client_p1.event_cache().unwrap().room(room_id_0).await.unwrap();
+        room_event_cache_0_p1
+            .handle_joined_room_update(
+                Timeline { limited: false, prev_batch: None, events: vec![event] },
+                MaybeReceiptEventContent::none(),
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+
+        // The process 0 forgets the second room: its lock was dirty, but the
+        // first room has not been reloaded, so it still is.
+        client_p0.event_cache().unwrap().forget_room(room_id_1).await.unwrap();
+
+        // The first room is reloaded when next used, and has the event.
+        assert!(event_loaded(&room_event_cache_0_p0, event_id).await);
     }
 
     #[async_test]
