@@ -136,7 +136,7 @@
 //! remembered and fixed up into the media event, just before sending it.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     future::IntoFuture,
     str::FromStr as _,
     sync::{
@@ -1944,8 +1944,15 @@ impl QueueStorage {
     ) -> Result<Option<(QueuedRequest, Option<oneshot::Receiver<()>>)>, RoomSendQueueStorageError>
     {
         let mut guard = self.store.lock().await;
-        let queued_requests =
-            guard.client()?.state_store().load_send_queue_requests(&self.room_id).await?;
+        // Changed for Dirac: an attachment that can never be sent must not
+        // hold up what was queued after it.
+        let client = guard.client()?;
+        self.remove_broken_media(
+            &client,
+            guard.being_sent.as_ref().map(|info| &*info.transaction_id),
+        )
+        .await;
+        let queued_requests = client.state_store().load_send_queue_requests(&self.room_id).await?;
 
         // Only ever consider the head of the queue: requests must be sent in
         // the order they were queued, so a wedged request (which failed to be
@@ -1977,6 +1984,150 @@ impl QueueStorage {
             Ok(Some((request.clone(), cancel_upload_rx)))
         } else {
             Ok(None)
+        }
+    }
+
+    /// Changed for Dirac: removes the rows of attachments that can never be
+    /// sent, with their media: an upload whose event is gone (no request
+    /// finishes it), and a request of an attachment whose parent is gone
+    /// without having been sent. A crash or a failed removal while an
+    /// attachment was being queued or taken back leaves such rows; nobody
+    /// sees them, and an upload among them would hold up the room's later
+    /// messages. Whoever queued the attachment still has it if it was not
+    /// queued whole, and hands it over again.
+    ///
+    /// To be called with the store lock held, so that no attachment is
+    /// being queued meanwhile. Leaves alone the request being sent.
+    async fn remove_broken_media(&self, client: &Client, being_sent: Option<&TransactionId>) {
+        let store = client.state_store();
+        let (requests, dependents) = match futures_util::try_join!(
+            store.load_send_queue_requests(&self.room_id),
+            store.load_dependent_queued_requests(&self.room_id),
+        ) {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!(?error, "could not look for attachments that can never be sent");
+                return;
+            }
+        };
+
+        // Rows found broken make those that rely on them broken in turn.
+        let mut broken_requests: HashSet<OwnedTransactionId> = HashSet::new();
+        let mut broken_dependents: HashSet<OwnedTransactionId> = HashSet::new();
+        loop {
+            let (new_requests, new_dependents) = {
+                let present: HashSet<&TransactionId> = requests
+                    .iter()
+                    .map(|request| &*request.transaction_id)
+                    .filter(|txn| !broken_requests.contains(*txn))
+                    .chain(
+                        dependents
+                            .iter()
+                            .map(|dependent| &*dependent.own_transaction_id)
+                            .filter(|txn| !broken_dependents.contains(*txn)),
+                    )
+                    .collect();
+                let parent_gone = |dependent: &DependentQueuedRequest| {
+                    dependent.parent_key.is_none()
+                        && !present.contains(&*dependent.parent_transaction_id)
+                };
+
+                let new_requests: Vec<OwnedTransactionId> = requests
+                    .iter()
+                    .filter(|request| {
+                        !broken_requests.contains(&request.transaction_id)
+                            && being_sent != Some(&*request.transaction_id)
+                            && matches!(
+                                &request.kind,
+                                QueuedRequestKind::MediaUpload { related_to, .. }
+                                    if !present.contains(&**related_to)
+                            )
+                    })
+                    .map(|request| request.transaction_id.clone())
+                    .collect();
+                let new_dependents: Vec<OwnedTransactionId> = dependents
+                    .iter()
+                    .filter(|dependent| {
+                        !broken_dependents.contains(&*dependent.own_transaction_id)
+                            && match &dependent.kind {
+                                DependentQueuedRequestKind::UploadFileOrThumbnail {
+                                    related_to,
+                                    ..
+                                } => !present.contains(&**related_to) || parent_gone(dependent),
+                                DependentQueuedRequestKind::FinishUpload { .. } => {
+                                    parent_gone(dependent)
+                                }
+                                #[cfg(feature = "unstable-msc4274")]
+                                DependentQueuedRequestKind::FinishGallery { .. } => {
+                                    parent_gone(dependent)
+                                }
+                                _ => false,
+                            }
+                    })
+                    .map(|dependent| (*dependent.own_transaction_id).to_owned())
+                    .collect();
+                (new_requests, new_dependents)
+            };
+            if new_requests.is_empty() && new_dependents.is_empty() {
+                break;
+            }
+            broken_requests.extend(new_requests);
+            broken_dependents.extend(new_dependents);
+        }
+        if broken_requests.is_empty() && broken_dependents.is_empty() {
+            return;
+        }
+        warn!(
+            requests = broken_requests.len(),
+            dependents = broken_dependents.len(),
+            "removing the rows of attachments that can never be sent"
+        );
+
+        // The media of a row goes once the row is gone.
+        let mut media = Vec::new();
+        for dependent in &dependents {
+            if !broken_dependents.contains(&*dependent.own_transaction_id) {
+                continue;
+            }
+            match store
+                .remove_dependent_queued_request(&self.room_id, &dependent.own_transaction_id)
+                .await
+            {
+                Ok(_) => {
+                    if let DependentQueuedRequestKind::UploadFileOrThumbnail { cache_key, .. } =
+                        &dependent.kind
+                    {
+                        media.push(cache_key.clone());
+                    }
+                }
+                Err(error) => warn!(?error, "could not remove a row of a broken attachment"),
+            }
+        }
+        for request in &requests {
+            if !broken_requests.contains(&request.transaction_id) {
+                continue;
+            }
+            match store.remove_send_queue_request(&self.room_id, &request.transaction_id).await {
+                Ok(_) => {
+                    if let QueuedRequestKind::MediaUpload { cache_key, .. } = &request.kind {
+                        media.push(cache_key.clone());
+                    }
+                }
+                Err(error) => warn!(?error, "could not remove a row of a broken attachment"),
+            }
+        }
+        if media.is_empty() {
+            return;
+        }
+        match client.media_store().lock().await {
+            Ok(media_store) => {
+                for request in &media {
+                    if let Err(error) = media_store.remove_media_content(request).await {
+                        warn!(?error, "could not remove the media of a broken attachment");
+                    }
+                }
+            }
+            Err(error) => warn!(?error, "could not remove the media of a broken attachment"),
         }
     }
 
@@ -2597,6 +2748,12 @@ impl QueueStorage {
     ) -> Result<Vec<LocalEcho>, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
+        // Changed for Dirac: what can never be sent is not shown either.
+        self.remove_broken_media(
+            &client,
+            guard.being_sent.as_ref().map(|info| &*info.transaction_id),
+        )
+        .await;
         let store = client.state_store();
 
         let queued_requests = store.load_send_queue_requests(&self.room_id).await?;

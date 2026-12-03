@@ -6099,6 +6099,121 @@ async fn test_attachment_refused_by_the_media_store_leaves_nothing_cached() {
     }
 }
 
+// Changed for Dirac: the rows an attachment leaves when queueing it or taking
+// it back was interrupted are removed with their media when the room's queue
+// starts: they show nothing and hold up nothing.
+#[async_test]
+async fn test_rows_of_an_interrupted_attachment_are_removed() {
+    use matrix_sdk_base::store::{QueueWedgeError, QueuedRequestKind};
+
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://sdk.rs/media")).expect(0).mount().await;
+    mock.mock_room_send().ok(event_id!("$later")).mock_once().mount().await;
+
+    let store = client.state_store();
+    let now = MilliSecondsSinceUnixEpoch::now();
+    let media = |name: &str| MediaRequestParameters {
+        source: MediaSource::Plain(format!("mxc://send-queue.localhost/{name}").into()),
+        format: MediaFormat::File,
+    };
+    {
+        let media_store = client.media_store().lock().await.unwrap();
+        for name in ["orphan", "child"] {
+            media_store
+                .add_media_content(&media(name), b"bytes".to_vec(), IgnoreMediaRetentionPolicy::No)
+                .await
+                .unwrap();
+        }
+    }
+
+    // An upload whose event was never written, stopped by an error that would
+    // hold up the room for good.
+    let upload = TransactionId::new();
+    store
+        .save_send_queue_request(
+            room_id,
+            upload.clone(),
+            now,
+            QueuedRequestKind::MediaUpload {
+                content_type: "image/jpeg".to_owned(),
+                cache_key: media("orphan"),
+                thumbnail_source: None,
+                related_to: TransactionId::new(),
+                #[cfg(feature = "unstable-msc4274")]
+                accumulated: vec![],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    store
+        .update_send_queue_request_status(
+            room_id,
+            &upload,
+            Some(QueueWedgeError::GenericApiError { msg: "stuck".to_owned() }),
+        )
+        .await
+        .unwrap();
+
+    // The upload of a file whose thumbnail's upload was taken back, and the
+    // event that would finish them.
+    let event = TransactionId::new();
+    let file = TransactionId::new();
+    store
+        .save_dependent_queued_request(
+            room_id,
+            &TransactionId::new(),
+            file.clone().into(),
+            now,
+            DependentQueuedRequestKind::UploadFileOrThumbnail {
+                content_type: "image/jpeg".to_owned(),
+                cache_key: media("child"),
+                related_to: event.clone(),
+                parent_is_thumbnail_upload: true,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .save_dependent_queued_request(
+            room_id,
+            &file,
+            event.clone().into(),
+            now,
+            DependentQueuedRequestKind::FinishUpload {
+                local_echo: Box::new(RoomMessageEventContent::text_plain("never")),
+                file_upload: file.clone(),
+                thumbnail_info: None,
+                extra_content: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty(), "nothing of them is shown");
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    {
+        let media_store = client.media_store().lock().await.unwrap();
+        for name in ["orphan", "child"] {
+            assert!(media_store.get_media_content(&media(name)).await.unwrap().is_none());
+        }
+    }
+
+    // What is queued after them goes out.
+    q.send(RoomMessageEventContent::text_plain("later").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "later" });
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$later") });
+}
+
 // Changed for Dirac: an attachment whose queueing fails after its first write
 // to the queue leaves no row and no media behind, and the queue goes on.
 #[async_test]
