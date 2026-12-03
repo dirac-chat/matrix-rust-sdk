@@ -34,6 +34,7 @@ use ruma::{
     },
     serde::Raw,
 };
+use tokio::sync::MutexGuard;
 use tracing::debug;
 
 use super::{Room, RoomInfoNotableUpdateReasons, RoomState};
@@ -613,43 +614,44 @@ impl Room {
         Ok(OwnMembership { state: self.state(), member_event_id })
     }
 
-    /// Sets the room's state to `state`, and stores `member_event`, the
-    /// account's own member event, if given, both in one write and in memory,
-    /// but only if the room's own membership is still `expected`.
+    /// Checks a change of the account's own membership before
+    /// [`BaseClient::set_own_membership_if_unchanged`] makes it: the state
+    /// must be joined, left or banned, and the event the account's own member
+    /// event.
     ///
-    /// This is for a membership learned from the homeserver outside the sync,
-    /// such as a leave that a server never sent. It holds the lock the sync
-    /// writes under, so a sync result that arrived since `expected` was read
-    /// is never overwritten. Nothing is sent to the homeserver.
-    ///
-    /// Returns whether it changed anything. Fails, changing nothing, if the
-    /// state is not joined, left or banned, or the event is not the account's
-    /// own member event.
-    pub async fn set_own_membership_if_unchanged(
+    /// [`BaseClient::set_own_membership_if_unchanged`]: crate::BaseClient::set_own_membership_if_unchanged
+    pub(crate) fn check_own_membership_change(
         &self,
-        expected: &OwnMembership,
         state: RoomState,
         member_event: Option<Raw<AnySyncStateEvent>>,
-    ) -> StoreResult<bool> {
+    ) -> StoreResult<Option<(AnySyncStateEvent, Raw<AnySyncStateEvent>)>> {
         if !matches!(state, RoomState::Joined | RoomState::Left | RoomState::Banned) {
             return Err(StoreError::Backend(
                 format!("cannot record a room as {state:?} here").into(),
             ));
         }
-        let event = match member_event {
-            Some(raw) => {
-                let event = raw.deserialize()?;
-                if event.event_type() != StateEventType::RoomMember
-                    || event.state_key() != self.own_user_id().as_str()
-                {
-                    return Err(StoreError::Backend("not the account's own member event".into()));
-                }
-                Some((event, raw))
-            }
-            None => None,
+        let Some(raw) = member_event else {
+            return Ok(None);
         };
+        let event = raw.deserialize()?;
+        if event.event_type() != StateEventType::RoomMember
+            || event.state_key() != self.own_user_id().as_str()
+        {
+            return Err(StoreError::Backend("not the account's own member event".into()));
+        }
+        Ok(Some((event, raw)))
+    }
 
-        let guard = self.store.lock().lock().await;
+    /// Sets the room's state and stores the member event, both in one write
+    /// and in memory, if the room's own membership is still `expected`. The
+    /// caller holds the store's lock (`guard`).
+    pub(crate) async fn set_own_membership_with_guard(
+        &self,
+        guard: &MutexGuard<'_, ()>,
+        expected: &OwnMembership,
+        state: RoomState,
+        event: Option<(AnySyncStateEvent, Raw<AnySyncStateEvent>)>,
+    ) -> StoreResult<bool> {
         if self.own_membership().await? != *expected {
             return Ok(false);
         }
@@ -668,144 +670,11 @@ impl Room {
             changes.add_state_event(self.room_id(), event, raw);
         }
         changes.add_room(info.clone());
-        self.store.save_changes_with_guard(&guard, &changes).await?;
-        self.update_room_info_with_store_guard(&guard, |_| {
+        self.store.save_changes_with_guard(guard, &changes).await?;
+        self.update_room_info_with_store_guard(guard, |_| {
             (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
         })?;
         Ok(true)
-    }
-}
-
-#[cfg(test)]
-mod own_membership_tests {
-    use std::sync::Arc;
-
-    use matrix_sdk_test::async_test;
-    use ruma::{
-        events::{AnySyncStateEvent, room::member::MembershipState},
-        room_id,
-        serde::Raw,
-        user_id,
-    };
-    use serde_json::json;
-
-    use super::{super::Room, OwnMembership, RoomState};
-    use crate::store::{MemoryStore, SaveLockedStateStore, StateChanges, StateStore};
-
-    fn member(id: &str, membership: &str, user: &str) -> Raw<AnySyncStateEvent> {
-        Raw::new(&json!({
-            "type": "m.room.member",
-            "state_key": user,
-            "sender": "@boss:localhost",
-            "event_id": id,
-            "origin_server_ts": 1,
-            "content": { "membership": membership, "reason": "spam" },
-        }))
-        .unwrap()
-        .cast_unchecked()
-    }
-
-    async fn joined_room() -> (Arc<MemoryStore>, Room) {
-        let store = Arc::new(MemoryStore::new());
-        let (sender, _) = tokio::sync::broadcast::channel(1);
-        let room = Room::new(
-            user_id!("@me:localhost"),
-            SaveLockedStateStore::new(store.clone()),
-            room_id!("!hall:localhost"),
-            RoomState::Joined,
-            sender,
-        );
-        let join = member("$join", "join", "@me:localhost");
-        let mut changes = StateChanges::default();
-        changes.add_state_event(room.room_id(), join.deserialize().unwrap(), join);
-        store.save_changes(&changes).await.unwrap();
-        (store, room)
-    }
-
-    #[async_test]
-    async fn test_records_the_membership_and_its_event_together() {
-        let (store, room) = joined_room().await;
-        let before = room.own_membership().await.unwrap();
-        assert_eq!(
-            before,
-            OwnMembership {
-                state: RoomState::Joined,
-                member_event_id: Some("$join".try_into().unwrap())
-            }
-        );
-
-        let ban = member("$ban", "ban", "@me:localhost");
-        assert!(
-            room.set_own_membership_if_unchanged(&before, RoomState::Banned, Some(ban))
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Banned);
-        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
-        assert_eq!(*me.membership(), MembershipState::Ban);
-        assert_eq!(me.event().reason(), Some("spam"));
-        // Saved, not only in memory.
-        let saved = store.get_room_infos(&Default::default()).await.unwrap();
-        assert_eq!(saved[0].state(), RoomState::Banned);
-    }
-
-    #[async_test]
-    async fn test_a_newer_membership_is_never_overwritten() {
-        let (store, room) = joined_room().await;
-        let before = room.own_membership().await.unwrap();
-
-        // The sync stores a newer join while the homeserver is being asked.
-        let rejoin = member("$rejoin", "join", "@me:localhost");
-        let mut changes = StateChanges::default();
-        changes.add_state_event(room.room_id(), rejoin.deserialize().unwrap(), rejoin);
-        store.save_changes(&changes).await.unwrap();
-
-        let leave = member("$leave", "leave", "@me:localhost");
-        assert!(
-            !room
-                .set_own_membership_if_unchanged(&before, RoomState::Left, Some(leave))
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Joined);
-        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
-        assert_eq!(*me.membership(), MembershipState::Join);
-        assert_eq!(me.event().event_id().map(|id| id.as_str()), Some("$rejoin"));
-    }
-
-    #[async_test]
-    async fn test_someone_elses_event_changes_nothing() {
-        let (_, room) = joined_room().await;
-        let before = room.own_membership().await.unwrap();
-        let other = member("$ban", "ban", "@other:localhost");
-        room.set_own_membership_if_unchanged(&before, RoomState::Banned, Some(other))
-            .await
-            .unwrap_err();
-        room.set_own_membership_if_unchanged(&before, RoomState::Invited, None).await.unwrap_err();
-        assert_eq!(room.state(), RoomState::Joined);
-        assert_eq!(room.own_membership().await.unwrap(), before);
-    }
-
-    #[async_test]
-    async fn test_a_recorded_leave_can_be_taken_back() {
-        let (_, room) = joined_room().await;
-        let before = room.own_membership().await.unwrap();
-        assert!(
-            room.set_own_membership_if_unchanged(&before, RoomState::Left, None).await.unwrap()
-        );
-        let left = room.own_membership().await.unwrap();
-        assert_eq!(left.state, RoomState::Left);
-        let join = member("$join2", "join", "@me:localhost");
-        assert!(
-            room.set_own_membership_if_unchanged(&left, RoomState::Joined, Some(join))
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Joined);
-        assert_eq!(
-            room.own_membership().await.unwrap().member_event_id.as_deref().map(|id| id.as_str()),
-            Some("$join2")
-        );
     }
 }
 

@@ -3919,6 +3919,31 @@ impl Room {
         Ok(())
     }
 
+    /// Records the account's own membership of this room as learned from the
+    /// homeserver outside the sync, if nothing changed it since `expected`
+    /// was read and `still_valid` says yes. See
+    /// [`BaseClient::set_own_membership_if_unchanged`].
+    ///
+    /// [`BaseClient::set_own_membership_if_unchanged`]: matrix_sdk_base::BaseClient::set_own_membership_if_unchanged
+    pub async fn set_own_membership_if_unchanged(
+        &self,
+        expected: &matrix_sdk_base::OwnMembership,
+        state: RoomState,
+        member_event: Option<Raw<ruma::events::AnySyncStateEvent>>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> Result<bool, matrix_sdk_base::StoreError> {
+        self.client
+            .base_client()
+            .set_own_membership_if_unchanged(
+                &self.inner,
+                expected,
+                state,
+                member_event,
+                still_valid,
+            )
+            .await
+    }
+
     fn ensure_room_joined(&self) -> Result<()> {
         let state = self.state();
         if state == RoomState::Joined {

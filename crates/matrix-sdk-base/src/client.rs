@@ -47,13 +47,14 @@ use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::msc4186},
     events::{
-        StateEvent, StateEventType,
+        AnySyncStateEvent, StateEvent, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
         room::member::SyncRoomMemberEvent,
     },
     profile::UserProfileUpdate,
     push::Ruleset,
+    serde::Raw,
 };
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
@@ -70,7 +71,8 @@ use crate::{
     media::store::MediaStoreLock,
     response_processors::{self as processors, Context},
     room::{
-        Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
+        OwnMembership, Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
+        RoomMembersUpdate, RoomState,
     },
     store::{
         AvatarCache, BaseStateStore, DynStateStore, MemoryStore, Result as StoreResult,
@@ -1128,6 +1130,41 @@ impl BaseClient {
     /// * `room_id` - The id of the room that should be fetched.
     pub fn get_room(&self, room_id: &RoomId) -> Option<Room> {
         self.state_store.room(room_id)
+    }
+
+    /// Sets `room`'s state to `state`, and stores `member_event`, the
+    /// account's own member event, if given, both in one write and in memory,
+    /// but only if the room's own membership is still `expected`, `room` is
+    /// still this client's room of that ID (not forgotten since), and
+    /// `still_valid` says yes.
+    ///
+    /// This is for a membership learned from the homeserver outside the sync,
+    /// such as a leave that a server never sent. It holds the lock the sync
+    /// writes under, and calls `still_valid` under it, so a sync result that
+    /// arrived since `expected` was read is never overwritten, and a caller
+    /// can refuse when it changed the room's membership itself meanwhile.
+    /// Nothing is sent to the homeserver.
+    ///
+    /// Returns whether it changed anything. Fails, changing nothing, if the
+    /// state is not joined, left or banned, or the event is not the account's
+    /// own member event.
+    pub async fn set_own_membership_if_unchanged(
+        &self,
+        room: &Room,
+        expected: &OwnMembership,
+        state: RoomState,
+        member_event: Option<Raw<AnySyncStateEvent>>,
+        still_valid: impl FnOnce() -> bool,
+    ) -> crate::store::Result<bool> {
+        let event = room.check_own_membership_change(state, member_event)?;
+        let guard = self.state_store_lock().lock().await;
+        let current = self.state_store.room(room.room_id()).is_some_and(|current| {
+            current.room_member_updates_sender.same_channel(&room.room_member_updates_sender)
+        });
+        if !current || !still_valid() {
+            return Ok(false);
+        }
+        room.set_own_membership_with_guard(&guard, expected, state, event).await
     }
 
     /// Forget the room with the given room ID.
@@ -2275,6 +2312,187 @@ mod tests {
         assert_eq!(left_room.state(), RoomState::Left);
         assert!(
             client.get_pending_key_bundle_details_for_room(known_room_id).await.unwrap().is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod own_membership_tests {
+    use matrix_sdk_test::async_test;
+    use ruma::{
+        events::{AnySyncStateEvent, room::member::MembershipState},
+        room_id,
+        serde::Raw,
+        user_id,
+    };
+    use serde_json::json;
+
+    use crate::{
+        BaseClient, Room, RoomState,
+        store::{RoomLoadSettings, StateChanges},
+        test_utils::logged_in_base_client,
+    };
+
+    fn member(id: &str, membership: &str, user: &str) -> Raw<AnySyncStateEvent> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "state_key": user,
+            "sender": "@boss:localhost",
+            "event_id": id,
+            "origin_server_ts": 1,
+            "content": { "membership": membership, "reason": "spam" },
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    async fn store_member(client: &BaseClient, room: &Room, event: Raw<AnySyncStateEvent>) {
+        let mut changes = StateChanges::default();
+        changes.add_state_event(room.room_id(), event.deserialize().unwrap(), event);
+        client.state_store().save_changes(&changes).await.unwrap();
+    }
+
+    async fn joined() -> (BaseClient, Room) {
+        let client = logged_in_base_client(Some(user_id!("@me:localhost"))).await;
+        let room = client.get_or_create_room(room_id!("!hall:localhost"), RoomState::Joined);
+        store_member(&client, &room, member("$join", "join", "@me:localhost")).await;
+        (client, room)
+    }
+
+    #[async_test]
+    async fn test_records_the_membership_and_its_event_together() {
+        let (client, room) = joined().await;
+        let before = room.own_membership().await.unwrap();
+        assert_eq!(before.state, RoomState::Joined);
+        assert_eq!(before.member_event_id.as_deref().map(|id| id.as_str()), Some("$join"));
+
+        let ban = member("$ban", "ban", "@me:localhost");
+        assert!(
+            client
+                .set_own_membership_if_unchanged(
+                    &room,
+                    &before,
+                    RoomState::Banned,
+                    Some(ban),
+                    || true
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Banned);
+        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
+        assert_eq!(*me.membership(), MembershipState::Ban);
+        assert_eq!(me.event().reason(), Some("spam"));
+        // Saved, not only in memory.
+        let saved =
+            client.state_store().get_room_infos(&RoomLoadSettings::default()).await.unwrap();
+        assert_eq!(saved[0].state(), RoomState::Banned);
+    }
+
+    #[async_test]
+    async fn test_a_newer_membership_is_never_overwritten() {
+        let (client, room) = joined().await;
+        let before = room.own_membership().await.unwrap();
+        // The sync stores a newer join while the homeserver is being asked.
+        store_member(&client, &room, member("$rejoin", "join", "@me:localhost")).await;
+
+        let leave = member("$leave", "leave", "@me:localhost");
+        assert!(
+            !client
+                .set_own_membership_if_unchanged(
+                    &room,
+                    &before,
+                    RoomState::Left,
+                    Some(leave),
+                    || true
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Joined);
+        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
+        assert_eq!(me.event().event_id().map(|id| id.as_str()), Some("$rejoin"));
+    }
+
+    #[async_test]
+    async fn test_the_caller_can_refuse_under_the_lock() {
+        let (client, room) = joined().await;
+        let before = room.own_membership().await.unwrap();
+        assert!(
+            !client
+                .set_own_membership_if_unchanged(&room, &before, RoomState::Left, None, || false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Joined);
+    }
+
+    #[async_test]
+    async fn test_a_forgotten_room_is_never_brought_back() {
+        let (client, room) = joined().await;
+        client.forget_room(room.room_id()).await.unwrap();
+        // What the old handle reads now would pass the comparison.
+        let stale = room.own_membership().await.unwrap();
+        assert!(
+            !client
+                .set_own_membership_if_unchanged(&room, &stale, RoomState::Left, None, || true)
+                .await
+                .unwrap()
+        );
+        assert!(client.get_room(room.room_id()).is_none());
+        let saved =
+            client.state_store().get_room_infos(&RoomLoadSettings::default()).await.unwrap();
+        assert!(saved.is_empty());
+    }
+
+    #[async_test]
+    async fn test_someone_elses_event_changes_nothing() {
+        let (client, room) = joined().await;
+        let before = room.own_membership().await.unwrap();
+        let other = member("$ban", "ban", "@other:localhost");
+        client
+            .set_own_membership_if_unchanged(&room, &before, RoomState::Banned, Some(other), || {
+                true
+            })
+            .await
+            .unwrap_err();
+        client
+            .set_own_membership_if_unchanged(&room, &before, RoomState::Invited, None, || true)
+            .await
+            .unwrap_err();
+        assert_eq!(room.state(), RoomState::Joined);
+        assert_eq!(room.own_membership().await.unwrap(), before);
+    }
+
+    #[async_test]
+    async fn test_a_recorded_leave_can_be_taken_back() {
+        let (client, room) = joined().await;
+        let before = room.own_membership().await.unwrap();
+        assert!(
+            client
+                .set_own_membership_if_unchanged(&room, &before, RoomState::Left, None, || true)
+                .await
+                .unwrap()
+        );
+        let left = room.own_membership().await.unwrap();
+        assert_eq!(left.state, RoomState::Left);
+        let join = member("$join2", "join", "@me:localhost");
+        assert!(
+            client
+                .set_own_membership_if_unchanged(
+                    &room,
+                    &left,
+                    RoomState::Joined,
+                    Some(join),
+                    || true
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Joined);
+        assert_eq!(
+            room.own_membership().await.unwrap().member_event_id.as_deref().map(|id| id.as_str()),
+            Some("$join2")
         );
     }
 }

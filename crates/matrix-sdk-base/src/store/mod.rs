@@ -392,7 +392,10 @@ impl BaseStateStore {
     ///
     /// * `room_id` - The id of the room that should be forgotten.
     pub(crate) async fn forget_room(&self, room_id: &RoomId) -> Result<()> {
-        self.inner.remove_room(room_id).await?;
+        // Under the lock every write of a room takes, so that a write that
+        // checked the room is still here does not bring it back.
+        let guard = self.inner.lock().lock().await;
+        self.inner.remove_room_with_guard(&guard, room_id).await?;
         self.rooms.write().unwrap().remove(room_id);
         Ok(())
     }
