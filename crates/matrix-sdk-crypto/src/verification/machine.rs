@@ -576,11 +576,21 @@ impl VerificationMachine {
                 // Changed for Dirac: also one still waiting for keys.
                 self.forget_awaiting(&flow_id, event.sender());
 
-                if let Some(verification) = self.get_request(event.sender(), flow_id.as_str()) {
+                // Changed for Dirac: matched by the whole flow, as a ready or
+                // a done is: a cancel sent to our device doesn't end a
+                // request in a room whose event ID is its transaction ID.
+                if let Some(verification) = self.get_request(event.sender(), flow_id.as_str())
+                    && verification.flow_id() == &flow_id
+                {
                     verification.receive_cancel(event.sender(), c);
                 }
 
                 if let Some(verification) = self.get_verification(event.sender(), flow_id.as_str())
+                    && match &verification {
+                        Verification::SasV1(sas) => sas.flow_id() == &flow_id,
+                        #[cfg(feature = "qrcode")]
+                        Verification::QrV1(qr) => qr.flow_id() == &flow_id,
+                    }
                 {
                     match verification {
                         Verification::SasV1(sas) => {
@@ -1324,6 +1334,28 @@ mod tests {
         assert!(sent_by(&machine).is_empty());
         assert!(machine.get_request(bob_id(), "$request").is_none());
         assert!(machine.get_request(bob_id(), "SECOND_FLOW_ID").is_some());
+    }
+
+    /// Changed for Dirac: a cancel sent to our device whose transaction ID is
+    /// the event ID of a request in a room doesn't end that request.
+    #[async_test]
+    async fn test_to_device_cancel_does_not_end_an_in_room_request() {
+        let (machine, _) = verification_machine().await;
+        machine.receive_any_event(&in_room_request_from_bob(alice_id())).await.unwrap();
+        let request = machine.get_request(bob_id(), "$request").unwrap();
+
+        let cancel =
+            ruma::events::key::verification::cancel::ToDeviceKeyVerificationCancelEventContent::new(
+                "$request".into(),
+                "Cancelled".to_owned(),
+                ruma::events::key::verification::cancel::CancelCode::User,
+            );
+        let event = crate::types::events::ToDeviceEvents::KeyVerificationCancel(
+            ruma::events::ToDeviceEvent::new(bob_id().to_owned(), cancel),
+        );
+        machine.receive_any_event(&event).await.unwrap();
+
+        assert!(!request.is_cancelled(), "the in-room request should not be cancelled");
     }
 
     #[async_test]
