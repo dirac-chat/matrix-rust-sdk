@@ -25,7 +25,7 @@ use futures_core::Stream;
 #[cfg(feature = "unstable-msc4354")]
 use matrix_sdk_base::sticky::StickyEventsUpdate;
 use matrix_sdk_base::{
-    deserialized_responses::RawAnySyncOrStrippedState,
+    deserialized_responses::{AlgorithmInfo, EncryptionInfo, RawAnySyncOrStrippedState},
     media::{MediaFormat, MediaRequestParameters},
     sync::State,
 };
@@ -482,22 +482,23 @@ impl MatrixDriver {
                     #[serde(skip_deserializing)]
                     encrypted: bool,
                     // The device the message came from, as Olm decryption
-                    // established it, so that a client can tell which of a
-                    // user's devices sent it. Never taken from the wire, and
-                    // absent for a message that came in the clear.
+                    // established it and the sender's account lists it
+                    // (`listed_sender_device`), so that a client can tell
+                    // which of a user's devices sent it. Never taken from the
+                    // wire, and absent for a message that came in the clear.
                     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
                     sender_device: Option<String>,
                 }
 
+                let sender_device = match message.encryption_info.as_ref() {
+                    Some(info) => listed_sender_device(&room, info).await,
+                    None => None,
+                };
                 let clean_event = serde_json::from_str::<CleanEventHelper<'_>>(message.raw.json().get())
                     .map(|mut clean_event_helper| {
                         // Important, always set the `encrypted` flag based on encryption_info
                         clean_event_helper.encrypted = encrypted;
-                        clean_event_helper.sender_device = message
-                            .encryption_info
-                            .as_ref()
-                            .and_then(|info| info.sender_device.as_ref())
-                            .map(ToString::to_string);
+                        clean_event_helper.sender_device = sender_device;
                         clean_event_helper
                     })
                     .and_then(|clean_event_helper| {
@@ -609,6 +610,29 @@ impl MatrixDriver {
 
         Ok(SendToDeviceEventResponse { failures })
     }
+}
+
+/// Changed for Dirac: the device an Olm-encrypted to-device message came
+/// from, when the sender's account lists it: the device of that ID the
+/// homeserver's `/keys/query` answer gave for the sender has the Olm key the
+/// message was encrypted with. A device known only from what the message
+/// says of itself (its `sender_device_keys`) is not named.
+async fn listed_sender_device(room: &Room, info: &EncryptionInfo) -> Option<String> {
+    let device_id = info.sender_device.as_ref()?;
+    let AlgorithmInfo::OlmV1Curve25519AesSha2 { curve25519_public_key_base64 } =
+        &info.algorithm_info
+    else {
+        return None;
+    };
+    let encryption = room.client().encryption();
+    let mut device = encryption.get_device(&info.sender, device_id).await.ok().flatten();
+    if device.is_none() {
+        // Not known yet: asked of the homeserver once.
+        let _ = encryption.request_user_identity(&info.sender).await;
+        device = encryption.get_device(&info.sender, device_id).await.ok().flatten();
+    }
+    let listed = device?.curve25519_key()?;
+    (listed.to_base64() == *curve25519_public_key_base64).then(|| device_id.to_string())
 }
 
 /// A simple entity that wraps an `UnboundedReceiver` along with the drop guard

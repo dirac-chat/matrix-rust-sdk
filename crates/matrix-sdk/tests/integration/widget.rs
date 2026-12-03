@@ -2799,3 +2799,45 @@ async fn test_checked_send_asks_again_before_trying_again() {
     // the attempt that was not made.
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
+
+/// Changed for Dirac: the device a message names of itself, unlisted by
+/// its account's `/keys/query` answer, is not named to the widget.
+#[async_test]
+async fn test_unlisted_sender_device_is_not_named() {
+    let (alice, _bob, mock_server, driver_handle) = run_test_driver_e2e(false).await;
+    let (alice_id, alice_device_id) = (alice.user_id().unwrap(), alice.device_id().unwrap());
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.receive.to_device:my.custom.to.device"]),
+    )
+    .await;
+    // A device whose keys were never uploaded: no answer lists it.
+    let dana = mock_server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@dana:example.org"),
+            ruma::device_id!("UNLISTED"),
+        )
+        .build()
+        .await;
+    dana.encryption().request_user_identity(alice_id).await.unwrap();
+    let dana_alice =
+        dana.encryption().get_device(alice_id, alice_device_id).await.unwrap().unwrap();
+    let synced = mock_server
+        .mock_capture_put_to_device_then_sync_back(dana.user_id().unwrap(), &alice)
+        .await;
+    dana.encryption()
+        .encrypt_and_send_raw_to_device(
+            vec![&dana_alice],
+            "my.custom.to.device",
+            Raw::new(&json!({ "call_id": "" })).unwrap().cast_unchecked(),
+            CollectStrategy::AllDevices,
+        )
+        .await
+        .unwrap();
+    synced.await;
+    let msg = recv_message(&driver_handle).await;
+    let data = msg["data"].as_object().unwrap();
+    assert_eq!(data["sender"], "@dana:example.org");
+    assert_eq!(data["encrypted"], true);
+    assert!(!data.contains_key("sender_device"), "{data:?}");
+}
