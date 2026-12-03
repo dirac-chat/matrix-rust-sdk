@@ -1192,6 +1192,63 @@ async fn test_reset_is_not_committed_on_keys_whose_signatures_do_not_hold() {
     assert_eq!(json!(own_master_key(&client).await), new_key);
 }
 
+/// Changed for Dirac: an account without an identity resets it, and the app
+/// stops while the homeserver takes the keys. Started again, with the
+/// identity set up automatically, the homeserver's answers leave our identity
+/// out for a while. No first identity is set up meanwhile: it would replace
+/// the pending one, which holds the only private keys of the identity the
+/// homeserver has. Once the homeserver answers in full, the reset is
+/// committed.
+#[async_test]
+async fn test_first_identity_waits_for_an_unsettled_reset() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let client = alice_on_disk(&server, dir.path()).await;
+        server.mock_sync().ok_and_run(&client, |_| {}).await;
+        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+    }
+    let new_key = first_key(&served_keys(&server).await, "master_keys");
+
+    let silent = serve_keys(
+        &server,
+        json!({
+            "device_keys": {},
+            "failures": {},
+            "master_keys": {},
+            "self_signing_keys": {},
+            "user_signing_keys": {},
+        }),
+    )
+    .await;
+    let client = server
+        .client_builder_for_crypto_end_to_end(
+            ruma::user_id!("@alice:example.org"),
+            ruma::device_id!("ALICEDEVICE"),
+        )
+        .on_builder(|builder| {
+            builder.sqlite_store(dir.path(), None).with_encryption_settings(
+                matrix_sdk::encryption::EncryptionSettings {
+                    auto_enable_cross_signing: true,
+                    ..Default::default()
+                },
+            )
+        })
+        .build()
+        .await;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+    assert!(has_pending_reset(&client).await, "the reset should still be pending");
+    drop(silent);
+
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query

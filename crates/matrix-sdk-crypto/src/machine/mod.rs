@@ -3687,8 +3687,21 @@ impl UncommittedCrossSigningReset {
 
         // Changed for Dirac: the new identity is the store's own now. If the
         // app stops before this, it is still pending, and committed again.
-        olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
-        olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
+        // The pending identity of another reset is left alone: it may hold
+        // the only private keys of the identity the homeserver has.
+        let master_key = public.master_key().get_first_key().map(|key| key.to_base64());
+        let pending = olm_machine
+            .pending_cross_signing_reset()
+            .await?
+            .and_then(|pending| pending.master_key())
+            .map(|key| key.to_base64());
+        if pending.is_some() && pending == master_key {
+            olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
+        }
+        let sent = olm_machine.store().get_custom_value(PENDING_RESET_SENT).await?;
+        if sent.is_some() && sent == master_key.map(String::into_bytes) {
+            olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
+        }
 
         Ok(upload_signatures_req.clone())
     }

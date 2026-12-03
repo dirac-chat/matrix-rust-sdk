@@ -2567,6 +2567,15 @@ impl Encryption {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
+        // Changed for Dirac: a reset whose keys the homeserver may have taken
+        // holds the only private keys of the identity it may have. It is
+        // settled first, as before a new reset: an identity set up or
+        // uploaded in the meantime would replace it in the store, and on the
+        // homeserver. If it doesn't settle, nothing is set up.
+        let activity = self.client.inner.e2ee.reset_activity.clone();
+        let _turn = activity.take_turn().await;
+        self.settle_before_reset(olm).await?;
+
         let CrossSigningBootstrapRequests {
             upload_signing_keys_req,
             upload_keys_req,

@@ -2381,3 +2381,25 @@ async fn test_verification_requests_leave_a_key_query_in_flight() {
         "the response to the query in flight marks the user as up to date"
     );
 }
+
+// Changed for Dirac: a first identity set up while the identity of a reset is
+// pending, whose keys may have reached the homeserver, leaves it pending: it
+// may hold the only private keys of the identity the homeserver has.
+#[async_test]
+async fn test_first_identity_leaves_a_pending_reset_alone() {
+    let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
+    let reset = machine.reset_cross_signing().await.unwrap();
+    let pending_key = reset.master_key();
+    reset.save_pending().await.unwrap();
+    reset.mark_sent().await.unwrap();
+
+    machine.bootstrap_cross_signing(false).await.unwrap();
+
+    let pending = machine
+        .pending_cross_signing_reset()
+        .await
+        .unwrap()
+        .expect("the reset should still be pending");
+    assert_eq!(pending.master_key(), pending_key);
+    assert!(pending.may_have_been_sent().await.unwrap());
+}
