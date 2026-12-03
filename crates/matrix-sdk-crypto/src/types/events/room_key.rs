@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -83,6 +84,8 @@ impl RoomKeyContent {
             pub room_id: &'a RoomId,
             pub session_id: &'a str,
             pub session_key: &'a str,
+            // Changed for Dirac: see `MegolmV1AesSha2Content::shared_history`.
+            #[serde(flatten, serialize_with = "shared_history_names::serialize")]
             pub shared_history: bool,
             #[serde(flatten)]
             other: &'a BTreeMap<String, Value>,
@@ -122,6 +125,49 @@ impl RoomKeyContent {
     }
 }
 
+/// Changed for Dirac: the MSC3061 flag that lets a room key be shared with
+/// users invited later, as room keys, exported keys and backed-up keys carry
+/// it.
+///
+/// It is written under two names: `shared_history`, the name in the Matrix
+/// specification, which upstream writes; and
+/// `org.matrix.msc3061.shared_history`, the unstable name, since the previous
+/// Dirac release reads only that one and `m.shared_history`, and takes a
+/// missing flag as false. Every reader finds one it knows. It is read under
+/// any of the three, the spec's name first.
+pub(crate) mod shared_history_names {
+    use serde::{Deserialize, Deserializer, Serializer, ser::SerializeMap};
+
+    /// The name in the Matrix specification.
+    pub(crate) const SPEC: &str = "shared_history";
+    /// The unstable name of MSC3061.
+    pub(crate) const UNSTABLE: &str = "org.matrix.msc3061.shared_history";
+
+    pub(crate) fn serialize<S: Serializer>(flag: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry(SPEC, flag)?;
+        map.serialize_entry(UNSTABLE, flag)?;
+        map.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bool, D::Error> {
+        #[derive(Deserialize)]
+        struct Names {
+            #[serde(rename = "shared_history")]
+            spec: Option<bool>,
+            #[serde(rename = "org.matrix.msc3061.shared_history")]
+            unstable: Option<bool>,
+            #[serde(rename = "m.shared_history")]
+            legacy: Option<bool>,
+        }
+
+        let names = Names::deserialize(deserializer)?;
+        Ok(names.spec.or(names.unstable).or(names.legacy).unwrap_or(false))
+    }
+}
+
 /// The `m.megolm.v1.aes-sha2` variant of the `m.room_key` content.
 #[derive(Deserialize, Serialize)]
 pub struct MegolmV1AesSha2Content {
@@ -139,12 +185,12 @@ pub struct MegolmV1AesSha2Content {
     /// [MSC3061].
     ///
     /// [MSC3061]: https://github.com/matrix-org/matrix-spec-proposals/pull/3061
-    #[serde(
-        default,
-        rename = "shared_history",
-        alias = "m.shared_history",
-        alias = "org.matrix.msc3061.shared_history"
-    )]
+    ///
+    /// Changed for Dirac: written under both `shared_history`, the spec's
+    /// name, and `org.matrix.msc3061.shared_history`, which the previous Dirac
+    /// release reads; read under either or `m.shared_history`. See
+    /// `room_key::shared_history_names`.
+    #[serde(flatten, with = "shared_history_names")]
     pub shared_history: bool,
     /// Any other, custom and non-specced fields of the content.
     #[serde(flatten)]
@@ -245,7 +291,7 @@ pub(crate) mod tests {
     use serde_json::{Value, json};
     use similar_asserts::assert_eq;
 
-    use super::{MegolmV1AesSha2Content, RoomKeyEvent};
+    use super::{MegolmV1AesSha2Content, RoomKeyContent, RoomKeyEvent};
 
     /// The names under which the `shared_history` flag can appear in
     /// `m.room_key` contents, exported room keys and backed-up room keys.
@@ -269,8 +315,29 @@ pub(crate) mod tests {
         }
     }
 
+    /// Changed for Dirac: the event as this fork writes it, with the flag
+    /// under both names (see `shared_history_names`).
     pub fn json_stable() -> Value {
-        json(SharedHistoryField::Spec)
+        written(json(SharedHistoryField::Spec))
+    }
+
+    /// Changed for Dirac: `value` as this fork writes it: wherever it has a
+    /// `shared_history` flag, the unstable name carries it too.
+    pub(crate) fn written(mut value: Value) -> Value {
+        fn add(value: &mut Value) {
+            match value {
+                Value::Object(map) => {
+                    if let Some(flag) = map.get("shared_history").cloned() {
+                        map.insert(super::shared_history_names::UNSTABLE.to_owned(), flag);
+                    }
+                    map.values_mut().for_each(add);
+                }
+                Value::Array(items) => items.iter_mut().for_each(add),
+                _ => {}
+            }
+        }
+        add(&mut value);
+        value
     }
 
     /// The flag is `true` here, not the serde default of `false`, so that a
@@ -298,7 +365,7 @@ pub(crate) mod tests {
     }
 
     /// Deserialize the event for the given field name, check that the flag was
-    /// read, and check that it is serialized with the name from the spec.
+    /// read, and check that it is serialized under the names this fork writes.
     fn check_shared_history(shared_history: SharedHistoryField) {
         let json = json(shared_history);
 
@@ -353,6 +420,7 @@ pub(crate) mod tests {
                 "algorithm": "m.megolm.v1.aes-sha2",
                 "room_id": "!Cuyf34gef24t:localhost",
                 "shared_history": true,
+                "org.matrix.msc3061.shared_history": true,
                 "session_id": "ZFD6+OmV7fVCsJ7Gap8UnORH8EnmiAkes8FAvQuCw/I",
                 "session_key": "",
             })
@@ -363,7 +431,83 @@ pub(crate) mod tests {
     fn serialization_zeroized_not_shared_history() {
         let mut json = json_stable();
         json["content"]["shared_history"] = false.into();
+        json["content"]["org.matrix.msc3061.shared_history"] = false.into();
 
-        assert_eq!(serialize_zeroized(json)["shared_history"], false);
+        let zeroized = serialize_zeroized(json);
+        assert_eq!(zeroized["shared_history"], false);
+        assert_eq!(zeroized["org.matrix.msc3061.shared_history"], false);
+    }
+
+    // Changed for Dirac: whichever name a room key came with, it goes out
+    // under the spec's name and the unstable one, once each, and both a
+    // reader of the spec and the previous Dirac release's crypto (which knows
+    // only the unstable name and `m.shared_history`, and takes a missing flag
+    // as false) read it as shared.
+    #[test]
+    fn written_under_both_names_for_every_reader() {
+        #[derive(serde::Deserialize)]
+        struct SpecReader {
+            #[serde(default, rename = "shared_history")]
+            shared_history: bool,
+        }
+        #[derive(serde::Deserialize)]
+        struct PreviousReleaseReader {
+            #[serde(
+                default,
+                rename = "org.matrix.msc3061.shared_history",
+                alias = "m.shared_history"
+            )]
+            shared_history: bool,
+        }
+
+        let mut both = json(SharedHistoryField::Spec);
+        both["content"]["org.matrix.msc3061.shared_history"] = true.into();
+        let inputs = [
+            json(SharedHistoryField::Spec),
+            json(SharedHistoryField::Unstable),
+            json(SharedHistoryField::Legacy),
+            both,
+        ];
+        for input in inputs {
+            let event: RoomKeyEvent = serde_json::from_value(input.clone()).unwrap();
+            let RoomKeyContent::MegolmV1AesSha2(content) = &event.content else {
+                panic!("not a megolm key: {input}");
+            };
+            assert!(content.shared_history, "{input}");
+            assert!(content.other.keys().all(|name| !name.contains("shared_history")), "{input}");
+
+            let text = serde_json::to_string(&event.content).unwrap();
+            assert_eq!(text.matches("\"shared_history\":").count(), 1, "{text}");
+            assert_eq!(text.matches("\"org.matrix.msc3061.shared_history\":").count(), 1, "{text}");
+            assert!(!text.contains("m.shared_history"), "{text}");
+            assert!(serde_json::from_str::<SpecReader>(&text).unwrap().shared_history, "{text}");
+            assert!(
+                serde_json::from_str::<PreviousReleaseReader>(&text).unwrap().shared_history,
+                "{text}"
+            );
+
+            let zeroized = event.content.serialize_zeroized().unwrap();
+            let zeroized = zeroized.json().get();
+            assert!(serde_json::from_str::<SpecReader>(zeroized).unwrap().shared_history);
+            assert!(
+                serde_json::from_str::<PreviousReleaseReader>(zeroized).unwrap().shared_history
+            );
+        }
+
+        // The spec's name decides when the names disagree.
+        let mut disagreeing = json(SharedHistoryField::Spec);
+        disagreeing["content"]["shared_history"] = false.into();
+        disagreeing["content"]["org.matrix.msc3061.shared_history"] = true.into();
+        let event: RoomKeyEvent = serde_json::from_value(disagreeing).unwrap();
+        let RoomKeyContent::MegolmV1AesSha2(content) = &event.content else { panic!() };
+        assert!(!content.shared_history);
+
+        // A missing flag is false, written as false under both names.
+        let mut missing = json(SharedHistoryField::Spec);
+        missing["content"].as_object_mut().unwrap().remove("shared_history");
+        let event: RoomKeyEvent = serde_json::from_value(missing).unwrap();
+        let written = serde_json::to_value(&event.content).unwrap();
+        assert_eq!(written["shared_history"], false);
+        assert_eq!(written["org.matrix.msc3061.shared_history"], false);
     }
 }

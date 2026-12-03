@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,6 +36,7 @@ use vodozemac::{Curve25519PublicKey, megolm::SessionKeyDecodeError};
 
 #[cfg(feature = "experimental-algorithms")]
 use crate::types::events::forwarded_room_key::ForwardedMegolmV2AesSha2Content;
+use crate::types::events::room_key::shared_history_names;
 use crate::types::{
     EventEncryptionAlgorithm, RoomKeyExport, SigningKey, SigningKeys, deserialize_curve_key,
     deserialize_curve_key_vec,
@@ -109,12 +111,12 @@ pub struct ExportedRoomKey {
     /// defined in [MSC3061].
     ///
     /// [MSC3061]: https://github.com/matrix-org/matrix-spec-proposals/pull/3061
-    #[serde(
-        default,
-        rename = "shared_history",
-        alias = "m.shared_history",
-        alias = "org.matrix.msc3061.shared_history"
-    )]
+    ///
+    /// Changed for Dirac: written under both `shared_history`, the spec's
+    /// name, and `org.matrix.msc3061.shared_history`, which the previous Dirac
+    /// release reads; read under either or `m.shared_history`. See
+    /// `room_key::shared_history_names`.
+    #[serde(flatten, with = "shared_history_names")]
     pub shared_history: bool,
 }
 
@@ -204,12 +206,12 @@ pub struct BackedUpRoomKey {
     /// defined in [MSC3061].
     ///
     /// [MSC3061]: https://github.com/matrix-org/matrix-spec-proposals/pull/3061
-    #[serde(
-        default,
-        rename = "shared_history",
-        alias = "m.shared_history",
-        alias = "org.matrix.msc3061.shared_history"
-    )]
+    ///
+    /// Changed for Dirac: written under both `shared_history`, the spec's
+    /// name, and `org.matrix.msc3061.shared_history`, which the previous Dirac
+    /// release reads; read under either or `m.shared_history`. See
+    /// `room_key::shared_history_names`.
+    #[serde(flatten, with = "shared_history_names")]
     pub shared_history: bool,
 }
 
@@ -339,7 +341,45 @@ impl TryFrom<ForwardedRoomKeyContent> for ExportedRoomKey {
 mod tests {
     use serde_json::json;
 
-    use super::BackedUpRoomKey;
+    use super::{BackedUpRoomKey, ExportedRoomKey};
+
+    // Changed for Dirac: exported and backed-up room keys carry the flag
+    // under the spec's name and the unstable one, which the previous Dirac
+    // release reads, whichever name it came with, and read it back.
+    #[test]
+    fn test_shared_history_is_written_under_both_names() {
+        for name in ["shared_history", "m.shared_history", "org.matrix.msc3061.shared_history"] {
+            let mut data = json!({
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "room_id": "!room:id",
+                "sender_key": "FOvlmz18LLI3k/llCpqRoKT90+gFF8YhuL+v1YBXHlw",
+                "session_id": "/2K+V777vipCxPZ0gpY9qcpz1DYaXwuMRIu0UEP0Wa0",
+                "session_key": "AQAAAAAclzWVMeWBKH+B/WMowa3rb4ma3jEl6n5W4GCs9ue65CruzD3ihX+85pZ9hsV9Bf6fvhjp76WNRajoJYX0UIt7aosjmu0i+H+07hEQ0zqTKpVoSH0ykJ6stAMhdr6Q4uW5crBmdTTBIsqmoWsNJZKKoE2+ldYrZ1lrFeaJbjBIY/9ivle++74qQsT2dIKWPanKc9Q2Gl8LjESLtFBD9Fmt",
+                "sender_claimed_keys": {
+                    "ed25519": "F4P7f1Z0RjbiZMgHk1xBCG3KC4/Ng9PmxLJ4hQ13sHA"
+                },
+                "forwarding_curve25519_key_chain": [],
+            });
+            data[name] = true.into();
+
+            let check = |written: serde_json::Value| {
+                assert_eq!(written["shared_history"], true, "{written}");
+                assert_eq!(written["org.matrix.msc3061.shared_history"], true, "{written}");
+                assert!(written.get("m.shared_history").is_none(), "{written}");
+                written
+            };
+
+            let backed_up: BackedUpRoomKey = serde_json::from_value(data.clone()).unwrap();
+            let written = check(serde_json::to_value(&backed_up).unwrap());
+            let again: BackedUpRoomKey = serde_json::from_value(written).unwrap();
+            assert!(again.shared_history);
+
+            let exported: ExportedRoomKey = serde_json::from_value(data).unwrap();
+            let written = check(serde_json::to_value(&exported).unwrap());
+            let again: ExportedRoomKey = serde_json::from_value(written).unwrap();
+            assert!(again.shared_history);
+        }
+    }
 
     #[test]
     fn test_deserialize_backed_up_key() {

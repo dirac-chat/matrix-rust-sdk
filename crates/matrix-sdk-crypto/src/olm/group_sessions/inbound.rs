@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1274,8 +1275,8 @@ mod tests {
             .expect("We should be able to serialize the m.room_key content");
         assert_eq!(
             serialized,
-            key_json(SharedHistoryField::Spec),
-            "The m.room_key content should be serialized with the name from the spec"
+            room_key::tests::written(key_json(SharedHistoryField::Spec)),
+            "Changed for Dirac: serialized under the spec's name and the unstable one"
         );
 
         let session = InboundGroupSession::from_room_key_content(sender_key, signing_key, &content)
@@ -1342,8 +1343,8 @@ mod tests {
             .expect("We should be able to serialize the exported room key");
         assert_eq!(
             serialized,
-            exported_key_json(SharedHistoryField::Spec),
-            "The exported room key should be serialized with the name from the spec"
+            room_key::tests::written(exported_key_json(SharedHistoryField::Spec)),
+            "Changed for Dirac: serialized under the spec's name and the unstable one"
         );
 
         let session = InboundGroupSession::from_export(&content).expect(
@@ -1407,8 +1408,8 @@ mod tests {
             .expect("We should be able to serialize the backed up room key");
         assert_eq!(
             serialized,
-            backed_up_room_key(SharedHistoryField::Spec),
-            "The backed up room key should be serialized with the name from the spec"
+            room_key::tests::written(backed_up_room_key(SharedHistoryField::Spec)),
+            "Changed for Dirac: serialized under the spec's name and the unstable one"
         );
 
         let room_key =

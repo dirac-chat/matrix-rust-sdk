@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -382,6 +383,7 @@ mod tests {
         DeviceKey, DeviceKeys, EventEncryptionAlgorithm, Signatures,
         events::{
             olm_v1::{DecryptedRoomKeyBundleEvent, DecryptedRoomKeyEvent},
+            room_key,
             room_key::tests::SharedHistoryField,
             room_key_bundle::RoomKeyBundleContent,
         },
@@ -745,8 +747,8 @@ mod tests {
 
         assert_eq!(
             reserialized,
-            room_key_event_json(SharedHistoryField::Spec),
-            "The reserialized JSON should use the shared_history name from the spec"
+            room_key::tests::written(room_key_event_json(SharedHistoryField::Spec)),
+            "Changed for Dirac: serialized under the spec's name and the unstable one"
         );
     }
 
