@@ -29,7 +29,8 @@ use matrix_sdk::{
         MatrixMockServer, RoomMessagesResponseTemplate, encryption::PendingToDeviceMessages,
     },
     widget::{
-        Capabilities, CapabilitiesProvider, WidgetDriver, WidgetDriverHandle, WidgetSettings,
+        Capabilities, CapabilitiesProvider, RecipientCheck, WidgetDriver, WidgetDriverHandle,
+        WidgetSettings,
     },
 };
 use matrix_sdk_base::crypto::CollectStrategy;
@@ -123,6 +124,16 @@ async fn run_test_driver_e2e_with_room_encryption(
     init_on_content_load: bool,
     is_room_e2ee: bool,
 ) -> (Client, Client, MatrixMockServer, WidgetDriverHandle) {
+    run_test_driver_e2e_checked(init_on_content_load, is_room_e2ee, None).await
+}
+
+/// Changed for Dirac: like [`run_test_driver_e2e_with_room_encryption`], with
+/// the driver's to-device recipients checked by `check`.
+async fn run_test_driver_e2e_checked(
+    init_on_content_load: bool,
+    is_room_e2ee: bool,
+    check: Option<RecipientCheck>,
+) -> (Client, Client, MatrixMockServer, WidgetDriverHandle) {
     let mock_server = MatrixMockServer::new().await;
     mock_server.mock_crypto_endpoints_preset().await;
     let (alice, bob) = mock_server.set_up_alice_and_bob_for_encryption().await;
@@ -134,10 +145,13 @@ async fn run_test_driver_e2e_with_room_encryption(
     } else {
         mock_server.mock_room_state_encryption().plain().mount().await;
     }
-    let (driver, handle) = WidgetDriver::new(
+    let (mut driver, handle) = WidgetDriver::new(
         WidgetSettings::new(WIDGET_ID.to_owned(), init_on_content_load, "https://foo.bar/widget")
             .unwrap(),
     );
+    if let Some(check) = check {
+        driver = driver.with_recipient_check(check);
+    }
 
     spawn(async move {
         if let Err(()) = driver.run(room, DummyCapabilitiesProvider).await {
@@ -2636,4 +2650,152 @@ async fn test_send_delayed_sticky_event() {
     assert_eq!(msg["api"], "fromWidget");
     assert_eq!(msg["action"], "send_event");
     assert_eq!(msg["response"]["delay_id"], "1234");
+}
+
+/// Changed for Dirac: a check that keeps the devices `kept` names, and
+/// counts how many times it was asked.
+fn keeping(
+    kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+) -> RecipientCheck {
+    Arc::new(move |listed: Vec<(ruma::OwnedUserId, ruma::OwnedDeviceId)>| {
+        asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let kept = kept.lock().unwrap().clone();
+        Box::pin(async move {
+            listed
+                .into_iter()
+                .filter(|(user, device)| kept.contains(&(user.to_string(), device.to_string())))
+                .collect()
+        })
+    })
+}
+
+/// Changed for Dirac: a driver whose recipients are checked sends only to
+/// the devices the check keeps.
+#[async_test]
+async fn test_checked_send_goes_only_to_the_devices_kept() {
+    let kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>> = Default::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (alice, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, true, Some(keeping(kept.clone(), asked.clone()))).await;
+    let carl = mock_server.set_up_carl_for_encryption(&alice, &bob).await;
+    let (bob_id, bob_device_id) = (bob.user_id().unwrap(), bob.device_id().unwrap());
+    let (carl_id, carl_device_id) = (carl.user_id().unwrap(), carl.device_id().unwrap());
+    kept.lock().unwrap().insert((bob_id.to_string(), bob_device_id.to_string()));
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
+    let guard =
+        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let received = |client: &Client| {
+        let received: Arc<Mutex<Option<AnyToDeviceEvent>>> = Default::default();
+        client.add_event_handler({
+            let received = received.clone();
+            move |ev: AnyToDeviceEvent| {
+                *received.lock() = Some(ev);
+                future::ready(())
+            }
+        });
+        received
+    };
+    let (bob_received, carl_received) = (received(&bob), received(&carl));
+
+    send_request(
+        &driver_handle,
+        "0000000",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": true,
+            "messages": {
+                bob_id: { bob_device_id: { "param1": "test" } },
+                carl_id: { carl_device_id: { "param1": "test" } },
+            }
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({}));
+    mock_server.sync_back_pending_to_device_messages(queue.clone(), &bob).await;
+    mock_server.sync_back_pending_to_device_messages(queue.clone(), &carl).await;
+    drop(guard);
+    assert!(bob_received.lock().is_some());
+    assert!(carl_received.lock().is_none(), "carl was not kept");
+    // Once before the devices were resolved, once before the one attempt.
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+/// Changed for Dirac: a driver whose recipients are checked sends nothing
+/// in the clear, whatever the room.
+#[async_test]
+async fn test_checked_send_is_never_in_the_clear() {
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, false, Some(keeping(Default::default(), asked.clone())))
+            .await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    mock_server.mock_send_to_device().ok().expect(0).mount().await;
+    send_request(
+        &driver_handle,
+        "0000000",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": false,
+            "messages": { bob.user_id().unwrap(): { bob.device_id().unwrap(): { "param1": "test" } } }
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert!(msg["response"]["error"].is_object(), "{msg:?}");
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Changed for Dirac: a send the homeserver did not take is tried again
+/// only to the devices the check still keeps, asked again before it.
+#[async_test]
+async fn test_checked_send_asks_again_before_trying_again() {
+    let kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>> = Default::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, true, Some(keeping(kept.clone(), asked.clone()))).await;
+    let (bob_id, bob_device_id) = (bob.user_id().unwrap(), bob.device_id().unwrap());
+    kept.lock().unwrap().insert((bob_id.to_string(), bob_device_id.to_string()));
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    // The first attempt fails; before the next, Bob left the call.
+    let left = kept.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/v3/sendToDevice/.*"))
+        .respond_with(move |_: &wiremock::Request| {
+            left.lock().unwrap().clear();
+            ResponseTemplate::new(500).set_body_json(json!({ "errcode": "M_UNKNOWN" }))
+        })
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+    send_request(
+        &driver_handle,
+        "0000000",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": true,
+            "messages": { bob_id: { bob_device_id: { "param1": "test" } } }
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"], json!({}), "nothing left to send to: no failure");
+    // Before the devices were resolved, before the first attempt, and before
+    // the attempt that was not made.
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
 }

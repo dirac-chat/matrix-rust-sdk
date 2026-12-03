@@ -44,6 +44,8 @@ mod machine;
 mod matrix;
 mod settings;
 
+pub use crate::encryption::RecipientCheck;
+
 pub use self::{
     capabilities::{Capabilities, CapabilitiesProvider},
     filter::{Filter, MessageLikeEventFilter, StateEventFilter, ToDeviceEventFilter},
@@ -55,7 +57,6 @@ pub use self::{
 
 /// An object that handles all interactions of a widget living inside a webview
 /// or iframe with the Matrix world.
-#[derive(Debug)]
 pub struct WidgetDriver {
     settings: WidgetSettings,
 
@@ -75,6 +76,10 @@ pub struct WidgetDriver {
     ///
     /// Only set if a subscription happened ([`Action::Subscribe`]).
     event_forwarding_guard: Option<DropGuard>,
+
+    /// Changed for Dirac: the devices the widget's to-device messages may
+    /// go to, asked as they are sent ([`Self::with_recipient_check`]).
+    recipients: Option<RecipientCheck>,
 }
 
 /// A handle that encapsulates the communication between a widget driver and the
@@ -96,6 +101,15 @@ pub struct WidgetDriverHandle {
     /// care what's what though because they are only supposed to forward
     /// messages between the webview / iframe, and the SDK's widget driver.
     from_widget_tx: UnboundedSender<String>,
+}
+
+impl fmt::Debug for WidgetDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WidgetDriver")
+            .field("settings", &self.settings)
+            .field("recipients_checked", &self.recipients.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl WidgetDriverHandle {
@@ -130,11 +144,26 @@ impl WidgetDriver {
         let (from_widget_tx, from_widget_rx) = unbounded_channel();
         let (to_widget_tx, to_widget_rx) = unbounded_channel();
 
-        let driver = Self { settings, from_widget_rx, to_widget_tx, event_forwarding_guard: None };
+        let driver = Self {
+            settings,
+            from_widget_rx,
+            to_widget_tx,
+            event_forwarding_guard: None,
+            recipients: None,
+        };
         let channels =
             WidgetDriverHandle { from_widget_tx, to_widget_rx: Mutex::new(to_widget_rx) };
 
         (driver, channels)
+    }
+
+    /// Changed for Dirac: narrows every to-device message of the widget to
+    /// the devices `check` keeps, asked right before the message is
+    /// encrypted and again before each attempt to send it, and refuses to
+    /// send any in the clear.
+    pub fn with_recipient_check(mut self, check: RecipientCheck) -> Self {
+        self.recipients = Some(check);
+        self
     }
 
     /// Run client widget API state machine in a given joined `room` forever.
@@ -182,7 +211,7 @@ impl WidgetDriver {
             self.settings.init_on_content_load(),
         );
 
-        let matrix_driver = MatrixDriver::new(room.clone());
+        let matrix_driver = MatrixDriver::new(room.clone(), self.recipients.clone());
 
         // Convert the incoming message receiver into a stream of actions.
         let stream = UnboundedReceiverStream::new(incoming_msg_rx)

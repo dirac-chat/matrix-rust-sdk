@@ -1951,6 +1951,30 @@ impl Client {
     }
 }
 
+/// Changed for Dirac: the devices, of those listed, that may get a
+/// to-device message now ([`Client::send_encrypted_to_device_checked`]).
+#[cfg(all(feature = "experimental-send-custom-to-device", not(target_family = "wasm")))]
+pub type RecipientCheck = Arc<
+    dyn Fn(
+            Vec<(OwnedUserId, OwnedDeviceId)>,
+        ) -> matrix_sdk_common::BoxFuture<'static, Vec<(OwnedUserId, OwnedDeviceId)>>
+        + Send
+        + Sync,
+>;
+/// Changed for Dirac: the devices, of those listed, that may get a
+/// to-device message now ([`Client::send_encrypted_to_device_checked`]).
+#[cfg(all(feature = "experimental-send-custom-to-device", target_family = "wasm"))]
+pub type RecipientCheck = Arc<
+    dyn Fn(
+        Vec<(OwnedUserId, OwnedDeviceId)>,
+    ) -> matrix_sdk_common::BoxFuture<'static, Vec<(OwnedUserId, OwnedDeviceId)>>,
+>;
+
+/// Changed for Dirac: how many times a checked to-device send is tried
+/// again when the homeserver cannot be reached.
+#[cfg(feature = "experimental-send-custom-to-device")]
+const CHECKED_SEND_RETRIES: u32 = 2;
+
 #[cfg(feature = "experimental-send-custom-to-device")]
 impl Client {
     /// Olm-encrypt a raw to-device message and send it to a set of recipient
@@ -2012,6 +2036,122 @@ impl Client {
 
             for (user_id, device_id) in encrypt_and_send_failures {
                 failures.entry(user_id).or_default().push(device_id)
+            }
+        }
+
+        Ok(failures)
+    }
+
+    /// Changed for Dirac: as [`Client::send_encrypted_to_device`], for
+    /// recipients that may stop being entitled to the message while it is
+    /// on its way. `check` keeps the devices that may still get it: it is
+    /// asked right before the devices are resolved and keys claimed, and
+    /// again right before every attempt to send, the SDK's own retries
+    /// included (they are made here, each after a new check). A device
+    /// left out is not counted as a failure.
+    pub(crate) async fn send_encrypted_to_device_checked(
+        &self,
+        event_type: &ToDeviceEventType,
+        recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>>,
+        content: Raw<AnyToDeviceEventContent>,
+        check: &RecipientCheck,
+    ) -> Result<BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>> {
+        let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let mut recipient_devices = Vec::<Device>::new();
+        for (user_id, recipient_device_ids) in recipients {
+            let (devices, unknown_devices) =
+                self.resolve_recipient_devices(&user_id, recipient_device_ids).await?;
+            recipient_devices.extend(devices);
+            if !unknown_devices.is_empty() {
+                failures.insert(user_id, unknown_devices);
+            }
+        }
+        let listed = recipient_devices
+            .iter()
+            .map(|device| (device.user_id().to_owned(), device.device_id().to_owned()))
+            .collect();
+        let allowed: BTreeSet<_> = check(listed).await.into_iter().collect();
+        recipient_devices.retain(|device| {
+            allowed.contains(&(device.user_id().to_owned(), device.device_id().to_owned()))
+        });
+        if recipient_devices.is_empty() {
+            return Ok(failures);
+        }
+
+        self.claim_one_time_keys(recipient_devices.iter().map(|device| device.user_id())).await?;
+        let (requests, withhelds) = {
+            let olm = self.olm_machine().await;
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+            olm.encrypt_content_for_devices(
+                recipient_devices.into_iter().map(|device| device.deref().clone()).collect(),
+                &event_type.to_string(),
+                &content
+                    .deserialize_as::<serde_json::Value>()
+                    .expect("Deserialize as Value will always work"),
+                CollectStrategy::AllDevices,
+            )
+            .await?
+        };
+        for (device, _) in withhelds {
+            failures
+                .entry(device.user_id().to_owned())
+                .or_default()
+                .push(device.device_id().to_owned());
+        }
+
+        for request in requests {
+            let mut messages = request.messages.clone();
+            let mut attempt = 0;
+            loop {
+                let listed = messages
+                    .iter()
+                    .flat_map(|(user_id, devices)| {
+                        devices.keys().filter_map(|device| {
+                            as_variant!(device, DeviceIdOrAllDevices::DeviceId)
+                                .map(|device_id| (user_id.clone(), device_id.clone()))
+                        })
+                    })
+                    .collect();
+                let allowed: BTreeSet<_> = check(listed).await.into_iter().collect();
+                messages.retain(|user_id, devices| {
+                    devices.retain(|device, _| {
+                        as_variant!(device, DeviceIdOrAllDevices::DeviceId).is_some_and(
+                            |device_id| allowed.contains(&(user_id.clone(), device_id.clone())),
+                        )
+                    });
+                    !devices.is_empty()
+                });
+                if messages.is_empty() {
+                    break;
+                }
+                let ruma_request = RumaToDeviceRequest::new_raw(
+                    request.event_type.clone(),
+                    request.txn_id.clone(),
+                    messages.clone(),
+                );
+                let sent = self
+                    .send_inner(
+                        ruma_request,
+                        Some(RequestConfig::new().disable_retry()),
+                        Default::default(),
+                    )
+                    .await;
+                if sent.is_ok() {
+                    break;
+                }
+                if attempt < CHECKED_SEND_RETRIES {
+                    attempt += 1;
+                    sleep(Duration::from_millis(500 << attempt)).await;
+                    continue;
+                }
+                for (user_id, devices) in messages {
+                    for device in devices.into_keys() {
+                        if let DeviceIdOrAllDevices::DeviceId(device_id) = device {
+                            failures.entry(user_id.clone()).or_default().push(device_id);
+                        }
+                    }
+                }
+                break;
             }
         }
 

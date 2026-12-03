@@ -65,20 +65,24 @@ use super::{
     },
 };
 use crate::{
-    Error, Result, Room, client::is_internal_to_device_type, event_handler::EventHandlerDropGuard,
-    room::MessagesOptions, sync::RoomUpdate, widget::machine::SendToDeviceEventResponse,
+    Error, Result, Room, client::is_internal_to_device_type, encryption::RecipientCheck,
+    event_handler::EventHandlerDropGuard, room::MessagesOptions, sync::RoomUpdate,
+    widget::machine::SendToDeviceEventResponse,
 };
 
 /// Thin wrapper around a [`Room`] that provides functionality relevant for
 /// widgets.
 pub(crate) struct MatrixDriver {
     room: Room,
+    /// Changed for Dirac: the devices to-device messages may go to, asked
+    /// as they are sent ([`crate::widget::WidgetDriver::with_recipient_check`]).
+    recipients: Option<RecipientCheck>,
 }
 
 impl MatrixDriver {
     /// Creates a new `MatrixDriver` for a given `room`.
-    pub(crate) fn new(room: Room) -> Self {
-        Self { room }
+    pub(crate) fn new(room: Room, recipients: Option<RecipientCheck>) -> Self {
+        Self { room, recipients }
     }
 
     /// Requests an OpenID token for the current user.
@@ -533,6 +537,14 @@ impl MatrixDriver {
 
         let client = self.room.client();
 
+        // Changed for Dirac: a driver whose recipients are checked sends
+        // nothing in the clear, in any room.
+        if self.recipients.is_some() && !encrypted {
+            return Err(Error::UnknownError(
+                "a to-device message of this widget is only sent encrypted".into(),
+            ));
+        }
+
         let room_encrypted = self
             .room
             .latest_encryption_state()
@@ -573,13 +585,15 @@ impl MatrixDriver {
         let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
 
         for (content, recipients) in content_to_recipients_map {
-            let content_failures = client
-                .send_encrypted_to_device(
-                    &event_type,
-                    recipients,
-                    Raw::from_json_string(content.to_owned())?,
-                )
-                .await?;
+            let content = Raw::from_json_string(content.to_owned())?;
+            let content_failures = match &self.recipients {
+                Some(check) => {
+                    client
+                        .send_encrypted_to_device_checked(&event_type, recipients, content, check)
+                        .await?
+                }
+                None => client.send_encrypted_to_device(&event_type, recipients, content).await?,
+            };
 
             for (user_id, device_ids) in content_failures {
                 failures.entry(user_id).or_default().extend(device_ids);
