@@ -2376,18 +2376,25 @@ impl OlmMachine {
     /// The key of the key backup is asked for only if `backup_key` says so:
     /// the caller knows whether the account has a backup in use.
     ///
-    /// Returns the secrets asked for.
+    /// Returns the secrets asked for, and, if some that we miss were asked
+    /// for anew too recently, how long until they may be asked for again:
+    /// the caller can call this again then.
     pub async fn request_missing_secrets_anew(
         &self,
         backup_key: bool,
-    ) -> StoreResult<Vec<SecretName>> {
+    ) -> StoreResult<(Vec<SecretName>, Option<Duration>)> {
         let mut secrets = self.inner.user_identity.lock().await.get_missing_secrets().await;
 
         if backup_key && self.store().load_backup_keys().await?.decryption_key.is_none() {
             secrets.push(SecretName::RecoveryKey);
         }
 
-        self.inner.key_request_machine.request_secrets_anew(secrets).await
+        let gossip = &self.inner.key_request_machine;
+        let asked = gossip.request_secrets_anew(secrets.clone()).await?;
+        let skipped: Vec<_> = secrets.into_iter().filter(|secret| !asked.contains(secret)).collect();
+        let wait = gossip.secrets_anew_wait(&skipped).await;
+
+        Ok((asked, wait))
     }
 
     /// Push a secret to all of our other verified devices.

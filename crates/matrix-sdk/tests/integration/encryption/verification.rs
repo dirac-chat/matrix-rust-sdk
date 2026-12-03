@@ -828,6 +828,86 @@ async fn test_the_backup_key_is_asked_for_when_a_backup_is_in_use() {
     assert!(names.iter().any(|name| name == BACKUP_KEY), "{names:?}");
 }
 
+// Changed for Dirac: a device whose account uses a key backup becomes
+// verified while the homeserver can't say whether there is a backup. It asks
+// for the other secrets, and for the backup's key once it can tell, later.
+#[async_test]
+async fn test_the_backup_key_is_asked_for_once_the_backup_can_be_told() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+    server.mock_room_keys_version().expect_any_access_token().exists().mount().await;
+    let failing = matrix_sdk::test_utils::mocks::encryption::MockSwitch::new();
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"/room_keys/version"))
+        .and(failing.matcher())
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errcode": "M_UNKNOWN",
+            "error": "try again later",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"/user/.*/account_data/"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND",
+            "error": "no such account data",
+        })))
+        .mount(server.server())
+        .await;
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    second.encryption().cap_secrets_retry_for_testing(std::time::Duration::from_millis(500));
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+        names = secret_request_names(&server, "SEC0ND").await;
+        if !names.is_empty() {
+            break;
+        }
+    }
+    assert!(!names.is_empty(), "the other secrets are asked for");
+    assert!(!names.iter().any(|name| name == BACKUP_KEY), "{names:?}");
+
+    drop(failing);
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+        names = secret_request_names(&server, "SEC0ND").await;
+        if names.iter().any(|name| name == BACKUP_KEY) {
+            break;
+        }
+    }
+    assert!(names.iter().any(|name| name == BACKUP_KEY), "{names:?}");
+}
+
 // Changed for Dirac: a device that does not know its identity yet, and
 // learns at its first answer that it is verified, asks for the secrets it
 // misses as one that was unverified does.

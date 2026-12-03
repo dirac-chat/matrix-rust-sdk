@@ -246,6 +246,10 @@ pub(crate) struct EncryptionData {
     /// Changed for Dirac: the identity resets under way on this device, see
     /// [`ResetActivity`].
     pub reset_activity: Arc<ResetActivity>,
+    /// Changed for Dirac: the longest wait before the secrets we miss are
+    /// asked for again, see `Encryption::request_secrets_once_verified()`;
+    /// tests shorten it.
+    pub secrets_retry_cap: StdMutex<Duration>,
 }
 
 /// Changed for Dirac: the identity resets under way on this device, and the
@@ -533,6 +537,7 @@ impl EncryptionData {
             staged_recovery_key: StdMutex::new(None),
             cross_signing_resets: Default::default(),
             reset_activity: Default::default(),
+            secrets_retry_cap: StdMutex::new(Duration::MAX),
         }
     }
 
@@ -3723,23 +3728,73 @@ impl Encryption {
     ///
     /// The key of the key backup is asked for only if the homeserver has a
     /// backup and the account does not have backups marked as turned off;
-    /// if either can't be told, it is not asked for.
+    /// if either can't be told, it is not asked for then.
+    ///
+    /// It is tried again later, as long as this device stays verified, a few
+    /// times at most: when that couldn't be told, when the requests couldn't
+    /// be saved, and when secrets we miss were asked for anew too recently,
+    /// once they may be asked for again.
     async fn request_secrets_once_verified(&self) {
-        let backup_key = matches!(self.backups().fetch_exists_on_server().await, Ok(true))
-            && matches!(self.recovery().are_backups_marked_as_disabled().await, Ok(false));
+        // How long until a failed attempt is tried again, and how many
+        // attempts are made at most.
+        const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
+        const ATTEMPTS: u32 = 5;
 
-        let olm = self.client.olm_machine().await;
-        let Some(olm) = olm.as_ref() else { return };
+        for attempt in 1..=ATTEMPTS {
+            let in_use = match self.backups().fetch_exists_on_server().await {
+                Ok(false) => Ok(false),
+                Ok(true) => self.recovery().are_backups_marked_as_disabled().await.map(|off| !off),
+                Err(error) => Err(error.into()),
+            };
+            let (backup_known, backup_key) = match in_use {
+                Ok(in_use) => (true, in_use),
+                Err(error) => {
+                    warn!(?error, "Couldn't tell whether the account uses a backup");
+                    (false, false)
+                }
+            };
 
-        // A request the verification made may have gone out without the
-        // homeserver's answer having been processed yet: it is replaced.
-        match olm.request_missing_secrets_anew(backup_key).await {
-            Ok(asked) if !asked.is_empty() => {
-                info!(?asked, "Asked our other devices again for the secrets we miss")
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return };
+
+            // A request the verification made may have gone out without the
+            // homeserver's answer having been processed yet: it is replaced.
+            let mut retry_in = match olm.request_missing_secrets_anew(backup_key).await {
+                Ok((asked, wait)) => {
+                    if !asked.is_empty() {
+                        info!(?asked, "Asked our other devices again for the secrets we miss");
+                    }
+                    wait
+                }
+                Err(error) => {
+                    warn!(?error, "Couldn't ask our other devices for the secrets we miss");
+                    Some(RETRY_AFTER_FAILURE)
+                }
+            };
+            if !backup_known {
+                retry_in = Some(
+                    retry_in.map_or(RETRY_AFTER_FAILURE, |wait| wait.min(RETRY_AFTER_FAILURE)),
+                );
             }
-            Ok(_) => {}
-            Err(error) => warn!(?error, "Couldn't ask our other devices for the secrets we miss"),
+
+            let Some(wait) = retry_in else { return };
+            if attempt == ATTEMPTS {
+                warn!("Gave up asking our other devices again for the secrets we miss");
+                return;
+            }
+            let cap = *self.client.inner.e2ee.secrets_retry_cap.lock();
+            sleep(wait.min(cap)).await;
+            if self.verification_state().get() != VerificationState::Verified {
+                return;
+            }
         }
+    }
+
+    /// Changed for Dirac: shorten the waits before the secrets we miss are
+    /// asked for again, see `request_secrets_once_verified()`, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn cap_secrets_retry_for_testing(&self, cap: Duration) {
+        *self.client.inner.e2ee.secrets_retry_cap.lock() = cap;
     }
 
     /// Changed for Dirac: returns the state before and after, changed in one

@@ -1019,6 +1019,18 @@ impl GossipMachine {
         Ok(secrets)
     }
 
+    /// Changed for Dirac: how long until the first of the given secrets may
+    /// be asked for anew again, if any of them was asked for anew within the
+    /// last few minutes, see [`GossipMachine::request_secrets_anew()`].
+    pub(crate) async fn secrets_anew_wait(&self, secrets: &[SecretName]) -> Option<Duration> {
+        let asked = self.inner.secrets_anew.lock().await;
+        secrets
+            .iter()
+            .filter_map(|secret| asked.get(secret.as_str()))
+            .map(|at| SECRETS_ANEW_COOLDOWN.saturating_sub(at.elapsed()))
+            .min()
+    }
+
     /// Changed for Dirac: a request that a request asked anew replaced a
     /// little while ago, by its ID.
     fn superseded_request(&self, request_id: &TransactionId) -> Option<GossipRequest> {
@@ -2713,6 +2725,23 @@ mod tests {
                 .unwrap(),
             vec![SecretName::CrossSigningUserSigningKey]
         );
+    }
+
+    /// Changed for Dirac: a secret skipped because it was asked for anew a
+    /// moment ago says how long until it may be asked for again, so that the
+    /// caller can try again then.
+    #[async_test]
+    async fn test_a_secret_asked_anew_too_recently_says_when_to_ask_again() {
+        let machine = get_machine_test_helper().await;
+        let secrets = vec![SecretName::CrossSigningMasterKey];
+        assert!(machine.secrets_anew_wait(&secrets).await.is_none());
+
+        assert_eq!(machine.request_secrets_anew(secrets.clone()).await.unwrap(), secrets);
+        assert!(machine.request_secrets_anew(secrets.clone()).await.unwrap().is_empty());
+        let wait = machine.secrets_anew_wait(&secrets).await.expect("a wait");
+        assert!(wait > std::time::Duration::from_secs(4 * 60));
+        assert!(wait <= super::SECRETS_ANEW_COOLDOWN);
+        assert!(machine.secrets_anew_wait(&[SecretName::RecoveryKey]).await.is_none());
     }
 
     /// Changed for Dirac: the homeserver's answer to a secret request is
