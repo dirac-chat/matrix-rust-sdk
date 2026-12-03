@@ -83,7 +83,10 @@ use crate::{
     session_manager::CollectStrategy,
     store::{
         CryptoStore, MemoryStore,
-        types::{BackupDecryptionKey, Changes, DeviceChanges, PendingChanges, RoomKeyInfo},
+        types::{
+            BackupDecryptionKey, Changes, CrossSigningKeyExport, DeviceChanges, PendingChanges,
+            RoomKeyInfo,
+        },
     },
     types::{
         DeviceKeys, SignedKey, SigningKeys,
@@ -1661,7 +1664,7 @@ async fn test_importing_some_cross_signing_keys_does_not_verify_the_public_ident
     let all = alice.export_cross_signing_keys().await.unwrap().expect("Alice's keys");
     let second_alice = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
 
-    let none = || crate::CrossSigningKeyExport {
+    let none = || CrossSigningKeyExport {
         master_key: None,
         self_signing_key: None,
         user_signing_key: None,
@@ -1670,7 +1673,7 @@ async fn test_importing_some_cross_signing_keys_does_not_verify_the_public_ident
     assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);
     assert!(!own_identity_verified(&second_alice).await, "nothing imported");
 
-    let subkeys = crate::CrossSigningKeyExport {
+    let subkeys = CrossSigningKeyExport {
         master_key: None,
         self_signing_key: all.self_signing_key.clone(),
         user_signing_key: all.user_signing_key.clone(),
@@ -1682,7 +1685,7 @@ async fn test_importing_some_cross_signing_keys_does_not_verify_the_public_ident
     second_alice.import_cross_signing_keys(none()).await.unwrap();
     assert!(!own_identity_verified(&second_alice).await, "nothing new, subkeys held");
 
-    let without_user_signing = crate::CrossSigningKeyExport {
+    let without_user_signing = CrossSigningKeyExport {
         master_key: all.master_key.clone(),
         self_signing_key: all.self_signing_key.clone(),
         user_signing_key: None,
@@ -1929,31 +1932,11 @@ async fn reopen(alice: &OlmMachine, device_id: &str, store: Arc<MemoryStore>) ->
 
 #[async_test]
 async fn test_importing_private_cross_signing_keys_verifies_the_public_identity() {
-    async fn create_additional_machine(machine: &OlmMachine) -> OlmMachine {
-        let second_machine = OlmMachine::new(machine.user_id(), "ADDITIONAL_MACHINE".into()).await;
-
-        let identity = machine
-            .get_identity(machine.user_id(), None)
-            .await
-            .unwrap()
-            .expect("We should know about our own user identity if we bootstrapped it")
-            .own()
-            .unwrap();
-
-        let mut changes = Changes::default();
-        identity.mark_as_unverified();
-        changes.identities.new.push(crate::UserIdentityData::Own(identity.inner));
-
-        second_machine.store().save_changes(changes).await.unwrap();
-
-        second_machine
-    }
-
     let (alice, bob) =
         get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
     setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
 
-    let second_alice = create_additional_machine(&alice).await;
+    let second_alice = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
 
     let export = alice
         .export_cross_signing_keys()
@@ -1989,7 +1972,7 @@ async fn test_importing_private_cross_signing_keys_verifies_the_public_identity(
         "Our identity should be verified after we imported the private cross-signing keys"
     );
 
-    let second_bob = create_additional_machine(&bob).await;
+    let second_bob = alice_without_keys(&bob, "ADDITIONAL_MACHINE").await;
 
     let export = second_alice
         .export_cross_signing_keys()
@@ -2012,6 +1995,79 @@ async fn test_importing_private_cross_signing_keys_verifies_the_public_identity(
     assert!(
         !identity.is_verified(),
         "Our identity should not be verified when there's a mismatch in the cross-signing keys"
+    );
+}
+
+#[async_test]
+async fn test_importing_private_cross_signing_subkeys_does_not_verify_the_public_identity() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+
+    let second_alice = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
+
+    let mut export = alice
+        .export_cross_signing_keys()
+        .await
+        .unwrap()
+        .expect("We should be able to export our cross-signing keys");
+    export.master_key = None;
+
+    let status = second_alice
+        .import_cross_signing_keys(export)
+        .await
+        .expect("We should be able to import our self-signing and user-signing keys");
+
+    assert!(!status.has_master);
+    assert!(status.has_self_signing);
+    assert!(status.has_user_signing);
+
+    let identity = second_alice
+        .get_identity(second_alice.user_id(), None)
+        .await
+        .unwrap()
+        .expect("We should know about our own user identity")
+        .own()
+        .unwrap();
+
+    assert!(
+        !identity.is_verified(),
+        "Our identity should not be verified if we didn't import the private master key"
+    );
+}
+
+#[async_test]
+async fn test_importing_no_private_cross_signing_keys_does_not_verify_the_public_identity() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+
+    let second_alice = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
+
+    let status = second_alice
+        .import_cross_signing_keys(CrossSigningKeyExport {
+            master_key: None,
+            self_signing_key: None,
+            user_signing_key: None,
+        })
+        .await
+        .expect("Importing an empty set of cross-signing keys should not fail");
+
+    assert!(!status.has_master);
+    assert!(!status.has_self_signing);
+    assert!(!status.has_user_signing);
+
+    let identity = second_alice
+        .get_identity(second_alice.user_id(), None)
+        .await
+        .unwrap()
+        .expect("We should know about our own user identity")
+        .own()
+        .unwrap();
+
+    assert!(
+        !identity.is_verified(),
+        "Our identity should not be verified if we didn't import any private cross-signing keys"
     );
 }
 
