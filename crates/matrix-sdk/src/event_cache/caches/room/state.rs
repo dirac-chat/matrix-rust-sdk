@@ -592,6 +592,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<(), EventCacheError> {
         let linked_chunk_id = OwnedLinkedChunkId::Room(self.state.room_id.clone());
 
+        // Out of step while the write is pending: a caller that stops waiting
+        // for it (a cancelled sync) leaves the room so, and the write may
+        // still fail after. Only a write that returned success puts back what
+        // was known before; one out of step stays so until the next reload.
+        let was_in_step = std::mem::replace(&mut self.state.in_step_with_store, false);
+
         let result = send_updates_to_store(
             &self.store,
             linked_chunk_id,
@@ -600,10 +606,8 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         )
         .await;
 
-        if result.is_err() {
-            // What is in memory may no longer be what is in the store, until
-            // the next reload.
-            self.state.in_step_with_store = false;
+        if result.is_ok() {
+            self.state.in_step_with_store = was_in_step;
         }
 
         result

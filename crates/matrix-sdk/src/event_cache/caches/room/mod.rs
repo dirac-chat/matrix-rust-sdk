@@ -2881,6 +2881,60 @@ mod timed_tests {
     }
 
     #[async_test]
+    async fn test_a_replay_after_a_cancelled_write_is_still_a_duplicate() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let ev_a = f.text_msg("a").event_id(event_id!("$a")).into_event();
+        let ev_b = f.text_msg("b").event_id(event_id!("$b")).into_event();
+
+        let event_cache_store = ControlledMemoryStore::new();
+        let (_client, room_event_cache, _drop_handles) =
+            client_with_room(&event_cache_store, room_id).await;
+
+        // `$a` is in memory and in the store.
+        sync(&room_event_cache, vec![ev_a.clone()], None).await.unwrap();
+        // What the first sync's writes left noted.
+        event_cache_store.wait_for_write_to_start().await;
+        event_cache_store.wait_for_write_to_finish().await;
+
+        // `$a` comes again with `$b`. The sync is cancelled while its write
+        // waits on the store, and the write, which goes on without it, fails
+        // after: `$a` has left the memory, not the store.
+        event_cache_store.block_writes();
+        event_cache_store.fail_writes();
+        let cancelled = matrix_sdk_common::executor::spawn({
+            let room_event_cache = room_event_cache.clone();
+            let events = vec![ev_a.clone(), ev_b];
+            async move { sync(&room_event_cache, events, None).await }
+        });
+        event_cache_store.wait_for_write_to_start().await;
+        cancelled.abort();
+        assert!(cancelled.await.is_err(), "the sync was cancelled");
+        event_cache_store.unblock_writes();
+        event_cache_store.wait_for_write_to_finish().await;
+        event_cache_store.stop_failing_writes();
+
+        let (events, stream) = room_event_cache.subscribe().await.unwrap();
+        assert!(events.is_empty(), "{events:?}");
+
+        // `$a` comes once more: the room was left out of step with the store,
+        // which is asked, and knows `$a`. Nothing is added.
+        sync(&room_event_cache, vec![ev_a], None).await.unwrap();
+        assert!(stream.is_empty());
+
+        let chunks = event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id)).await.unwrap();
+        let stored = chunks
+            .iter()
+            .flat_map(|chunk| match &chunk.content {
+                ChunkContent::Items(events) => events.clone(),
+                ChunkContent::Gap(_) => Vec::new(),
+            })
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(stored, [event_id!("$a").to_owned()]);
+    }
+
+    #[async_test]
     async fn test_forgetting_a_room_keeps_the_others_to_be_reloaded() {
         let room_id_0 = room_id!("!raclette:patate.ch");
         let room_id_1 = room_id!("!morbiflette:patate.ch");
