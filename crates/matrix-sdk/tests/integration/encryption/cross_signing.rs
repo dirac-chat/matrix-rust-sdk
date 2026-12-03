@@ -1029,6 +1029,142 @@ async fn test_reset_is_committed_only_on_the_keys_it_made() {
     assert_eq!(json!(own_master_key(&client).await), new_key);
 }
 
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, before the answer arrives. Returns the old master key.
+async fn stop_while_a_reset_goes_out(server: &MatrixMockServer, dir: &std::path::Path) -> String {
+    let (client, old_key) = alice_with_identity(server, dir).await;
+    let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
+    let reset =
+        tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+            .await;
+    assert!(reset.is_err(), "the reset should still wait for its answer");
+    old_key
+}
+
+/// Changed for Dirac: the keys of `@alice:example.org` as the homeserver
+/// serves them.
+async fn served_keys(server: &MatrixMockServer) -> Value {
+    let body = json!({ "device_keys": { "@alice:example.org": [] } });
+    let served = reqwest::Client::new()
+        .post(format!("{}/_matrix/client/v3/keys/query", server.server().uri()))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    serde_json::from_str(&served).unwrap()
+}
+
+/// Changed for Dirac: the first key of a cross-signing key in served keys.
+fn first_key(served: &Value, kind: &str) -> Value {
+    served[kind]["@alice:example.org"]["keys"].as_object().unwrap().values().next().unwrap().clone()
+}
+
+/// Changed for Dirac: the homeserver answers key queries with `served`, until
+/// the switch is dropped.
+async fn serve_keys(server: &MatrixMockServer, served: Value) -> MockSwitch {
+    let switch = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
+        .and(switch.matcher())
+        .respond_with(ResponseTemplate::new(200).set_body_json(served))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    switch
+}
+
+/// Changed for Dirac: an upload of new cross-signing keys waits for the
+/// password, until the switch is dropped.
+async fn uploads_want_the_password(server: &MatrixMockServer) -> MockSwitch {
+    let switch = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(switch.matcher())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "flows": [{ "stages": ["m.login.password"] }],
+            "params": {},
+            "session": "second",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    switch
+}
+
+/// Changed for Dirac: whether the client still holds a pending reset.
+async fn has_pending_reset(client: &matrix_sdk::Client) -> bool {
+    let olm = client.olm_machine_for_testing().await;
+    olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap().is_some()
+}
+
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, and after the restart the homeserver answers every key query with
+/// the new master key and a self-signing key the reset did not make. Such
+/// answers serve no identity but the pending one's, as it was not made: a
+/// second reset fails rather than forget the first one, which holds the only
+/// private keys of the identity the homeserver may have.
+#[async_test]
+async fn test_answers_with_the_new_master_key_among_other_keys_keep_a_reset() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let old_key = stop_while_a_reset_goes_out(&server, dir.path()).await;
+
+    let mut served = served_keys(&server).await;
+    let new_key = first_key(&served, "master_keys");
+    assert_ne!(new_key, json!(old_key));
+    let self_signing =
+        served["self_signing_keys"]["@alice:example.org"]["keys"].as_object_mut().unwrap();
+    for key in self_signing.values_mut() {
+        *key = new_key.clone();
+    }
+    let mixed = serve_keys(&server, served).await;
+    let password = uploads_want_the_password(&server).await;
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    let second = client.encryption().reset_cross_signing().await;
+    assert!(second.is_err(), "the second reset should fail: {second:?}");
+    assert!(has_pending_reset(&client).await, "the first reset should still be pending");
+    drop(password);
+    drop(mixed);
+
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, and after the restart the homeserver serves a third master key,
+/// which signed neither subkey. Such an identity is not taken, and does not
+/// show that another device reset the identity: the reset stays pending, and
+/// is committed once the homeserver serves its keys.
+#[async_test]
+async fn test_third_identity_that_does_not_hold_keeps_a_reset() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let old_key = stop_while_a_reset_goes_out(&server, dir.path()).await;
+
+    let mut served = served_keys(&server).await;
+    let new_key = first_key(&served, "master_keys");
+    let third = first_key(&served, "self_signing_keys");
+    let third_id = format!("ed25519:{}", third.as_str().unwrap());
+    served["master_keys"]["@alice:example.org"]["keys"] = json!({ third_id: third });
+    let malformed = serve_keys(&server, served).await;
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(has_pending_reset(&client).await, "the reset should still be pending");
+    assert_eq!(own_master_key(&client).await, old_key);
+    drop(malformed);
+
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query

@@ -472,6 +472,24 @@ fn serves_reset(
     master && self_signing && user_signing
 }
 
+/// Changed for Dirac: what a `/keys/query` response served of our own
+/// identity, as far as a pending identity reset is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServedIdentity {
+    /// No identity of ours: the response settles nothing.
+    None,
+    /// An identity that settles nothing: the master key of a pending reset
+    /// with other keys than it made, another identity that doesn't pass the
+    /// checks the `OlmMachine` makes, or one the homeserver may have served
+    /// from before an upload of ours.
+    Inconclusive,
+    /// The identity of the pending reset, which was committed.
+    Committed,
+    /// Another identity than a pending reset's, which passes the checks the
+    /// `OlmMachine` makes before it takes one of ours.
+    Another,
+}
+
 /// Changed for Dirac: the request that uploads the signatures of a new
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
@@ -1276,14 +1294,14 @@ impl Client {
         Ok(self.keys_query_served(request_id, device_keys).await?.0)
     }
 
-    /// Changed for Dirac: [`Client::keys_query()`], which also says whether
-    /// the homeserver served an identity of our own in its response: one
-    /// without settles nothing about our identity.
+    /// Changed for Dirac: [`Client::keys_query()`], which also says what the
+    /// homeserver served of our own identity in its response, see
+    /// [`ServedIdentity`].
     pub(crate) async fn keys_query_served(
         &self,
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
-    ) -> Result<(get_keys::v3::Response, bool)> {
+    ) -> Result<(get_keys::v3::Response, ServedIdentity)> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
         let activity = self.inner.e2ee.reset_activity.clone();
@@ -1303,7 +1321,7 @@ impl Client {
             self.mark_request_as_sent(request_id, &response).await?;
             drop(resets);
             self.encryption().update_state_after_keys_query(&response).await;
-            return Ok((response, false));
+            return Ok((response, ServedIdentity::None));
         };
 
         let mut resets = self.inner.e2ee.cross_signing_resets.write().await;
@@ -1326,6 +1344,13 @@ impl Client {
                 (Some(user_id), Some(pending)) => serves_reset(&response, user_id, pending),
                 _ => false,
             };
+        // Changed for Dirac: whether the identity passes the checks the
+        // `OlmMachine` makes before it takes one of ours. One that doesn't is
+        // neither committed nor taken as another identity than a pending
+        // reset's.
+        let is_valid = olm.valid_own_identity(&response).is_some();
+        let mut served =
+            if is_valid { ServedIdentity::Another } else { ServedIdentity::Inconclusive };
 
         if resets.replaced(&own_master_key) {
             // A homeserver may serve an identity we replaced for a while, and
@@ -1352,6 +1377,7 @@ impl Client {
             resets.add(olm, current, new.as_deref()).await?;
             pending.owe_signatures().await?;
             committed = Some(pending.commit().await?);
+            served = ServedIdentity::Committed;
         } else if names_pending {
             // Changed for Dirac: the pending reset's master key, but not with
             // the rest of the keys it made. Nothing settles on such an
@@ -1361,6 +1387,7 @@ impl Client {
                 "The /keys/query response names the master key of a pending reset \
                  with other keys, ignoring our own cross-signing keys in it"
             );
+            served = ServedIdentity::Inconclusive;
 
             if let Some(user_id) = self.user_id() {
                 response.master_keys.remove(user_id);
@@ -1397,7 +1424,15 @@ impl Client {
                 response.user_signing_keys.remove(user_id);
             }
             query_again = true;
-        } else if !activity.is_open() && let Some(pending) = pending {
+            served = ServedIdentity::Inconclusive;
+        } else if !is_valid {
+            // Changed for Dirac: a third identity that doesn't pass the
+            // checks, which the `OlmMachine` doesn't take either. It settles
+            // nothing about a pending reset.
+            debug!("The /keys/query response has a third identity that doesn't pass the checks");
+        } else if !activity.is_open()
+            && let Some(pending) = pending
+        {
             // A third identity, and no upload was under way: another device
             // reset it. The pending reset, which no one waits for anymore,
             // never took.
@@ -1422,7 +1457,7 @@ impl Client {
             Box::pin(encryption.query_own_keys(olm)).await;
         }
 
-        Ok((response, true))
+        Ok((response, served))
     }
 
     /// Construct a [`EncryptedFile`][ruma::events::room::EncryptedFile] by
@@ -2764,9 +2799,11 @@ impl Encryption {
     /// Our own keys are queried, which commits it if the homeserver serves
     /// its keys. It is forgotten only once the homeserver has served another
     /// identity twice, a little apart, as one that just took the keys may
-    /// still answer from before. A query that fails, such as offline, or
-    /// whose answer has no identity of ours, fails the new reset, and the
-    /// pending one stays.
+    /// still answer from before, and only one that passes the checks the
+    /// `OlmMachine` makes. A query that fails, such as offline, or whose
+    /// answer settles nothing, fails the new reset, and the pending one
+    /// stays: an answer without an identity of ours, one with the pending
+    /// master key among other keys, or one whose keys don't pass the checks.
     async fn settle_before_reset(&self, olm: &OlmMachine) -> Result<()> {
         const SETTLE_DELAY: Duration = Duration::from_secs(2);
 
@@ -2782,9 +2819,9 @@ impl Encryption {
             let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
             let (_, served) =
                 self.client.keys_query_served(&request_id, request.device_keys).await?;
-            // An answer that has the pending identity commits it; one that has
-            // none of ours settles nothing.
-            if served {
+            // An answer that has the pending identity commits it; only another
+            // identity that passes the checks counts against it.
+            if served == ServedIdentity::Another {
                 served_another += 1;
             }
         }

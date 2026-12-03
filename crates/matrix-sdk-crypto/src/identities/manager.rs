@@ -666,6 +666,27 @@ impl IdentityManager {
         }
     }
 
+    /// Changed for Dirac: the master key of our own identity in a
+    /// `/keys/query` response, if it passes the checks made before an identity
+    /// of ours in a response is taken, see [`Self::handle_new_identity()`]:
+    /// master and self-signing keys of ours with their usages, a user-signing
+    /// key of ours, and both subkeys signed by the master key.
+    pub(crate) fn valid_own_identity(
+        &self,
+        response: &KeysQueryResponse,
+    ) -> Option<vodozemac::Ed25519PublicKey> {
+        let master_key = response.master_keys.get(self.user_id())?;
+        let (master_key, self_signing) =
+            Self::get_minimal_set_of_keys(master_key.cast_ref(), response)?;
+        if master_key.user_id() != self.user_id() {
+            return None;
+        }
+        let user_signing = self.get_user_signing_key_from_response(response).ok()?;
+        let identity = OwnUserIdentityData::new(master_key, self_signing, user_signing).ok()?;
+
+        identity.master_key().get_first_key()
+    }
+
     /// Try to deserialize the our user-signing key from a `/keys/query`
     /// response.
     ///

@@ -726,6 +726,15 @@ impl OlmMachine {
         self.inner.identity_manager.build_key_query_for_users(users)
     }
 
+    /// Changed for Dirac: the master key of our own identity in a
+    /// `/keys/query` response, if the response serves one that passes the
+    /// checks the `OlmMachine` makes before it takes an identity of ours from
+    /// a response: master and self-signing keys of ours with their usages, a
+    /// user-signing key of ours, and both subkeys signed by the master key.
+    pub fn valid_own_identity(&self, response: &KeysQueryResponse) -> Option<Ed25519PublicKey> {
+        self.inner.identity_manager.valid_own_identity(response)
+    }
+
     /// Mark the request with the given request id as sent.
     ///
     /// # Arguments
