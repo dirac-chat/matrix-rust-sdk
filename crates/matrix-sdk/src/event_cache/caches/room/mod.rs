@@ -1723,6 +1723,39 @@ mod timed_tests {
     }
 
     #[async_test]
+    async fn test_a_room_without_chunks_does_not_load_its_last_chunk() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+
+        // The store holds no chunk of the room. Loading its last chunk would
+        // fail, and so would clearing the room after that failure.
+        let event_cache_store = ControlledMemoryStore::new();
+        event_cache_store.fail_next_last_chunk_load();
+        event_cache_store.fail_writes();
+
+        let client = MockClientBuilder::new(None)
+            .on_builder({
+                let event_cache_store = event_cache_store.clone();
+
+                move |builder| {
+                    builder.store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                            .event_cache_store(event_cache_store),
+                    )
+                }
+            })
+            .build()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        // The chunks' metadata say there is none: the last chunk is not loaded.
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        assert!(room_event_cache.events().await.unwrap().is_empty());
+    }
+
+    #[async_test]
     async fn test_room_ordering() {
         let room_id = room_id!("!galette:saucisse.bzh");
 

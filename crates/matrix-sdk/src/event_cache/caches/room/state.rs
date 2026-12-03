@@ -170,14 +170,20 @@ impl RoomEventCacheState {
                 }
             };
 
-        let linked_chunk = match store_guard
-            .load_last_chunk(linked_chunk_id)
-            .await
-            .map_err(EventCacheError::from)
-            .and_then(|(last_chunk, chunk_identifier_generator)| {
+        // The metadata cover every chunk: when there is none, there is no last
+        // chunk to load either, as for a room seen for the first time.
+        let last_chunk = if full_linked_chunk_metadata.is_none() {
+            Ok((None, ChunkIdentifierGenerator::new_from_scratch()))
+        } else {
+            store_guard.load_last_chunk(linked_chunk_id).await
+        };
+
+        let linked_chunk = match last_chunk.map_err(EventCacheError::from).and_then(
+            |(last_chunk, chunk_identifier_generator)| {
                 lazy_loader::from_last_chunk(last_chunk, chunk_identifier_generator)
                     .map_err(EventCacheError::from)
-            }) {
+            },
+        ) {
             Ok(linked_chunk) => linked_chunk,
             Err(err) => {
                 error!("error when loading a linked chunk's latest chunk from the store: {err}");
