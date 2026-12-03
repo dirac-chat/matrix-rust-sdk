@@ -664,9 +664,11 @@ async fn test_accept_encrypted_to_device_in_e2ee_room() {
     assert_eq!(data["sender"], bob_id.as_str());
     // The message was received encrypted, so the widget is told so.
     assert_eq!(data["encrypted"], true);
-    // Only these 4 fields should be exposed to the widget (no
+    // And the device that sent it, as decryption established it.
+    assert_eq!(data["sender_device"], bob.device_id().unwrap().as_str());
+    // Only these 5 fields should be exposed to the widget (no
     // `sender_device_keys`/`keys`/..)
-    assert_eq!(data.len(), 4);
+    assert_eq!(data.len(), 5);
 }
 
 /// The `encrypted` flag tracks the message, not the room: an encrypted
@@ -719,7 +721,8 @@ async fn test_encrypted_to_device_flag_in_clear_room() {
     assert_eq!(data["sender"], bob_id.as_str());
     // Even though the room is in the clear, the message arrived encrypted.
     assert_eq!(data["encrypted"], true);
-    assert_eq!(data.len(), 4);
+    assert_eq!(data["sender_device"], bob.device_id().unwrap().as_str());
+    assert_eq!(data.len(), 5);
 }
 
 /// A clear to-device event that carries a forged top-level `encrypted: true`
@@ -745,6 +748,8 @@ async fn test_spoofed_encrypted_flag_is_ignored() {
                 "type": "my.custom.to.device",
                 // Forged flag that a malicious sender might inject.
                 "encrypted": true,
+                // And a forged sending device.
+                "sender_device": "FORGED",
                 "content": {
                     "a": "test",
                 }
@@ -759,6 +764,8 @@ async fn test_spoofed_encrypted_flag_is_ignored() {
     assert_eq!(data["type"], "my.custom.to.device");
     // The wire value must be ignored; the message was received in the clear.
     assert_eq!(data["encrypted"], false);
+    // No device is named for a message that came in the clear.
+    assert!(!data.contains_key("sender_device"));
     assert_eq!(data.len(), 4);
 }
 

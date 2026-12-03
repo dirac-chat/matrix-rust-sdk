@@ -477,12 +477,23 @@ impl MatrixDriver {
                     // inbound value is the safe handling)
                     #[serde(skip_deserializing)]
                     encrypted: bool,
+                    // The device the message came from, as Olm decryption
+                    // established it, so that a client can tell which of a
+                    // user's devices sent it. Never taken from the wire, and
+                    // absent for a message that came in the clear.
+                    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+                    sender_device: Option<String>,
                 }
 
                 let clean_event = serde_json::from_str::<CleanEventHelper<'_>>(message.raw.json().get())
                     .map(|mut clean_event_helper| {
                         // Important, always set the `encrypted` flag based on encryption_info
                         clean_event_helper.encrypted = encrypted;
+                        clean_event_helper.sender_device = message
+                            .encryption_info
+                            .as_ref()
+                            .and_then(|info| info.sender_device.as_ref())
+                            .map(ToString::to_string);
                         clean_event_helper
                     })
                     .and_then(|clean_event_helper| {
