@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 Damir Jelić
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
@@ -80,6 +81,8 @@ pub use client::{
     Client, ClientBuildError, ClientBuilder, LoopCtrl, ServerVendorInfo, SessionChange, StoreSizes,
     TileServerInfo, ToDeviceMessage, WeakClient, sanitize_server_name,
 };
+// Changed for Dirac: held while an encrypted room is being created.
+pub use client::EncryptedCreateGuard;
 pub use error::{
     BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, RefreshTokenError,
     Result, RumaApiError,

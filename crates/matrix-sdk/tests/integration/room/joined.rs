@@ -749,6 +749,109 @@ async fn test_room_message_send_encrypts_in_a_listed_room_the_homeserver_says_is
     assert!(!sent[0].contains("north gate"), "{}", sent[0]);
 }
 
+// Changed for Dirac: while this client is creating an encrypted room, a send
+// into a room it did not know before, which the homeserver calls unencrypted,
+// waits until the creation has returned: the homeserver may list the new room,
+// and answer for it, before its encryption is in. A room known before the
+// creation started does not wait.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_message_send_waits_for_an_encrypted_create_in_flight() {
+    use matrix_sdk::SlidingSyncList;
+    use ruma::{
+        api::client::sync::sync_events::msc4186, device_id, events::MessageLikeEventType,
+        room_id, user_id,
+    };
+
+    let alice = user_id!("@alice:localhost");
+    let known_id = room_id!("!known:localhost");
+    let room_id = room_id!("!new:localhost");
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let client =
+        server.client_builder_for_crypto_end_to_end(alice, device_id!("ALICEDEVICE")).build().await;
+    let list = |builder: matrix_sdk::SlidingSyncBuilder| {
+        builder.add_list(
+            SlidingSyncList::builder("rooms")
+                .required_state(vec![(StateEventType::RoomEncryption, "".to_owned())]),
+        )
+    };
+    let mut response = msc4186::Response::new("0".to_owned());
+    response.rooms.insert(known_id.to_owned(), msc4186::response::Room::default());
+    server.mock_sliding_sync().ok_and_run(&client, list, response).await;
+    let known = client.get_room(known_id).unwrap();
+
+    // The creation starts; the homeserver lists the new room before it has
+    // answered, without its encryption event.
+    let creating = client.begin_encrypted_create();
+    let mut response = msc4186::Response::new("1".to_owned());
+    response.rooms.insert(room_id.to_owned(), msc4186::response::Room::default());
+    server.mock_sliding_sync().ok_and_run(&client, list, response).await;
+    let room = client.get_room(room_id).unwrap();
+    assert_matches!(room.encryption_state(), EncryptionState::NotEncrypted);
+
+    let plain = server
+        .mock_room_state_encryption()
+        .expect_any_access_token()
+        .plain()
+        .mount_as_scoped()
+        .await;
+    // The room known before goes out at once.
+    {
+        let _sent = server
+            .mock_room_send()
+            .for_type(MessageLikeEventType::RoomMessage)
+            .ok(event_id!("$known:localhost"))
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        known.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
+    }
+    server
+        .mock_room_send()
+        .for_type(MessageLikeEventType::RoomMessage)
+        .ok(event_id!("$plain:localhost"))
+        .never()
+        .mount()
+        .await;
+    let sending = {
+        let room = room.clone();
+        spawn(async move {
+            room.send(RoomMessageEventContent::text_plain("meet at the north gate")).await
+        })
+    };
+    matrix_sdk::sleep::sleep(Duration::from_millis(500)).await;
+    assert!(!sending.is_finished(), "the send did not wait for the creation");
+
+    // The creation returns: it was this room, which the homeserver now says
+    // is encrypted.
+    drop(plain);
+    server.mock_room_state_encryption().expect_any_access_token().encrypted().mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![EventFactory::new().sender(alice).room(room_id).member(alice).into_raw()])
+        .mount()
+        .await;
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = sent.clone();
+    server
+        .mock_room_send()
+        .for_type(MessageLikeEventType::RoomEncrypted)
+        .respond_with(move |req: &wiremock::Request| {
+            sent_clone.lock().unwrap().push(String::from_utf8_lossy(&req.body).into_owned());
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({ "event_id": "$sent:localhost" }))
+        })
+        .expect(1)
+        .mount()
+        .await;
+    creating.created(room_id);
+    sending.await.unwrap().unwrap();
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert!(!sent[0].contains("north gate"), "{}", sent[0]);
+}
+
 // Changed for Dirac: a room whose encryption state became unknown after this
 // client turned encryption on (the sync did not tell in time) never gets a
 // message in plaintext, also when the homeserver had said "not encrypted"

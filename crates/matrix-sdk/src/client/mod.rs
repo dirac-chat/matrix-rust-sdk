@@ -295,6 +295,10 @@ pub(crate) struct ClientLocks {
     /// making encrypted (see [`Client::expect_room_encryption`]).
     pub(crate) encryption_expected: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
 
+    /// Changed for Dirac: the encrypted rooms this client is creating now
+    /// (see [`Client::begin_encrypted_create`]).
+    pub(crate) encrypted_creates: std::sync::Mutex<Vec<EncryptedCreate>>,
+
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
     pub(crate) read_receipt_deduplicated_handler: DeduplicatingHandler<(String, OwnedEventId)>,
@@ -4200,6 +4204,55 @@ impl Client {
             .is_ok_and(|expected| expected.contains(room_id))
     }
 
+    /// Changed for Dirac: says that this client is creating an encrypted
+    /// room, until the returned guard is dropped or told the room's ID
+    /// ([`EncryptedCreateGuard::created`]).
+    ///
+    /// A homeserver can list the new room, and answer that it is not
+    /// encrypted, before the creation has returned. Meanwhile a send into a
+    /// room that this client did not know when the creation started, which
+    /// the homeserver calls unencrypted, waits until the creation has
+    /// returned and is decided then.
+    pub fn begin_encrypted_create(&self) -> EncryptedCreateGuard {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let known = self.rooms().iter().map(|room| room.room_id().to_owned()).collect();
+        let (done, waiting) = tokio::sync::watch::channel(false);
+        if let Ok(mut creates) = self.locks().encrypted_creates.lock() {
+            creates.push(EncryptedCreate { id, known, done: waiting });
+        }
+        EncryptedCreateGuard { client: self.clone(), id, done }
+    }
+
+    /// Changed for Dirac: whether an encrypted room being created may be
+    /// this one (see [`Client::begin_encrypted_create`]).
+    pub(crate) fn may_be_creating_encrypted(&self, room_id: &RoomId) -> bool {
+        self.locks()
+            .encrypted_creates
+            .lock()
+            .is_ok_and(|creates| creates.iter().any(|create| !create.known.contains(room_id)))
+    }
+
+    /// Changed for Dirac: waits until no encrypted room being created may be
+    /// this one.
+    pub(crate) async fn after_encrypted_creates(&self, room_id: &RoomId) {
+        let waiting: Vec<_> = self
+            .locks()
+            .encrypted_creates
+            .lock()
+            .map(|creates| {
+                creates
+                    .iter()
+                    .filter(|create| !create.known.contains(room_id))
+                    .map(|create| create.done.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for mut done in waiting {
+            let _ = done.wait_for(|done| *done).await;
+        }
+    }
+
     /// The [`EventCache`] instance for this [`Client`].
     pub fn event_cache(&self) -> Option<&EventCache> {
         self.inner.event_cache.get()
@@ -4662,6 +4715,41 @@ struct PreJoinRoomInfo {
 }
 
 // The http mocking library is not supported for wasm32
+/// Changed for Dirac: an encrypted room being created, with the rooms the
+/// client knew when it started.
+pub(crate) struct EncryptedCreate {
+    id: u64,
+    known: BTreeSet<OwnedRoomId>,
+    done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Changed for Dirac: held while an encrypted room is being created (see
+/// [`Client::begin_encrypted_create`]).
+#[derive(Debug)]
+pub struct EncryptedCreateGuard {
+    client: Client,
+    id: u64,
+    done: tokio::sync::watch::Sender<bool>,
+}
+
+impl EncryptedCreateGuard {
+    /// The room was created: it is expected to be encrypted from now on
+    /// ([`Client::expect_room_encryption`]), and the sends waiting for the
+    /// creation are decided.
+    pub fn created(self, room_id: &RoomId) {
+        self.client.expect_room_encryption(room_id);
+    }
+}
+
+impl Drop for EncryptedCreateGuard {
+    fn drop(&mut self) {
+        if let Ok(mut creates) = self.client.locks().encrypted_creates.lock() {
+            creates.retain(|create| create.id != self.id);
+        }
+        let _ = self.done.send(true);
+    }
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod tests {
     use std::{

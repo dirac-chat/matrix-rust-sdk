@@ -1183,6 +1183,8 @@ impl Room {
     /// Changed for Dirac: see [`Room::encryption_state_for_sending`];
     /// `always_ask` also asks when the homeserver has answered already.
     async fn decide_encryption_state(&self, always_ask: bool) -> Result<EncryptionState> {
+        /// How long a send waits for an encrypted room being created.
+        const CREATE_DEADLINE: Duration = Duration::from_secs(20);
         if self.encryption_state().is_encrypted() {
             return Ok(self.encryption_state());
         }
@@ -1190,6 +1192,19 @@ impl Room {
             && self.inner.encryption_state_confirmed();
         if always_ask || !answered || self.client.expects_room_encryption(self.room_id()) {
             self.ask_encryption_state().await?;
+        }
+        // The homeserver calls it unencrypted, but it may be a room this
+        // client is creating encrypted, listed before its encryption: wait
+        // until the creation has returned, and ask again if it was this one.
+        if !self.encryption_state().is_encrypted()
+            && self.client.may_be_creating_encrypted(self.room_id())
+        {
+            timeout(self.client.after_encrypted_creates(self.room_id()), CREATE_DEADLINE)
+                .await
+                .map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?;
+            if self.client.expects_room_encryption(self.room_id()) {
+                self.ask_encryption_state().await?;
+            }
         }
         self.encryption_state_or_unconfirmed()
     }
