@@ -3810,7 +3810,7 @@ impl Room {
         let txn_id = txn_id.unwrap_or_else(TransactionId::new);
         let observer = self.client.redaction_observer();
         if let Some(observer) = &observer {
-            observer.sending(self.room_id(), event_id, &txn_id);
+            observer.sending(self.room_id(), event_id, &txn_id).await;
         }
         let request = assign!(
             redact_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned(), txn_id.clone()),
@@ -3830,7 +3830,7 @@ impl Room {
                 }
                 Err(_) => RedactionOutcome::Unknown,
             };
-            observer.answered(&txn_id, outcome);
+            observer.answered(&txn_id, outcome).await;
         }
         response
     }
@@ -6835,18 +6835,104 @@ mod tests {
         assert!(sending.is_encrypted(), "decided to send in plaintext: {sending:?}");
         assert!(asking.await.unwrap().unwrap().is_encrypted());
     }
+
+    // Changed for Dirac: the observer of redactions is waited for before
+    // the request goes and before `Room::redact` returns, and is told how
+    // the homeserver answered.
+    #[async_test]
+    async fn test_a_redaction_observer_is_waited_for_and_told_the_answer() {
+        use std::sync::{Arc, Mutex};
+
+        use ruma::{EventId, RoomId, TransactionId};
+
+        use super::{RedactionObserver, RedactionOutcome};
+
+        #[derive(Default)]
+        struct Told(Mutex<Vec<String>>);
+
+        impl RedactionObserver for Told {
+            fn sending<'a>(
+                &'a self,
+                _room_id: &'a RoomId,
+                event_id: &'a EventId,
+                _txn_id: &'a TransactionId,
+            ) -> matrix_sdk_common::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    self.0.lock().unwrap().push(format!("sending {event_id}"));
+                })
+            }
+
+            fn answered<'a>(
+                &'a self,
+                _txn_id: &'a TransactionId,
+                outcome: RedactionOutcome,
+            ) -> matrix_sdk_common::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    self.0.lock().unwrap().push(format!("answered {outcome:?}"));
+                })
+            }
+        }
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, room_id!("!redact:b.c")).await;
+        let told = Arc::new(Told::default());
+        client.set_redaction_observer(Some(told.clone()));
+
+        server
+            .mock_room_redact()
+            .match_event_id(event_id!("$taken"))
+            .ok(event_id!("$redaction"))
+            .mock_once()
+            .mount()
+            .await;
+        server
+            .mock_room_redact()
+            .match_event_id(event_id!("$refused"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(
+                serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "not yours" }),
+            ))
+            .mock_once()
+            .mount()
+            .await;
+
+        room.redact(event_id!("$taken"), None, None).await.unwrap();
+        assert_eq!(
+            *told.0.lock().unwrap(),
+            ["sending $taken".to_owned(), "answered Accepted".to_owned()]
+        );
+        room.redact(event_id!("$refused"), None, None).await.unwrap_err();
+        assert_eq!(
+            told.0.lock().unwrap()[2..],
+            ["sending $refused".to_owned(), "answered Refused".to_owned()]
+        );
+    }
 }
 
 /// Told of each redaction [`Room::redact`] sends, as it happens: a client
 /// that keeps something derived from events (a search index) learns of a
 /// redaction before the homeserver has it, and whether it took it, whatever
 /// sent it (the send queue, a reaction's removal, a send aborted too late).
+/// Each call is awaited: the request goes only once `sending` is done, and
+/// `Room::redact` returns, and the send queue retires its request, only once
+/// `answered` is, so that the observer can write each down first.
 pub trait RedactionObserver: SendOutsideWasm + SyncOutsideWasm {
     /// `event_id` of `room_id` is about to be redacted, as `txn_id`.
-    fn sending(&self, room_id: &RoomId, event_id: &EventId, txn_id: &TransactionId);
+    fn sending<'a>(
+        &'a self,
+        room_id: &'a RoomId,
+        event_id: &'a EventId,
+        txn_id: &'a TransactionId,
+    ) -> BoxFuture<'a, ()>;
 
     /// The redaction sent as `txn_id` was answered.
-    fn answered(&self, txn_id: &TransactionId, outcome: RedactionOutcome);
+    fn answered<'a>(
+        &'a self,
+        txn_id: &'a TransactionId,
+        outcome: RedactionOutcome,
+    ) -> BoxFuture<'a, ()>;
 }
 
 /// How the homeserver answered a redaction.
