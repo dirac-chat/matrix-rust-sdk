@@ -419,6 +419,20 @@ pub(crate) struct ClientInner {
     /// [`SyncApplied`].
     pub(crate) sync_applied: watch::Sender<SyncApplied>,
 
+    /// Changed for Dirac: the room updates of responses that the stores hold
+    /// but the event cache does not hold in whole, oldest first; see
+    /// [`SyncApplied::unrecovered`].
+    pub(crate) unrecovered_syncs: Arc<StdMutex<std::collections::VecDeque<RoomUpdates>>>,
+
+    /// Changed for Dirac: one recovery of [`Self::unrecovered_syncs`] at a
+    /// time.
+    pub(crate) recovering_syncs: Mutex<()>,
+
+    /// Changed for Dirac: a response being taken in holds this exclusively,
+    /// a reader of what the responses applied holds it shared; see
+    /// [`Client::hold_applied_sync`].
+    pub(crate) sync_revision: Arc<RwLock<()>>,
+
     /// Whether the client should update its homeserver URL with the discovery
     /// information present in the login response.
     respect_login_well_known: bool,
@@ -561,6 +575,9 @@ impl ClientInner {
             // 32 is sufficient ballast for all observers to catch up.
             room_updates_sender: broadcast::Sender::new(32),
             sync_applied: watch::Sender::new(SyncApplied::default()),
+            unrecovered_syncs: Default::default(),
+            recovering_syncs: Mutex::new(()),
+            sync_revision: Arc::new(RwLock::new(())),
             respect_login_well_known,
             well_known_lookup_disabled: StdRwLock::new(well_known_lookup_disabled),
             sync_beat: event_listener::Event::new(),
@@ -1567,18 +1584,62 @@ impl Client {
     /// Changed for Dirac: how far the sync responses have been taken in. A
     /// response is applied once the room infos, the receipts and the event
     /// cache all hold it, before its event handlers run; one that brings
-    /// nothing, or only receipts, counts too.
+    /// nothing, or only receipts, counts too. A response whose taking in
+    /// failed or was cancelled part-way is not applied: it is
+    /// [`SyncApplied::unrecovered`] until the client has given the event cache
+    /// its room updates again, before the next response.
     pub fn sync_applied(&self) -> watch::Receiver<SyncApplied> {
         self.inner.sync_applied.subscribe()
     }
 
+    /// Changed for Dirac: holds what the sync responses applied, as of now,
+    /// until the returned guard is dropped: no response starts being taken
+    /// in meanwhile (one being taken in now is waited for). A reader that
+    /// reads the room infos and the event cache under it reads them as of
+    /// the same responses. A response waits for the guards to go before it
+    /// changes anything, so hold one only for as long as a read takes, and
+    /// never wait for another one while holding it.
+    pub async fn hold_applied_sync(&self) -> AppliedSync {
+        let lease = self.inner.sync_revision.clone().read_owned().await;
+        AppliedSync { state: *self.inner.sync_applied.borrow(), _lease: lease }
+    }
+
     /// Changed for Dirac: marks a sync response as being taken in until the
-    /// returned guard is dropped. Public for tests that hold a response
-    /// between the room infos and the event cache.
+    /// returned guard is committed or dropped, once no reader holds what the
+    /// responses applied ([`Client::hold_applied_sync`]). Public for tests
+    /// that hold a response between the room infos and the event cache.
     #[doc(hidden)]
-    pub fn applying_sync(&self) -> ApplyingSync {
+    pub async fn applying_sync(&self) -> ApplyingSync {
+        let lease = self.inner.sync_revision.clone().write_owned().await;
         self.inner.sync_applied.send_modify(|state| state.applying += 1);
-        ApplyingSync { sender: self.inner.sync_applied.clone() }
+        ApplyingSync {
+            sender: self.inner.sync_applied.clone(),
+            unrecovered: self.inner.unrecovered_syncs.clone(),
+            stored: None,
+            committed: false,
+            _lease: lease,
+        }
+    }
+
+    /// Changed for Dirac: gives the event cache, oldest first, the room
+    /// updates of the responses it does not hold in whole. Each one recovered
+    /// counts as applied. Stops at the first failure, which stays to be
+    /// recovered.
+    pub(crate) async fn recover_sync_application(&self) -> Result<()> {
+        let _recovering = self.inner.recovering_syncs.lock().await;
+        loop {
+            let Some(rooms) = self.inner.unrecovered_syncs.lock().unwrap().front().cloned() else {
+                return Ok(());
+            };
+            if let Some(event_cache) = self.event_cache() {
+                Box::pin(event_cache.handle_room_updates(rooms)).await?;
+            }
+            self.inner.unrecovered_syncs.lock().unwrap().pop_front();
+            self.inner.sync_applied.send_modify(|state| {
+                state.unrecovered = state.unrecovered.saturating_sub(1);
+                state.applied += 1;
+            });
+        }
     }
 
     /// Subscribe to the custom to-device messages received by this client.
@@ -7370,25 +7431,85 @@ pub(crate) mod tests {
 /// ([`Client::sync_applied`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SyncApplied {
-    /// How many responses were taken in so far, whole or failed.
+    /// How many responses were taken in whole so far, recovered ones
+    /// included.
     pub applied: u64,
     /// How many responses are being taken in now: the room infos may hold
     /// one the event cache does not hold yet.
     pub applying: u32,
+    /// How many responses the stores hold but the event cache does not hold
+    /// in whole (taking them in failed or was cancelled part-way, a failed
+    /// save of the receipts' counts included). The client gives the event
+    /// cache their room updates again before the next response; until then
+    /// the stores and the event cache disagree.
+    pub unrecovered: u32,
 }
 
-/// Changed for Dirac: a sync response being taken in; dropping it marks the
-/// response as applied, also when taking it in failed.
+impl SyncApplied {
+    /// Whether every response taken in so far is held in whole, by the
+    /// stores and the event cache alike.
+    pub fn settled(&self) -> bool {
+        self.applying == 0 && self.unrecovered == 0
+    }
+}
+
+/// Changed for Dirac: a sync response being taken in. Only
+/// [`ApplyingSync::commit`] marks it applied. Dropped without it, the
+/// response is not applied; if the stores already held it
+/// ([`ApplyingSync::stored`]), its room updates are kept to be given to the
+/// event cache again.
 #[derive(Debug)]
 pub struct ApplyingSync {
     sender: watch::Sender<SyncApplied>,
+    unrecovered: Arc<StdMutex<std::collections::VecDeque<RoomUpdates>>>,
+    stored: Option<RoomUpdates>,
+    committed: bool,
+    /// Released after the state is sent, so that a reader that gets the
+    /// lease next reads the state this response left.
+    _lease: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+/// Changed for Dirac: what the sync responses applied, held
+/// ([`Client::hold_applied_sync`]): no response starts being taken in while
+/// this lives.
+#[derive(Debug)]
+pub struct AppliedSync {
+    /// The state as of the hold.
+    pub state: SyncApplied,
+    _lease: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+impl ApplyingSync {
+    /// The stores hold the response from here on; these are its room updates
+    /// for the event cache.
+    pub(crate) fn stored(&mut self, rooms: &RoomUpdates) {
+        self.stored = Some(rooms.clone());
+    }
+
+    /// The response is taken in whole: the stores and the event cache hold
+    /// it.
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
 }
 
 impl Drop for ApplyingSync {
     fn drop(&mut self) {
+        let stored = self.stored.take();
+        let committed = self.committed;
+        if !committed && let Some(rooms) = stored {
+            self.unrecovered.lock().unwrap().push_back(rooms);
+            self.sender.send_modify(|state| {
+                state.applying = state.applying.saturating_sub(1);
+                state.unrecovered += 1;
+            });
+            return;
+        }
         self.sender.send_modify(|state| {
             state.applying = state.applying.saturating_sub(1);
-            state.applied += 1;
+            if committed {
+                state.applied += 1;
+            }
         });
     }
 }

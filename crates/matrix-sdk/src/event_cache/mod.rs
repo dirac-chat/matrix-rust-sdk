@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -182,6 +183,11 @@ pub enum EventCacheError {
         /// A string containing details about the error.
         details: String,
     },
+
+    /// Changed for Dirac: the unread counts computed from the read receipts
+    /// could not be saved with the room's info.
+    #[error("the unread counts of the read receipts could not be saved: {0}")]
+    ReadReceiptsNotSaved(Arc<matrix_sdk_base::StoreError>),
 }
 
 /// A result using the [`EventCacheError`].

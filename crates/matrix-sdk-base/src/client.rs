@@ -674,6 +674,20 @@ impl BaseClient {
         response: api::sync::sync_events::v3::Response,
         requested_required_states: &RequestedRequiredStates,
     ) -> Result<SyncResponse> {
+        self.receive_sync_response_noting(response, requested_required_states, &mut |_| {}).await
+    }
+
+    /// Changed for Dirac: [`Self::receive_sync_response_with_requested_required_states`],
+    /// calling `stored` with the response's room updates as soon as the
+    /// stores hold the response and the room infos in memory show it: from
+    /// then on, the response is taken in even if what follows fails or is
+    /// cancelled, and the sync token has moved past it.
+    pub async fn receive_sync_response_noting(
+        &self,
+        response: api::sync::sync_events::v3::Response,
+        requested_required_states: &RequestedRequiredStates,
+        stored: &mut (dyn FnMut(&RoomUpdates) + Send),
+    ) -> Result<SyncResponse> {
         // The server might respond multiple times with the same sync token, in
         // that case we already received this response and there's nothing to
         // do.
@@ -858,12 +872,13 @@ impl BaseClient {
 
         context.state_changes.ambiguity_maps = ambiguity_cache.cache;
 
-        processors::changes::save_and_apply(
+        processors::changes::save_and_apply_noting(
             context,
             &self.state_store,
             &state_store_guard,
             &self.ignore_user_list_changes,
             Some(response.next_batch.clone()),
+            || stored(&room_updates),
         )
         .await?;
 

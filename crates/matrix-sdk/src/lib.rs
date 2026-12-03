@@ -78,8 +78,9 @@ pub use client::homeserver_capabilities::HomeserverCapabilities;
 #[cfg(feature = "experimental-search")]
 pub mod search_index;
 pub use client::{
-    Client, ClientBuildError, ClientBuilder, LoopCtrl, ServerVendorInfo, SessionChange, StoreSizes,
-    SyncApplied, TileServerInfo, ToDeviceMessage, WeakClient, sanitize_server_name,
+    AppliedSync, Client, ClientBuildError, ClientBuilder, LoopCtrl, ServerVendorInfo,
+    SessionChange, StoreSizes, SyncApplied, TileServerInfo, ToDeviceMessage, WeakClient,
+    sanitize_server_name,
 };
 // Changed for Dirac: held while an encrypted room is being created.
 pub use client::{EncryptedCreateGuard, EncryptionWriteGuard};

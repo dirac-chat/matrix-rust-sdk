@@ -152,8 +152,18 @@ impl Client {
         &self,
         response: sync_events::v3::Response,
     ) -> Result<BaseSyncResponse> {
-        // Changed for Dirac: taken in until the event cache holds it too.
-        let applying = self.applying_sync();
+        // Changed for Dirac: a response with rooms in it is taken in until the
+        // event cache holds it too, and applied only once it does. One without
+        // changes nothing a reader of what the responses applied reads, and
+        // does not wait for the one before it (held up in the event cache, it
+        // would hold back the room keys this one brings): it holds the
+        // responses back only to recover one the event cache missed in part.
+        let mut applying =
+            if response.rooms.is_empty() && self.inner.sync_applied.borrow().unrecovered == 0 {
+                None
+            } else {
+                Some(self.applying_sync().await)
+            };
 
         subscribe_to_room_latest_events(
             self,
@@ -161,18 +171,36 @@ impl Client {
         )
         .await;
 
-        let response = Box::pin(self.base_client().receive_sync_response(response)).await?;
+        let response = Box::pin(self.base_client().receive_sync_response_noting(
+            response,
+            &Default::default(),
+            &mut |rooms| {
+                if let Some(applying) = applying.as_mut() {
+                    applying.stored(rooms);
+                }
+            },
+        ))
+        .await?;
 
         // Some new keys might have been received, so trigger a backup if
         // needed.
         #[cfg(feature = "e2e-encryption")]
         self.encryption().backups().maybe_trigger_backup();
 
+        // Changed for Dirac: a response the event cache missed in part goes
+        // first.
+        if applying.is_some() {
+            self.recover_sync_application().await?;
+        }
+
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
-        drop(applying);
+        match applying {
+            Some(applying) => applying.commit(),
+            None => self.inner.sync_applied.send_modify(|state| state.applied += 1),
+        }
 
         // Finally, let's call the sync response handler.
         self.call_sync_response_handlers(&response).await?;

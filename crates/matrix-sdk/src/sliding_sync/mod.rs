@@ -336,6 +336,16 @@ impl SlidingSync {
             let _timer = timer!("response processor");
 
             let response_processor = {
+                // Changed for Dirac: a response with rooms in it is taken in
+                // once nobody reads what the responses applied, and before the
+                // state store's lock is taken (a reader may wait for a
+                // pagination that waits for that lock).
+                let applying = if must_process_rooms_response {
+                    Some(self.inner.client.applying_sync().await)
+                } else {
+                    None
+                };
+
                 // Take the lock to synchronise accesses to the state store, to
                 // avoid concurrent sliding syncs overwriting each other's room
                 // infos.
@@ -346,7 +356,7 @@ impl SlidingSync {
                 };
 
                 let mut response_processor =
-                    SlidingSyncResponseProcessor::new(self.inner.client.clone());
+                    SlidingSyncResponseProcessor::new(self.inner.client.clone(), applying);
 
                 // Process thread subscriptions if they're available.
                 //

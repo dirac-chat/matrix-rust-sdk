@@ -344,13 +344,14 @@ pub(crate) struct SlidingSyncResponseProcessor {
     to_device_events: Vec<ProcessedToDeviceEvent>,
     response: Option<SyncResponse>,
     /// Changed for Dirac: the response is being taken in until the event
-    /// cache holds it too.
+    /// cache holds it too, and applied only once it does.
     applying: Option<crate::client::ApplyingSync>,
 }
 
 impl SlidingSyncResponseProcessor {
-    pub fn new(client: Client) -> Self {
-        let applying = Some(client.applying_sync());
+    /// Changed for Dirac: `applying` covers a response with rooms in it;
+    /// see [`Client::applying_sync`].
+    pub fn new(client: Client, applying: Option<crate::client::ApplyingSync>) -> Self {
         Self { client, to_device_events: Vec::new(), response: None, applying }
     }
 
@@ -401,10 +402,21 @@ impl SlidingSyncResponseProcessor {
             .map(|r| r.room_id().to_owned())
             .collect::<BTreeSet<_>>();
 
+        // Changed for Dirac: taken in from the moment the stores hold it.
+        let applying = &mut self.applying;
         let mut sync_response = self
             .client
             .base_client()
-            .process_sliding_sync(response, requested_required_states, state_store_guard)
+            .process_sliding_sync_noting(
+                response,
+                requested_required_states,
+                state_store_guard,
+                &mut |rooms| {
+                    if let Some(applying) = applying.as_mut() {
+                        applying.stored(rooms);
+                    }
+                },
+            )
             .await?;
 
         handle_receipts_extension(&self.client, response, &mut sync_response, state_store_guard)
@@ -412,6 +424,10 @@ impl SlidingSyncResponseProcessor {
 
         update_in_memory_caches(&self.client, &previously_joined_rooms, &sync_response).await;
 
+        // With the receipts the extension added.
+        if let Some(applying) = self.applying.as_mut() {
+            applying.stored(&sync_response.rooms);
+        }
         self.response = Some(sync_response);
 
         Ok(())
@@ -441,11 +457,17 @@ impl SlidingSyncResponseProcessor {
 
         response.to_device.extend(self.to_device_events);
 
+        // Changed for Dirac: a response the event cache missed in part goes
+        // first.
+        self.client.recover_sync_application().await?;
+
         // The Event Cache now receives the room updates.
         if let Some(event_cache) = self.client.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
-        self.applying.take();
+        if let Some(applying) = self.applying.take() {
+            applying.commit();
+        }
 
         // Finally, let's call the sync response handler.
         self.client.call_sync_response_handlers(&response).await?;
@@ -988,7 +1010,7 @@ mod tests {
         let mut response = http::Response::new("5".to_owned());
         response.rooms.insert(room_id.to_owned(), room);
 
-        let mut processor = SlidingSyncResponseProcessor::new(client.clone());
+        let mut processor = SlidingSyncResponseProcessor::new(client.clone(), None);
         {
             let state_store_guard = client.base_client().state_store_lock().lock().await;
             processor
@@ -1033,7 +1055,7 @@ mod tests {
         let mut response = http::Response::new("5".to_owned());
         response.rooms.insert(room_id.to_owned(), room);
 
-        let mut processor = SlidingSyncResponseProcessor::new(client.clone());
+        let mut processor = SlidingSyncResponseProcessor::new(client.clone(), None);
         {
             let state_store_guard = client.base_client().state_store_lock().lock().await;
             processor

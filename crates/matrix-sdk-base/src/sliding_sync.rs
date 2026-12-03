@@ -100,6 +100,26 @@ impl BaseClient {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<SyncResponse> {
+        self.process_sliding_sync_noting(
+            response,
+            requested_required_states,
+            state_store_guard,
+            &mut |_| {},
+        )
+        .await
+    }
+
+    /// Changed for Dirac: [`Self::process_sliding_sync`], calling `stored`
+    /// with the response's room updates as soon as the stores hold the
+    /// response and the room infos in memory show it: from then on, the
+    /// response is taken in even if what follows fails or is cancelled.
+    pub async fn process_sliding_sync_noting(
+        &self,
+        response: &http::Response,
+        requested_required_states: &RequestedRequiredStates,
+        state_store_guard: &MutexGuard<'_, ()>,
+        stored: &mut (dyn FnMut(&RoomUpdates) + Send),
+    ) -> Result<SyncResponse> {
         let http::Response { rooms, lists, extensions, .. } = response;
 
         trace!(
@@ -260,12 +280,13 @@ impl BaseClient {
         context.state_changes.global_profiles = extensions.profiles.users.clone();
 
         // Save the changes and apply them.
-        processors::changes::save_and_apply(
+        processors::changes::save_and_apply_noting(
             context,
             &self.state_store,
             state_store_guard,
             &self.ignore_user_list_changes,
             None,
+            || stored(&room_updates),
         )
         .await?;
 

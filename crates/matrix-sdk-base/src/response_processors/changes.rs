@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -54,6 +55,28 @@ pub async fn save_and_apply(
     ignore_user_list_changes: &SharedObservable<Vec<OwnedUserId>>,
     sync_token: Option<String>,
 ) -> Result<()> {
+    save_and_apply_noting(
+        context,
+        state_store,
+        state_store_guard,
+        ignore_user_list_changes,
+        sync_token,
+        || {},
+    )
+    .await
+}
+
+/// Changed for Dirac: [`save_and_apply`], calling `applied` as soon as the
+/// changes are saved and applied in memory, before anything that can fail or
+/// be cancelled after that.
+pub async fn save_and_apply_noting(
+    context: Context,
+    state_store: &BaseStateStore,
+    state_store_guard: &MutexGuard<'_, ()>,
+    ignore_user_list_changes: &SharedObservable<Vec<OwnedUserId>>,
+    sync_token: Option<String>,
+    applied: impl FnOnce(),
+) -> Result<()> {
     let _timer = timer!(tracing::Level::TRACE, "_method");
 
     trace!("ready to submit changes to store");
@@ -63,6 +86,7 @@ pub async fn save_and_apply(
 
     save_changes(&context, state_store, state_store_guard, sync_token).await?;
     apply_changes(&context, ignore_user_list_changes, previous_ignored_user_list);
+    applied();
     broadcast_room_info_notable_updates(&context, state_store, state_store_guard)?;
 
     trace!("applied changes");

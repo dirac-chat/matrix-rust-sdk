@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::iter::empty;
+use std::{iter::empty, sync::Arc};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -836,8 +836,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 })
                 .await;
 
+            // Changed for Dirac: the counts were not saved, so the room still
+            // needs them; the sync response that brought this is not taken in
+            // whole.
             if let Err(error) = result {
                 error!(room_id = ?room.room_id(), ?error, "Failed to save the changes");
+                return Err(EventCacheError::ReadReceiptsNotSaved(Arc::new(error)));
             }
         }
 

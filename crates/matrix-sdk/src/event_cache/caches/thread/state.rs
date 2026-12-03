@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -533,6 +534,9 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
 
         if prev_read_receipts != read_receipts {
             // The read receipt has changed!
+            //
+            // Changed for Dirac: a failed save is an error, so the sync
+            // response that brought this is not taken in whole.
             if let Err(error) = self
                 .update_thread_info(|thread_info| {
                     thread_info.read_receipts = read_receipts;
@@ -540,6 +544,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 .await
             {
                 error!(?self.state.room_id, ?self.state.thread_id, ?error, "Failed to update the `ThreadInfo`");
+                return Err(error);
             }
         }
 

@@ -2712,3 +2712,87 @@ async fn test_sync_applied_once_the_event_cache_holds_the_response() {
     assert_eq!(after.applied, before + 1);
     assert_eq!(after.applying, 0);
 }
+
+/// Changed for Dirac: a sync response cancelled once the stores hold it, but
+/// before the event cache does, is not applied: it is left to recover, and
+/// the next response gives the event cache its room updates first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_sync_cancelled_part_way_is_recovered_before_the_next() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = ruma::room_id!("!partial:example.org");
+    let f = EventFactory::new().room(room_id).sender(ruma::user_id!("@friend:example.org"));
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("first").event_id(event_id!("$first"))),
+        )
+        .await;
+    let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+    let room = client.get_room(room_id).unwrap();
+    let before = *client.sync_applied().borrow();
+    assert!(before.settled());
+
+    // A reader holds the room's events, so the next response cannot reach
+    // them.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let reader = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            let mut entered = Some(entered);
+            cache
+                .rfind_map_event_in_memory_by(move |_| {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                    }
+                    None::<()>
+                })
+                .await
+                .unwrap();
+        }
+    });
+    reading.await.unwrap();
+
+    // The response renames the room and brings a message. Once the room
+    // infos show the name, the stores hold it; the sync is cancelled there.
+    let mut response = matrix_sdk_test::SyncResponseBuilder::new()
+        .add_joined_room(
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("second").event_id(event_id!("$second")))
+                .add_state_event(f.room_name("Renamed")),
+        )
+        .build_json_sync_response();
+    response["next_batch"] = json!("partial");
+    server.mock_sync().ok_json(response).mock_once().mount().await;
+    let sync = tokio::spawn({
+        let client = client.clone();
+        async move { client.sync_once(SyncSettings::default()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while room.name().as_deref() != Some("Renamed") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stores never took the response");
+    sync.abort();
+    assert!(sync.await.unwrap_err().is_cancelled());
+    let state = *client.sync_applied().borrow();
+    assert_eq!(state.applied, before.applied, "a response cancelled part-way counted as applied");
+    assert_eq!(state.applying, 0);
+    assert_eq!(state.unrecovered, 1);
+    assert!(!state.settled());
+    release.send(()).unwrap();
+    reader.await.unwrap();
+    assert!(cache.find_event(event_id!("$second")).await.unwrap().is_none());
+
+    // The next response: the one left is recovered first.
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+    let state = *client.sync_applied().borrow();
+    assert_eq!(state.applied, before.applied + 2);
+    assert!(state.settled());
+    assert!(cache.find_event(event_id!("$second")).await.unwrap().is_some());
+}
