@@ -1737,10 +1737,12 @@ mod timed_tests {
                 let event_cache_store = event_cache_store.clone();
 
                 move |builder| {
-                    builder.store_config(
-                        StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
-                            .event_cache_store(event_cache_store),
-                    )
+                    builder
+                        .store_config(
+                            StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                                .event_cache_store(event_cache_store),
+                        )
+                        .exclusive_store_access(true)
                 }
             })
             .build()
@@ -1750,7 +1752,8 @@ mod timed_tests {
 
         client.base_client().get_or_create_room(room_id, RoomState::Joined);
 
-        // The chunks' metadata say there is none: the last chunk is not loaded.
+        // The chunks' metadata say there is none, and no other client writes
+        // the store: the last chunk is not loaded.
         let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
         assert!(room_event_cache.events().await.unwrap().is_empty());
     }

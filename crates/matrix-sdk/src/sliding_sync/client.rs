@@ -1215,7 +1215,9 @@ mod tests {
         assert_eq!(calls.state_probes, 0, "{calls:?}");
         assert!(calls.member_and_power_level_reads > 0, "{calls:?}");
         assert_eq!(calls.duplicate_lookups, 1, "{calls:?}");
-        assert_eq!(calls.last_chunk_loads, 1, "{calls:?}");
+        // At the room's construction, and at the reload after the limited
+        // sync.
+        assert_eq!(calls.last_chunk_loads, 2, "{calls:?}");
         assert!(calls.leases > 0, "{calls:?}");
     }
 
@@ -1230,7 +1232,9 @@ mod tests {
         assert_eq!(calls.state_probes, 0, "{calls:?}");
         assert!(calls.member_and_power_level_reads > 0, "{calls:?}");
         assert_eq!(calls.duplicate_lookups, 1, "{calls:?}");
-        assert_eq!(calls.last_chunk_loads, 1, "{calls:?}");
+        // At the room's construction, and at the reload after the limited
+        // sync.
+        assert_eq!(calls.last_chunk_loads, 2, "{calls:?}");
         assert_eq!(calls.leases, 0, "{calls:?}");
     }
 

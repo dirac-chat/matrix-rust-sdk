@@ -177,8 +177,12 @@ impl RoomEventCacheState {
             };
 
         // The metadata cover every chunk: when there is none, there is no last
-        // chunk to load either, as for a room seen for the first time.
-        let last_chunk = if full_linked_chunk_metadata.is_none() {
+        // chunk to load either, as for a room seen for the first time. Only a
+        // client that is the only user of the store may trust that: another
+        // one may write the room's first chunk between the two reads.
+        let last_chunk = if full_linked_chunk_metadata.is_none()
+            && EventCacheStoreLockGuard::has_exclusive_access(&store_guard)
+        {
             Ok((None, ChunkIdentifierGenerator::new_from_scratch()))
         } else {
             store_guard.load_last_chunk(linked_chunk_id).await
