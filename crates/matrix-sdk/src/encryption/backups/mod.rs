@@ -1237,14 +1237,9 @@ impl Backups {
 
     /// Changed for Dirac: compares the backup decryption key the device
     /// stores, the one it would put in secret storage, with the key of the
-    /// homeserver's current backup.
-    pub(crate) async fn compare_stored_key(&self) -> Result<StoredBackupKey, Error> {
-        Ok(self.compare_stored_key_with_version().await?.0)
-    }
-
-    /// Changed for Dirac: [`Backups::compare_stored_key()`], with the version
-    /// of the homeserver's current backup from the same answer, so that what
-    /// is compared and the version recorded with it are of one backup.
+    /// homeserver's current backup, and gives that backup's version from the
+    /// same answer, so that what is compared and the version recorded or
+    /// deleted with it are of one backup.
     pub(crate) async fn compare_stored_key_with_version(
         &self,
     ) -> Result<(StoredBackupKey, Option<String>), Error> {

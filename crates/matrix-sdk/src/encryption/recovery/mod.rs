@@ -368,16 +368,16 @@ impl Recovery {
         // secret storage, keeping the backup itself on the server.
         let backups = self.client.encryption().backups();
         backups.follow_server().await?;
-        if matches!(
-            backups.compare_stored_key().await?,
-            StoredBackupKey::Differs | StoredBackupKey::NotStored
-        ) {
+        // Changed for Dirac: the key compared and the version deleted are of
+        // one answer of the homeserver: one read for each could compare the
+        // key of one backup and delete another.
+        let (stored, backup) = backups.compare_stored_key_with_version().await?;
+        if matches!(stored, StoredBackupKey::Differs | StoredBackupKey::NotStored) {
             return Err(RecoveryError::BackupChangedElsewhere);
         }
         // Changed for Dirac: the backup the homeserver has, as the read
         // above found it, is the one deleted, and only if it is the one the
         // caller expects.
-        let backup = backups.current_version_id().await?;
         if let Some(expected) = expected_backup
             && backup.as_deref() != expected
         {

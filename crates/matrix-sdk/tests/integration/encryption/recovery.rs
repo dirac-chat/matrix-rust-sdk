@@ -2043,6 +2043,70 @@ async fn test_recovery_is_not_turned_off_when_the_backup_changed_since_the_warni
     assert_ne!(recovery.state(), RecoveryState::Disabled);
 }
 
+/// Changed for Dirac: another client replaces the backup while recovery is
+/// being turned off, between the homeserver's answer the device compared its
+/// key with and the next one. The user was told the new backup is deleted,
+/// whose key the device never held: nothing is turned off, as the version
+/// and the key compared come from one answer.
+#[async_test]
+async fn test_recovery_is_not_turned_off_over_a_backup_whose_key_was_not_compared() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let recovery = client.encryption().recovery();
+
+    let own_public_key = {
+        let olm = client.olm_machine_for_testing().await;
+        let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
+        keys.decryption_key.unwrap().megolm_v1_public_key().to_base64()
+    };
+    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
+    let backup_on = |public_key: String, version: &str| {
+        json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": { "public_key": public_key },
+            "count": 0,
+            "etag": "0",
+            "version": version,
+        })
+    };
+    // Ours for the device's first two reads, the other client's after.
+    let reads = Arc::new(Mutex::new(0));
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with({
+            let reads = reads.clone();
+            let ours = backup_on(own_public_key, "1");
+            let theirs = backup_on(other.megolm_v1_public_key().to_base64(), "2");
+            move |_: &wiremock::Request| {
+                let mut reads = reads.lock().unwrap();
+                *reads += 1;
+                let current = if *reads <= 2 { ours.clone() } else { theirs.clone() };
+                ResponseTemplate::new(200).set_body_json(current)
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let _no_delete = Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let _no_write = Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    assert_matches!(
+        recovery.disable_expecting(Some("2")).await,
+        Err(RecoveryError::BackupNotExpected)
+    );
+    assert!(!recovery.disabling().await.unwrap());
+    assert_ne!(recovery.state(), RecoveryState::Disabled);
+}
+
 /// Changed for Dirac: a turn off that stopped half way is finished later.
 #[async_test]
 async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
