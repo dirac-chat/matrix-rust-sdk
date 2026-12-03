@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -397,8 +398,10 @@ async fn prepare_message_like_event<'a>(
     #[cfg(not(feature = "e2e-encryption"))]
     let encryption_info: Option<EncryptionInfo> = None;
 
+    // Changed for Dirac: a room believed unencrypted from a sync alone is
+    // asked about first (see `Room::encryption_state_for_sending`).
     #[cfg(feature = "e2e-encryption")]
-    if room.latest_encryption_state().await?.is_encrypted() {
+    if room.encryption_state_for_sending().await?.is_encrypted() {
         Span::current().record("is_room_encrypted", true);
         // Reactions are currently famously not encrypted, skip encrypting
         // them until they are.

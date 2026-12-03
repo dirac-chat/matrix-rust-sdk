@@ -1168,6 +1168,34 @@ impl Room {
         Ok(self.encryption_state())
     }
 
+    /// The room's encryption state, to decide whether what is about to be
+    /// sent is encrypted. A room not known to be encrypted is asked about,
+    /// unless the homeserver itself said so since this client started.
+    ///
+    /// Changed for Dirac: a sync response that lists a room without its
+    /// `m.room.encryption` event counts as "not encrypted", but the event
+    /// may only be missing because the room was listed before it existed: a
+    /// homeserver lists a new room once its creator has joined, before the
+    /// rest of its initial state. A first message sent at once into a room
+    /// created encrypted went out in plaintext.
+    pub async fn encryption_state_for_sending(&self) -> Result<EncryptionState> {
+        let asked = || {
+            self.client
+                .locks()
+                .encryption_state_asked
+                .lock()
+                .is_ok_and(|asked| asked.contains(self.room_id()))
+        };
+        if !self.encryption_state().is_encrypted() && !asked() {
+            self.client
+                .locks()
+                .encryption_state_deduplicated_handler
+                .run(self.room_id().to_owned(), self.fetch_encryption_event(None))
+                .await?;
+        }
+        Ok(self.encryption_state())
+    }
+
     /// Reads the room's `m.room.encryption` state event from the homeserver
     /// and saves it. "Not found" means unencrypted; any other failure is
     /// returned, and nothing is saved.
@@ -1199,6 +1227,9 @@ impl Room {
             (room_info, RoomInfoNotableUpdateReasons::empty())
         })
         .await?;
+        if let Ok(mut asked) = self.client.locks().encryption_state_asked.lock() {
+            asked.insert(self.room_id().to_owned());
+        }
 
         Ok(())
     }

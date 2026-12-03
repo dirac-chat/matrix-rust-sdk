@@ -613,6 +613,71 @@ async fn test_room_message_send() {
     assert_eq!(response.event_id, event_id);
 }
 
+// Changed for Dirac: a room that a sync listed without its `m.room.encryption`
+// event, as a new room can be before the rest of its initial state is in, is
+// asked about before a message goes out in plaintext; once only.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
+    use matrix_sdk::SlidingSyncList;
+    use ruma::{api::client::sync::sync_events::msc4186, room_id};
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!new:example.com");
+
+    let mut response = msc4186::Response::new("0".to_owned());
+    response.rooms.insert(room_id.to_owned(), msc4186::response::Room::default());
+    server
+        .mock_sliding_sync()
+        .ok_and_run(
+            &client,
+            |builder| {
+                builder.add_list(
+                    SlidingSyncList::builder("rooms")
+                        .required_state(vec![(StateEventType::RoomEncryption, "".to_owned())]),
+                )
+            },
+            response,
+        )
+        .await;
+    let room = client.get_room(room_id).unwrap();
+    assert_eq!(room.state(), RoomState::Joined);
+    // What the sync made of it: known, and not encrypted.
+    assert_matches!(room.encryption_state(), EncryptionState::NotEncrypted);
+
+    // The homeserver says it is: what is sent is encrypted.
+    {
+        let _encrypted =
+            server.mock_room_state_encryption().encrypted().expect(1).mount_as_scoped().await;
+        assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
+    }
+
+    // Another room listed the same way that the homeserver says is not
+    // encrypted: it is asked about once, and then the messages go out.
+    let other_id = room_id!("!plain:example.com");
+    let mut response = msc4186::Response::new("1".to_owned());
+    response.rooms.insert(other_id.to_owned(), msc4186::response::Room::default());
+    server
+        .mock_sliding_sync()
+        .ok_and_run(
+            &client,
+            |builder| {
+                builder.add_list(
+                    SlidingSyncList::builder("rooms")
+                        .required_state(vec![(StateEventType::RoomEncryption, "".to_owned())]),
+                )
+            },
+            response,
+        )
+        .await;
+    let other = client.get_room(other_id).unwrap();
+    server.mock_room_state_encryption().plain().expect(1).mount().await;
+    server.mock_room_send().ok(event_id!("$sent:example.com")).expect(2).mount().await;
+    other.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
+    other.send(RoomMessageEventContent::text_plain("again")).await.unwrap();
+}
+
 #[async_test]
 async fn test_room_redact() {
     let server = MatrixMockServer::new().await;

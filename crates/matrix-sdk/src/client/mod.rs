@@ -291,6 +291,11 @@ pub(crate) struct ClientLocks {
     /// time, given a room.
     pub(crate) encryption_state_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
 
+    /// Changed for Dirac: the rooms whose encryption state the homeserver
+    /// itself gave since this client started (see
+    /// [`Room::encryption_state_for_sending`]).
+    pub(crate) encryption_state_asked: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
+
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
     pub(crate) read_receipt_deduplicated_handler: DeduplicatingHandler<(String, OwnedEventId)>,
