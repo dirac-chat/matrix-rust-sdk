@@ -236,8 +236,8 @@ impl VerificationRequest {
     /// newly created `QrVerification` object which will be used for the
     /// remainder of the verification flow.
     ///
-    /// Changed for Dirac: also `None` if the request ended before the
-    /// reciprocation went out, which is then not sent.
+    /// Changed for Dirac: also `None` if the request or the verification
+    /// ended before the reciprocation went out, which is then not sent.
     #[cfg(feature = "qrcode")]
     pub async fn scan_qr_code(&self, data: QrVerificationData) -> Result<Option<QrVerification>> {
         let qr = match self.inner.scan_qr_code(data).await {
@@ -256,11 +256,11 @@ impl VerificationRequest {
             }
             Err(error) => return Err(error.into()),
         };
-        if let Some(request) = qr.reciprocate()
-            && !self.send_unless_ended(request).await?
-        {
-            // Changed for Dirac: the request ended meanwhile, and the other
-            // side was told nothing: there is no verification to go on with.
+        // Changed for Dirac: if the verification ended meanwhile, before or
+        // while the room was made ready, the other side was told nothing:
+        // there is no verification to go on with.
+        let Some(request) = qr.reciprocate() else { return Ok(None) };
+        if !self.send_unless_ended(request).await? {
             return Ok(None);
         }
 

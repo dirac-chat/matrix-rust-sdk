@@ -95,11 +95,14 @@
 //! meanwhile, the cancellation stays, and no done and no signatures go out
 //! for it. What the store recorded stays recorded, as both sides finished
 //! the comparison or the scan, and requests for secrets it queued can still
-//! go out. A start whose comparison parameters this side does not take is
-//! answered with a cancellation of the flow, which ends the request here
-//! too, and a QR code it showed. A cancel from the other side that comes
-//! again, to a request that ended already, is not passed on to our other
-//! devices again.
+//! go out. The other side's cancel ends the request and its method in one
+//! step under the request's lock, so storing the result and the cancel are
+//! decided in one order: a method whose result is stored is done, and a
+//! cancel after that ends neither. A start whose comparison parameters this
+//! side does not take is answered with a cancellation of the flow, which
+//! ends the request here too, and a QR code it showed that is not done. A
+//! cancel from the other side that comes again, to a request that ended
+//! already, is not passed on to our other devices again.
 //!
 //! The `matrix-sdk` crate sends what answers a request or begins a method of
 //! it. In a room that is encrypted, also by the homeserver's word when the
@@ -1332,6 +1335,21 @@ impl VerificationRequest {
             "Cancelling a verification request, other user has cancelled"
         );
         let mut guard = self.inner.write();
+        // Changed for Dirac: the method the request went on with ends in the
+        // same step, so that storing its result and this cancel are decided
+        // in one order: a method whose result is stored already is done, and
+        // the cancel, which came after, ends nothing.
+        if let InnerRequest::Transitioned(s) = &*guard {
+            let method = &s.state.verification;
+            if method.finished() {
+                debug!(
+                    flow_id = self.flow_id().as_str(),
+                    "The verification is done, ignoring a cancel that came after"
+                );
+                return;
+            }
+            method.cancelled_by_them(content.cancel_code().to_owned());
+        }
         let Some(updated) = guard.cancel(false, content.cancel_code()) else {
             // Changed for Dirac: a request that ended already, say by the
             // same cancel coming twice, tells the other devices nothing more.

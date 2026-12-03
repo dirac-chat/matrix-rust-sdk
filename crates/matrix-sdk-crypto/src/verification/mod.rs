@@ -25,10 +25,10 @@ use std::{collections::HashMap, ops::Deref, sync::Arc};
 
 use as_variant::as_variant;
 use event_enums::OutgoingContent;
+pub use machine::VerificationMachine;
 use matrix_sdk_common::deserialized_responses::{
     EncryptionInfo, VerificationLevel, VerificationState,
 };
-pub use machine::VerificationMachine;
 #[cfg(feature = "qrcode")]
 pub use qrcode::{QrVerification, QrVerificationState, ScanError};
 pub use requests::{
@@ -302,6 +302,25 @@ impl Verification {
             Verification::SasV1(v) => v.cancel_alone(code),
             #[cfg(feature = "qrcode")]
             Verification::QrV1(v) => v.cancel_alone(code),
+        }
+    }
+
+    /// Changed for Dirac: the other side cancelled the method, as its
+    /// request's cancel tells; the caller holds the request's lock.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+        match self {
+            Verification::SasV1(v) => v.cancelled_by_them(code),
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(v) => v.cancelled_by_them(code),
+        }
+    }
+
+    /// Changed for Dirac: whether the method is done, its result stored.
+    pub(crate) fn finished(&self) -> bool {
+        match self {
+            Verification::SasV1(v) => v.is_done(),
+            #[cfg(feature = "qrcode")]
+            Verification::QrV1(v) => v.is_done(),
         }
     }
 }
@@ -665,8 +684,11 @@ impl IdentitiesBeingVerified {
         // Changed for Dirac: the new secret requests replace earlier ones,
         // which a request marked as sent meanwhile would restore, see
         // `CryptoStoreWrapper::lock_secret_requests()`.
-        let _secret_requests =
-            if should_request_secrets { Some(self.store.inner.lock_secret_requests().await) } else { None };
+        let _secret_requests = if should_request_secrets {
+            Some(self.store.inner.lock_secret_requests().await)
+        } else {
+            None
+        };
         if should_request_secrets {
             let secret_requests = self.request_missing_secrets().await?;
             changes.key_requests = secret_requests;

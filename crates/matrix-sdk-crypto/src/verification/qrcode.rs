@@ -308,21 +308,35 @@ impl QrVerification {
     /// to the caller, who may hold the request's lock, see the lock order in
     /// `verification::requests`.
     pub(crate) fn cancel_alone(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
+        self.cancel_alone_by(true, code)
+    }
+
+    /// Changed for Dirac: the other side cancelled the verification, as its
+    /// request's cancel tells, under the request's lock.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+        let _ = self.cancel_alone_by(false, code);
+    }
+
+    /// A verification that is done, its result stored, stays done.
+    fn cancel_alone_by(
+        &self,
+        by_us: bool,
+        code: CancelCode,
+    ) -> Option<OutgoingVerificationRequest> {
         let mut state = self.state.write();
 
-        let new_state = QrState::<Cancelled>::new(true, code);
+        let new_state = QrState::<Cancelled>::new(by_us, code);
         let content = new_state.as_content(self.flow_id());
 
         match &*state {
             InnerState::Confirmed(_)
             | InnerState::Created(_)
             | InnerState::Scanned(_)
-            | InnerState::Reciprocated(_)
-            | InnerState::Done(_) => {
+            | InnerState::Reciprocated(_) => {
                 ObservableWriteGuard::set(&mut state, InnerState::Cancelled(new_state));
-                Some(self.content_to_request(content))
+                by_us.then(|| self.content_to_request(content))
             }
-            InnerState::Cancelled(_) => None,
+            InnerState::Done(_) | InnerState::Cancelled(_) => None,
         }
     }
 
@@ -956,7 +970,8 @@ mod tests {
     use matrix_sdk_qrcode::QrVerificationData;
     use matrix_sdk_test::async_test;
     use ruma::{
-        DeviceId, UserId, device_id, owned_event_id, owned_room_id, owned_user_id, user_id,
+        DeviceId, UserId, device_id, events::key::verification::cancel::CancelCode, owned_event_id,
+        owned_room_id, owned_user_id, user_id,
     };
     use tokio::sync::Mutex;
 
@@ -1143,6 +1158,12 @@ mod tests {
             assert_matches!(bob_verification.state(), QrVerificationState::Done { .. });
             assert!(alice_verification.is_done());
             assert!(bob_verification.is_done());
+
+            // Changed for Dirac: a verification that is done stays done, also
+            // when its request ends with a cancel that came after.
+            assert!(alice_verification.cancel_alone(CancelCode::UnknownMethod).is_none());
+            alice_verification.cancelled_by_them(CancelCode::User);
+            assert!(alice_verification.is_done());
 
             let identity = alice_verification
                 .identities

@@ -616,6 +616,21 @@ impl Sas {
     /// the caller, who may hold the request's lock, see the lock order in
     /// `verification::requests`.
     pub(crate) fn cancel_alone(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
+        self.cancel_alone_by(true, code)
+    }
+
+    /// Changed for Dirac: the other side cancelled the comparison, as its
+    /// request's cancel tells, under the request's lock: one whose result is
+    /// not stored yet ends, and storing it then finds it cancelled.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+        let _ = self.cancel_alone_by(false, code);
+    }
+
+    fn cancel_alone_by(
+        &self,
+        by_us: bool,
+        code: CancelCode,
+    ) -> Option<OutgoingVerificationRequest> {
         let mut guard = self.inner.write();
 
         let sas: InnerSas = (*guard).clone();
@@ -623,15 +638,15 @@ impl Sas {
             // Changed for Dirac: a flow that reached its end but whose result
             // was refused is cancelled, not left looking done.
             InnerSas::Done(s) if !self.committed.get() => {
-                let cancelled = s.cancel(true, code);
+                let cancelled = s.cancel(by_us, code);
                 let content = cancelled.as_content();
                 (InnerSas::Cancelled(cancelled), Some(content))
             }
-            sas => sas.cancel(true, code),
+            sas => sas.cancel(by_us, code),
         };
         ObservableWriteGuard::set(&mut guard, sas);
 
-        content.map(|c| match c {
+        content.filter(|_| by_us).map(|c| match c {
             OutgoingContent::Room(room_id, content) => {
                 RoomMessageRequest { room_id, txn_id: TransactionId::new(), content }.into()
             }

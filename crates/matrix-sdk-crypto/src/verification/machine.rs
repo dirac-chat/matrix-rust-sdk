@@ -109,8 +109,12 @@ impl AwaitingKeys {
     /// event ID, see [`VerificationMachine::forget_awaiting()`].
     fn note_ended(&mut self, room_id: &RoomId, event_id: &EventId, sender: Option<&UserId>) {
         // The oldest end makes room, but not that of a request being taken
-        // in: it would be admitted after its end.
+        // in: it would be admitted after its end. An end noted again, as a
+        // room's history read again tells it, only counts from now.
         self.ended.retain(|(.., at)| at.elapsed() < ENDED_KEPT);
+        self.ended.retain(|(room, event, by, _)| {
+            room != room_id || event != event_id || by.as_deref() != sender
+        });
         if self.ended.len() >= MAX_ENDED {
             let oldest = self.ended.iter().position(|(room, event, by, _)| {
                 !self.in_flight.iter().any(|(r, e, u)| {
@@ -432,7 +436,7 @@ impl VerificationMachine {
             methods,
         );
 
-        self.insert_request(verification.clone());
+        self.insert_own_request(verification.clone());
 
         let request = verification.request_to_device();
 
@@ -461,7 +465,7 @@ impl VerificationMachine {
             methods,
         );
 
-        self.insert_request(request.clone());
+        self.insert_own_request(request.clone());
 
         request
     }
@@ -524,6 +528,16 @@ impl VerificationMachine {
 
     pub fn get_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.requests.read().get(user_id).map(|v| v.values().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Changed for Dirac: add a request this device makes, under the lock
+    /// incoming requests are taken in under, which another device's answer
+    /// ends requests under: the new request finds a request that answer
+    /// ended as ended, see `own_device_answered()`.
+    fn insert_own_request(&self, request: VerificationRequest) {
+        let awaiting = self.awaiting_keys.write();
+        self.insert_request(request);
+        drop(awaiting);
     }
 
     /// Add a new `VerificationRequest` object to the cache. If there are any
@@ -1120,7 +1134,8 @@ mod tests {
             FlowId, VerificationStore,
             cache::VerificationCache,
             event_enums::{
-                AcceptContent, DoneContent, KeyContent, MacContent, OutgoingContent, ReadyContent,
+                AcceptContent, CancelContent, DoneContent, KeyContent, MacContent, OutgoingContent,
+                ReadyContent,
             },
             requests::{ElsewhereAction, EndedElsewhere},
             tests::{
@@ -1551,6 +1566,57 @@ mod tests {
         assert!(!alice_sas.is_done());
         assert_matches!(alice_sas.state(), SasState::Cancelled(_));
         assert!(!request.is_done());
+    }
+
+    /// Changed for Dirac: Bob cancels while Alice's comparison reached its
+    /// end and its result is being stored. The cancel reaches the request,
+    /// which ends the comparison in the same step: storing the result then
+    /// finds it cancelled. Once the result is stored, the cancel ends
+    /// nothing, the request's method being done.
+    #[async_test]
+    async fn test_a_cancel_and_the_stored_result_are_decided_in_one_order() {
+        use ruma::events::key::verification::cancel::{
+            CancelCode, ToDeviceKeyVerificationCancelEventContent,
+        };
+
+        for stored_first in [false, true] {
+            let (machine, bob_store) = verification_machine().await;
+            let (request, alice_sas, bob_sas) =
+                compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+            for r in alice_sas.confirm().await.unwrap().0 {
+                let content = OutgoingContent::try_from(r).unwrap();
+                bob_sas
+                    .receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+            }
+            for r in bob_sas.confirm().await.unwrap().0 {
+                let content = OutgoingContent::try_from(r).unwrap();
+                if let Ok(mac) = MacContent::try_from(&content) {
+                    alice_sas.receive_any_event(bob_id(), &mac.into());
+                } else if let Ok(done) = DoneContent::try_from(&content) {
+                    alice_sas.receive_any_event(bob_id(), &done.into());
+                }
+            }
+            assert!(alice_sas.reached_done() && !alice_sas.is_done(), "reached, not stored");
+
+            let cancel = ToDeviceKeyVerificationCancelEventContent::new(
+                "FLOW_ID".into(),
+                "Cancelled".to_owned(),
+                CancelCode::User,
+            );
+            let cancel = CancelContent::ToDevice(&cancel);
+            if stored_first {
+                assert!(alice_sas.mark_as_done().await.unwrap().is_some());
+                request.receive_cancel(bob_id(), &cancel);
+                assert!(alice_sas.is_done());
+                assert!(!request.is_cancelled(), "the method is done");
+            } else {
+                request.receive_cancel(bob_id(), &cancel);
+                assert!(alice_sas.mark_as_done().await.unwrap().is_none());
+                assert!(alice_sas.is_cancelled());
+                assert!(!alice_sas.cancel_info().unwrap().cancelled_by_us());
+                assert!(request.is_cancelled());
+            }
+        }
     }
 
     /// Ensure that if a duplicate request is added (i.e. matching user and
