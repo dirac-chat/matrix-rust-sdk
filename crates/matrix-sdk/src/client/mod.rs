@@ -299,6 +299,12 @@ pub(crate) struct ClientLocks {
     /// (see [`Client::begin_encrypted_create`]).
     pub(crate) encrypted_creates: std::sync::Mutex<Vec<EncryptedCreate>>,
 
+    /// Changed for Dirac: by room, when what the homeserver said of its
+    /// encryption was last dropped by this client, for events that happen
+    /// outside the room's own state: an answer to a question asked before
+    /// then is not taken (see [`matrix_sdk_base::RoomInfo::encryption_moment`]).
+    pub(crate) encryption_confirmation_dropped: std::sync::Mutex<BTreeMap<OwnedRoomId, u64>>,
+
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
     pub(crate) read_receipt_deduplicated_handler: DeduplicatingHandler<(String, OwnedEventId)>,
@@ -4221,7 +4227,26 @@ impl Client {
         if let Ok(mut creates) = self.locks().encrypted_creates.lock() {
             creates.push(EncryptedCreate { id, known, done: waiting });
         }
-        EncryptedCreateGuard { client: self.clone(), id, done }
+        EncryptedCreateGuard { client: self.clone(), id, done, created: false }
+    }
+
+    /// Changed for Dirac: forgets what the homeserver said of the room's
+    /// encryption, also an answer still on its way: the next send asks
+    /// again.
+    pub(crate) fn drop_encryption_confirmation(&self, room_id: &RoomId) {
+        if let Ok(mut dropped) = self.locks().encryption_confirmation_dropped.lock() {
+            dropped.insert(room_id.to_owned(), matrix_sdk_base::RoomInfo::encryption_moment());
+        }
+    }
+
+    /// Changed for Dirac: when [`Client::drop_encryption_confirmation`] was
+    /// last called for the room (0 if never).
+    pub(crate) fn encryption_confirmation_dropped_at(&self, room_id: &RoomId) -> u64 {
+        self.locks()
+            .encryption_confirmation_dropped
+            .lock()
+            .map(|dropped| dropped.get(room_id).copied().unwrap_or(0))
+            .unwrap_or(u64::MAX)
     }
 
     /// Changed for Dirac: whether an encrypted room being created may be
@@ -4730,21 +4755,37 @@ pub struct EncryptedCreateGuard {
     client: Client,
     id: u64,
     done: tokio::sync::watch::Sender<bool>,
+    created: bool,
 }
 
 impl EncryptedCreateGuard {
     /// The room was created: it is expected to be encrypted from now on
     /// ([`Client::expect_room_encryption`]), and the sends waiting for the
     /// creation are decided.
-    pub fn created(self, room_id: &RoomId) {
+    pub fn created(mut self, room_id: &RoomId) {
         self.client.expect_room_encryption(room_id);
+        self.created = true;
     }
 }
 
 impl Drop for EncryptedCreateGuard {
+    /// A creation that ended without saying which room it made (it failed,
+    /// or its answer was lost) may have made any room the client came to
+    /// know meanwhile: what the homeserver said of their encryption before
+    /// now is dropped, and they are asked again.
     fn drop(&mut self) {
-        if let Ok(mut creates) = self.client.locks().encrypted_creates.lock() {
-            creates.retain(|create| create.id != self.id);
+        let ended = self.client.locks().encrypted_creates.lock().ok().and_then(|mut creates| {
+            let at = creates.iter().position(|create| create.id == self.id)?;
+            Some(creates.remove(at))
+        });
+        if let Some(ended) = ended
+            && !self.created
+        {
+            for room in self.client.rooms() {
+                if !ended.known.contains(room.room_id()) {
+                    self.client.drop_encryption_confirmation(room.room_id());
+                }
+            }
         }
         let _ = self.done.send(true);
     }

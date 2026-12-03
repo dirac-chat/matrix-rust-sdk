@@ -1216,8 +1216,10 @@ impl Room {
     /// it.
     fn sending_encryption(&self) -> Option<SendingEncryption> {
         let snapshot = self.inner.encryption_snapshot();
+        let dropped_at = self.client.encryption_confirmation_dropped_at(self.room_id());
+        let confirmed = snapshot.confirmed_at.is_some_and(|asked_at| asked_at > dropped_at);
         let expected = self.client.expects_room_encryption(self.room_id());
-        SendingEncryption::decide(snapshot.state, snapshot.confirmed, expected)
+        SendingEncryption::decide(snapshot.state, confirmed, expected)
     }
 
     /// Asks the homeserver for the room's encryption state, once at a time
@@ -1242,6 +1244,9 @@ impl Room {
     /// and saves it. "Not found" means unencrypted; any other failure is
     /// returned, and nothing is saved.
     async fn fetch_encryption_event(&self, request_config: Option<RequestConfig>) -> Result<()> {
+        // Changed for Dirac: the answer is about the room as it was when it
+        // was asked, not when it arrives.
+        let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
         let request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
             StateEventType::RoomEncryption,
@@ -1266,7 +1271,7 @@ impl Room {
         self.update_and_save_room_info(|mut room_info| {
             room_info.mark_encryption_state_synced();
             room_info.set_encryption_event(response);
-            room_info.mark_encryption_state_confirmed();
+            room_info.mark_encryption_state_confirmed(asked_at);
             (room_info, RoomInfoNotableUpdateReasons::empty())
         })
         .await?;

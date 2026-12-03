@@ -15,7 +15,10 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+    },
 };
 
 use as_variant::as_variant;
@@ -633,12 +636,19 @@ pub struct RoomInfo {
     /// Whether or not the encryption info was been synced.
     pub(crate) encryption_state_synced: bool,
 
-    /// Changed for Dirac: whether the homeserver itself, asked since this
-    /// client started, gave the encryption state that is known. A sync that
-    /// lists the room without its `m.room.encryption` event does not count.
-    /// Never stored, so an answer from an earlier run never counts.
+    /// Changed for Dirac: when the homeserver itself was asked for the
+    /// encryption state that is known, if it was asked since this client
+    /// started (see [`RoomInfo::encryption_moment`]). A sync that lists the
+    /// room without its `m.room.encryption` event does not count. Never
+    /// stored, so an answer from an earlier run never counts.
     #[serde(skip)]
-    pub(crate) encryption_state_confirmed: bool,
+    pub(crate) encryption_state_confirmed_at: Option<u64>,
+
+    /// Changed for Dirac: when the confirmation of the encryption state was
+    /// last dropped. An answer to a question asked before then is not taken
+    /// as one.
+    #[serde(skip)]
+    pub(crate) encryption_confirmation_dropped_at: u64,
 
     /// The latest event value of this room.
     #[serde(default)]
@@ -702,7 +712,8 @@ impl RoomInfo {
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
-            encryption_state_confirmed: false,
+            encryption_state_confirmed_at: None,
+            encryption_confirmation_dropped_at: 0,
             latest_event_value: LatestEventValue::default(),
             read_receipts: Default::default(),
             base_info: Box::new(BaseRoomInfo::new()),
@@ -743,7 +754,7 @@ impl RoomInfo {
         // Changed for Dirac: what the homeserver said of the room's
         // encryption is asked again after a change of membership.
         if self.room_state != room_state {
-            self.encryption_state_confirmed = false;
+            self.drop_encryption_state_confirmation();
         }
         self.room_state = room_state;
     }
@@ -787,20 +798,46 @@ impl RoomInfo {
     pub fn mark_encryption_state_missing(&mut self) {
         self.encryption_state_synced = false;
         // Changed for Dirac: an unknown state is never a confirmed one.
-        self.encryption_state_confirmed = false;
+        self.drop_encryption_state_confirmation();
+    }
+
+    /// Changed for Dirac: a moment, later than every one given before in
+    /// this process, to tell which of two things came first: a question to
+    /// the homeserver about a room's encryption, or something that makes its
+    /// answer out of date.
+    pub fn encryption_moment() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Changed for Dirac: mark the known encryption state as given by the
-    /// homeserver itself, asked since this client started.
-    pub fn mark_encryption_state_confirmed(&mut self) {
-        self.encryption_state_confirmed = true;
+    /// homeserver itself, asked at `asked_at` (see
+    /// [`RoomInfo::encryption_moment`]). Not taken if the confirmation was
+    /// dropped since it was asked, as on a change of membership.
+    pub fn mark_encryption_state_confirmed(&mut self, asked_at: u64) {
+        if self.encryption_confirmation_dropped_at < asked_at {
+            self.encryption_state_confirmed_at = Some(asked_at);
+        }
+    }
+
+    /// Changed for Dirac: forget what the homeserver said of the room's
+    /// encryption, also an answer still on its way.
+    pub fn drop_encryption_state_confirmation(&mut self) {
+        self.encryption_state_confirmed_at = None;
+        self.encryption_confirmation_dropped_at = Self::encryption_moment();
+    }
+
+    /// Changed for Dirac: when the homeserver was asked for the known
+    /// encryption state, if it gave it since this client started (see
+    /// [`RoomInfo::mark_encryption_state_confirmed`]).
+    pub fn encryption_state_confirmed_at(&self) -> Option<u64> {
+        self.encryption_state_confirmed_at.filter(|_| self.encryption_state_synced)
     }
 
     /// Changed for Dirac: whether the homeserver itself gave the known
-    /// encryption state since this client started (see
-    /// [`RoomInfo::mark_encryption_state_confirmed`]).
+    /// encryption state since this client started.
     pub fn encryption_state_confirmed(&self) -> bool {
-        self.encryption_state_synced && self.encryption_state_confirmed
+        self.encryption_state_confirmed_at().is_some()
     }
 
     /// Set the `prev_batch`-token. Returns whether the token has differed and
@@ -1616,7 +1653,8 @@ mod tests {
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,
-            encryption_state_confirmed: false,
+            encryption_state_confirmed_at: None,
+            encryption_confirmation_dropped_at: 0,
             latest_event_value: LatestEventValue::None,
             base_info: Box::new(
                 assign!(BaseRoomInfo::new(), { pinned_events: Some(RoomPinnedEventsEventContent::new(vec![owned_event_id!("$a")]).into()) }),
@@ -2297,7 +2335,7 @@ mod tests {
         assert!(!info.encryption_state_confirmed());
         info.mark_encryption_state_synced();
         assert!(!info.encryption_state_confirmed(), "a sync alone confirms nothing");
-        info.mark_encryption_state_confirmed();
+        info.mark_encryption_state_confirmed(RoomInfo::encryption_moment());
         assert!(info.encryption_state_confirmed());
 
         info.mark_as_joined();
@@ -2306,16 +2344,40 @@ mod tests {
         assert!(!info.encryption_state_confirmed());
 
         info.mark_as_joined();
-        info.mark_encryption_state_confirmed();
+        info.mark_encryption_state_confirmed(RoomInfo::encryption_moment());
         info.mark_encryption_state_missing();
         assert!(!info.encryption_state_confirmed());
 
         // Never stored.
         info.mark_encryption_state_synced();
-        info.mark_encryption_state_confirmed();
+        info.mark_encryption_state_confirmed(RoomInfo::encryption_moment());
         let stored: RoomInfo =
             serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
         assert!(!stored.encryption_state_confirmed());
+    }
+
+    // Changed for Dirac: an answer to a question asked before a change of
+    // membership, or before the state became unknown, is not a confirmation,
+    // even if the membership is the same again when it arrives.
+    #[test]
+    fn test_encryption_state_confirmation_belongs_to_the_moment_asked() {
+        let mut info = RoomInfo::new(room_id!("!enc:server.tld"), RoomState::Joined);
+        info.mark_encryption_state_synced();
+        let asked_at = RoomInfo::encryption_moment();
+        info.mark_as_left();
+        info.mark_as_joined();
+        info.mark_encryption_state_confirmed(asked_at);
+        assert!(!info.encryption_state_confirmed(), "asked before the leave");
+
+        let asked_at = RoomInfo::encryption_moment();
+        info.mark_encryption_state_missing();
+        info.mark_encryption_state_synced();
+        info.mark_encryption_state_confirmed(asked_at);
+        assert!(!info.encryption_state_confirmed(), "asked before the state was unknown");
+
+        let asked_at = RoomInfo::encryption_moment();
+        info.mark_encryption_state_confirmed(asked_at);
+        assert_eq!(info.encryption_state_confirmed_at(), Some(asked_at));
     }
 
     #[test]

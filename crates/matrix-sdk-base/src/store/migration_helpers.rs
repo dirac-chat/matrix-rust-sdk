@@ -111,7 +111,8 @@ impl RoomInfoV1 {
             sync_info,
             encryption_state_synced,
             // Changed for Dirac: never stored.
-            encryption_state_confirmed: false,
+            encryption_state_confirmed_at: None,
+            encryption_confirmation_dropped_at: 0,
             latest_event_value: LatestEventValue::None,
             read_receipts: Default::default(),
             base_info: base_info.migrate(create),

@@ -35,7 +35,7 @@ impl Room {
         let info = self.info.read();
         EncryptionSnapshot {
             state: info.encryption_state(),
-            confirmed: info.encryption_state_confirmed(),
+            confirmed_at: info.encryption_state_confirmed_at(),
         }
     }
 
@@ -52,9 +52,9 @@ impl Room {
 pub struct EncryptionSnapshot {
     /// The encryption state.
     pub state: EncryptionState,
-    /// Whether the homeserver itself, asked since this client started, gave
-    /// that state.
-    pub confirmed: bool,
+    /// When the homeserver itself was asked for that state, if it gave it
+    /// since this client started (see [`crate::RoomInfo::encryption_moment`]).
+    pub confirmed_at: Option<u64>,
 }
 
 /// Represents the state of a room encryption.
