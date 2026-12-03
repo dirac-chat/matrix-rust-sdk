@@ -268,6 +268,10 @@ impl StateLock {
             },
         };
 
+        // A write a cancelled caller left running would otherwise commit
+        // after the clear, and bring back what it clears.
+        EventCacheStoreLockGuard::pending_writes(&guard.store).settled().await;
+
         // Clear all the events.
         guard.store.clear_all_events(room_id).await?;
 
@@ -308,6 +312,10 @@ impl StateLock {
                 tracing_timer,
             },
         };
+
+        // A write a cancelled caller left running would otherwise commit
+        // after the clear, and bring back the forgotten room's events.
+        EventCacheStoreLockGuard::pending_writes(&guard.store).settled().await;
 
         // Clear all the events.
         guard.store.clear_all_events(Some(room_id)).await?;

@@ -2999,6 +2999,45 @@ mod timed_tests {
     }
 
     #[async_test]
+    async fn test_forgetting_a_room_waits_for_the_write_a_cancelled_sync_left() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let ev_a = f.text_msg("a").event_id(event_id!("$a")).into_event();
+
+        // Without the option: the wait is not one of its shortcuts.
+        let event_cache_store = ControlledMemoryStore::new();
+        let (client, room_event_cache, _drop_handles) =
+            client_with_room(&event_cache_store, room_id, false).await;
+
+        // The sync of `$a` is cancelled while its write waits on the store;
+        // the write goes on without it, and will succeed.
+        event_cache_store.block_writes();
+        let cancelled = matrix_sdk_common::executor::spawn({
+            let room_event_cache = room_event_cache.clone();
+            let events = vec![ev_a];
+            async move { sync(&room_event_cache, events, None).await }
+        });
+        event_cache_store.wait_for_write_to_start().await;
+        cancelled.abort();
+        assert!(cancelled.await.is_err(), "the sync was cancelled");
+
+        // The room is forgotten before the write commits. Cleared before it,
+        // the store would get `$a` back.
+        let forget = matrix_sdk_common::executor::spawn({
+            let client = client.clone();
+            async move { client.event_cache().unwrap().forget_room(room_id).await }
+        });
+        matrix_sdk_common::sleep::sleep(std::time::Duration::from_millis(100)).await;
+        event_cache_store.unblock_writes();
+        forget.await.unwrap().unwrap();
+        // The write has ended by now, before the clear or after it.
+        event_cache_store.wait_for_write_to_finish().await;
+
+        let chunks = event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id)).await.unwrap();
+        assert!(chunks.is_empty(), "the forgotten room's events came back: {chunks:?}");
+    }
+
+    #[async_test]
     async fn test_forgetting_a_room_keeps_the_others_to_be_reloaded() {
         let room_id_0 = room_id!("!raclette:patate.ch");
         let room_id_1 = room_id!("!morbiflette:patate.ch");
