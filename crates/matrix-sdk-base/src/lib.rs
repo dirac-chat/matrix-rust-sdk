@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 Damir Jelić
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
@@ -69,7 +70,7 @@ pub use http;
 #[cfg(feature = "e2e-encryption")]
 pub use matrix_sdk_crypto as crypto;
 pub use room::{
-    CallIntentConsensus, EncryptionState, OwnMembership, PredecessorRoom, Room,
+    CallIntentConsensus, EncryptionSnapshot, EncryptionState, OwnMembership, PredecessorRoom, Room,
     RoomCreateWithCreatorEventContent, RoomDisplayName, RoomHero, RoomHeroWithProfile, RoomInfo,
     RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMember, RoomMembersUpdate,
     RoomMemberships, RoomRecencyStamp, RoomState, RoomStateFilter, SuccessorRoom, apply_redaction,

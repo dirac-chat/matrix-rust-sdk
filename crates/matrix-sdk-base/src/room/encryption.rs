@@ -29,11 +29,32 @@ impl Room {
         self.info.read().encryption_state_confirmed()
     }
 
+    /// Changed for Dirac: the encryption state and whether the homeserver
+    /// itself gave it, read together, so that the two belong to one moment.
+    pub fn encryption_snapshot(&self) -> EncryptionSnapshot {
+        let info = self.info.read();
+        EncryptionSnapshot {
+            state: info.encryption_state(),
+            confirmed: info.encryption_state_confirmed(),
+        }
+    }
+
     /// Get the `m.room.encryption` content that enabled end to end encryption
     /// in the room.
     pub fn encryption_settings(&self) -> Option<PossiblyRedactedRoomEncryptionEventContent> {
         self.info.read().base_info.encryption.clone()
     }
+}
+
+/// Changed for Dirac: a room's encryption state and whether the homeserver
+/// itself gave it, read at one moment (see [`Room::encryption_snapshot`]).
+#[derive(Debug)]
+pub struct EncryptionSnapshot {
+    /// The encryption state.
+    pub state: EncryptionState,
+    /// Whether the homeserver itself, asked since this client started, gave
+    /// that state.
+    pub confirmed: bool,
 }
 
 /// Represents the state of a room encryption.

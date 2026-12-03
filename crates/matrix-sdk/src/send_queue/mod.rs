@@ -1468,7 +1468,9 @@ impl RoomSendQueue {
                     // encryption on: an upload started again after a lost
                     // connection can come before sync tells.
                     #[cfg(feature = "e2e-encryption")]
-                    let media_source = if room.confirm_encryption_state().await?.is_encrypted() {
+                    let media_source = if room.confirm_encryption_state().await?
+                        != crate::room::SendingEncryption::ConfirmedPlain
+                    {
                         trace!("upload will be encrypted (encrypted room)");
 
                         let mut cursor = std::io::Cursor::new(data);

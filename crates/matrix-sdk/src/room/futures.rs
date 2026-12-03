@@ -401,7 +401,7 @@ async fn prepare_message_like_event<'a>(
     // Changed for Dirac: a room believed unencrypted from a sync alone is
     // asked about first (see `Room::encryption_state_for_sending`).
     #[cfg(feature = "e2e-encryption")]
-    if room.encryption_state_for_sending().await?.is_encrypted() {
+    if room.encryption_state_for_sending().await? != super::SendingEncryption::ConfirmedPlain {
         Span::current().record("is_room_encrypted", true);
         // Reactions are currently famously not encrypted, skip encrypting
         // them until they are.

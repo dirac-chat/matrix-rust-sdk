@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -34,7 +35,7 @@ pub use call::CallIntentConsensus;
 pub use create::*;
 pub use display_name::{RoomDisplayName, RoomHero, RoomHeroWithProfile};
 pub(crate) use display_name::{RoomSummary, UpdatedRoomDisplayName};
-pub use encryption::EncryptionState;
+pub use encryption::{EncryptionSnapshot, EncryptionState};
 use eyeball::{AsyncLock, SharedObservable};
 use futures_util::{Stream, StreamExt};
 pub use members::{OwnMembership, RoomMember, RoomMembersUpdate, RoomMemberships};
