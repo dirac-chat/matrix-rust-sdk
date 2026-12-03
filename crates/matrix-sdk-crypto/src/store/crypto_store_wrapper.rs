@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{future, ops::Deref, sync::Arc};
 
 use futures_core::Stream;
