@@ -24,6 +24,10 @@ use oauth2_reqwest::ReqwestClient;
 #[derive(Debug, Clone)]
 pub(super) struct OAuthHttpClient {
     pub(super) inner: ReqwestClient,
+    /// The client for requests that carry a body (an authorization code, a
+    /// refresh token, a client registration):
+    /// [`crate::http_client::HttpClient::raw_for_bodies`].
+    pub(super) bodies: ReqwestClient,
     /// Rewrite HTTPS requests to use HTTP instead.
     ///
     /// This is a workaround to bypass some checks that require an HTTPS URL,
@@ -55,7 +59,8 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
                 request
             };
 
-            let response = self.inner.call(request).await?;
+            let client = if request.body().is_empty() { &self.inner } else { &self.bodies };
+            let response = client.call(request).await?;
 
             Ok(response)
         })
@@ -112,7 +117,53 @@ mod tests {
 
     use oauth2::{RequestTokenError, basic::BasicErrorResponse};
 
-    use super::{check_http_response_json_content_type, check_http_response_status_code};
+    use matrix_sdk_test::async_test;
+    use oauth2::AsyncHttpClient;
+    use oauth2_reqwest::ReqwestClient;
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method},
+    };
+
+    use super::{
+        OAuthHttpClient, check_http_response_json_content_type, check_http_response_status_code,
+    };
+
+    #[async_test]
+    async fn test_a_request_with_a_body_goes_over_the_client_for_bodies() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("user-agent", "bodies"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(header("user-agent", "plain"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let agent = |name: &str| {
+            ReqwestClient::from(reqwest::Client::builder().user_agent(name).build().unwrap())
+        };
+        let client = OAuthHttpClient {
+            inner: agent("plain"),
+            bodies: agent("bodies"),
+            insecure_rewrite_https_to_http: false,
+        };
+        let request = |method: &str, body: &[u8]| {
+            http::Request::builder()
+                .method(method)
+                .uri(format!("{}/token", server.uri()))
+                .body(body.to_vec())
+                .unwrap()
+        };
+        let token = client.call(request("POST", b"code=secret")).await.unwrap();
+        assert_eq!(token.status(), 200);
+        let metadata = client.call(request("GET", b"")).await.unwrap();
+        assert_eq!(metadata.status(), 200);
+    }
 
     #[test]
     fn test_check_http_response_status_code() {

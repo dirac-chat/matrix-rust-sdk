@@ -307,6 +307,7 @@ impl OAuth {
     pub(crate) fn new(client: Client) -> Self {
         let http_client = OAuthHttpClient {
             inner: ReqwestClient::from(client.inner.http_client.inner.clone()),
+            bodies: ReqwestClient::from(client.inner.http_client.raw_for_bodies().clone()),
             #[cfg(test)]
             insecure_rewrite_https_to_http: false,
         };
