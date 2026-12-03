@@ -989,6 +989,7 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             sender_profile,
             timestamp,
             identifier: TimelineEventItemId::EventId(redacted.clone()),
+            original_json: None,
         };
 
         Self::maybe_update_responses(self.meta, self.items, &redacted, embedded_event);

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::time::Duration;
 
 use assert_matches::assert_matches;
@@ -469,6 +470,71 @@ async fn test_fetch_details_poll() {
             "What is the best color? A. Red, B. Blue, C. Green"
         );
     }
+}
+
+#[async_test]
+async fn test_fetch_details_poll_end() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room = server.sync_joined_room(&client, room_id).await;
+
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let timeline = room.timeline().await.unwrap();
+    let (_, mut timeline_stream) = timeline.subscribe().await;
+
+    let f = EventFactory::new();
+    let replied_to_event_id = event_id!("$end");
+    let response_event_id = event_id!("$response");
+
+    // The reply is to a poll's end, which isn't in the timeline.
+    server
+        .mock_room_event()
+        .match_event_id()
+        .ok(f
+            .poll_end("The poll has ended", event_id!("$poll"))
+            .sender(User::Alice)
+            .event_id(replied_to_event_id)
+            .into())
+        .mock_once()
+        .mount()
+        .await;
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(
+                f.text_msg("so it's red")
+                    .reply_to(replied_to_event_id)
+                    .sender(User::Bob)
+                    .event_id(response_event_id),
+            ),
+        )
+        .await;
+    assert_let_timeout!(Some(_) = timeline_stream.next());
+
+    timeline.fetch_details_for_event(response_event_id).await.unwrap();
+
+    assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
+    assert_let!(Some(VectorDiff::Set { value, .. }) = timeline_updates.last());
+    assert_let!(
+        TimelineItemContent::MsgLike(MsgLikeContent { in_reply_to: Some(in_reply_to), .. }) =
+            value.as_event().unwrap().content()
+    );
+
+    // The end is available, as the item a poll's end has of its own, with the
+    // event it came from.
+    assert_let!(TimelineDetails::Ready(replied_to) = &in_reply_to.event);
+    assert_eq!(replied_to.sender, User::Alice);
+    assert_let!(
+        TimelineItemContent::MsgLike(MsgLikeContent { kind: MsgLikeKind::Other(other), .. }) =
+            &replied_to.content
+    );
+    assert_eq!(other.event_type().to_string(), "org.matrix.msc3381.poll.end");
+    let original = replied_to.original_json.as_ref().unwrap();
+    assert!(original.json().get().contains("The poll has ended"));
 }
 
 #[async_test]

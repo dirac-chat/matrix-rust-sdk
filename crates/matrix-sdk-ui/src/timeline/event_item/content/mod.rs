@@ -189,7 +189,12 @@ impl TimelineItemContent {
         )
         .await;
         match actions.as_slice() {
-            [TimelineAction::AddItem { content }] => Some(content.clone()),
+            // A poll end also has an item of its own.
+            [TimelineAction::AddItem { content }]
+            | [
+                TimelineAction::HandleAggregation { kind: HandleAggregationKind::PollEnd, .. },
+                TimelineAction::AddItem { content },
+            ] => Some(content.clone()),
             [
                 TimelineAction::AddItem { content },
                 TimelineAction::HandleAggregation {
