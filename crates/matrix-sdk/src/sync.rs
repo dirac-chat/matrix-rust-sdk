@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -151,6 +152,9 @@ impl Client {
         &self,
         response: sync_events::v3::Response,
     ) -> Result<BaseSyncResponse> {
+        // Changed for Dirac: taken in until the event cache holds it too.
+        let applying = self.applying_sync();
+
         subscribe_to_room_latest_events(
             self,
             response.rooms.join.keys().chain(response.rooms.leave.keys()),
@@ -168,6 +172,7 @@ impl Client {
         if let Some(event_cache) = self.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+        drop(applying);
 
         // Finally, let's call the sync response handler.
         self.call_sync_response_handlers(&response).await?;

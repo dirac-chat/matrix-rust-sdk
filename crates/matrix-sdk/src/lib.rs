@@ -79,7 +79,7 @@ pub use client::homeserver_capabilities::HomeserverCapabilities;
 pub mod search_index;
 pub use client::{
     Client, ClientBuildError, ClientBuilder, LoopCtrl, ServerVendorInfo, SessionChange, StoreSizes,
-    TileServerInfo, ToDeviceMessage, WeakClient, sanitize_server_name,
+    SyncApplied, TileServerInfo, ToDeviceMessage, WeakClient, sanitize_server_name,
 };
 // Changed for Dirac: held while an encrypted room is being created.
 pub use client::{EncryptedCreateGuard, EncryptionWriteGuard};

@@ -96,7 +96,9 @@ use ruma::{
     time::Instant,
 };
 use serde::de::DeserializeOwned;
-use tokio::sync::{Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel};
+use tokio::sync::{
+    Mutex, OnceCell, RwLock, RwLockReadGuard, broadcast, mpsc::unbounded_channel, watch,
+};
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 use url::Url;
 
@@ -413,6 +415,10 @@ pub(crate) struct ClientInner {
     /// sync response.
     pub(crate) room_updates_sender: broadcast::Sender<RoomUpdates>,
 
+    /// Changed for Dirac: how far the sync responses have been taken in; see
+    /// [`SyncApplied`].
+    pub(crate) sync_applied: watch::Sender<SyncApplied>,
+
     /// Whether the client should update its homeserver URL with the discovery
     /// information present in the login response.
     respect_login_well_known: bool,
@@ -554,6 +560,7 @@ impl ClientInner {
             // A single `RoomUpdates` is sent once per sync, so we assume that
             // 32 is sufficient ballast for all observers to catch up.
             room_updates_sender: broadcast::Sender::new(32),
+            sync_applied: watch::Sender::new(SyncApplied::default()),
             respect_login_well_known,
             well_known_lookup_disabled: StdRwLock::new(well_known_lookup_disabled),
             sync_beat: event_listener::Event::new(),
@@ -1555,6 +1562,23 @@ impl Client {
     /// a sync response.
     pub fn subscribe_to_all_room_updates(&self) -> broadcast::Receiver<RoomUpdates> {
         self.inner.room_updates_sender.subscribe()
+    }
+
+    /// Changed for Dirac: how far the sync responses have been taken in. A
+    /// response is applied once the room infos, the receipts and the event
+    /// cache all hold it, before its event handlers run; one that brings
+    /// nothing, or only receipts, counts too.
+    pub fn sync_applied(&self) -> watch::Receiver<SyncApplied> {
+        self.inner.sync_applied.subscribe()
+    }
+
+    /// Changed for Dirac: marks a sync response as being taken in until the
+    /// returned guard is dropped. Public for tests that hold a response
+    /// between the room infos and the event cache.
+    #[doc(hidden)]
+    pub fn applying_sync(&self) -> ApplyingSync {
+        self.inner.sync_applied.send_modify(|state| state.applying += 1);
+        ApplyingSync { sender: self.inner.sync_applied.clone() }
     }
 
     /// Subscribe to the custom to-device messages received by this client.
@@ -7339,5 +7363,32 @@ pub(crate) mod tests {
 
         assert_next_eq_with_timeout!(stream, 6, 300 ms);
         assert_pending!(stream);
+    }
+}
+
+/// Changed for Dirac: how far the sync responses have been taken in
+/// ([`Client::sync_applied`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SyncApplied {
+    /// How many responses were taken in so far, whole or failed.
+    pub applied: u64,
+    /// How many responses are being taken in now: the room infos may hold
+    /// one the event cache does not hold yet.
+    pub applying: u32,
+}
+
+/// Changed for Dirac: a sync response being taken in; dropping it marks the
+/// response as applied, also when taking it in failed.
+#[derive(Debug)]
+pub struct ApplyingSync {
+    sender: watch::Sender<SyncApplied>,
+}
+
+impl Drop for ApplyingSync {
+    fn drop(&mut self) {
+        self.sender.send_modify(|state| {
+            state.applying = state.applying.saturating_sub(1);
+            state.applied += 1;
+        });
     }
 }

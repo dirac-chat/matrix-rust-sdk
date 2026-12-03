@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{assert_matches, collections::BTreeSet, pin::pin, time::Duration};
 
 use futures_util::StreamExt;
@@ -2663,4 +2664,51 @@ async fn test_sync_loop_without_throttling() {
     })
     .await
     .expect("syncs should not have been throttled");
+}
+
+/// Changed for Dirac: a sync response is applied only once the event cache
+/// holds it as well as the room infos, which tell of it first; a response
+/// that brings nothing is applied too.
+#[async_test]
+async fn test_sync_applied_once_the_event_cache_holds_the_response() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = ruma::room_id!("!applied:example.org");
+    server.sync_joined_room(&client, room_id).await;
+    let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+    assert_eq!(client.sync_applied().borrow().applying, 0);
+
+    let mut notable = client.room_info_notable_update_receiver();
+    let watcher = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            loop {
+                let update = notable.recv().await.unwrap();
+                if update.room_id != room_id {
+                    continue;
+                }
+                let seen = *client.sync_applied().borrow();
+                client.sync_applied().wait_for(|state| state.applying == 0).await.unwrap();
+                let held = cache.find_event(event_id!("$applied")).await.unwrap().is_some();
+                return (seen, held);
+            }
+        })
+    };
+    let f = EventFactory::new().room(room_id).sender(ruma::user_id!("@friend:example.org"));
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("hello").event_id(event_id!("$applied"))),
+        )
+        .await;
+    let (seen, held) = watcher.await.unwrap();
+    assert_eq!(seen.applying, 1, "the room infos told of the response while it was taken in");
+    assert!(held, "the event cache holds the response once it is applied");
+
+    let before = client.sync_applied().borrow().applied;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+    let after = *client.sync_applied().borrow();
+    assert_eq!(after.applied, before + 1);
+    assert_eq!(after.applying, 0);
 }

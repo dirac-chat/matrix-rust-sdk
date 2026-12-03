@@ -343,11 +343,15 @@ pub(crate) struct SlidingSyncResponseProcessor {
     client: Client,
     to_device_events: Vec<ProcessedToDeviceEvent>,
     response: Option<SyncResponse>,
+    /// Changed for Dirac: the response is being taken in until the event
+    /// cache holds it too.
+    applying: Option<crate::client::ApplyingSync>,
 }
 
 impl SlidingSyncResponseProcessor {
     pub fn new(client: Client) -> Self {
-        Self { client, to_device_events: Vec::new(), response: None }
+        let applying = Some(client.applying_sync());
+        Self { client, to_device_events: Vec::new(), response: None, applying }
     }
 
     #[cfg(feature = "e2e-encryption")]
@@ -441,6 +445,7 @@ impl SlidingSyncResponseProcessor {
         if let Some(event_cache) = self.client.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+        self.applying.take();
 
         // Finally, let's call the sync response handler.
         self.client.call_sync_response_handlers(&response).await?;
