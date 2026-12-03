@@ -77,15 +77,23 @@ pub async fn update_joined_room(
     )
     .await?;
 
-    // Changed for Dirac: read against the receipts stored before this
-    // response.
-    let own_reads = crate::sync::OwnReads::of_ephemeral(
-        state_store,
-        room_id,
-        room.own_user_id(),
-        &joined_room.ephemeral.events,
-    )
-    .await;
+    // Changed for Dirac: the account's receipts once this response's are taken
+    // in: the read position the homeserver's counts describe.
+    let given = &joined_room.unread_notifications;
+    let receipts = crate::sync::ReadAt::last_receipts(&joined_room.ephemeral.events);
+    let counted = given.highlight_count.is_some() || given.notification_count.is_some();
+    let named = receipts
+        .as_ref()
+        .is_some_and(|content| crate::sync::ReadAt::named_in(content, room.own_user_id()));
+    let read_at = if counted || named {
+        let at =
+            crate::sync::ReadAt::after(state_store, room_id, room.own_user_id(), receipts.as_ref())
+                .await?;
+        room_info.set_own_read_at(at.clone());
+        at
+    } else {
+        Default::default()
+    };
     ephemeral_events::dispatch(context, &joined_room.ephemeral.events, room_id);
 
     if joined_room.timeline.limited {
@@ -136,7 +144,7 @@ pub async fn update_joined_room(
 
     updated_members_in_room.insert(room_id.to_owned(), new_user_ids);
 
-    room_info.update_given_notification_counts(&joined_room.unread_notifications, own_reads);
+    room_info.update_given_notification_counts(&joined_room.unread_notifications, &read_at);
     let notification_count = joined_room.unread_notifications.into();
     room_info.update_notification_count(notification_count);
 

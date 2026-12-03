@@ -219,7 +219,14 @@ impl Room {
     /// gave them, field by field: `None` for a count it never gave, where
     /// [`Self::unread_notification_counts`] has a zero.
     pub fn given_notification_counts(&self) -> GivenNotificationCounts {
-        self.info.read().given_notification_counts
+        self.info.read().given_notification_counts.clone()
+    }
+
+    /// Changed for Dirac: the account's own receipts for the room as the
+    /// responses last told of them, for
+    /// [`crate::sync::ReadAt::passed_by`].
+    pub fn own_read_at(&self) -> crate::sync::ReadAt {
+        self.info.read().own_read_at.clone()
     }
 
     /// Get the number of unread messages (computed client-side).

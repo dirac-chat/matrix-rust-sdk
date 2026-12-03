@@ -628,6 +628,11 @@ pub struct RoomInfo {
     #[serde(default, skip_serializing_if = "GivenNotificationCounts::is_unknown")]
     pub(crate) given_notification_counts: GivenNotificationCounts,
 
+    /// Changed for Dirac: the account's own receipts for the room, as the
+    /// responses last told of them; see [`crate::sync::ReadAt`].
+    #[serde(default, skip_serializing_if = "crate::sync::ReadAt::is_none")]
+    pub(crate) own_read_at: crate::sync::ReadAt,
+
     /// The summary of this room.
     pub(crate) summary: RoomSummary,
 
@@ -715,6 +720,7 @@ impl RoomInfo {
             room_state,
             notification_counts: Default::default(),
             given_notification_counts: Default::default(),
+            own_read_at: Default::default(),
             summary: Default::default(),
             members_synced: false,
             last_prev_batch: None,
@@ -1035,14 +1041,20 @@ impl RoomInfo {
     }
 
     /// Changed for Dirac: takes in the counts a response gives, field by
-    /// field, and keeps those it leaves out, but for those the account's own
-    /// reads in the response retire; see [`GivenNotificationCounts`].
+    /// field, each with the read position `at` it describes, and keeps those
+    /// it leaves out; see [`GivenNotificationCounts`].
     pub fn update_given_notification_counts(
         &mut self,
         given: &RumaUnreadNotificationsCount,
-        reads: crate::sync::OwnReads,
+        at: &crate::sync::ReadAt,
     ) {
-        self.given_notification_counts.take_given(given, reads);
+        self.given_notification_counts.take_given(given, at);
+    }
+
+    /// Changed for Dirac: the account's own receipts for the room, as a
+    /// response tells of them.
+    pub fn set_own_read_at(&mut self, at: crate::sync::ReadAt) {
+        self.own_read_at = at;
     }
 
     /// Update the RoomSummary from a Ruma `RoomSummary`.
@@ -1669,6 +1681,7 @@ mod tests {
                 notification_count: 2,
             },
             given_notification_counts: Default::default(),
+            own_read_at: Default::default(),
             summary: RoomSummary {
                 room_heroes: vec![RoomHero {
                     user_id: owned_user_id!("@somebody:example.org"),

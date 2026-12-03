@@ -2333,6 +2333,60 @@ mod tests {
     }
 }
 
+/// Changed for Dirac: the read position the counts a homeserver gives
+/// describe.
+#[cfg(test)]
+mod given_counts_tests {
+    use matrix_sdk_test::{async_test, ruma_response_from_json};
+    use ruma::{
+        event_id,
+        events::receipt::{ReceiptThread, ReceiptType},
+        room_id,
+    };
+    use serde_json::json;
+
+    use crate::test_utils::logged_in_base_client;
+
+    /// A response of classic sync with several receipt events for a room:
+    /// the counts it gives describe the position the store keeps, that of the
+    /// last one.
+    #[async_test]
+    async fn test_given_counts_of_classic_sync_go_by_the_receipts_the_store_keeps() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!room:example.org");
+        let me = client.session_meta().expect("logged in").user_id.to_owned();
+        let receipt = |event_id: &str| {
+            json!({
+                "type": "m.receipt",
+                "content": { event_id: { "m.read": { me.as_str(): { "ts": 1 } } } },
+            })
+        };
+        let response = ruma_response_from_json(&json!({
+            "next_batch": "s1",
+            "rooms": { "join": { room_id: {
+                "ephemeral": { "events": [receipt("$first"), receipt("$last")] },
+                "unread_notifications": { "notification_count": 2, "highlight_count": 0 },
+            } } },
+        }));
+        client.receive_sync_response(response).await.unwrap();
+        let stored = client
+            .state_store()
+            .get_user_room_receipt_event(
+                room_id,
+                ReceiptType::Read,
+                &ReceiptThread::Unthreaded,
+                &me,
+            )
+            .await
+            .unwrap()
+            .map(|(event_id, _)| event_id);
+        let given = client.get_room(room_id).expect("found room").given_notification_counts();
+        assert_eq!(given.notification_count, Some(2));
+        assert_eq!(given.notification_read_at.public, stored);
+        assert_eq!(given.notification_read_at.public.as_deref(), Some(event_id!("$last")));
+    }
+}
+
 #[cfg(test)]
 mod own_membership_tests {
     use matrix_sdk_test::async_test;
