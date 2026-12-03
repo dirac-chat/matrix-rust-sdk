@@ -458,7 +458,9 @@ impl VerificationRequest {
     /// Changed for Dirac: takes up a scanned code. The request may have moved
     /// on while the code was read, to a cancel or to a method the other side
     /// chose: it is checked again under the lock that commits the scan, and
-    /// nothing is kept when it did.
+    /// nothing is kept when it did. The scan is kept once the lock is
+    /// released: keeping it may cancel the request, see
+    /// [`VerificationCache::insert()`].
     #[cfg(feature = "qrcode")]
     fn commit_scan(
         &self,
@@ -469,6 +471,8 @@ impl VerificationRequest {
         if !guard.open_to_our_method() {
             return None;
         }
+        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
+        drop(guard);
 
         // We may have previously started our own QR verification (e.g. two
         // devices displaying QR code at the same time), so we need to replace
@@ -482,8 +486,6 @@ impl VerificationRequest {
         } else {
             self.verification_cache.insert_qr(qr_verification.clone());
         }
-
-        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
 
         Some(qr_verification)
     }
@@ -894,11 +896,15 @@ impl VerificationRequest {
         // Changed for Dirac: the request may have moved on while the
         // comparison was made, to a cancel or to a method the other side
         // chose. It is checked again under the lock that commits the start,
-        // and nothing is kept or sent when it did.
+        // and nothing is kept or sent when it did. The comparison is kept
+        // once the lock is released: keeping it may cancel the request, see
+        // `VerificationCache::insert()`.
         let mut guard = self.inner.write();
         if !guard.open_to_our_method() {
             return None;
         }
+        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
+        drop(guard);
 
         // We may have previously started QR verification and generated a QR
         // code. If we now switch to SAS flow, the previous verification has to
@@ -937,8 +943,6 @@ impl VerificationRequest {
                 RoomMessageRequest { room_id, txn_id: TransactionId::new(), content }.into()
             }
         };
-
-        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
 
         Some((sas, request))
     }
@@ -2448,6 +2452,68 @@ mod tests {
         assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
         assert!(alice_request.verification_cache.get_qr(bob_id(), "TEST_FLOW_ID").is_none());
         assert_matches!(alice_request.state(), VerificationRequestState::Cancelled(_));
+    }
+
+    /// Changed for Dirac: Alice starts comparing emoji with Bob in a request
+    /// while a comparison in another request with him goes on. Both are
+    /// cancelled, as always, and the start comes back: keeping it cancels the
+    /// request it belongs to, which used to wait on the lock the start held.
+    #[async_test]
+    async fn test_start_while_another_comparison_with_the_user_goes_on_cancels_both() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let methods = vec![VerificationMethod::SasV1];
+        let cache = VerificationCache::new();
+
+        let mut requests = Vec::new();
+        for flow_id in ["FIRST_FLOW_ID", "SECOND_FLOW_ID"] {
+            let bob_request = VerificationRequest::new(
+                VerificationCache::new(),
+                bob_store.clone(),
+                FlowId::ToDevice(flow_id.into()),
+                alice_id(),
+                vec![],
+                Some(methods.clone()),
+            );
+            let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
+            let content = RequestContent::try_from(&content).unwrap();
+            let device_data = alice_store
+                .get_device(bob_id(), content.from_device())
+                .await
+                .unwrap()
+                .expect("Bob's device should be known");
+            let alice_request = VerificationRequest::from_request(
+                cache.clone(),
+                alice_store.clone(),
+                bob_id(),
+                bob_request.flow_id().clone(),
+                &content,
+                device_data,
+            );
+            do_accept_request(
+                &alice_request,
+                alice_device_data.clone(),
+                &bob_request,
+                Some(methods.clone()),
+            );
+            requests.push(alice_request);
+        }
+        let second = requests.pop().unwrap();
+        let first = requests.pop().unwrap();
+        let (first_sas, _) = first.start_sas().await.unwrap().unwrap();
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let starting = second.clone();
+        std::thread::spawn(move || {
+            let started = futures_executor::block_on(starting.start_sas());
+            sender.send(started.map(|s| s.is_some())).unwrap();
+        });
+        let started = receiver.recv_timeout(Duration::from_secs(10));
+        assert_matches!(started, Ok(Ok(true)), "the start should come back");
+
+        assert!(first_sas.is_cancelled());
+        assert!(cache.get_sas(bob_id(), "SECOND_FLOW_ID").unwrap().is_cancelled());
+        assert!(second.is_cancelled());
     }
 
     /// Changed for Dirac: once the other side started comparing emoji, this
