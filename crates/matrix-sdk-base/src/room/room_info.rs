@@ -1035,9 +1035,14 @@ impl RoomInfo {
     }
 
     /// Changed for Dirac: takes in the counts a response gives, field by
-    /// field, and keeps those it leaves out; see [`GivenNotificationCounts`].
-    pub fn update_given_notification_counts(&mut self, given: &RumaUnreadNotificationsCount) {
-        self.given_notification_counts.take_given(given);
+    /// field, and keeps those it leaves out, but for those the account's own
+    /// reads in the response retire; see [`GivenNotificationCounts`].
+    pub fn update_given_notification_counts(
+        &mut self,
+        given: &RumaUnreadNotificationsCount,
+        reads: crate::sync::OwnReads,
+    ) {
+        self.given_notification_counts.take_given(given, reads);
     }
 
     /// Update the RoomSummary from a Ruma `RoomSummary`.
