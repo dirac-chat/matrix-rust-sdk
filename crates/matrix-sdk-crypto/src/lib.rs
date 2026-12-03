@@ -27,6 +27,13 @@ mod error;
 mod file_encryption;
 mod gossiping;
 mod identities;
+/// Changed for Dirac: the archive of the device's own cross-signing
+/// identities, see [`OlmMachine::identity_archive_state()`].
+pub mod identity_archive {
+    pub use crate::identities::kept::{
+        ArchiveState, AttemptState, Ended, MAX_AGE, Origin, RetiredBy, Status,
+    };
+}
 mod machine;
 pub mod olm;
 pub mod secret_storage;

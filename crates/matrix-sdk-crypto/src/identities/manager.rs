@@ -455,11 +455,11 @@ impl IdentityManager {
     /// Otherwise, assuming we do have a private master cross-signing key, we
     /// mark the public identity as verified.
     ///
-    /// Changed for Dirac: decided on this answer alone, with the kept set,
-    /// see `identities::kept`. Keys of the served identity that are kept are
-    /// put in use, after the installed ones are kept; installed keys are kept
-    /// before they are cleared; and if the kept set cannot be read, nothing
-    /// changes.
+    /// Changed for Dirac: decided on this answer alone, with the archive of
+    /// our identities, see `identities::kept`: what is served puts archived
+    /// keys in use only for the open reset attempt or the active identity,
+    /// installed keys are archived before they are cleared, and if the
+    /// archive cannot be read, nothing changes.
     ///
     /// # Returns
     ///
@@ -475,47 +475,27 @@ impl IdentityManager {
         let private_identity = self.store.private_identity();
         let mut private_identity = private_identity.lock().await;
 
-        // Changed for Dirac: the keys in use for the served identity are those
-        // with the most of its private keys, installed or kept.
-        let served = kept::Parts::served(identity);
-        let installed = kept::Parts::of(&private_identity).await;
-        let installed_serve = installed.serve(&served);
-        let found = match kept::find(&self.store, identity).await {
-            Ok(found) => found,
+        match kept::decide(&self.store, identity, &private_identity).await {
             Err(error) => {
-                warn!(?error, "Couldn't read the kept identities, leaving ours as it is");
+                warn!(?error, "Couldn't read the identity archive, leaving ours as it is");
                 return None;
             }
-        };
-        let in_use = if installed_serve { installed.count() } else { 0 };
-        if let Some(found) = found.filter(|found| found.parts.count() > in_use) {
-            if let Err(error) = kept::keep(&self.store, &private_identity).await {
-                warn!(?error, "Couldn't keep our identity before another one, leaving it");
-                return None;
+            Ok(kept::Decision::Install { identity: archived, owe }) => {
+                let master_key = kept::Parts::of(&archived).await.master().map(ToOwned::to_owned);
+                if owe
+                    && let Some(master_key) = master_key.as_deref()
+                    && let Err(error) = kept::owe_signatures(&self.store, master_key).await
+                {
+                    warn!(?error, "Couldn't note the signatures an archived identity owes");
+                }
+                info!(?master_key, "Putting archived keys of the served identity in use");
+                *private_identity = archived;
+                if private_identity.has_master_key().await && !identity.is_verified() {
+                    identity.mark_as_verified();
+                }
+                return Some((*private_identity).clone());
             }
-            if !found.completed
-                && let Some(master_key) = found.parts.master()
-                && let Err(error) = kept::owe_signatures(&self.store, master_key).await
-            {
-                warn!(?error, "Couldn't note the signatures a kept identity owes");
-            }
-            info!(
-                master_key = ?found.parts.master(),
-                "The homeserver serves an identity whose keys are kept, using them"
-            );
-            *private_identity = found.identity;
-            if private_identity.has_master_key().await && !identity.is_verified() {
-                identity.mark_as_verified();
-            }
-            return Some((*private_identity).clone());
-        }
-
-        if !installed_serve && installed.count() > 0 {
-            // Changed for Dirac: kept before upstream clears them.
-            if let Err(error) = kept::keep(&self.store, &private_identity).await {
-                warn!(?error, "Couldn't keep our identity before clearing it, leaving it");
-                return None;
-            }
+            Ok(kept::Decision::Keep | kept::Decision::Clear) => {}
         }
 
         let result = private_identity.clear_if_differs(identity).await;

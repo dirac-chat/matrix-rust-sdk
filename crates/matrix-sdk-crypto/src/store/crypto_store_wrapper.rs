@@ -63,6 +63,9 @@ pub(crate) struct CryptoStoreWrapper {
 
     /// Changed for Dirac: see [`CryptoStoreWrapper::lock_kept_identities()`].
     kept_identities: Mutex<()>,
+    /// Changed for Dirac: how far the identity archive's clock is ahead of
+    /// the system's, in milliseconds, see `identities::kept`. Tests move it.
+    archive_clock_offset: std::sync::atomic::AtomicU64,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -100,6 +103,7 @@ impl CryptoStoreWrapper {
             historic_room_key_bundles_broadcaster,
             secret_requests: Mutex::new(()),
             kept_identities: Mutex::new(()),
+            archive_clock_offset: Default::default(),
         }
     }
 
@@ -117,6 +121,28 @@ impl CryptoStoreWrapper {
     /// identity's lock where both are held, and never across a network call.
     pub(crate) async fn lock_kept_identities(&self) -> MutexGuard<'_, ()> {
         self.kept_identities.lock().await
+    }
+
+    /// Changed for Dirac: the account's user ID.
+    pub(crate) fn user_id(&self) -> &UserId {
+        &self.user_id
+    }
+
+    /// Changed for Dirac: this device's ID.
+    pub(crate) fn device_id(&self) -> &DeviceId {
+        &self.device_id
+    }
+
+    /// Changed for Dirac: how far the identity archive's clock is ahead of
+    /// the system's, in milliseconds.
+    pub(crate) fn archive_clock_offset(&self) -> u64 {
+        self.archive_clock_offset.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Changed for Dirac: moves the identity archive's clock forward.
+    pub(crate) fn advance_archive_clock(&self, by: std::time::Duration) {
+        self.archive_clock_offset
+            .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Save the set of changes to the store.

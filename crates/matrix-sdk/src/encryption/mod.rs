@@ -48,6 +48,7 @@ use matrix_sdk_base::{
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
     crypto::{
         CrossSigningBootstrapRequests, OlmMachine, UncommittedCrossSigningReset,
+        identity_archive::Ended as AttemptEnded,
         secret_storage::SecretStorageKey,
         store::{
             LockableCryptoStore, SecretImportError,
@@ -63,7 +64,10 @@ use matrix_sdk_base::{
     sleep::sleep,
     timeout::timeout,
 };
-use matrix_sdk_common::{executor::spawn, locks::Mutex as StdMutex};
+use matrix_sdk_common::{
+    executor::{JoinHandle, spawn},
+    locks::Mutex as StdMutex,
+};
 use ruma::{
     DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
     UserId,
@@ -135,7 +139,7 @@ use matrix_sdk_base::crypto::OlmMachineBuilder;
 pub use matrix_sdk_base::crypto::{
     CrossSigningStatus, CryptoStoreError, DecryptorError, EventError, KeyExportError, LocalTrust,
     MediaEncryptionInfo, MegolmError, OlmError, RoomKeyImportResult, SessionCreationError,
-    SignatureError, VERSION,
+    SignatureError, VERSION, identity_archive,
     olm::{
         SessionCreationError as MegolmSessionCreationError,
         SessionExportError as OlmSessionExportError,
@@ -144,7 +148,6 @@ pub use matrix_sdk_base::crypto::{
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 
-#[cfg(feature = "experimental-send-custom-to-device")]
 use crate::config::RequestConfig;
 pub use crate::error::RoomKeyImportError;
 
@@ -246,19 +249,11 @@ pub(crate) struct EncryptionData {
     pub secrets_retry_cap: StdMutex<Duration>,
 }
 
-/// Changed for Dirac: the identity resets and setups on this device, and the
-/// `/keys/query` answers that may settle the kept identities, see
-/// `matrix_sdk_base::crypto::identities::kept` (the keyring). They don't
-/// outlive the app, so they are kept in memory.
+/// Changed for Dirac: the identity resets and setups on this device, see
+/// `matrix_sdk_base::crypto::identity_archive`. They don't outlive the app,
+/// so they are kept in memory.
 #[derive(Debug, Default)]
 pub(crate) struct ResetActivity {
-    /// The number of `/keys/query` requests sent, see
-    /// [`ResetActivity::next_query()`].
-    queries: AtomicU64,
-    /// An identity this device completed that an answer served, with the
-    /// number of queries sent when that answer was read: an answer to a
-    /// query sent later that still serves it settles the kept identities.
-    served: StdMutex<Option<(String, u64)>>,
     /// Held while a reset or a setup is started or its keys uploaded: one at
     /// a time on this device.
     serial: Arc<Mutex<()>>,
@@ -282,36 +277,6 @@ impl ResetActivity {
     /// Whether the reset with the given number is the latest one started.
     fn is_latest(&self, generation: u64) -> bool {
         self.generation.load(Ordering::SeqCst) == generation
-    }
-
-    /// Number a `/keys/query` request about to be sent.
-    fn next_query(&self) -> u64 {
-        self.queries.fetch_add(1, Ordering::SeqCst) + 1
-    }
-
-    /// An answer to the query with the given number served the completed
-    /// identity with the given master key. Whether an earlier answer served
-    /// it, read before this query was sent: then the kept identities are
-    /// settled. Otherwise this answer is the first.
-    fn served_twice(&self, master_key: &str, query: u64) -> bool {
-        let mut served = self.served.lock();
-        match served.as_ref() {
-            Some((key, read_at)) if key == master_key && query > *read_at => {
-                *served = None;
-                true
-            }
-            Some((key, _)) if key == master_key => false,
-            _ => {
-                *served = Some((master_key.to_owned(), self.queries.load(Ordering::SeqCst)));
-                false
-            }
-        }
-    }
-
-    /// An answer served something else than the completed identity noted by
-    /// [`ResetActivity::served_twice()`]: the count starts again.
-    fn served_other(&self) {
-        *self.served.lock() = None;
     }
 }
 
@@ -518,7 +483,7 @@ impl CrossSigningResetHandle {
     async fn upload_keys(
         &self,
         request: answered_signing_keys_upload::Request,
-        config: Option<crate::config::RequestConfig>,
+        config: Option<RequestConfig>,
     ) -> Result<Option<Result<(), HttpError>>> {
         {
             let inner = self.inner.lock().await;
@@ -585,12 +550,12 @@ impl CrossSigningResetHandle {
         // Someone waits on a user-interactive authentication's answer: a limit
         // the homeserver sets comes back at once instead of being waited out.
         // An OAuth 2.0 approval is polled, and keeps the client's retries.
-        let request_config = match self.auth_type {
-            CrossSigningResetAuthType::Uiaa(_) => {
-                Some(self.client.request_config().disable_retry())
-            }
-            CrossSigningResetAuthType::OAuth(_) => None,
-        };
+        //
+        // Changed for Dirac: either way, each upload is sent once: not again
+        // after a transient error, nor after a token refresh, see
+        // `RequestConfig::no_replay()`. The approval poll below is the only
+        // repeat.
+        let request_config = Some(self.client.request_config().no_replay());
 
         let uploaded = timeout(
             async {
@@ -687,6 +652,9 @@ impl CrossSigningResetHandle {
     /// earlier attempt of the same keys may still have reached it.
     async fn settle_failed_upload(&self, error: &HttpError) -> Result<bool> {
         if is_refusal(error) {
+            if let Some(handle) = self.inner.lock().await.as_ref() {
+                handle.end(AttemptEnded::Refused).await?;
+            }
             return Ok(false);
         }
 
@@ -704,11 +672,17 @@ impl CrossSigningResetHandle {
 
     /// Cancel the ongoing identity reset process
     ///
-    /// Changed for Dirac: the keys won't be uploaded again. Those of an upload
-    /// that went out stay kept, see `matrix_sdk_base::crypto::identities::kept`.
+    /// Changed for Dirac: the keys won't be uploaded again, and the attempt
+    /// is closed: those of an upload that went out stay archived, and only a
+    /// verification puts them in use, see
+    /// `matrix_sdk_base::crypto::identity_archive`.
     pub async fn cancel(&self) {
         *self.is_cancelled.lock().await = true;
-        self.inner.lock().await.take();
+        if let Some(handle) = self.inner.lock().await.take()
+            && let Err(error) = handle.end(AttemptEnded::Cancelled).await
+        {
+            warn!("Couldn't close the canceled reset attempt: {error:?}");
+        }
     }
 }
 
@@ -1066,10 +1040,8 @@ impl Client {
     ///
     /// Changed for Dirac: what the answer serves of our own identity decides
     /// which private keys are in use, in the `OlmMachine`, on this answer
-    /// alone, see `matrix_sdk_base::crypto::identities::kept`. Two answers,
-    /// the second to a query sent after the first was read, that serve an
-    /// identity this device completed settle the kept identities, and the
-    /// signatures a kept identity put in use owes go out.
+    /// alone, see `matrix_sdk_base::crypto::identity_archive`, and the
+    /// signatures an identity put in use owes go out.
     #[instrument(skip(self, device_keys))]
     pub(crate) async fn keys_query(
         &self,
@@ -1078,8 +1050,6 @@ impl Client {
     ) -> Result<get_keys::v3::Response> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
-        let activity = self.inner.e2ee.reset_activity.clone();
-        let query = activity.next_query();
         let response = self.send(request).await?;
 
         let serves_own =
@@ -1089,7 +1059,7 @@ impl Client {
 
         if serves_own {
             let encryption = self.encryption();
-            Box::pin(encryption.after_own_keys_served(&response, query)).await;
+            Box::pin(encryption.after_own_keys_served()).await;
         }
 
         Ok(response)
@@ -1143,7 +1113,7 @@ impl Client {
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
         // Changed for Dirac: for an upload whose caller retries it.
-        request_config: Option<crate::config::RequestConfig>,
+        request_config: Option<RequestConfig>,
     ) -> Result<(MediaSource, Option<(MediaSource, Box<ThumbnailInfo>)>)> {
         let upload_thumbnail =
             self.upload_encrypted_thumbnail(thumbnail, send_progress.clone(), request_config);
@@ -1170,7 +1140,7 @@ impl Client {
         &self,
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
-        request_config: Option<crate::config::RequestConfig>,
+        request_config: Option<RequestConfig>,
     ) -> Result<Option<(MediaSource, Box<ThumbnailInfo>)>> {
         let Some(thumbnail) = thumbnail else {
             return Ok(None);
@@ -2456,7 +2426,12 @@ impl Encryption {
         if let Some(req) = upload_keys_req {
             self.client.send_outgoing_request(req).await?;
         }
-        self.client.send::<upload_signing_keys::v3::Request>(upload_signing_keys_req).await?;
+        // Changed for Dirac: sent once: not again after a transient error,
+        // nor after a token refresh, see `RequestConfig::no_replay()`.
+        self.client
+            .send::<upload_signing_keys::v3::Request>(upload_signing_keys_req)
+            .with_request_config(Some(self.client.request_config().no_replay()))
+            .await?;
         if let Some(master_key) = master_key {
             olm.identity_uploaded(&master_key).await?;
         }
@@ -2525,7 +2500,7 @@ impl Encryption {
         let uploaded = self
             .client
             .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
-            .with_request_config(Some(self.client.request_config().disable_retry()))
+            .with_request_config(Some(self.client.request_config().no_replay()))
             .await;
         match uploaded {
             Ok(_) => {
@@ -2537,6 +2512,7 @@ impl Encryption {
                     let client = self.client.clone();
                     Ok(Some(CrossSigningResetHandle::new(client, handle, auth_type, generation)))
                 } else if is_refusal(&error) {
+                    handle.end(AttemptEnded::Refused).await?;
                     Err(error.into())
                 } else {
                     // Changed for Dirac: the homeserver may have accepted the
@@ -2553,6 +2529,34 @@ impl Encryption {
                 }
             }
         }
+    }
+
+    /// Changed for Dirac: the latest attempt of this device to upload new
+    /// cross-signing keys, and where it stands, see [`identity_archive`].
+    pub async fn identity_archive_state(&self) -> Result<identity_archive::ArchiveState> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm.identity_archive_state().await?)
+    }
+
+    /// Changed for Dirac: close the open attempt of this device to upload new
+    /// cross-signing keys, as cancelled by the user: an upload of them that
+    /// reaches the homeserver later doesn't put them in use, only a
+    /// verification does, see [`identity_archive`].
+    pub async fn cancel_identity_attempt(&self) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm.cancel_identity_attempt().await?)
+    }
+
+    /// Changed for Dirac: erase every archived identity but the one in use:
+    /// the user kept the new recovery key of a reset, which reads the
+    /// identity back, see [`identity_archive`].
+    pub async fn retire_replaced_identities(&self) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let Some(master_key) = olm.installed_master_key().await else { return Ok(()) };
+        Ok(olm.retire_replaced_identities(&master_key).await?)
     }
 
     /// Changed for Dirac: commit a reset whose keys the homeserver accepted,
@@ -2610,35 +2614,12 @@ impl Encryption {
         Ok(())
     }
 
-    /// Changed for Dirac: after an answer to the query with the given number
-    /// served our own identity, which the `OlmMachine` took: note whether it
-    /// serves an identity this device completed, and settle the kept
-    /// identities on the second such answer, see [`ResetActivity`]. Then send
-    /// the signatures a kept identity put in use owes, if any.
-    async fn after_own_keys_served(&self, response: &get_keys::v3::Response, query: u64) {
+    /// Changed for Dirac: after an answer served our own identity, which the
+    /// `OlmMachine` took: send the signatures an identity put in use owes,
+    /// if any.
+    async fn after_own_keys_served(&self) {
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else { return };
-        let activity = self.client.inner.e2ee.reset_activity.clone();
-
-        // Changed for Dirac: only an identity the answer serves validly is
-        // counted; one the `OlmMachine` skipped as invalid served nothing.
-        let served = olm.served_own_master_key(response);
-        let installed = olm.installed_master_key().await.filter(|key| served.as_ref() == Some(key));
-        match installed {
-            Some(master_key) => match olm.kept_identity(&master_key).await {
-                Ok(Some(true)) => {
-                    if activity.served_twice(&master_key, query)
-                        && let Err(error) = olm.settle_kept_identities(&master_key).await
-                    {
-                        warn!("Couldn't settle the kept identities: {error:?}");
-                    }
-                }
-                Ok(_) => activity.served_other(),
-                Err(error) => warn!("Couldn't read the kept identities: {error:?}"),
-            },
-            None => activity.served_other(),
-        }
-
         self.send_owed_reset_signatures(olm).await;
     }
 
@@ -2659,18 +2640,18 @@ impl Encryption {
         }
     }
 
-    /// Changed for Dirac: at start, ask for our own keys if an identity other
-    /// than the installed one is kept: the homeserver may serve it, as after a
-    /// reset whose answer never came, and the answer puts its keys in use.
-    /// Then send the signatures a reset owes if the app stopped before they
-    /// went out.
+    /// Changed for Dirac: at start, ask for our own keys if a reset attempt
+    /// is open or the active identity is set aside: the homeserver may serve
+    /// it, as after a reset whose answer never came, and the answer puts its
+    /// keys in use. Then send the signatures a reset owes if the app stopped
+    /// before they went out.
     pub(crate) async fn settle_pending_reset(&self) {
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else { return };
-        match olm.has_other_kept_identities().await {
+        match olm.awaits_own_identity().await {
             Ok(true) => self.query_own_keys(olm).await,
             Ok(false) => {}
-            Err(error) => warn!("Couldn't read the kept identities: {error:?}"),
+            Err(error) => warn!("Couldn't read the identity archive: {error:?}"),
         }
         self.send_owed_reset_signatures(olm).await;
     }
@@ -3389,8 +3370,35 @@ impl Encryption {
         )));
 
         tasks.receive_historic_room_key_bundles = bundle_receiver_task;
+        if tasks.expire_verifications.is_none() {
+            tasks.expire_verifications = Some(self.spawn_verification_expiry());
+        }
 
         self.setup_room_membership_session_discard_handler();
+    }
+
+    /// Changed for Dirac: ends the verifications that timed out by the local
+    /// clock every few seconds, also while no sync comes, such as offline: a
+    /// verification has one expiry, and it does not wait for the network.
+    /// Ends with the client.
+    fn spawn_verification_expiry(&self) -> JoinHandle<()> {
+        // How often timed out verifications are looked for: well within the
+        // minutes a verification may take.
+        const EVERY: Duration = Duration::from_secs(5);
+
+        let weak = WeakClient::from_inner(&self.client.inner);
+        spawn(
+            async move {
+                loop {
+                    sleep(EVERY).await;
+                    let Some(client) = weak.get() else { return };
+                    if let Some(olm) = client.olm_machine().await.as_ref() {
+                        olm.expire_verifications();
+                    }
+                }
+            }
+            .instrument(Span::current()),
+        )
     }
 
     /// Waits for end-to-end encryption initialization tasks to finish, if any

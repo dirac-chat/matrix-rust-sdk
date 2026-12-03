@@ -2382,12 +2382,15 @@ async fn test_verification_requests_leave_a_key_query_in_flight() {
     );
 }
 
-// Changed for Dirac: a first identity set up while the identity of a reset is
-// kept, whose keys may have reached the homeserver, keeps it: it may hold the
-// only private keys of the identity the homeserver has. The setup keeps the
-// identity it hands out for upload itself, before the upload goes out.
+// Changed for Dirac: a first identity set up after an earlier reset attempt,
+// whose keys may have reached the homeserver, keeps that attempt's keys: they
+// may be the only private keys of the identity the homeserver has. The newer
+// setup closes the earlier attempt, so that only a verification puts its
+// keys in use.
 #[async_test]
 async fn test_first_identity_keeps_the_keys_of_an_earlier_reset() {
+    use crate::identity_archive::{AttemptState, Status};
+
     let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
     let reset = machine.reset_cross_signing().await.unwrap();
     let kept_key = reset.master_key().unwrap().to_base64();
@@ -2400,15 +2403,22 @@ async fn test_first_identity_keeps_the_keys_of_an_earlier_reset() {
     let installed = machine.installed_master_key().await.unwrap();
     assert_eq!(installed, uploaded);
     assert_ne!(installed, kept_key);
-    assert_eq!(machine.kept_identity(&kept_key).await.unwrap(), Some(false));
-    assert_eq!(machine.kept_identity(&installed).await.unwrap(), Some(false));
-    assert!(machine.has_other_kept_identities().await.unwrap());
+    let archived = machine.archived_identities().await.unwrap();
+    assert!(archived.contains(&(kept_key.clone(), Status::Pending)), "{archived:?}");
+    assert!(archived.contains(&(installed.clone(), Status::Pending)), "{archived:?}");
+    let state = machine.identity_archive_state().await.unwrap();
+    assert_eq!(state.attempt, Some(AttemptState::Dispatched), "the setup's attempt is open");
+    assert_eq!(state.generation, 2);
+    assert!(machine.awaits_own_identity().await.unwrap());
 }
 
 // Changed for Dirac: keys imported over an installed identity of another
-// identity keep the installed one: an answer may still serve it.
+// identity archive the installed one as retired by the import, and the
+// imported one is the active identity.
 #[async_test]
 async fn test_imported_keys_keep_the_identity_they_replace() {
+    use crate::identity_archive::{RetiredBy, Status};
+
     let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICEDEVICE")).await;
     machine.bootstrap_cross_signing(false).await.unwrap();
     let replaced = machine.installed_master_key().await.unwrap();
@@ -2420,6 +2430,10 @@ async fn test_imported_keys_keep_the_identity_they_replace() {
 
     machine.store().import_secrets_bundle(&bundle).await.unwrap();
     assert_eq!(machine.installed_master_key().await.unwrap(), imported);
-    assert_eq!(machine.kept_identity(&replaced).await.unwrap(), Some(false));
-    assert_eq!(machine.kept_identity(&imported).await.unwrap(), None);
+    let archived = machine.archived_identities().await.unwrap();
+    assert!(
+        archived.contains(&(replaced, Status::Retired { by: RetiredBy::Import })),
+        "{archived:?}"
+    );
+    assert!(archived.contains(&(imported, Status::Active)), "{archived:?}");
 }

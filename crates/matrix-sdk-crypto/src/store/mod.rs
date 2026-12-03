@@ -1041,7 +1041,7 @@ impl Store {
         {
             let identity = self.inner.identity.lock().await;
             // Changed for Dirac: see `identities::kept`.
-            kept::keep_before_import(self, &identity, Some(&public_identity.inner)).await?;
+            kept::before_import(self, &identity, Some(&public_identity.inner)).await?;
 
             identity
                 .import_secrets(
@@ -1067,6 +1067,9 @@ impl Store {
             info!(?status, "Successfully imported the private cross-signing keys");
 
             self.save_changes(changes).await?;
+            // Changed for Dirac: keys from recovery are evidence of a
+            // verification, see `identities::kept`.
+            kept::imported(self, &identity).await?;
         } else {
             warn!(
                 "No public identity found while importing cross-signing keys, \
@@ -1154,7 +1157,7 @@ impl Store {
 
         let identity = self.inner.identity.lock().await;
         // Changed for Dirac: see `identities::kept`.
-        kept::keep_before_import(self, &identity, None).await?;
+        kept::before_import(self, &identity, None).await?;
 
         identity
             .import_secrets_unchecked(
@@ -1172,7 +1175,10 @@ impl Store {
         changes.private_identity = Some(identity.clone());
         changes.identities.new.push(UserIdentityData::Own(public_identity));
 
-        Ok(self.save_changes(changes).await?)
+        self.save_changes(changes).await?;
+        // Changed for Dirac: keys from another device at login are evidence
+        // of a verification, see `identities::kept`.
+        Ok(kept::imported(self, &identity).await?)
     }
 
     /// Import the given `secret` named `secret_name` into the keystore.
@@ -1186,8 +1192,7 @@ impl Store {
                 {
                     let identity = self.inner.identity.lock().await;
                     // Changed for Dirac: see `identities::kept`.
-                    kept::keep_before_import(self, &identity, Some(&public_identity.inner))
-                        .await?;
+                    kept::before_import(self, &identity, Some(&public_identity.inner)).await?;
 
                     identity
                         .import_secret(
@@ -1205,6 +1210,9 @@ impl Store {
                         Changes { private_identity: Some(identity.clone()), ..Default::default() };
 
                     self.save_changes(changes).await?;
+                    // Changed for Dirac: keys another device sent after a
+                    // verification, see `identities::kept`.
+                    kept::imported(self, &identity).await?;
                 }
             }
             SecretName::RecoveryKey => {

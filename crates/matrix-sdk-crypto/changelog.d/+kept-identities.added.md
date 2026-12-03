@@ -1,14 +1,20 @@
-The `OlmMachine` keeps the account's own cross-signing identities in a kept
-set in the crypto store, for 90 days: those uploaded or about to be, see
-`UncommittedCrossSigningReset::keep()` and `OlmMachine::keep_own_identity()`,
-and the one in use whenever another replaces or clears it, or keys are
-imported over it. On each
-`/keys/query` answer about our own user, the kept keys of the identity it
-serves are put in use; another identity clears the keys in use, as before,
-after they are kept. `OlmMachine::identity_uploaded()` notes that the
-homeserver took an identity, and `OlmMachine::settle_kept_identities()` drops
-the ones kept before it once two answers served it. Also add
-`UncommittedCrossSigningReset::master_key()` and `owe_signatures()`,
-`OlmMachine::kept_identity()`, `has_other_kept_identities()`,
-`installed_master_key()`, `owed_reset_signatures()`, `reset_signatures_uploaded()` and
-`mark_own_keys_as_outdated()`.
+The `OlmMachine` keeps an archive of the account's own cross-signing
+identities in the crypto store, see `identity_archive`: each identity with its
+status, `Pending`, `Active` or `Retired`, and the one reset or setup attempt
+under way. Holding an identity's private keys and trusting it are kept apart.
+A `/keys/query` answer puts archived keys in use only for the open attempt,
+or for an identity already active; any other identity it serves needs the
+user's own reset or a verification of our own identity, which puts its
+archived keys back in use. What depends on the keys in use, the signatures
+owed to the homeserver and the secrets shared with our other devices, waits
+until then. Archived keys are erased only when retired explicitly, with
+`OlmMachine::retire_replaced_identities()`, or when a recoverable copy was
+verified, with `OlmMachine::forget_recoverable_identity()`. After 90 days, an
+answer alone no longer puts an attempt's or a set-aside identity's keys in
+use; the keys stay. `UncommittedCrossSigningReset::keep()` begins the attempt,
+the same one again for the same keys, and `end()` ends it. Also add
+`OlmMachine::keep_own_identity()`, `identity_uploaded()`,
+`end_identity_attempt()`, `cancel_identity_attempt()`,
+`identity_archive_state()`, `archived_identities()`, `awaits_own_identity()`,
+`installed_master_key()` and `owed_reset_signatures()`. Identities saved by
+earlier versions are archived as retired.

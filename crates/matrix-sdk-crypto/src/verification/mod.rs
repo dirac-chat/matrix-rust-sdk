@@ -126,6 +126,35 @@ pub fn format_emojis(emojis: [Emoji; 7]) -> String {
 }
 
 impl VerificationStore {
+    /// Changed for Dirac: puts the archived keys of our own identity
+    /// `served`, which a verification vouched for, in use, unless its master
+    /// key is installed already, see `identities::kept`. Returns whether it
+    /// did.
+    pub async fn reactivate_own_identity(
+        &self,
+        served: &OwnUserIdentityData,
+    ) -> Result<bool, CryptoStoreError> {
+        let mut installed = self.private_identity.lock().await;
+        let master = served.master_key().get_first_key().map(|key| key.to_base64());
+        let holds = installed
+            .master_public_key()
+            .await
+            .and_then(|key| key.get_first_key())
+            .map(|key| key.to_base64());
+        if master.is_none() || holds == master {
+            return Ok(false);
+        }
+        let Some(identity) = crate::identities::kept::reactivate(&self.inner, served).await?
+        else {
+            return Ok(false);
+        };
+        *installed = identity.clone();
+        self.inner
+            .save_changes(Changes { private_identity: Some(identity), ..Default::default() })
+            .await?;
+        Ok(true)
+    }
+
     pub async fn get_device(
         &self,
         user_id: &UserId,
@@ -306,8 +335,10 @@ impl Verification {
     }
 
     /// Changed for Dirac: the other side cancelled the method, as its
-    /// request's cancel tells; the caller holds the request's lock.
-    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+    /// request's cancel tells; the caller holds the request's lock. Says
+    /// whether the method is cancelled now: not if it is committing or
+    /// committed, see [`Commit`], when the cancel ends nothing.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) -> bool {
         match self {
             Verification::SasV1(v) => v.cancelled_by_them(code),
             #[cfg(feature = "qrcode")]
@@ -315,12 +346,13 @@ impl Verification {
         }
     }
 
-    /// Changed for Dirac: whether the method is done, its result stored.
-    pub(crate) fn finished(&self) -> bool {
+    /// Changed for Dirac: whether the method is committing or committed, see
+    /// [`Commit`]: no cancel ends it, nor its request.
+    pub(crate) fn committing(&self) -> bool {
         match self {
-            Verification::SasV1(v) => v.is_done(),
+            Verification::SasV1(v) => v.committing(),
             #[cfg(feature = "qrcode")]
-            Verification::QrV1(v) => v.is_done(),
+            Verification::QrV1(v) => v.committing(),
         }
     }
 }
@@ -409,9 +441,24 @@ pub struct CancelInfo {
     cancelled_by_us: bool,
     cancel_code: CancelCode,
     reason: &'static str,
+    /// Changed for Dirac: what another device of ours did, if that ended the
+    /// request here, published with the end itself.
+    ended_elsewhere: Option<EndedElsewhere>,
 }
 
 impl CancelInfo {
+    /// Changed for Dirac: what another device of ours did with the request,
+    /// if that ended it here, see [`VerificationRequest::ended_elsewhere()`].
+    /// Read in the same step as the end, so the two always agree.
+    pub fn ended_elsewhere(&self) -> Option<&EndedElsewhere> {
+        self.ended_elsewhere.as_ref()
+    }
+
+    pub(crate) fn with_ended_elsewhere(mut self, ended: Option<EndedElsewhere>) -> Self {
+        self.ended_elsewhere = ended;
+        self
+    }
+
     /// Get the human readable reason of the cancellation.
     pub fn reason(&self) -> &'static str {
         self.reason
@@ -430,7 +477,12 @@ impl CancelInfo {
 
 impl From<Cancelled> for CancelInfo {
     fn from(c: Cancelled) -> Self {
-        Self { cancelled_by_us: c.cancelled_by_us, cancel_code: c.cancel_code, reason: c.reason }
+        Self {
+            cancelled_by_us: c.cancelled_by_us,
+            cancel_code: c.cancel_code,
+            reason: c.reason,
+            ended_elsewhere: None,
+        }
     }
 }
 
@@ -537,6 +589,25 @@ impl From<(&RoomId, &EventId)> for FlowId {
     }
 }
 
+/// Changed for Dirac: where a method stands with storing what it verified.
+///
+/// Whether a cancellation or the method's result wins is decided once, in
+/// the step that moves the method from `Open` to `Committing`, taken under
+/// the method's lock before anything is stored: a cancel before it ends the
+/// method and nothing is stored; a cancel after it, from either side, ends
+/// nothing. A result that is refused, or that cannot be stored, moves the
+/// method back to `Open`, for the caller to cancel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Commit {
+    /// Nothing decided: a cancel ends the method.
+    #[default]
+    Open,
+    /// The result is being stored.
+    Committing,
+    /// The result is stored.
+    Committed,
+}
+
 /// A result of a verification flow.
 #[derive(Clone, Debug)]
 pub enum VerificationResult {
@@ -588,9 +659,37 @@ impl IdentitiesBeingVerified {
         verified_devices: Option<&[DeviceData]>,
         verified_identities: Option<&[UserIdentityData]>,
     ) -> Result<VerificationResult, CryptoStoreError> {
+        // Changed for Dirac: the keys compared are checked again as they are
+        // stored. The other side's device and identity are below; ours must
+        // still be the identity the verification began with: a reset on this
+        // side meanwhile ends it, and nothing is stored.
+        if let Some(own) = &self.own_identity {
+            let now = self.store.get_user_identity(self.user_id()).await?;
+            if now.as_ref().and_then(|now| now.own()).map(|now| now.master_key())
+                != Some(own.master_key())
+            {
+                warn!(
+                    "Our identity changed while an interactive verification was going on, \
+                     not marking anything as verified."
+                );
+                return Ok(VerificationResult::Cancel(CancelCode::KeyMismatch));
+            }
+        }
+
         let device = self.mark_device_as_verified(verified_devices).await?;
         let (identity, should_request_secrets) =
             self.mark_identity_as_verified(verified_identities).await?;
+
+        // Changed for Dirac: a finished verification that vouched for our own
+        // identity and verified the other device puts archived keys of that
+        // identity back in use, see `identities::kept`.
+        if should_request_secrets
+            && device.is_some()
+            && let Some(UserIdentityData::Own(own)) = &identity
+            && let Err(error) = self.store.reactivate_own_identity(own).await
+        {
+            warn!(?error, "Couldn't put the archived keys of our identity back in use");
+        }
 
         if device.is_none() && identity.is_none() {
             // Something went wrong if nothing was verified. We use key mismatch

@@ -1,3 +1,4 @@
-Only an answer whose own identity passes the checks settles the kept own
-identities. `Encryption::bootstrap_cross_signing()` leaves keeping the
-identity it uploads to the crypto crate, which keeps it before the upload.
+Only an answer whose own identity passes the checks changes which of the
+account's identities is in use. `Encryption::bootstrap_cross_signing()` leaves
+archiving the identity it uploads to the crypto crate, which archives it
+before the upload.

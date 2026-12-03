@@ -819,9 +819,9 @@ impl OlmMachine {
 
         let mut requests = if reset || identity.is_empty().await {
             let handle = self.reset_cross_signing().await?;
-            // Changed for Dirac: the identity uploaded is kept before the
-            // upload goes out, this one and no other an answer may have put
-            // in use meanwhile, see `identities::kept`.
+            // Changed for Dirac: the attempt to upload the identity is
+            // recorded before the upload goes out, this one and no other an
+            // answer may have put in use meanwhile, see `identities::kept`.
             handle.keep().await?;
             let upload_signing_keys_req = handle.upload_signing_keys_req().clone();
             let upload_signatures_req = handle.commit().await?;
@@ -833,8 +833,8 @@ impl OlmMachine {
             }
         } else {
             info!("Trying to upload the existing cross signing identity");
-            // Changed for Dirac: kept as well, see above.
-            kept::keep(&self.inner.store, &identity).await?;
+            // Changed for Dirac: archived as the one in use, see above.
+            kept::keep_installed(&self.inner.store, &identity).await?;
             let upload_signing_keys_req = identity.as_upload_request().await;
 
             // TODO remove this expect.
@@ -894,11 +894,11 @@ impl OlmMachine {
         })
     }
 
-    /// Changed for Dirac: keep the installed cross-signing identity in the
-    /// kept set, see `identities::kept`, before an upload of it goes out.
+    /// Changed for Dirac: archive the installed cross-signing identity as the
+    /// one in use, see `identities::kept`, before an upload of it goes out.
     pub async fn keep_own_identity(&self) -> Result<(), CryptoStoreError> {
         let identity = self.own_identity_copy().await?;
-        kept::keep(&self.inner.store, &identity).await
+        kept::keep_installed(&self.inner.store, &identity).await
     }
 
     /// Changed for Dirac: a copy of the installed cross-signing identity
@@ -911,33 +911,79 @@ impl OlmMachine {
             .map_err(|error| CryptoStoreError::Backend(Box::new(error)))
     }
 
-    /// Changed for Dirac: note that an upload of the kept identity with the
-    /// given master key, unpadded base64, was answered with success, see `identities::kept`.
+    /// Changed for Dirac: note that the upload of the open reset attempt
+    /// with the given master key, unpadded base64, was answered with success:
+    /// its identity is the active one, see `identities::kept`.
     pub async fn identity_uploaded(&self, master_key: &str) -> Result<(), CryptoStoreError> {
         kept::complete(&self.inner.store, master_key).await
     }
 
-    /// Changed for Dirac: whether the identity with the given master key,
-    /// unpadded base64, is kept, and whether an upload of it was answered with
-    /// success, see `identities::kept`.
-    pub async fn kept_identity(&self, master_key: &str) -> Result<Option<bool>, CryptoStoreError> {
-        kept::state(&self.inner.store, master_key).await
+    /// Changed for Dirac: close the open reset attempt with the given master
+    /// key, unpadded base64, for `why`: its keys stay archived, and only a
+    /// verification puts them in use, see `identities::kept`.
+    pub async fn end_identity_attempt(
+        &self,
+        master_key: &str,
+        why: kept::Ended,
+    ) -> Result<(), CryptoStoreError> {
+        kept::end_attempt(&self.inner.store, master_key, why).await
     }
 
-    /// Changed for Dirac: two answers, the second to a query sent after the
-    /// first was read, served the completed identity with the given master
-    /// key, unpadded base64: drop the identities kept before its completion,
-    /// see `identities::kept`.
-    pub async fn settle_kept_identities(&self, master_key: &str) -> Result<(), CryptoStoreError> {
-        kept::settle(&self.inner.store, master_key).await
-    }
-
-    /// Changed for Dirac: whether an identity other than the installed one is
-    /// kept, whose keys a `/keys/query` answer may put in use, see
+    /// Changed for Dirac: the latest reset attempt and where it stands, see
     /// `identities::kept`.
-    pub async fn has_other_kept_identities(&self) -> Result<bool, CryptoStoreError> {
+    pub async fn identity_archive_state(&self) -> Result<kept::ArchiveState, CryptoStoreError> {
+        kept::state(&self.inner.store).await
+    }
+
+    /// Changed for Dirac: close the open reset attempt, whichever keys it
+    /// uploads, as cancelled by the user: its keys stay archived, and only a
+    /// verification puts them in use, see `identities::kept`.
+    pub async fn cancel_identity_attempt(&self) -> Result<(), CryptoStoreError> {
+        kept::cancel_attempt(&self.inner.store).await
+    }
+
+    /// Changed for Dirac: erase every archived identity but the active one,
+    /// with the given master key, unpadded base64: the user kept the new
+    /// recovery key of a reset, see `identities::kept`.
+    pub async fn retire_replaced_identities(
+        &self,
+        master_key: &str,
+    ) -> Result<(), CryptoStoreError> {
+        kept::retire_others(&self.inner.store, master_key).await
+    }
+
+    /// Changed for Dirac: erase the archived copies of the identity with the
+    /// given master key, unpadded base64, other than active ones: its private
+    /// keys were read back from secret storage, see `identities::kept`.
+    pub async fn forget_recoverable_identity(
+        &self,
+        master_key: &str,
+    ) -> Result<(), CryptoStoreError> {
+        kept::forget_recoverable(&self.inner.store, master_key).await
+    }
+
+    /// Changed for Dirac: whether a `/keys/query` answer may put archived
+    /// keys in use: a reset attempt is open, or the active identity is set
+    /// aside, see `identities::kept`.
+    pub async fn awaits_own_identity(&self) -> Result<bool, CryptoStoreError> {
         let installed = self.installed_master_key().await;
-        kept::others(&self.inner.store, installed.as_deref()).await
+        kept::awaiting(&self.inner.store, installed.as_deref()).await
+    }
+
+    /// Changed for Dirac: move the identity archive's clock forward, for
+    /// tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn advance_archive_clock(&self, by: Duration) {
+        self.inner.store.crypto_store().advance_archive_clock(by);
+    }
+
+    /// Changed for Dirac: the status of each archived identity, by master
+    /// key, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn archived_identities(
+        &self,
+    ) -> Result<Vec<(String, kept::Status)>, CryptoStoreError> {
+        kept::statuses(&self.inner.store).await
     }
 
     /// Changed for Dirac: the master key of our own identity the given
@@ -998,7 +1044,7 @@ impl OlmMachine {
             // A kept identity may be in use again on a later answer: its
             // signatures stay owed until then.
             let owed_key = String::from_utf8_lossy(&owed).into_owned();
-            if kept::state(&self.inner.store, &owed_key).await?.is_none() {
+            if !kept::contains(&self.inner.store, &owed_key).await? {
                 self.inner.store.remove_custom_value(kept::SIGNATURES_OWED).await?;
             }
             Ok(None)
@@ -1766,6 +1812,14 @@ impl OlmMachine {
         flow_id: impl AsRef<str>,
     ) -> Option<VerificationRequest> {
         self.inner.verification_machine.get_request(user_id, flow_id)
+    }
+
+    /// Changed for Dirac: ends the verifications that timed out, by the
+    /// local clock alone, without waiting for a sync, which does the same.
+    /// The cancellations to send are queued for the next outgoing requests;
+    /// each ended verification's state shows its end at once.
+    pub fn expire_verifications(&self) {
+        let _ = self.inner.verification_machine.garbage_collect();
     }
 
     /// Get all the verification requests of a given user.
@@ -3629,13 +3683,28 @@ impl UncommittedCrossSigningReset {
         self.public.master_key().get_first_key()
     }
 
-    /// Changed for Dirac: keep the new identity in the kept set, before an
-    /// upload of its keys goes out, so that it isn't lost if the homeserver
-    /// accepts them and we never hear of it: the app stops, or the answer is
-    /// lost. The first `/keys/query` answer that serves it puts its keys in
-    /// use, see `identities::kept`.
-    pub async fn keep(&self) -> Result<(), CryptoStoreError> {
-        kept::keep(self.olm_machine.store(), &self.identity).await
+    /// Changed for Dirac: record the attempt to upload the new identity in
+    /// the archive, before an upload of its keys goes out, so that it isn't
+    /// lost if the homeserver accepts them and we never hear of it: the app
+    /// stops, or the answer is lost. The first `/keys/query` answer that
+    /// serves it while the attempt is open puts its keys in use, see
+    /// `identities::kept`. Returns the attempt's number.
+    pub async fn keep(&self) -> Result<u64, CryptoStoreError> {
+        let store = self.olm_machine.store();
+        let served = store
+            .get_identity(store.user_id())
+            .await?
+            .and_then(|identity| identity.own())
+            .and_then(|identity| identity.master_key().get_first_key())
+            .map(|key| key.to_base64());
+        kept::begin_attempt(store, &self.identity, served).await
+    }
+
+    /// Changed for Dirac: close the attempt to upload the new identity for
+    /// `why`, see [`OlmMachine::end_identity_attempt()`].
+    pub async fn end(&self, why: kept::Ended) -> Result<(), CryptoStoreError> {
+        let Some(master_key) = self.master_key() else { return Ok(()) };
+        kept::end_attempt(self.olm_machine.store(), &master_key.to_base64(), why).await
     }
 
     /// Changed for Dirac: note in the crypto store that the signatures of the
@@ -3661,12 +3730,12 @@ impl UncommittedCrossSigningReset {
     pub async fn commit(self) -> Result<UploadSignaturesRequest, CryptoStoreError> {
         let Self { olm_machine, identity, public, upload_signatures_req, .. } = self;
 
-        // Changed for Dirac: the identity in use until now is kept before the
-        // new one replaces it, and so is the new one, see `identities::kept`.
+        // Changed for Dirac: the identity in use until now is archived before
+        // the new one replaces it; the new one is, as the reset's attempt,
+        // see `identities::kept`.
         {
             let mut installed = olm_machine.inner.user_identity.lock().await;
-            kept::keep(olm_machine.store(), &installed).await?;
-            kept::keep(olm_machine.store(), &identity).await?;
+            kept::keep_installed(olm_machine.store(), &installed).await?;
             *installed = identity.clone();
         }
 
