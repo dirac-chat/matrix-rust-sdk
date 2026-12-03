@@ -646,3 +646,63 @@ async fn test_join_by_alias_into_another_room_keeps_no_inviter() {
         "the second room must not be taken as an invite from Alice: {details:?}"
     );
 }
+
+// Changed for Dirac: when a sync marks the room joined while the join request
+// is on its way, the accepted invite is still remembered.
+#[async_test]
+async fn test_join_remembers_the_inviter_when_a_sync_was_first() {
+    let room_id = room_id!("!race:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id))
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .mock_once()
+        .mount()
+        .await;
+    let room = bob.get_room(room_id).unwrap();
+    let join = tokio::spawn(async move { room.join().await });
+
+    // The sync that carries the join comes back before the join request does.
+    sleep(Duration::from_millis(100)).await;
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(
+                f.member(bob_user_id).sender(bob_user_id).membership(MembershipState::Join),
+            ));
+        })
+        .await;
+    assert_eq!(bob.get_room(room_id).unwrap().state(), matrix_sdk::RoomState::Joined);
+
+    join.await.unwrap().expect("Bob should be able to join");
+
+    let details = bob
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .unwrap()
+        .expect("the accepted invite should be remembered");
+    assert_eq!(details.inviter, alice_user_id);
+}
