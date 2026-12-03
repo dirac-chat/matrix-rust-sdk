@@ -570,16 +570,19 @@ impl SendQueue {
     }
 
     /// Get local echoes from all room send queues.
+    ///
+    /// Changed for Dirac: a failure to read which rooms have requests is an
+    /// error, not an empty list, so that a caller never takes "unknown" for
+    /// "none".
     pub async fn local_echoes(
         &self,
     ) -> Result<BTreeMap<OwnedRoomId, Vec<LocalEcho>>, RoomSendQueueError> {
-        let room_ids =
-            self.client.state_store().load_rooms_with_unsent_requests().await.unwrap_or_else(
-                |err| {
-                    warn!("error when loading rooms with unsent requests: {err}");
-                    Vec::new()
-                },
-            );
+        let room_ids = self
+            .client
+            .state_store()
+            .load_rooms_with_unsent_requests()
+            .await
+            .map_err(RoomSendQueueStorageError::StateStoreError)?;
 
         let mut local_echoes: BTreeMap<OwnedRoomId, Vec<LocalEcho>> = BTreeMap::new();
 
