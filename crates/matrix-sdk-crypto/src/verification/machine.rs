@@ -103,6 +103,17 @@ struct InFlight {
 
 impl InFlight {
     fn new(awaiting_keys: &Arc<StdRwLock<AwaitingKeys>>, flow_id: &FlowId, sender: &UserId) -> Self {
+        Self::under(awaiting_keys, &mut awaiting_keys.write(), flow_id, sender)
+    }
+
+    /// As [`InFlight::new()`], under the lock the caller holds on
+    /// `awaiting_keys`, which is `awaiting`.
+    fn under(
+        awaiting_keys: &Arc<StdRwLock<AwaitingKeys>>,
+        awaiting: &mut AwaitingKeys,
+        flow_id: &FlowId,
+        sender: &UserId,
+    ) -> Self {
         let key = match flow_id {
             FlowId::InRoom(room_id, event_id) => {
                 Some((room_id.clone(), event_id.clone(), sender.to_owned()))
@@ -110,7 +121,7 @@ impl InFlight {
             FlowId::ToDevice(_) => None,
         };
         if let Some(key) = &key {
-            awaiting_keys.write().in_flight.push(key.clone());
+            awaiting.in_flight.push(key.clone());
         }
         Self { awaiting_keys: awaiting_keys.clone(), key }
     }
@@ -173,9 +184,16 @@ impl VerificationMachine {
     }
 
     /// Changed for Dirac: set an in-room request aside until the keys of
-    /// the device that sent it arrive.
+    /// the device that sent it arrive, unless a cancel or done from the user
+    /// who asked ended it, also while it was looked at: one a retry took out
+    /// is set aside again only if it is still going.
     fn await_keys(&self, event: &AnyMessageLikeEvent) {
         let mut awaiting = self.awaiting_keys.write();
+        let flow_id = FlowId::InRoom(event.room_id().to_owned(), event.event_id().to_owned());
+        if awaiting.ended(&flow_id, event.sender()) {
+            debug!("The verification request ended while it waited for keys, dropping it");
+            return;
+        }
         if awaiting.events.iter().any(|known| known.event_id() == event.event_id()) {
             return;
         }
@@ -257,13 +275,33 @@ impl VerificationMachine {
     /// after keys arrived. A request whose sender's device is still unknown
     /// is set aside again, and one that has grown too old is dropped.
     pub(crate) async fn retry_requests_awaiting_keys(&self) -> Result<(), CryptoStoreError> {
-        let events = std::mem::take(&mut self.awaiting_keys.write().events);
-        for event in &events {
-            self.receive_any_event(event).await?;
+        for (event, in_flight) in self.take_awaiting_keys() {
+            let received = self.receive_any_event(&event).await;
+            drop(in_flight);
+            received?;
         }
         // Those still waiting were asked for already.
         self.awaiting_keys.write().to_query.clear();
         Ok(())
+    }
+
+    /// Changed for Dirac: take the requests set aside out to be retried. Each
+    /// counts as being taken in from now on, until its guard is dropped: its
+    /// end, if one comes while earlier ones are retried, is kept however
+    /// many others come, see [`AwaitingKeys::in_flight`].
+    fn take_awaiting_keys(&self) -> Vec<(AnyMessageLikeEvent, InFlight)> {
+        let mut awaiting = self.awaiting_keys.write();
+        let events = std::mem::take(&mut awaiting.events);
+        events
+            .into_iter()
+            .map(|event| {
+                let flow_id =
+                    FlowId::InRoom(event.room_id().to_owned(), event.event_id().to_owned());
+                let in_flight =
+                    InFlight::under(&self.awaiting_keys, &mut awaiting, &flow_id, event.sender());
+                (event, in_flight)
+            })
+            .collect()
     }
 
     pub(crate) fn own_user_id(&self) -> &UserId {
@@ -845,7 +883,7 @@ mod tests {
     use assert_matches::assert_matches;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
+        EventId, MilliSecondsSinceUnixEpoch, TransactionId, UserId, event_id,
         events::{
             AnyMessageLikeEvent, AnyToDeviceEventContent,
             key::verification::done::{
@@ -1693,6 +1731,95 @@ mod tests {
             machine.receive_any_event(event).await.unwrap();
         }
         assert!(machine.get_request(carol.user_id(), "$carol").is_none());
+    }
+
+    /// Changed for Dirac: an in-room request from Carol, with the given event
+    /// ID, from a device Alice's machine doesn't know yet.
+    fn carol_request(carol: &Account, event_id: &EventId) -> AnyMessageLikeEvent {
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(carol.user_id(), carol.device_id(), alice_id(), None),
+        ));
+        EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(carol.user_id())
+            .event(content)
+            .event_id(event_id)
+            .server_ts(MilliSecondsSinceUnixEpoch::now())
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap()
+    }
+
+    /// Changed for Dirac: Carol cancels her in-room request with the given
+    /// event ID.
+    fn carol_cancel(carol: &Account, request: &str) -> AnyMessageLikeEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": "m.key.verification.cancel",
+            "event_id": format!("$end-of-{}", request.trim_start_matches('$')),
+            "room_id": "!test:localhost",
+            "sender": carol.user_id(),
+            "origin_server_ts": 1,
+            "content": {
+                "code": "m.user",
+                "reason": "no",
+                "m.relates_to": { "rel_type": "m.reference", "event_id": request },
+            },
+        }))
+        .unwrap()
+    }
+
+    /// Changed for Dirac: a retry takes two requests out of the queue, and
+    /// the second one's end comes while the first is taken in, followed by
+    /// more ends than are kept. The second request's end is kept from the
+    /// moment the retry took it out, and the request is not taken in.
+    #[async_test]
+    async fn test_the_end_of_a_request_a_retry_took_out_is_kept() {
+        let (machine, _) = verification_machine().await;
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        machine.receive_any_event(&carol_request(&carol, event_id!("$first"))).await.unwrap();
+        machine.receive_any_event(&carol_request(&carol, event_id!("$second"))).await.unwrap();
+
+        let taken = machine.take_awaiting_keys();
+        assert_eq!(taken.len(), 2);
+        machine.receive_any_event(&carol_cancel(&carol, "$second")).await.unwrap();
+        for i in 0..super::MAX_ENDED + 8 {
+            machine.receive_any_event(&carol_cancel(&carol, &format!("$other{i}"))).await.unwrap();
+        }
+
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(&carol)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        for (event, in_flight) in taken {
+            machine.receive_any_event(&event).await.unwrap();
+            drop(in_flight);
+        }
+        assert!(machine.get_request(carol.user_id(), "$first").is_some());
+        assert!(machine.get_request(carol.user_id(), "$second").is_none());
+    }
+
+    /// Changed for Dirac: a retry takes a request out of the queue, its end
+    /// comes while the retry looks for the device that sent it, which is
+    /// still unknown. The request is not set aside again.
+    #[async_test]
+    async fn test_a_request_ended_during_its_retry_is_not_set_aside_again() {
+        let (machine, _) = verification_machine().await;
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        machine.receive_any_event(&carol_request(&carol, event_id!("$carol"))).await.unwrap();
+
+        let taken = machine.take_awaiting_keys();
+        assert_eq!(taken.len(), 1);
+        machine.receive_any_event(&carol_cancel(&carol, "$carol")).await.unwrap();
+        // What the retry does once it found no device.
+        for (event, in_flight) in taken {
+            machine.await_keys(&event);
+            drop(in_flight);
+        }
+        assert!(machine.awaiting_keys.read().events.is_empty());
     }
 
     // Changed for Dirac: a request taken in late is announced, so that the
