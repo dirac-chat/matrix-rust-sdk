@@ -895,26 +895,20 @@ async fn test_second_reset_fails_while_an_earlier_one_is_unsettled() {
 }
 
 /// Changed for Dirac: the app stops while the homeserver takes the keys of a
-/// reset, and the answers to the key queries after the restart leave our
-/// identity out. They settle nothing, and the reset stays pending, until the
-/// user starts a new reset: it replaces the pending one with its own.
+/// reset, and after the restart the homeserver serves no identity for a
+/// while. The user starts a new reset, which waits for the password, and
+/// cancels it. The first reset is still pending: the homeserver took its
+/// keys, and once it serves them, the device commits it and holds the
+/// identity the homeserver has. The new reset used to replace the first one
+/// before its keys went out, and the device lost the only private keys of the
+/// identity.
 #[async_test]
-async fn test_reset_the_user_starts_replaces_an_unsettled_one() {
+async fn test_reset_cancelled_at_the_password_keeps_an_unsettled_one() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
-    let (client, _) = alice_with_identity(&server, dir.path()).await;
-
-    {
-        let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
-        let reset = tokio::time::timeout(
-            Duration::from_secs(2),
-            client.encryption().reset_cross_signing(),
-        )
-        .await;
-        assert!(reset.is_err(), "the reset should still wait for its answer");
-    }
-    drop(client);
+    stop_while_a_reset_goes_out(&server, dir.path()).await;
+    let first = first_key(&served_keys(&server).await, "master_keys");
 
     let silent = serve_keys(
         &server,
@@ -927,17 +921,106 @@ async fn test_reset_the_user_starts_replaces_an_unsettled_one() {
         }),
     )
     .await;
-    let password = uploads_want_the_password(&server).await;
     let client = alice_on_disk(&server, dir.path()).await;
     client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
-    let first = pending_master_key(&client).await.expect("the reset should still be pending");
+    assert_eq!(pending_master_key(&client).await.map(|key| json!(key)), Some(first.clone()));
 
-    let second = client.encryption().reset_cross_signing().await.unwrap();
-    assert!(second.is_some(), "the second reset should wait for the password");
-    let replacing = pending_master_key(&client).await.expect("the second reset is pending");
-    assert_ne!(replacing, first, "the second reset should replace the first one");
+    let (second, password) = reset_waiting_for_the_password(&server, &client).await;
+    assert_ne!(pending_master_key(&client).await.map(|key| json!(key)), Some(first.clone()));
+    second.cancel().await;
+    drop(password);
+    assert_eq!(pending_master_key(&client).await.map(|key| json!(key)), Some(first.clone()));
+
+    drop(silent);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), first);
+    assert!(!has_pending_reset(&client).await);
+}
+
+/// Changed for Dirac: as above, and the user gives the password: the new
+/// reset is committed, and replaces the first one, which is forgotten.
+#[async_test]
+async fn test_reset_the_user_starts_replaces_an_unsettled_one_once_committed() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    stop_while_a_reset_goes_out(&server, dir.path()).await;
+    let first = first_key(&served_keys(&server).await, "master_keys");
+
+    let silent = serve_keys(
+        &server,
+        serde_json::json!({
+            "device_keys": {},
+            "failures": {},
+            "master_keys": {},
+            "self_signing_keys": {},
+            "user_signing_keys": {},
+        }),
+    )
+    .await;
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+
+    let (second, password) = reset_waiting_for_the_password(&server, &client).await;
     drop(password);
     drop(silent);
+    assert!(second.auth(self::password(&second, &client)).await.unwrap());
+    assert!(!has_pending_reset(&client).await, "the first reset should be forgotten");
+    assert!(holds_its_identity(&client).await);
+    assert_ne!(json!(own_master_key(&client).await), first);
+}
+
+/// Changed for Dirac: an earlier version saved the one pending reset it had,
+/// and noted that its keys may have reached the homeserver, under keys of its
+/// own in the store. After the update, the reset is still pending, and
+/// committed once the homeserver serves its keys.
+#[async_test]
+async fn test_reset_an_earlier_version_saved_is_committed() {
+    const RESETS: &str = "dirac.pending_cross_signing_resets";
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    stop_while_a_reset_goes_out(&server, dir.path()).await;
+    let first = first_key(&served_keys(&server).await, "master_keys");
+
+    let silent = serve_keys(
+        &server,
+        serde_json::json!({
+            "device_keys": {},
+            "failures": {},
+            "master_keys": {},
+            "self_signing_keys": {},
+            "user_signing_keys": {},
+        }),
+    )
+    .await;
+    let client = alice_on_disk(&server, dir.path()).await;
+    {
+        let olm = client.olm_machine_for_testing().await;
+        let store = olm.as_ref().unwrap().store();
+        let resets = store.get_custom_value(RESETS).await.unwrap().expect("the reset is pending");
+        let resets: Value = serde_json::from_slice(&resets).unwrap();
+        assert_eq!(resets.as_array().unwrap().len(), 1);
+        let reset = &resets[0];
+        assert_eq!(reset["master_key"], first);
+        assert_eq!(reset["sent"], json!(true));
+        let identity = serde_json::to_vec(&reset["identity"]).unwrap();
+        store.set_custom_value("dirac.pending_cross_signing_reset", identity).await.unwrap();
+        let sent = reset["master_key"].as_str().unwrap().as_bytes().to_vec();
+        store.set_custom_value("dirac.pending_cross_signing_reset_sent", sent).await.unwrap();
+        store.remove_custom_value(RESETS).await.unwrap();
+    }
+    drop(client);
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    assert_eq!(pending_master_key(&client).await.map(|key| json!(key)), Some(first.clone()));
+    drop(silent);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), first);
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    assert!(store.get_custom_value("dirac.pending_cross_signing_reset").await.unwrap().is_none());
+    assert!(store.get_custom_value(RESETS).await.unwrap().is_none());
 }
 
 /// Changed for Dirac: the app stops while the homeserver takes the keys of a
@@ -1051,24 +1134,6 @@ async fn serve_keys(server: &MatrixMockServer, served: Value) -> MockSwitch {
         .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
         .and(switch.matcher())
         .respond_with(ResponseTemplate::new(200).set_body_json(served))
-        .with_priority(1)
-        .mount(server.server())
-        .await;
-    switch
-}
-
-/// Changed for Dirac: an upload of new cross-signing keys waits for the
-/// password, until the switch is dropped.
-async fn uploads_want_the_password(server: &MatrixMockServer) -> MockSwitch {
-    let switch = MockSwitch::new();
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
-        .and(switch.matcher())
-        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
-            "flows": [{ "stages": ["m.login.password"] }],
-            "params": {},
-            "session": "second",
-        })))
         .with_priority(1)
         .mount(server.server())
         .await;
@@ -1803,7 +1868,7 @@ async fn test_reset_waiting_for_the_password_is_forgotten_after_a_restart() {
 /// is not recorded as an identity a reset replaced.
 #[async_test]
 async fn test_reset_committed_again_after_a_restart_is_not_replaced() {
-    const PENDING: &str = "dirac.pending_cross_signing_reset";
+    const PENDING: &str = "dirac.pending_cross_signing_resets";
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();

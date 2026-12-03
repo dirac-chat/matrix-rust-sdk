@@ -271,9 +271,9 @@ pub(crate) struct ResetActivity {
     /// another identity, and the number of the last query sent then: only
     /// an answer to a later query commits it, see [`Client::keys_query()`].
     confirming: StdMutex<Option<(String, u64)>>,
-    /// Held while a reset is started or its keys uploaded: one at a time,
-    /// since the store keeps the new identity of one reset, see
-    /// [`UncommittedCrossSigningReset::save_pending()`].
+    /// Held while a reset is started or its keys uploaded: one at a time, so
+    /// that a reset replaces only the identity the homeserver had before it
+    /// started, see [`UncommittedCrossSigningReset::save_pending()`].
     serial: Arc<Mutex<()>>,
     /// The number of the latest reset started: a reset waiting for the user
     /// is superseded by a newer one.
@@ -535,6 +535,19 @@ pub(crate) enum ServedIdentity {
     /// checks prove neither that the identity is newer than the reset's nor
     /// that the account made it, see [`Encryption::settle_before_reset()`].
     Another,
+}
+
+/// Changed for Dirac: the latest pending reset whose keys may have reached the
+/// homeserver, if any.
+async fn sent_pending_reset(
+    olm: &OlmMachine,
+) -> Result<Option<UncommittedCrossSigningReset>, CryptoStoreError> {
+    for pending in olm.pending_cross_signing_resets().await?.into_iter().rev() {
+        if pending.may_have_been_sent().await? {
+            return Ok(Some(pending));
+        }
+    }
+    Ok(None)
 }
 
 /// Changed for Dirac: what [`Encryption::settle_before_reset()`] left to do.
@@ -1400,12 +1413,15 @@ impl Client {
         let mut committed = None;
         let mut query_again = false;
         let current = self.encryption().own_master_key(olm).await;
-        let pending = olm.pending_cross_signing_reset().await?;
+        // Changed for Dirac: the pending reset whose master key the response
+        // names, if any, and the other pending resets.
+        let mut others = olm.pending_cross_signing_resets().await?;
+        let named = others.iter().rposition(|pending| {
+            pending.master_key().is_some_and(|key| own_master_key.contains(&key.to_base64()))
+        });
+        let pending = named.map(|position| others.remove(position));
         let is_current = current.as_ref().is_some_and(|current| own_master_key.contains(current));
-        let names_pending = pending
-            .as_ref()
-            .and_then(|pending| pending.master_key())
-            .is_some_and(|key| own_master_key.contains(&key.to_base64()));
+        let names_pending = pending.is_some();
         // Changed for Dirac: committed only on the keys the reset made, as a
         // whole, before the `OlmMachine` checked the response.
         let is_pending = names_pending
@@ -1506,12 +1522,13 @@ impl Client {
             // out stays pending: the homeserver may not serve them yet. One
             // whose keys never went out, or were refused, is forgotten, once
             // no reset waits for it anymore.
-            if !activity.is_open()
-                && let Some(pending) = pending
-                && !pending.may_have_been_sent().await?
-            {
-                debug!("Forgetting a pending reset whose keys the homeserver never took");
-                pending.discard().await?;
+            if !activity.is_open() {
+                for pending in pending.into_iter().chain(others) {
+                    if !pending.may_have_been_sent().await? {
+                        debug!("Forgetting a pending reset whose keys the homeserver never took");
+                        pending.discard().await?;
+                    }
+                }
             }
         } else if activity.upload_overlapped(mark) {
             // A third identity, in the answer to a request that overlapped
@@ -1545,7 +1562,7 @@ impl Client {
             // its keys may be the only private keys of the identity the
             // homeserver settles on. Only a commit, or a reset the user
             // starts, replaces it.
-            if pending.as_ref().is_some() {
+            if pending.is_some() || !others.is_empty() {
                 info!(
                     "The homeserver serves another identity than a pending reset's, \
                      keeping the pending reset"
@@ -2978,27 +2995,22 @@ impl Encryption {
     /// `OlmMachine` makes is not shown to be newer than the pending one, nor
     /// made by the account, however often it is served.
     ///
-    /// A reset the user starts, `replace`, then goes on and replaces the
-    /// pending one with its own. The setup of a first identity doesn't: it
-    /// uploads the pending one's keys again if the homeserver has no identity
-    /// of ours, see [`Settled::Resume`], and fails otherwise, leaving it
-    /// pending. A query that fails, such as offline, fails both.
+    /// A reset the user starts, `replace`, then goes on, and replaces the
+    /// pending one once it is committed: until then, both are pending. The
+    /// setup of a first identity doesn't: it uploads the latest pending one's
+    /// keys again if the homeserver has no identity of ours, see
+    /// [`Settled::Resume`], and fails otherwise, leaving it pending. A query
+    /// that fails, such as offline, fails both.
     async fn settle_before_reset(&self, olm: &OlmMachine, replace: bool) -> Result<Settled> {
-        let Some(pending) = olm.pending_cross_signing_reset().await? else {
-            return Ok(Settled::Nothing);
-        };
-        if !pending.may_have_been_sent().await? {
+        if sent_pending_reset(olm).await?.is_none() {
             return Ok(Settled::Nothing);
         }
         let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
         let (_, served) = self.client.keys_query_served(&request_id, request.device_keys).await?;
 
-        let Some(pending) = olm.pending_cross_signing_reset().await? else {
+        let Some(pending) = sent_pending_reset(olm).await? else {
             return Ok(Settled::Nothing);
         };
-        if !pending.may_have_been_sent().await? {
-            return Ok(Settled::Nothing);
-        }
         if replace {
             info!(
                 "A reset the user started replaces a pending one whose keys may have reached \

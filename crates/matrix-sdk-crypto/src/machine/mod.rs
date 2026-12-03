@@ -57,7 +57,7 @@ use ruma::{
     },
     serde::{JsonObject, Raw},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::to_raw_value};
 use futures_core::Stream;
 use tokio::sync::Mutex;
@@ -268,6 +268,9 @@ pub struct OlmMachineInner {
     identity_manager: IdentityManager,
     /// A state machine that handles creating room key backups.
     backup_machine: BackupMachine,
+    /// Changed for Dirac: held while the cross-signing resets saved as
+    /// pending are read or changed, see [`PendingReset`].
+    pending_resets: Mutex<()>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -402,6 +405,7 @@ impl OlmMachine {
             key_request_machine,
             identity_manager,
             backup_machine,
+            pending_resets: Mutex::new(()),
         });
 
         Self { inner }
@@ -894,23 +898,111 @@ impl OlmMachine {
         })
     }
 
-    /// Changed for Dirac: get the cross-signing reset whose new identity was
-    /// saved with [`UncommittedCrossSigningReset::save_pending()`], and neither
-    /// committed nor discarded since.
-    ///
-    /// The homeserver may have accepted its new keys without us hearing of it,
-    /// because the app stopped or the answer was lost: the reset is committed
-    /// once the homeserver serves its master key.
+    /// Changed for Dirac: get the latest cross-signing reset whose new
+    /// identity was saved with [`UncommittedCrossSigningReset::save_pending()`],
+    /// and neither committed nor discarded since, see
+    /// [`OlmMachine::pending_cross_signing_resets()`].
     pub async fn pending_cross_signing_reset(
         &self,
     ) -> Result<Option<UncommittedCrossSigningReset>, CryptoStoreError> {
-        let Some(value) =
-            self.inner.store.get_custom_value(PENDING_CROSS_SIGNING_RESET).await?
-        else {
-            return Ok(None);
+        Ok(self.pending_cross_signing_resets().await?.pop())
+    }
+
+    /// Changed for Dirac: get the cross-signing resets whose new identities
+    /// were saved with [`UncommittedCrossSigningReset::save_pending()`], and
+    /// neither committed nor discarded since, the oldest first.
+    ///
+    /// The homeserver may have accepted the new keys of one without us hearing
+    /// of it, because the app stopped or the answer was lost: the reset is
+    /// committed once the homeserver serves its master key. A newer reset
+    /// doesn't replace an older one until it is committed: the user may
+    /// cancel it, and the older one may hold the only private keys of the
+    /// identity the homeserver has.
+    pub async fn pending_cross_signing_resets(
+        &self,
+    ) -> Result<Vec<UncommittedCrossSigningReset>, CryptoStoreError> {
+        let pending = {
+            let _lock = self.inner.pending_resets.lock().await;
+            self.pending_resets().await?
         };
 
+        let mut resets = Vec::with_capacity(pending.len());
+        for reset in pending {
+            if let Some(reset) = self.uncommitted_reset(reset.identity).await? {
+                resets.push(reset);
+            }
+        }
+        Ok(resets)
+    }
+
+    /// Changed for Dirac: the pending resets as the store has them, the
+    /// oldest first. The caller holds `pending_resets`.
+    ///
+    /// The single pending reset an earlier version saved is moved over.
+    async fn pending_resets(&self) -> Result<Vec<PendingReset>, CryptoStoreError> {
+        let store = &self.inner.store;
+        if let Some(value) = store.get_custom_value(PENDING_CROSS_SIGNING_RESETS).await? {
+            return Ok(serde_json::from_slice(&value)?);
+        }
+
+        let Some(value) = store.get_custom_value(PENDING_CROSS_SIGNING_RESET).await? else {
+            return Ok(Vec::new());
+        };
         let pickle: PickledCrossSigningIdentity = serde_json::from_slice(&value)?;
+        let identity = PrivateCrossSigningIdentity::from_pickle(pickle)
+            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+        let master_key = identity
+            .to_public_identity()
+            .await
+            .map_err(|_| CryptoStoreError::UnpicklingError)?
+            .master_key()
+            .get_first_key()
+            .map(|key| key.to_base64());
+        let Some(master_key) = master_key else { return Ok(Vec::new()) };
+        let sent = store.get_custom_value(PENDING_RESET_SENT).await?;
+        let sent = sent.as_deref() == Some(master_key.as_bytes());
+        let identity = serde_json::from_slice(&value)?;
+        let resets = vec![PendingReset { master_key, identity, sent }];
+
+        self.save_pending_resets(&resets).await?;
+        Ok(resets)
+    }
+
+    /// Changed for Dirac: store the pending resets. The caller holds
+    /// `pending_resets`.
+    async fn save_pending_resets(&self, resets: &[PendingReset]) -> Result<(), CryptoStoreError> {
+        let store = &self.inner.store;
+        if resets.is_empty() {
+            store.remove_custom_value(PENDING_CROSS_SIGNING_RESETS).await?;
+        } else {
+            store
+                .set_custom_value(PENDING_CROSS_SIGNING_RESETS, serde_json::to_vec(resets)?)
+                .await?;
+        }
+        store.remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
+        store.remove_custom_value(PENDING_RESET_SENT).await
+    }
+
+    /// Changed for Dirac: change the pending resets with `change`, which says
+    /// whether it changed them, and store them if so.
+    async fn change_pending_resets(
+        &self,
+        change: impl FnOnce(&mut Vec<PendingReset>) -> bool,
+    ) -> Result<(), CryptoStoreError> {
+        let _lock = self.inner.pending_resets.lock().await;
+        let mut resets = self.pending_resets().await?;
+        if change(&mut resets) {
+            self.save_pending_resets(&resets).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: the reset a pending one's pickled identity is the
+    /// new identity of, unless it is another user's.
+    async fn uncommitted_reset(
+        &self,
+        pickle: PickledCrossSigningIdentity,
+    ) -> Result<Option<UncommittedCrossSigningReset>, CryptoStoreError> {
         if pickle.user_id != *self.user_id() {
             return Ok(None);
         }
@@ -918,15 +1010,11 @@ impl OlmMachine {
             .map_err(|_| CryptoStoreError::UnpicklingError)?;
 
         let account = self.inner.store.static_account();
-        let public = identity
-            .to_public_identity()
-            .await
-            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+        let public =
+            identity.to_public_identity().await.map_err(|_| CryptoStoreError::UnpicklingError)?;
         let upload_signing_keys_req = identity.as_upload_request().await;
-        let upload_signatures_req = identity
-            .sign_account(account)
-            .await
-            .map_err(|_| CryptoStoreError::UnpicklingError)?;
+        let upload_signatures_req =
+            identity.sign_account(account).await.map_err(|_| CryptoStoreError::UnpicklingError)?;
 
         Ok(Some(UncommittedCrossSigningReset {
             identity,
@@ -968,11 +1056,13 @@ impl OlmMachine {
                 }
             }
         } else {
-            // The identity is committed again from the pending reset, if the
+            // The identity is committed again from a pending reset, if the
             // store has it, and noted as owed again then.
-            let pending = self.pending_cross_signing_reset().await?;
-            let pending = pending.and_then(|pending| pending.master_key());
-            if pending.map(|key| key.to_base64().into_bytes()) != Some(owed) {
+            let pending = {
+                let _lock = self.inner.pending_resets.lock().await;
+                self.pending_resets().await?
+            };
+            if !pending.iter().any(|reset| reset.master_key.as_bytes() == owed.as_slice()) {
                 self.inner.store.remove_custom_value(RESET_SIGNATURES_OWED).await?;
             }
             Ok(None)
@@ -3569,15 +3659,33 @@ pub struct UncommittedCrossSigningReset {
     upload_signatures_req: UploadSignaturesRequest,
 }
 
-/// Changed for Dirac: the crypto store's custom value that holds the new
-/// identity of a cross-signing reset, pickled, between
-/// [`UncommittedCrossSigningReset::save_pending()`] and the commit or discard.
+/// Changed for Dirac: the crypto store's custom value that holds the
+/// cross-signing resets saved as pending, see [`PendingReset`].
+const PENDING_CROSS_SIGNING_RESETS: &str = "dirac.pending_cross_signing_resets";
+
+/// Changed for Dirac: the crypto store's custom value in which an earlier
+/// version kept the new identity of the one pending reset it had, pickled,
+/// see [`OlmMachine::pending_resets()`].
 const PENDING_CROSS_SIGNING_RESET: &str = "dirac.pending_cross_signing_reset";
 
-/// Changed for Dirac: the crypto store's custom value that holds the master
-/// key of the pending reset whose keys may have reached the homeserver, see
-/// [`UncommittedCrossSigningReset::mark_sent()`].
+/// Changed for Dirac: the crypto store's custom value in which an earlier
+/// version kept the master key of its pending reset if its keys may have
+/// reached the homeserver.
 const PENDING_RESET_SENT: &str = "dirac.pending_cross_signing_reset_sent";
+
+/// Changed for Dirac: a cross-signing reset whose new identity was saved with
+/// [`UncommittedCrossSigningReset::save_pending()`], and neither committed nor
+/// discarded since.
+#[derive(Serialize, Deserialize)]
+struct PendingReset {
+    /// The master key of the new identity, unpadded base64.
+    master_key: String,
+    /// The new identity, pickled.
+    identity: PickledCrossSigningIdentity,
+    /// Whether an upload of its keys went out that the homeserver may have
+    /// taken, see [`UncommittedCrossSigningReset::mark_sent()`].
+    sent: bool,
+}
 
 /// Changed for Dirac: the crypto store's custom value that holds the master
 /// key of a committed identity whose signatures the homeserver may not have,
@@ -3598,50 +3706,89 @@ impl UncommittedCrossSigningReset {
     /// Changed for Dirac: save the new identity in the crypto store, before
     /// its keys are uploaded, so that it isn't lost if the homeserver accepts
     /// them and we never hear of it: the app stops, or the answer is lost.
-    /// [`OlmMachine::pending_cross_signing_reset()`] gets it back.
+    /// [`OlmMachine::pending_cross_signing_resets()`] gets it back.
     ///
-    /// This replaces the identity of any earlier reset that was saved and
-    /// neither committed nor discarded: one whose keys may have reached the
-    /// homeserver is to be settled first, as `Encryption::reset_cross_signing()`
-    /// in the `matrix-sdk` crate does.
+    /// The identities of earlier resets that were saved and neither committed
+    /// nor discarded are kept: this one replaces them only once it is
+    /// committed. Until then, one of them may hold the only private keys of
+    /// the identity the homeserver has.
     pub async fn save_pending(&self) -> Result<(), CryptoStoreError> {
-        let value = serde_json::to_vec(&self.identity.pickle().await)?;
+        let Some(master_key) = self.master_key().map(|key| key.to_base64()) else { return Ok(()) };
+        if self.is_pending(&master_key).await? {
+            return Ok(());
+        }
+        let identity = self.identity.pickle().await;
 
-        self.olm_machine.store().set_custom_value(PENDING_CROSS_SIGNING_RESET, value).await
+        self.olm_machine
+            .change_pending_resets(|resets| {
+                if resets.iter().any(|reset| reset.master_key == master_key) {
+                    return false;
+                }
+                resets.push(PendingReset { master_key, identity, sent: false });
+                true
+            })
+            .await
     }
 
-    /// Changed for Dirac: forget the new identity, if it is the one saved as
-    /// pending: the homeserver serves another identity than ours or this one.
-    pub async fn discard(self) -> Result<(), CryptoStoreError> {
-        let pending = self.olm_machine.pending_cross_signing_reset().await?;
+    /// Changed for Dirac: whether the new identity is saved as pending.
+    async fn is_pending(&self, master_key: &str) -> Result<bool, CryptoStoreError> {
+        let _lock = self.olm_machine.inner.pending_resets.lock().await;
+        let resets = self.olm_machine.pending_resets().await?;
+        Ok(resets.iter().any(|reset| reset.master_key == master_key))
+    }
 
-        if pending.and_then(|pending| pending.master_key()) == self.master_key() {
-            self.olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
-        }
-        self.mark_refused().await
+    /// Changed for Dirac: forget the new identity, if it is saved as pending:
+    /// the homeserver never took its keys. The identities of other resets
+    /// saved as pending are kept.
+    pub async fn discard(self) -> Result<(), CryptoStoreError> {
+        let Some(master_key) = self.master_key().map(|key| key.to_base64()) else { return Ok(()) };
+
+        self.olm_machine
+            .change_pending_resets(|resets| {
+                let before = resets.len();
+                resets.retain(|reset| reset.master_key != master_key);
+                resets.len() != before
+            })
+            .await
     }
 
     /// Changed for Dirac: note in the crypto store, before an upload of the
     /// new keys goes out, that the homeserver may take them: an identity
     /// marked so is forgotten only once the homeserver serves another one.
+    /// The new identity is saved as pending if it isn't yet.
     /// [`UncommittedCrossSigningReset::mark_refused()`] takes it back.
     pub async fn mark_sent(&self) -> Result<(), CryptoStoreError> {
-        let Some(master_key) = self.master_key() else { return Ok(()) };
+        let Some(master_key) = self.master_key().map(|key| key.to_base64()) else { return Ok(()) };
+        let identity = self.identity.pickle().await;
 
         self.olm_machine
-            .store()
-            .set_custom_value(PENDING_RESET_SENT, master_key.to_base64().into_bytes())
+            .change_pending_resets(|resets| {
+                match resets.iter_mut().find(|reset| reset.master_key == master_key) {
+                    Some(reset) if reset.sent => return false,
+                    Some(reset) => reset.sent = true,
+                    None => resets.push(PendingReset { master_key, identity, sent: true }),
+                }
+                true
+            })
             .await
     }
 
     /// Changed for Dirac: note that the homeserver answered every upload of
     /// the new keys, and took none of them.
     pub async fn mark_refused(&self) -> Result<(), CryptoStoreError> {
-        if self.may_have_been_sent().await? {
-            self.olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
-        }
+        let Some(master_key) = self.master_key().map(|key| key.to_base64()) else { return Ok(()) };
 
-        Ok(())
+        self.olm_machine
+            .change_pending_resets(|resets| {
+                match resets.iter_mut().find(|reset| reset.master_key == master_key) {
+                    Some(reset) if reset.sent => {
+                        reset.sent = false;
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .await
     }
 
     /// Changed for Dirac: note in the crypto store that the signatures of the
@@ -3662,10 +3809,13 @@ impl UncommittedCrossSigningReset {
     /// homeserver may have taken, see
     /// [`UncommittedCrossSigningReset::mark_sent()`].
     pub async fn may_have_been_sent(&self) -> Result<bool, CryptoStoreError> {
-        let Some(master_key) = self.master_key() else { return Ok(false) };
-        let sent = self.olm_machine.store().get_custom_value(PENDING_RESET_SENT).await?;
+        let Some(master_key) = self.master_key().map(|key| key.to_base64()) else {
+            return Ok(false);
+        };
+        let _lock = self.olm_machine.inner.pending_resets.lock().await;
+        let resets = self.olm_machine.pending_resets().await?;
 
-        Ok(sent == Some(master_key.to_base64().into_bytes()))
+        Ok(resets.iter().any(|reset| reset.master_key == master_key && reset.sent))
     }
 
     /// Commit the cross-signing reset.
@@ -3696,20 +3846,21 @@ impl UncommittedCrossSigningReset {
 
         // Changed for Dirac: the new identity is the store's own now. If the
         // app stops before this, it is still pending, and committed again.
-        // The pending identity of another reset is left alone: it may hold
-        // the only private keys of the identity the homeserver has.
-        let master_key = public.master_key().get_first_key().map(|key| key.to_base64());
-        let pending = olm_machine
-            .pending_cross_signing_reset()
-            .await?
-            .and_then(|pending| pending.master_key())
-            .map(|key| key.to_base64());
-        if pending.is_some() && pending == master_key {
-            olm_machine.store().remove_custom_value(PENDING_CROSS_SIGNING_RESET).await?;
-        }
-        let sent = olm_machine.store().get_custom_value(PENDING_RESET_SENT).await?;
-        if sent.is_some() && sent == master_key.map(String::into_bytes) {
-            olm_machine.store().remove_custom_value(PENDING_RESET_SENT).await?;
+        // It replaced the identities of the resets saved as pending before
+        // it, which are forgotten. Those of newer resets are left alone: one
+        // may hold the only private keys of the identity the homeserver has.
+        if let Some(master_key) = public.master_key().get_first_key().map(|key| key.to_base64()) {
+            olm_machine
+                .change_pending_resets(|resets| {
+                    match resets.iter().position(|reset| reset.master_key == master_key) {
+                        Some(position) => {
+                            resets.drain(..=position);
+                            true
+                        }
+                        None => false,
+                    }
+                })
+                .await?;
         }
 
         Ok(upload_signatures_req.clone())
