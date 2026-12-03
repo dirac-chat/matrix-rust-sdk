@@ -536,30 +536,47 @@ impl Sas {
 
         if done {
             match self.mark_as_done().await? {
-                VerificationResult::Cancel(c) => {
+                None => Ok((Vec::new(), None)),
+                Some(VerificationResult::Cancel(c)) => {
                     Ok((self.cancel_with_code(c).into_iter().collect(), None))
                 }
-                VerificationResult::Ok => Ok((mac_requests, None)),
-                VerificationResult::SignatureUpload(r) => Ok((mac_requests, Some(r))),
+                Some(VerificationResult::Ok) => Ok((mac_requests, None)),
+                Some(VerificationResult::SignatureUpload(r)) => Ok((mac_requests, Some(r))),
             }
         } else {
             Ok((mac_requests, None))
         }
     }
 
-    pub(crate) async fn mark_as_done(&self) -> Result<VerificationResult, CryptoStoreError> {
+    /// Changed for Dirac: returns `None` if the flow was cancelled while its
+    /// result was stored, which takes a while: the cancellation stays, and
+    /// the caller sends and uploads nothing for the flow. What the store
+    /// recorded stays recorded: it is the outcome of a comparison both sides
+    /// confirmed.
+    pub(crate) async fn mark_as_done(
+        &self,
+    ) -> Result<Option<VerificationResult>, CryptoStoreError> {
         let result = self
             .identities_being_verified
             .mark_as_done(self.verified_devices().as_deref(), self.verified_identities().as_deref())
             .await?;
+
+        // Under the flow's lock, which a cancellation takes to read whether
+        // the result is stored: the one that comes first holds.
+        let guard = self.inner.read();
+        if guard.is_cancelled() {
+            debug!(flow_id = self.flow_id.as_str(), "The flow was cancelled while it was stored");
+            return Ok(None);
+        }
 
         // Changed for Dirac: the flow is done once its result is stored; a
         // refused result is cancelled by the caller.
         if !matches!(result, VerificationResult::Cancel(_)) {
             self.committed.set(true);
         }
+        drop(guard);
 
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Cancel the verification.

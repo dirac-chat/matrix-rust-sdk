@@ -16,8 +16,10 @@
 use futures_util::{Stream, StreamExt};
 use matrix_sdk_base::crypto::{
     CancelInfo, DeviceData, EndedElsewhere, VerificationRequest as BaseVerificationRequest,
+    types::requests::OutgoingVerificationRequest,
 };
 use ruma::{RoomId, events::key::verification::VerificationMethod};
+use tracing::debug;
 
 #[cfg(feature = "qrcode")]
 use matrix_sdk_base::crypto::ScanError;
@@ -153,6 +155,29 @@ impl VerificationRequest {
         self.inner.their_supported_methods()
     }
 
+    /// Changed for Dirac: sends what answers this request or begins a method
+    /// of it, unless the request ended for this device meanwhile, for example
+    /// because another device of ours answered it first. In an encrypted
+    /// room, the room key is shared first, which can take a while, and the
+    /// request is looked at again after that: what is left is the time to
+    /// encrypt and send. A room is taken as the sync told of it.
+    async fn send_unless_ended(&self, request: OutgoingVerificationRequest) -> Result<()> {
+        if let OutgoingVerificationRequest::InRoom(in_room) = &request
+            && let Some(room) = self.client.get_room(&in_room.room_id)
+            && room.encryption_state().is_encrypted()
+        {
+            room.preshare_room_key().await?;
+        }
+        if self.inner.is_cancelled() || self.inner.is_done() {
+            debug!(
+                flow_id = self.inner.flow_id().as_str(),
+                "The verification request ended before what continues it went out, not sending it"
+            );
+            return Ok(());
+        }
+        self.client.send_verification_request(request).await
+    }
+
     /// Accept the verification request.
     ///
     /// This method will accept the request and signal by default that it
@@ -166,7 +191,7 @@ impl VerificationRequest {
     /// [`accept_with_methods()`]: #method.accept_with_methods
     pub async fn accept(&self) -> Result<()> {
         if let Some(request) = self.inner.accept() {
-            self.client.send_verification_request(request).await?;
+            self.send_unless_ended(request).await?;
         }
 
         Ok(())
@@ -180,7 +205,7 @@ impl VerificationRequest {
     /// - `methods` - The methods that we should advertise as supported by us.
     pub async fn accept_with_methods(&self, methods: Vec<VerificationMethod>) -> Result<()> {
         if let Some(request) = self.inner.accept_with_methods(methods) {
-            self.client.send_verification_request(request).await?;
+            self.send_unless_ended(request).await?;
         }
 
         Ok(())
@@ -223,7 +248,7 @@ impl VerificationRequest {
             Err(error) => return Err(error.into()),
         };
         if let Some(request) = qr.reciprocate() {
-            self.client.send_verification_request(request).await?;
+            self.send_unless_ended(request).await?;
         }
 
         Ok(Some(QrVerification { inner: Box::new(qr), client: self.client.clone() }))
@@ -232,7 +257,7 @@ impl VerificationRequest {
     /// Transition from this verification request into a SAS verification flow.
     pub async fn start_sas(&self) -> Result<Option<SasVerification>> {
         let Some((sas, request)) = self.inner.start_sas().await? else { return Ok(None) };
-        self.client.send_verification_request(request).await?;
+        self.send_unless_ended(request).await?;
 
         Ok(Some(SasVerification { inner: Box::new(sas), client: self.client.clone() }))
     }

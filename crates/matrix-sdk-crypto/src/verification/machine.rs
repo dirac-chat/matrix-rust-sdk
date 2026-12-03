@@ -185,9 +185,18 @@ impl Drop for InFlight {
 struct TakenOut {
     awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
     left: VecDeque<(AnyMessageLikeEvent, InFlight)>,
+    /// The senders of the requests taken out, whose keys were asked for.
+    senders: BTreeSet<OwnedUserId>,
 }
 
 impl TakenOut {
+    /// The retry went through every request: the senders of those set aside
+    /// again were asked for already, but a request another sender sent
+    /// meanwhile still has its keys asked for.
+    fn finish(self) {
+        self.awaiting_keys.write().to_query.retain(|sender| !self.senders.contains(sender));
+    }
+
     /// The request the retry is at, if any is left.
     fn current(&self) -> Option<AnyMessageLikeEvent> {
         self.left.front().map(|(event, _)| event.clone())
@@ -294,10 +303,10 @@ impl VerificationMachine {
     /// Changed for Dirac: drop a request set aside for keys, or being taken
     /// in, that another device of ours answered, cancelled or finished, from
     /// whoever asked: taken in once the keys arrive, it would ask for a
-    /// verification another device took care of.
-    fn forget_answered_elsewhere(&self, flow_id: &FlowId) {
+    /// verification another device took care of. The caller holds the lock
+    /// of the requests set aside.
+    fn forget_answered_elsewhere(awaiting: &mut AwaitingKeys, flow_id: &FlowId) {
         let FlowId::InRoom(room_id, event_id) = flow_id else { return };
-        let mut awaiting = self.awaiting_keys.write();
         let mut senders: Vec<OwnedUserId> = awaiting
             .events
             .iter()
@@ -364,8 +373,7 @@ impl VerificationMachine {
             self.receive_any_event(&event).await?;
             taken.done();
         }
-        // Those still waiting were asked for already.
-        self.awaiting_keys.write().to_query.clear();
+        taken.finish();
         Ok(())
     }
 
@@ -376,6 +384,7 @@ impl VerificationMachine {
     fn take_awaiting_keys(&self) -> TakenOut {
         let mut awaiting = self.awaiting_keys.write();
         let events = std::mem::take(&mut awaiting.events);
+        let senders = events.iter().map(|event| event.sender().to_owned()).collect();
         let left = events
             .into_iter()
             .map(|event| {
@@ -386,7 +395,7 @@ impl VerificationMachine {
                 (event, in_flight)
             })
             .collect();
-        TakenOut { awaiting_keys: self.awaiting_keys.clone(), left }
+        TakenOut { awaiting_keys: self.awaiting_keys.clone(), left, senders }
     }
 
     pub(crate) fn own_user_id(&self) -> &UserId {
@@ -649,18 +658,19 @@ impl VerificationMachine {
         if !matches!(flow_id, FlowId::InRoom(..)) {
             return Ok(());
         }
-        let requests: Vec<VerificationRequest> = self
-            .requests
-            .read()
-            .values()
-            .filter_map(|requests| requests.get(flow_id.as_str()))
-            .filter(|request| request.flow_id() == flow_id && !request.we_started())
-            .cloned()
-            .collect();
+        let requests_of_flow = || -> Vec<VerificationRequest> {
+            self.requests
+                .read()
+                .values()
+                .filter_map(|requests| requests.get(flow_id.as_str()))
+                .filter(|request| request.flow_id() == flow_id && !request.we_started())
+                .cloned()
+                .collect()
+        };
 
         if device == self.own_device_id() {
             if action == ElsewhereAction::Answered {
-                for request in requests {
+                for request in requests_of_flow() {
                     request.answered_here();
                 }
             }
@@ -673,7 +683,15 @@ impl VerificationMachine {
             );
             return Ok(());
         }
-        self.forget_answered_elsewhere(flow_id);
+        // Read after the lookup, and in one step with forgetting those set
+        // aside or being taken in, under the lock a request is taken in
+        // under: one taken in before is among these, one taken in after finds
+        // its end noted, see `admit_unless_ended()`.
+        let requests = {
+            let mut awaiting = self.awaiting_keys.write();
+            Self::forget_answered_elsewhere(&mut awaiting, flow_id);
+            requests_of_flow()
+        };
         for request in requests {
             request.end_elsewhere(Some(device.to_owned()), action);
         }
@@ -685,7 +703,9 @@ impl VerificationMachine {
         sas: &Sas,
         out_content: Option<OutgoingContent>,
     ) -> Result<(), CryptoStoreError> {
-        match sas.mark_as_done().await? {
+        // Changed for Dirac: nothing for a flow cancelled meanwhile.
+        let Some(result) = sas.mark_as_done().await? else { return Ok(()) };
+        match result {
             VerificationResult::Ok => {
                 if let Some(c) = out_content {
                     self.queue_up_content(sas.other_user_id(), sas.other_device_id(), c, None);
@@ -2410,6 +2430,34 @@ mod tests {
             awaiting.events.iter().map(|event| event.event_id().to_owned()).collect();
         assert_eq!(left, vec![event_id!("$first").to_owned(), event_id!("$second").to_owned()]);
         assert!(awaiting.in_flight.is_empty(), "the protections end once put back");
+    }
+
+    /// Changed for Dirac: a request from another sender set aside while a
+    /// retry runs still has its sender's keys asked for once the retry is
+    /// done; one retried and set aside again does not.
+    #[async_test]
+    async fn test_a_retry_leaves_the_keys_of_a_new_sender_to_be_asked_for() {
+        let (machine, _) = verification_machine().await;
+        let carol = Account::with_device_id(user_id!("@carol:example.org"), device_id!("CAROL"));
+        let dave = Account::with_device_id(user_id!("@dave:example.org"), device_id!("DAVE"));
+        machine.receive_any_event(&carol_request(&carol, event_id!("$carol"))).await.unwrap();
+        assert_eq!(machine.take_senders_awaiting_keys().len(), 1);
+
+        let mut taken = machine.take_awaiting_keys();
+        machine.receive_any_event(&carol_request(&dave, event_id!("$dave"))).await.unwrap();
+        let carols = taken.current().unwrap();
+        machine.receive_any_event(&carols).await.unwrap();
+        taken.done();
+        taken.finish();
+
+        assert_eq!(
+            machine.take_senders_awaiting_keys().into_iter().collect::<Vec<_>>(),
+            vec![dave.user_id().to_owned()]
+        );
+        let awaiting = machine.awaiting_keys.read();
+        let left: Vec<_> =
+            awaiting.events.iter().map(|event| event.event_id().to_owned()).collect();
+        assert_eq!(left, vec![event_id!("$dave").to_owned(), event_id!("$carol").to_owned()]);
     }
 
     // Changed for Dirac: a request taken in late is announced, so that the

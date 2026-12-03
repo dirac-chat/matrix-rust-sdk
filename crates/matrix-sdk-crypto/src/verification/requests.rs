@@ -87,6 +87,21 @@
 //! another verification going on with the same user is cancelled there, with
 //! its request, and nothing that starts it is returned.
 //!
+//! A method that finishes stores what it verified, which awaits too. Once
+//! stored, it checks again under its own lock: if it was cancelled
+//! meanwhile, the cancellation stays and nothing more is sent or uploaded
+//! for it. What the store recorded stays recorded, as both sides finished
+//! the comparison or the scan. A start that names no method both sides
+//! know is answered with a cancellation of the flow, which ends the request
+//! here too. A cancel from the other side that comes again, to a request
+//! that ended already, is not passed on to our other devices again.
+//!
+//! The `matrix-sdk` crate sends what answers a request or begins a method of
+//! it. In a room that is encrypted, it first shares the room key, which can
+//! take a while, then looks at the request again, and sends nothing if the
+//! request ended meanwhile. Cancellations are sent whatever the request's
+//! state.
+//!
 //! # Windows left open
 //!
 //! - **Crossed answers.** Two devices of ours can each accept, and begin a
@@ -96,6 +111,23 @@
 //!   there; otherwise its method runs until the user who asked cancels it,
 //!   it times out, or the codes do not match. The user who asked can ask
 //!   again.
+//! - **Sending.** What answers a request is checked once more before it is
+//!   encrypted and sent, not after: an end that comes while it goes out
+//!   does not stop it. The user who asked then gets an answer from a device
+//!   that ended its request; it is the crossed answers above.
+//! - **The room's order is the order events reach the machine.** An answer
+//!   that could not be decrypted at first and is decrypted later, or a
+//!   request read back from the homeserver's relations while sync brings
+//!   newer events, reaches it out of the room's order. Which of our answers
+//!   counts as first can then differ from what the user who asked saw; the
+//!   verification goes on with the device that user took up, and the other
+//!   device's runs until it is cancelled or times out.
+//! - **Requests set aside for keys.** A retry, once it went through every
+//!   request set aside, forgets that the keys of their senders are still to
+//!   be asked for, as they were just asked for. A request from one of those
+//!   senders that came during the retry has its keys asked for only with
+//!   the next request that sender sends, and is taken in by the next retry
+//!   that finds its device.
 //! - **What the caller can tell.** A plaintext cancel or done in a room
 //!   known not to be encrypted names no device, so the caller cannot hand it
 //!   over as another device's; such a request runs until it times out or
@@ -722,7 +754,7 @@ impl VerificationRequest {
     /// up, which the caller made sure of: a request in a room takes room
     /// events only from the user who asked, so it learns of it only through
     /// the `VerificationMachine`, see the module's documentation. Returns
-    /// whether it ended, see [`VerificationRequest::end_elsewhere()`].
+    /// whether it ended, see `VerificationRequest::end_elsewhere()`.
     pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
         self.end_elsewhere(Some(device_id.to_owned()), ElsewhereAction::Answered)
     }
@@ -763,11 +795,13 @@ impl VerificationRequest {
             _ => return false,
         };
         // The code ends under the request's lock, which a scan of it takes
-        // too: it cannot be scanned in between.
+        // too: it cannot be scanned in between. Why the request ended is
+        // recorded before the code ends, so that whoever sees the code end
+        // finds why.
         #[cfg(feature = "qrcode")]
-        if let Some(Verification::QrV1(qr)) = &method
-            && !qr.end_unscanned(false, &CancelCode::Accepted)
-        {
+        let qr = as_variant!(&method, Some(Verification::QrV1(qr)) => qr);
+        #[cfg(feature = "qrcode")]
+        if qr.is_some_and(|qr| !qr.unscanned()) {
             return false;
         }
         #[cfg(not(feature = "qrcode"))]
@@ -779,6 +813,13 @@ impl VerificationRequest {
             "Another device of ours took the verification request up, ending it here"
         );
         self.elsewhere.lock().ended = Some(EndedElsewhere { device_id, action });
+        #[cfg(feature = "qrcode")]
+        if let Some(qr) = qr
+            && !qr.end_unscanned(false, &CancelCode::Accepted)
+        {
+            self.elsewhere.lock().ended = None;
+            return false;
+        }
         ObservableWriteGuard::set(&mut guard, InnerRequest::Cancelled(cancelled));
         true
     }
@@ -1073,6 +1114,14 @@ impl VerificationRequest {
                             c,
                             None,
                         );
+                        // Changed for Dirac: the cancellation names the flow,
+                        // which ends the request on the other side too, so it
+                        // ends here as well rather than staying ready. A
+                        // start is refused only when it names no method that
+                        // both sides know.
+                        if let Some(updated) = guard.cancel(true, &CancelCode::UnknownMethod) {
+                            ObservableWriteGuard::set(&mut guard, updated);
+                        }
                         return Vec::new();
                     }
                 };
@@ -1267,9 +1316,12 @@ impl VerificationRequest {
             "Cancelling a verification request, other user has cancelled"
         );
         let mut guard = self.inner.write();
-        if let Some(updated) = guard.cancel(false, content.cancel_code()) {
-            ObservableWriteGuard::set(&mut guard, updated);
-        }
+        let Some(updated) = guard.cancel(false, content.cancel_code()) else {
+            // Changed for Dirac: a request that ended already, say by the
+            // same cancel coming twice, tells the other devices nothing more.
+            return;
+        };
+        ObservableWriteGuard::set(&mut guard, updated);
 
         if self.we_started()
             && let Some(request) =
@@ -2025,7 +2077,9 @@ mod tests {
     use matrix_sdk_test::async_test;
     use ruma::{
         UserId, device_id, event_id,
-        events::key::verification::{VerificationMethod, cancel::CancelCode},
+        events::key::verification::{
+            VerificationMethod, cancel::CancelCode, start::ToDeviceKeyVerificationStartEventContent,
+        },
         owned_event_id, owned_room_id, room_id,
         to_device::DeviceIdOrAllDevices,
     };
@@ -3013,6 +3067,59 @@ mod tests {
     /// - `other_user_id` - The ID of the user we want to verify
     /// - `methods` - A list of `VerificationMethods` to say we support. If
     ///   `None`, will use the default list.
+    /// Changed for Dirac: a start that names no method both sides know is
+    /// answered with a cancellation of the flow, and the request ends with
+    /// it rather than staying ready.
+    #[async_test]
+    async fn test_a_refused_start_ends_the_request() {
+        let (alice, alice_store, bob, bob_store) = setup_stores().await;
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+        let queued = alice_request.verification_cache.outgoing_requests().len();
+
+        let content: ToDeviceKeyVerificationStartEventContent =
+            serde_json::from_value(serde_json::json!({
+                "from_device": bob.device_id(),
+                "transaction_id": bob_request.flow_id().as_str(),
+                "method": "m.sas.v1",
+                "key_agreement_protocols": ["org.example.unknown"],
+                "hashes": ["sha256"],
+                "message_authentication_codes": ["hkdf-hmac-sha256.v2"],
+                "short_authentication_string": ["decimal"],
+            }))
+            .unwrap();
+        let start = StartContent::ToDevice(&content);
+        alice_request.receive_start(bob.user_id(), &start).await.unwrap();
+
+        assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
+        assert_eq!(info.cancel_code(), &CancelCode::UnknownMethod);
+        assert_eq!(
+            alice_request.verification_cache.outgoing_requests().len(),
+            queued + 1,
+            "the cancellation, once"
+        );
+    }
+
+    /// Changed for Dirac: the other side's cancel coming twice tells our
+    /// other devices once that the request ended.
+    #[async_test]
+    async fn test_a_cancel_that_comes_twice_is_passed_on_once() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        let content = OutgoingContent::try_from(alice_request.cancel().unwrap()).unwrap();
+        let content = CancelContent::try_from(&content).unwrap();
+        bob_request.receive_cancel(alice_id(), &content);
+        let queued = bob_request.verification_cache.outgoing_requests().len();
+        bob_request.receive_cancel(alice_id(), &content);
+
+        assert_matches!(bob_request.state(), VerificationRequestState::Cancelled(_));
+        assert_eq!(bob_request.verification_cache.outgoing_requests().len(), queued);
+    }
+
     fn build_test_request(
         verification_store: &VerificationStore,
         other_user_id: &UserId,

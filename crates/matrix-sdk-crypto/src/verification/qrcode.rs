@@ -326,6 +326,12 @@ impl QrVerification {
         }
     }
 
+    /// Changed for Dirac: whether this is a code we show that nobody scanned
+    /// yet, see [`QrVerification::end_unscanned()`].
+    pub(crate) fn unscanned(&self) -> bool {
+        matches!(*self.state.read(), InnerState::Created(_))
+    }
+
     /// Changed for Dirac: end a code we show that nobody scanned, as its
     /// request ended without telling the other side, see
     /// `VerificationRequest::answered_elsewhere()`: nothing is sent, now or
@@ -394,11 +400,16 @@ impl QrVerification {
         }
     }
 
+    /// Changed for Dirac: returns `None` if the verification was cancelled
+    /// while the verified keys were stored, which takes a while: a
+    /// cancellation that came first stays, and nothing is sent or uploaded
+    /// for it. What the store recorded stays recorded: it is the outcome of
+    /// a comparison both sides finished.
     async fn mark_as_done(
         &self,
         new_state: QrState<Done>,
     ) -> Result<
-        (Option<OutgoingVerificationRequest>, Option<SignatureUploadRequest>),
+        Option<(Option<OutgoingVerificationRequest>, Option<SignatureUploadRequest>)>,
         CryptoStoreError,
     > {
         let (devices, identities) = new_state.verified_identities();
@@ -417,8 +428,13 @@ impl QrVerification {
                 VerificationResult::SignatureUpload(s) => (None, Some(s)),
             };
 
-        self.state.set(new_state);
-        Ok((content.map(|c| self.content_to_request(c)), request))
+        let mut state = self.state.write();
+        if matches!(&*state, InnerState::Cancelled(_) | InnerState::Done(_)) {
+            debug!("The QR verification ended while it was being marked as done");
+            return Ok(None);
+        }
+        ObservableWriteGuard::set(&mut state, new_state);
+        Ok(Some((content.map(|c| self.content_to_request(c)), request)))
     }
 
     pub(crate) async fn receive_done(
@@ -445,7 +461,7 @@ impl QrVerification {
                 };
 
                 let new_state = s.clone().into_done(content, verified_device, verified_identity);
-                self.mark_as_done(new_state).await?
+                self.mark_as_done(new_state).await?.unwrap_or_default()
             }
             InnerState::Reciprocated(s) => {
                 let (verified_device, verified_identity) = match &*self.inner {
@@ -462,7 +478,9 @@ impl QrVerification {
 
                 let new_state = s.clone().into_done(content, verified_device, verified_identity);
                 let content = Some(new_state.as_content(self.flow_id()));
-                let (cancel_content, request) = self.mark_as_done(new_state).await?;
+                let Some((cancel_content, request)) = self.mark_as_done(new_state).await? else {
+                    return Ok((None, None));
+                };
 
                 if cancel_content.is_some() {
                     (cancel_content, request)

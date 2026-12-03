@@ -1992,7 +1992,10 @@ impl Encryption {
                     | AnySyncMessageLikeEvent::KeyVerificationDone(_)
             );
         if own_answer {
-            let state = room.latest_encryption_state().await?;
+            // Changed for Dirac: what the sync told of the room, without
+            // asking the homeserver: a room whose state is not known yet is
+            // not known to be unencrypted.
+            let state = room.encryption_state();
             let plaintext_room = !state.is_encrypted() && !state.is_unknown();
             return self
                 .receive_late_verification_event(
