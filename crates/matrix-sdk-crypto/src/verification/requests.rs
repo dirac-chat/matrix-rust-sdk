@@ -581,6 +581,27 @@ impl VerificationRequest {
         self.accept_with_methods(SUPPORTED_METHODS.to_vec())
     }
 
+    /// Changed for Dirac: note that another device of ours took the request
+    /// up, or ended it, which the caller made sure of: a request in a room
+    /// takes room events only from the user who asked, so it learns of
+    /// neither by itself. A request still waiting for an answer becomes
+    /// passive, as one sent to our devices does when another of them answers
+    /// it: it can no longer be accepted, and neither a cancel nor its timing
+    /// out sends anything. Returns whether it did.
+    pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
+        let mut guard = self.inner.write();
+        let InnerRequest::Requested(s) = &*guard else { return false };
+        let passive = InnerRequest::Passive(RequestState {
+            verification_cache: s.verification_cache.clone(),
+            store: s.store.clone(),
+            flow_id: s.flow_id.clone(),
+            other_user_id: s.other_user_id.clone(),
+            state: Passive { other_device_id: device_id.to_owned() },
+        });
+        ObservableWriteGuard::set(&mut guard, passive);
+        true
+    }
+
     /// Cancel the verification request
     pub fn cancel(&self) -> Option<OutgoingVerificationRequest> {
         self.cancel_with_code(CancelCode::User)
@@ -1774,7 +1795,7 @@ mod tests {
     use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
     use ruma::{
-        UserId, event_id,
+        UserId, device_id, event_id,
         events::key::verification::{VerificationMethod, cancel::CancelCode},
         owned_event_id, owned_room_id, room_id,
         to_device::DeviceIdOrAllDevices,
@@ -1850,6 +1871,41 @@ mod tests {
         assert_matches!(alice_request.state(), VerificationRequestState::Ready { .. });
         assert!(bob_request.is_ready());
         assert!(alice_request.is_ready());
+    }
+
+    /// Changed for Dirac: an in-room request another device of ours took up
+    /// can no longer be accepted, and neither a cancel nor its timing out
+    /// sends anything.
+    #[async_test]
+    async fn test_request_answered_elsewhere_is_passive() {
+        let (_alice, alice_store, bob, bob_store) = setup_stores().await;
+        let bob_device_data = DeviceData::from_account(&bob);
+        let content = VerificationRequest::request(
+            &bob_store.account.user_id,
+            &bob_store.account.device_id,
+            alice_id(),
+            None,
+        );
+        let flow_id =
+            FlowId::InRoom(owned_room_id!("!test:localhost"), owned_event_id!("$1234localhost"));
+        #[allow(clippy::needless_borrow)]
+        let alice_request = VerificationRequest::from_request(
+            VerificationCache::new(),
+            alice_store,
+            bob_id(),
+            flow_id,
+            &(&content).into(),
+            bob_device_data,
+        );
+        assert_matches!(alice_request.state(), VerificationRequestState::Requested { .. });
+
+        assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+        assert!(alice_request.is_passive());
+        assert!(!alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+        assert!(alice_request.accept().is_none());
+        assert!(alice_request.cancel().is_none());
+        assert!(alice_request.cancel_if_timed_out().is_none());
+        assert!(alice_request.is_passive());
     }
 
     #[async_test]

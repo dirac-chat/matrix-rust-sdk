@@ -17,7 +17,7 @@ use futures_util::{Stream, StreamExt};
 use matrix_sdk_base::crypto::{
     CancelInfo, DeviceData, VerificationRequest as BaseVerificationRequest,
 };
-use ruma::{RoomId, events::key::verification::VerificationMethod};
+use ruma::{DeviceId, RoomId, events::key::verification::VerificationMethod};
 
 #[cfg(feature = "qrcode")]
 use matrix_sdk_base::crypto::ScanError;
@@ -114,6 +114,13 @@ impl VerificationRequest {
     /// Has the verification request been answered by another device.
     pub fn is_passive(&self) -> bool {
         self.inner.is_passive()
+    }
+
+    /// Changed for Dirac: note that another device of ours took the request
+    /// up, or ended it, which the caller made sure of, see
+    /// [`BaseVerificationRequest::answered_elsewhere()`].
+    pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
+        self.inner.answered_elsewhere(device_id)
     }
 
     /// Is the verification request ready to start a verification flow.
