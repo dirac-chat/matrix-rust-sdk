@@ -1575,6 +1575,15 @@ impl RoomSendQueue {
         *self.inner.queue.fail_media_write.lock() = Some(write);
     }
 
+    /// Changed for Dirac: makes the next `count` looks for the rows of
+    /// attachments that can never be sent fail as on a store error. For
+    /// tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn fail_next_sweeps(&self, count: usize) {
+        self.inner.queue.fail_sweeps.store(count, Ordering::SeqCst);
+    }
+
     /// Set the locally enabled flag for this room queue.
     pub fn set_enabled(&self, enabled: bool) {
         self.inner.locally_enabled.store(enabled, Ordering::SeqCst);
@@ -1812,6 +1821,17 @@ struct QueueStorage {
     /// that fails, counting from zero.
     #[cfg(any(test, feature = "testing"))]
     fail_media_write: Arc<SyncMutex<Option<usize>>>,
+
+    /// Changed for Dirac: whether the rows of attachments that can never be
+    /// sent may be in the store, and have to be looked for before the next
+    /// pick or read: at start, and after an attachment's rows could not be
+    /// taken back or a look failed.
+    needs_sweep: Arc<AtomicBool>,
+
+    /// Changed for Dirac: for tests, how many of the next looks for such
+    /// rows fail as on a store error.
+    #[cfg(any(test, feature = "testing"))]
+    fail_sweeps: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Changed for Dirac: a media or gallery request that could not be queued.
@@ -1894,6 +1914,9 @@ impl QueueStorage {
             thumbnail_file_sizes: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             fail_media_write: Default::default(),
+            needs_sweep: Arc::new(AtomicBool::new(true)),
+            #[cfg(any(test, feature = "testing"))]
+            fail_sweeps: Default::default(),
         }
     }
 
@@ -1944,15 +1967,30 @@ impl QueueStorage {
     ) -> Result<Option<(QueuedRequest, Option<oneshot::Receiver<()>>)>, RoomSendQueueStorageError>
     {
         let mut guard = self.store.lock().await;
-        // Changed for Dirac: an attachment that can never be sent must not
-        // hold up what was queued after it.
         let client = guard.client()?;
-        self.remove_broken_media(
-            &client,
-            guard.being_sent.as_ref().map(|info| &*info.transaction_id),
-        )
-        .await;
-        let queued_requests = client.state_store().load_send_queue_requests(&self.room_id).await?;
+        let mut queued_requests =
+            client.state_store().load_send_queue_requests(&self.room_id).await?;
+
+        // Changed for Dirac: an attachment that can never be sent must not
+        // hold up what was queued after it. Looked for at start, and when the
+        // head cannot be sent, not at every pick: the look reads all the
+        // room's rows.
+        let head_stuck = queued_requests.first().is_some_and(|queued| queued.is_wedged());
+        if head_stuck || self.needs_sweep.load(Ordering::SeqCst) {
+            let being_sent = guard.being_sent.as_ref().map(|info| &*info.transaction_id);
+            match self.remove_broken_media(&client, being_sent).await {
+                Ok(removed) => {
+                    if removed {
+                        queued_requests =
+                            client.state_store().load_send_queue_requests(&self.room_id).await?;
+                    }
+                }
+                // A head that may be one of them is not left parked on a
+                // store error: the sending task tries again after a pause.
+                Err(error) if head_stuck => return Err(error),
+                Err(_) => {}
+            }
+        }
 
         // Only ever consider the head of the queue: requests must be sent in
         // the order they were queued, so a wedged request (which failed to be
@@ -1998,18 +2036,31 @@ impl QueueStorage {
     ///
     /// To be called with the store lock held, so that no attachment is
     /// being queued meanwhile. Leaves alone the request being sent.
-    async fn remove_broken_media(&self, client: &Client, being_sent: Option<&TransactionId>) {
+    ///
+    /// Returns whether rows were removed. On a store error, the look is
+    /// marked as still needed, and the rows it could remove are gone.
+    async fn remove_broken_media(
+        &self,
+        client: &Client,
+        being_sent: Option<&TransactionId>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        self.needs_sweep.store(true, Ordering::SeqCst);
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let failing = self.fail_sweeps.load(Ordering::SeqCst);
+            if failing > 0 {
+                self.fail_sweeps.store(failing - 1, Ordering::SeqCst);
+                return Err(StoreError::Backend("a look failed, as the test asked".into()).into());
+            }
+        }
         let store = client.state_store();
-        let (requests, dependents) = match futures_util::try_join!(
+        let (requests, dependents) = futures_util::try_join!(
             store.load_send_queue_requests(&self.room_id),
             store.load_dependent_queued_requests(&self.room_id),
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                warn!(?error, "could not look for attachments that can never be sent");
-                return;
-            }
-        };
+        )
+        .inspect_err(|error| {
+            warn!(?error, "could not look for attachments that can never be sent");
+        })?;
 
         // Rows found broken make those that rely on them broken in turn.
         let mut broken_requests: HashSet<OwnedTransactionId> = HashSet::new();
@@ -2075,7 +2126,8 @@ impl QueueStorage {
             broken_dependents.extend(new_dependents);
         }
         if broken_requests.is_empty() && broken_dependents.is_empty() {
-            return;
+            self.needs_sweep.store(false, Ordering::SeqCst);
+            return Ok(false);
         }
         warn!(
             requests = broken_requests.len(),
@@ -2085,6 +2137,8 @@ impl QueueStorage {
 
         // The media of a row goes once the row is gone.
         let mut media = Vec::new();
+        let mut removed = false;
+        let mut failure = None;
         for dependent in &dependents {
             if !broken_dependents.contains(&*dependent.own_transaction_id) {
                 continue;
@@ -2094,13 +2148,17 @@ impl QueueStorage {
                 .await
             {
                 Ok(_) => {
+                    removed = true;
                     if let DependentQueuedRequestKind::UploadFileOrThumbnail { cache_key, .. } =
                         &dependent.kind
                     {
                         media.push(cache_key.clone());
                     }
                 }
-                Err(error) => warn!(?error, "could not remove a row of a broken attachment"),
+                Err(error) => {
+                    warn!(?error, "could not remove a row of a broken attachment");
+                    failure = Some(error);
+                }
             }
         }
         for request in &requests {
@@ -2109,26 +2167,36 @@ impl QueueStorage {
             }
             match store.remove_send_queue_request(&self.room_id, &request.transaction_id).await {
                 Ok(_) => {
+                    removed = true;
                     if let QueuedRequestKind::MediaUpload { cache_key, .. } = &request.kind {
                         media.push(cache_key.clone());
                     }
                 }
-                Err(error) => warn!(?error, "could not remove a row of a broken attachment"),
-            }
-        }
-        if media.is_empty() {
-            return;
-        }
-        match client.media_store().lock().await {
-            Ok(media_store) => {
-                for request in &media {
-                    if let Err(error) = media_store.remove_media_content(request).await {
-                        warn!(?error, "could not remove the media of a broken attachment");
-                    }
+                Err(error) => {
+                    warn!(?error, "could not remove a row of a broken attachment");
+                    failure = Some(error);
                 }
             }
-            Err(error) => warn!(?error, "could not remove the media of a broken attachment"),
         }
+        // The media is only a copy kept for the upload: a failure to remove
+        // it leaves the look done.
+        if !media.is_empty() {
+            match client.media_store().lock().await {
+                Ok(media_store) => {
+                    for request in &media {
+                        if let Err(error) = media_store.remove_media_content(request).await {
+                            warn!(?error, "could not remove the media of a broken attachment");
+                        }
+                    }
+                }
+                Err(error) => warn!(?error, "could not remove the media of a broken attachment"),
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error.into());
+        }
+        self.needs_sweep.store(false, Ordering::SeqCst);
+        Ok(removed)
     }
 
     /// Marks a request popped with [`Self::peek_next_to_send`] and identified
@@ -2430,6 +2498,11 @@ impl QueueStorage {
         .await;
         if let Err(error) = written {
             let rows_left = !rows.take_back(store, &self.room_id).await;
+            if rows_left {
+                // Changed for Dirac: looked for, and removed, before the next
+                // pick.
+                self.needs_sweep.store(true, Ordering::SeqCst);
+            }
             return Err(PushMediaError { error, rows_left });
         }
 
@@ -2594,6 +2667,11 @@ impl QueueStorage {
             Ok(sizes) => sizes,
             Err(error) => {
                 let rows_left = !rows.take_back(store, &self.room_id).await;
+                if rows_left {
+                    // Changed for Dirac: looked for, and removed, before the next
+                    // pick.
+                    self.needs_sweep.store(true, Ordering::SeqCst);
+                }
                 return Err(PushMediaError { error, rows_left });
             }
         };
@@ -2748,15 +2826,21 @@ impl QueueStorage {
     ) -> Result<Vec<LocalEcho>, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
-        // Changed for Dirac: what can never be sent is not shown either.
-        self.remove_broken_media(
-            &client,
-            guard.being_sent.as_ref().map(|info| &*info.transaction_id),
-        )
-        .await;
         let store = client.state_store();
 
-        let queued_requests = store.load_send_queue_requests(&self.room_id).await?;
+        let mut queued_requests = store.load_send_queue_requests(&self.room_id).await?;
+
+        // Changed for Dirac: what can never be sent is not shown either. The
+        // sending task may be parked behind it, so it is woken once it is
+        // gone; a failed look is tried again at the next pick or read.
+        let head_stuck = queued_requests.first().is_some_and(|queued| queued.is_wedged());
+        if head_stuck || self.needs_sweep.load(Ordering::SeqCst) {
+            let being_sent = guard.being_sent.as_ref().map(|info| &*info.transaction_id);
+            if let Ok(true) = self.remove_broken_media(&client, being_sent).await {
+                queued_requests = store.load_send_queue_requests(&self.room_id).await?;
+                room.inner.notifier.notify_one();
+            }
+        }
 
         // Media upload requests aren't returned as echoes themselves (the media
         // event, represented as a dependent request, is), so carry their send

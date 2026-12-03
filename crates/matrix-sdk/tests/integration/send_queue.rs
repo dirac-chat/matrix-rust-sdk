@@ -6214,6 +6214,153 @@ async fn test_rows_of_an_interrupted_attachment_are_removed() {
     assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$later") });
 }
 
+// Changed for Dirac: writes an upload stopped by an error that would hold up
+// the room for good, the event that finishes it if `with_event`, and a text
+// queued after them, straight to the store. Returns the event's transaction
+// id.
+async fn store_a_stuck_upload_before_a_text(
+    store: &DynStateStore,
+    room_id: &ruma::RoomId,
+    with_event: bool,
+) -> OwnedTransactionId {
+    use matrix_sdk_base::store::{QueueWedgeError, QueuedRequestKind};
+
+    let now = MilliSecondsSinceUnixEpoch::now();
+    let upload = TransactionId::new();
+    let event = TransactionId::new();
+    store
+        .save_send_queue_request(
+            room_id,
+            upload.clone(),
+            now,
+            QueuedRequestKind::MediaUpload {
+                content_type: "image/jpeg".to_owned(),
+                cache_key: MediaRequestParameters {
+                    source: MediaSource::Plain(owned_mxc_uri!("mxc://send-queue.localhost/stuck")),
+                    format: MediaFormat::File,
+                },
+                thumbnail_source: None,
+                related_to: event.clone(),
+                #[cfg(feature = "unstable-msc4274")]
+                accumulated: vec![],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    store
+        .update_send_queue_request_status(
+            room_id,
+            &upload,
+            Some(QueueWedgeError::GenericApiError { msg: "stuck".to_owned() }),
+        )
+        .await
+        .unwrap();
+    if with_event {
+        store
+            .save_dependent_queued_request(
+                room_id,
+                &upload,
+                event.clone().into(),
+                now,
+                DependentQueuedRequestKind::FinishUpload {
+                    local_echo: Box::new(RoomMessageEventContent::text_plain("stuck")),
+                    file_upload: upload.clone(),
+                    thumbnail_info: None,
+                    extra_content: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let text = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+        RoomMessageEventContent::text_plain("later"),
+    ))
+    .unwrap();
+    store
+        .save_send_queue_request(room_id, TransactionId::new(), now, text.into(), 0)
+        .await
+        .unwrap();
+    event
+}
+
+// Changed for Dirac: waits for the room's text to be sent, from the updates of
+// the whole client's queue.
+async fn sent_without_a_subscriber(updates: &mut Receiver<SendQueueUpdate>) -> bool {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match updates.recv().await {
+                Ok(SendQueueUpdate { update: RoomSendQueueUpdate::SentEvent { .. }, .. }) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("the updates ended: {error}"),
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+// Changed for Dirac: an upload that can never be sent at the head of a room's
+// queue, with a text queued behind it before anything subscribes, is removed
+// when the queue starts, even when the first look for it fails, and the text
+// goes out.
+#[async_test]
+async fn test_a_stuck_head_left_by_an_attachment_goes_even_after_a_failed_look() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://sdk.rs/media")).expect(0).mount().await;
+    mock.mock_room_send().ok(event_id!("$later")).mock_once().mount().await;
+
+    // The room's queue is created stopped, so that the look can be made to
+    // fail before its first pick.
+    client.send_queue().set_enabled(false).await;
+    store_a_stuck_upload_before_a_text(client.state_store(), room_id, false).await;
+    let q = room.send_queue();
+    q.fail_next_sweeps(1);
+    // The task parks before the queue is enabled, so that only the enabling
+    // wakes it: a wakeup it got before parking would make it look twice.
+    sleep(Duration::from_millis(200)).await;
+    let mut updates = client.send_queue().subscribe();
+    client.send_queue().set_enabled(true).await;
+
+    assert!(sent_without_a_subscriber(&mut updates).await, "the text behind it was sent");
+    assert!(client.state_store().load_send_queue_requests(room_id).await.unwrap().is_empty());
+}
+
+// Changed for Dirac: when reading the local echoes finds that the stuck head
+// the sending task is parked on can never be sent, it removes it and wakes the
+// task, so the text queued behind it goes out without another action.
+#[async_test]
+async fn test_reading_the_echoes_wakes_the_queue_behind_a_removed_head() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_upload().ok(mxc_uri!("mxc://sdk.rs/media")).expect(0).mount().await;
+    mock.mock_room_send().ok(event_id!("$later")).mock_once().mount().await;
+
+    let store = client.state_store();
+    let event = store_a_stuck_upload_before_a_text(store, room_id, true).await;
+    let mut updates = client.send_queue().subscribe();
+    let q = room.send_queue();
+    // The task looks, finds the upload whole, and parks on it.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(store.load_send_queue_requests(room_id).await.unwrap().len(), 2);
+
+    // Its event goes, as when taking the attachment back fails halfway.
+    store.remove_dependent_queued_request(room_id, &event.into()).await.unwrap();
+    let (local_echoes, _watch) = q.subscribe().await.unwrap();
+    assert_eq!(local_echoes.len(), 1, "only the text is shown");
+
+    assert!(sent_without_a_subscriber(&mut updates).await, "the text behind it was sent");
+}
+
 // Changed for Dirac: an attachment whose queueing fails after its first write
 // to the queue leaves no row and no media behind, and the queue goes on.
 #[async_test]
