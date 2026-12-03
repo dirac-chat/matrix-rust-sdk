@@ -171,6 +171,11 @@ where
             if let Err(e) = &res
                 && let RetryRequest::Yes = handle_unknown_token_error(e, &client).await?
             {
+                // Changed for Dirac: a request sent once is not sent again,
+                // see `RequestConfig::no_replay()`.
+                if config.is_some_and(|config| config.no_replay) {
+                    return res;
+                }
                 return Box::pin(client.send_inner(request, config, send_progress)).await;
             }
 

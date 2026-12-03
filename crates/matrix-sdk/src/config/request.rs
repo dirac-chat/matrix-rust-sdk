@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -49,6 +50,8 @@ pub struct RequestConfig {
     pub(crate) max_concurrent_requests: Option<NonZeroUsize>,
     pub(crate) force_auth: bool,
     pub(crate) skip_auth: bool,
+    /// Changed for Dirac: see [`RequestConfig::no_replay()`].
+    pub(crate) no_replay: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -62,6 +65,7 @@ impl Debug for RequestConfig {
             force_auth,
             max_concurrent_requests,
             skip_auth: skip_optional_auth,
+            no_replay,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -79,6 +83,10 @@ impl Debug for RequestConfig {
             res.field("skip_optional_auth", &true);
         }
 
+        if *no_replay {
+            res.field("no_replay", &true);
+        }
+
         res.finish()
     }
 }
@@ -93,6 +101,7 @@ impl Default for RequestConfig {
             max_concurrent_requests: Default::default(),
             force_auth: false,
             skip_auth: false,
+            no_replay: false,
         }
     }
 }
@@ -109,6 +118,18 @@ impl RequestConfig {
     #[must_use]
     pub fn short_retry() -> Self {
         Self::default().retry_limit(3)
+    }
+
+    /// Changed for Dirac: send the request once: no retry after a transient
+    /// error, and none after a token refresh that its `M_UNKNOWN_TOKEN`
+    /// answer started. The refresh still happens; the request's error comes
+    /// back. For a request whose repeat could undo what another device did
+    /// meanwhile, such as an upload of cross-signing keys.
+    #[must_use]
+    pub fn no_replay(mut self) -> Self {
+        self.retry_limit = Some(0);
+        self.no_replay = true;
+        self
     }
 
     /// This is a convince method to disable the retries of a request. Setting

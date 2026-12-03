@@ -292,6 +292,51 @@ async fn test_refresh_token_handled_success() {
     assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
 }
 
+/// Changed for Dirac: a request sent with `RequestConfig::no_replay()` is
+/// not sent again after the token refresh its `M_UNKNOWN_TOKEN` answer
+/// started: the refresh happens, and the request's error comes back.
+#[async_test]
+async fn test_refresh_token_handled_without_replay() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .ok_with_access_token(TestAuthToken::AccessAlt1)
+        .expect(1)
+        .named("`POST /refresh`")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .expect_access_token(TestAuthToken::AccessAlt1)
+        .ok()
+        .expect(0)
+        .named("`GET /whoami` sent again")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .error_unknown_token(true)
+        .expect(1)
+        .named("`GET /whoami` wrong token")
+        .mount()
+        .await;
+
+    let request = ruma::api::client::account::whoami::v3::Request::new();
+    let config = Some(RequestConfig::new().no_replay());
+    let res = client.send(request).with_request_config(config).await;
+    assert_matches!(res.unwrap_err().client_api_error_kind(), Some(ErrorKind::UnknownToken { .. }));
+    assert_eq!(session_changes.try_recv(), Ok(SessionChange::TokensRefreshed));
+}
+
 #[async_test]
 async fn test_refresh_token_handled_failure() {
     for (access_soft_logout, refresh_soft_logout) in [(false, true), (true, false)] {
