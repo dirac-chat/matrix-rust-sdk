@@ -861,6 +861,53 @@ async fn test_room_upload_attachment_asks_whether_the_room_turned_encryption_on(
     assert!(room.latest_encryption_state().await.unwrap().is_encrypted());
 }
 
+// Changed for Dirac: the public way of sending an attachment asks too: a room
+// only a sync called unencrypted gets its file and thumbnail encrypted.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_room_send_attachment_asks_whether_the_room_is_encrypted() {
+    let mock = MatrixMockServer::new().await;
+
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    let uploaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let uploaded_clone = uploaded.clone();
+    mock.mock_upload()
+        .respond_with(move |req: &wiremock::Request| {
+            uploaded_clone.lock().unwrap().push(req.body.clone());
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({ "content_uri": "mxc://example.com/AQwafuaFswefuhsfAFAgsw" }))
+        })
+        .expect(2)
+        .mount()
+        .await;
+
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        room.request_encryption_state().await.unwrap();
+    }
+    // The room turned encryption on; sync has not told yet.
+    mock.mock_room_state_encryption().encrypted().mount().await;
+
+    let config = AttachmentConfig::new().thumbnail(Some(Thumbnail {
+        data: b"a small picture".to_vec(),
+        content_type: mime::IMAGE_JPEG,
+        height: uint!(10),
+        width: uint!(10),
+        size: uint!(15),
+    }));
+    // Sending the event itself needs more than this mock answers; what went
+    // up is what counts here.
+    let _ = room
+        .send_attachment("image.jpg", &mime::IMAGE_JPEG, b"Hello world".to_vec(), config)
+        .await;
+
+    let uploaded = uploaded.lock().unwrap().clone();
+    assert_eq!(uploaded.len(), 2, "the file and its thumbnail");
+    assert!(uploaded.iter().all(|body| body != b"Hello world" && body != b"a small picture"));
+}
+
 // Changed for Dirac: when the homeserver cannot say whether the room turned
 // encryption on, nothing goes up.
 #[cfg(feature = "e2e-encryption")]

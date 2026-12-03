@@ -2951,10 +2951,6 @@ impl Room {
         config: AttachmentConfig,
         send_progress: SharedObservable<TransmissionProgress>,
     ) -> Result<Raw<AnyMessageLikeEventContent>> {
-        // The store may not know yet that the room turned encryption on: an
-        // upload after a lost connection can come before sync tells.
-        #[cfg(feature = "e2e-encryption")]
-        self.confirm_encryption_state().await?;
         let (content, extra_content) = self
             .upload_attachment_impl(
                 filename.to_owned(),
@@ -3004,8 +3000,12 @@ impl Room {
             None
         };
 
+        // Changed for Dirac: the store may not know yet that the room turned
+        // encryption on (an upload after a lost connection, or a room a sync
+        // listed before its encryption event), so a room not known as
+        // encrypted is asked about, for every way of sending an attachment.
         #[cfg(feature = "e2e-encryption")]
-        let (media_source, thumbnail) = if self.latest_encryption_state().await?.is_encrypted() {
+        let (media_source, thumbnail) = if self.confirm_encryption_state().await?.is_encrypted() {
             self.client
                 .upload_encrypted_media_and_thumbnail(
                     &data,
