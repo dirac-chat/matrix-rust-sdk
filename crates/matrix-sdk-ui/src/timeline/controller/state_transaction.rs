@@ -738,6 +738,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 self.add_or_update_remote_event(
                     EventMeta::new(event_id, sender.as_deref(), false, false, None),
                     None,
+                    true,
                     sender.as_deref(),
                     origin_server_ts,
                     position,
@@ -924,6 +925,9 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
 
         // Remember the event. See [`ObservableItems::all_remote_events`].
         let related_to = related_event_id(&raw);
+        // Removing a message is not reading the room.
+        let reads =
+            raw.get_field::<String>("type").ok().flatten().as_deref() != Some("m.room.redaction");
         self.add_or_update_remote_event(
             EventMeta::new(
                 event_id.clone(),
@@ -933,6 +937,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 thread_root,
             ),
             related_to.as_deref(),
+            reads,
             Some(&sender),
             Some(timestamp),
             position,
@@ -1112,6 +1117,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         &mut self,
         event_meta: EventMeta,
         related_to: Option<&EventId>,
+        reads: bool,
         sender: Option<&UserId>,
         timestamp: Option<MilliSecondsSinceUnixEpoch>,
         position: TimelineItemPosition,
@@ -1119,7 +1125,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         settings: &TimelineSettings,
     ) {
         let event_id = event_meta.event_id.clone();
-        let implicit_receipt = self.reads_here(&event_meta, related_to);
+        let implicit_receipt = reads && self.reads_here(&event_meta, related_to);
 
         match position {
             TimelineItemPosition::Start { .. } => self.items.push_front_remote_event(event_meta),

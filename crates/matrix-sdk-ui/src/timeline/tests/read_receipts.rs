@@ -1000,6 +1000,38 @@ async fn test_reacting_in_a_thread_is_not_reading_the_main_timeline() {
 }
 
 #[async_test]
+async fn test_redacting_a_message_is_not_reading_the_room() {
+    let timeline = TestTimelineBuilder::new()
+        .settings(TimelineSettings {
+            track_read_receipts: TimelineReadReceiptTracking::AllEvents,
+            ..Default::default()
+        })
+        .build()
+        .await;
+
+    let f = &timeline.factory;
+    let event_a = event_id!("$a");
+    let event_b = event_id!("$b");
+    let event_c = event_id!("$c");
+    timeline.handle_live_event(f.text_msg("A").sender(User::Bob).event_id(event_a)).await;
+    timeline.handle_live_event(f.text_msg("B").sender(User::Alice).event_id(event_b)).await;
+    timeline.handle_live_event(f.text_msg("C").sender(User::Alice).event_id(event_c)).await;
+    // Bob removes his own message; he has read no further than it.
+    timeline.handle_live_event(f.redaction(event_a).sender(User::Bob)).await;
+
+    let items = timeline.controller.items().await;
+    let bob_on = |event_id: &ruma::EventId| {
+        items
+            .iter()
+            .filter_map(|item| item.as_event())
+            .find(|event| event.event_id() == Some(event_id))
+            .is_some_and(|event| event.read_receipts().get(&User::Bob).is_some())
+    };
+    assert!(bob_on(event_a));
+    assert!(!bob_on(event_c));
+}
+
+#[async_test]
 async fn test_a_thread_receipt_does_not_move_the_main_timeline_receipt() {
     let timeline = TestTimelineBuilder::new()
         .settings(TimelineSettings {
