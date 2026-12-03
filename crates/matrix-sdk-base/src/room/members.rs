@@ -23,23 +23,27 @@ use futures_util::future;
 #[cfg(feature = "unstable-msc4426")]
 use ruma::profile::{Call, CallProfileField, Status, StatusProfileField, UserProfile};
 use ruma::{
-    Int, MxcUri, OwnedUserId, UserId,
+    Int, MxcUri, OwnedEventId, OwnedUserId, UserId,
     events::{
-        MessageLikeEventType, StateEventType,
+        AnySyncStateEvent, MessageLikeEventType, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         room::{
             member::{MembershipState, RoomMemberEventContent},
             power_levels::{PowerLevelAction, RoomPowerLevels, UserPowerLevel},
         },
     },
+    serde::Raw,
 };
 use tracing::debug;
 
-use super::Room;
+use super::{Room, RoomInfoNotableUpdateReasons, RoomState};
 use crate::{
     MinimalRoomMemberEvent, StateStore, StoreError,
-    deserialized_responses::{DisplayName, MemberEvent},
-    store::{Result as StoreResult, StateStoreExt, ambiguity_map::is_display_name_ambiguous},
+    deserialized_responses::{DisplayName, MemberEvent, RawSyncOrStrippedState},
+    store::{
+        Result as StoreResult, StateChanges, StateStoreExt,
+        ambiguity_map::is_display_name_ambiguous,
+    },
 };
 
 impl Room {
@@ -583,6 +587,226 @@ pub fn normalize_power_level(power_level: Int, max_power_level: i64) -> Int {
 
     Int::try_from(power_level.clamp(0, 100))
         .expect("We clamped the normalized power level so they must fit into the Int")
+}
+
+/// What this device has of the account's own membership of a room: the
+/// room's state and the ID of the account's own stored member event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnMembership {
+    /// The room's state.
+    pub state: RoomState,
+    /// The event ID of the account's own member event in the store, if one
+    /// with an ID is stored.
+    pub member_event_id: Option<OwnedEventId>,
+}
+
+impl Room {
+    /// What this device has of the account's own membership of the room now.
+    pub async fn own_membership(&self) -> StoreResult<OwnMembership> {
+        let member_event_id =
+            match self.store.get_member_event(self.room_id(), self.own_user_id()).await? {
+                Some(RawSyncOrStrippedState::Sync(raw)) => {
+                    raw.get_field::<OwnedEventId>("event_id").ok().flatten()
+                }
+                Some(RawSyncOrStrippedState::Stripped(_)) | None => None,
+            };
+        Ok(OwnMembership { state: self.state(), member_event_id })
+    }
+
+    /// Sets the room's state to `state`, and stores `member_event`, the
+    /// account's own member event, if given, both in one write and in memory,
+    /// but only if the room's own membership is still `expected`.
+    ///
+    /// This is for a membership learned from the homeserver outside the sync,
+    /// such as a leave that a server never sent. It holds the lock the sync
+    /// writes under, so a sync result that arrived since `expected` was read
+    /// is never overwritten. Nothing is sent to the homeserver.
+    ///
+    /// Returns whether it changed anything. Fails, changing nothing, if the
+    /// state is not joined, left or banned, or the event is not the account's
+    /// own member event.
+    pub async fn set_own_membership_if_unchanged(
+        &self,
+        expected: &OwnMembership,
+        state: RoomState,
+        member_event: Option<Raw<AnySyncStateEvent>>,
+    ) -> StoreResult<bool> {
+        if !matches!(state, RoomState::Joined | RoomState::Left | RoomState::Banned) {
+            return Err(StoreError::Backend(
+                format!("cannot record a room as {state:?} here").into(),
+            ));
+        }
+        let event = match member_event {
+            Some(raw) => {
+                let event = raw.deserialize()?;
+                if event.event_type() != StateEventType::RoomMember
+                    || event.state_key() != self.own_user_id().as_str()
+                {
+                    return Err(StoreError::Backend("not the account's own member event".into()));
+                }
+                Some((event, raw))
+            }
+            None => None,
+        };
+
+        let guard = self.store.lock().lock().await;
+        if self.own_membership().await? != *expected {
+            return Ok(false);
+        }
+
+        let mut info = self.clone_info();
+        match state {
+            RoomState::Joined => info.mark_as_joined(),
+            RoomState::Left => info.mark_as_left(),
+            _ => info.mark_as_banned(),
+        }
+        info.mark_state_partially_synced();
+        info.mark_members_missing();
+
+        let mut changes = StateChanges::default();
+        if let Some((event, raw)) = event {
+            changes.add_state_event(self.room_id(), event, raw);
+        }
+        changes.add_room(info.clone());
+        self.store.save_changes_with_guard(&guard, &changes).await?;
+        self.update_room_info_with_store_guard(&guard, |_| {
+            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+        })?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod own_membership_tests {
+    use std::sync::Arc;
+
+    use matrix_sdk_test::async_test;
+    use ruma::{
+        events::{AnySyncStateEvent, room::member::MembershipState},
+        room_id,
+        serde::Raw,
+        user_id,
+    };
+    use serde_json::json;
+
+    use super::{super::Room, OwnMembership, RoomState};
+    use crate::store::{MemoryStore, SaveLockedStateStore, StateChanges, StateStore};
+
+    fn member(id: &str, membership: &str, user: &str) -> Raw<AnySyncStateEvent> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "state_key": user,
+            "sender": "@boss:localhost",
+            "event_id": id,
+            "origin_server_ts": 1,
+            "content": { "membership": membership, "reason": "spam" },
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    async fn joined_room() -> (Arc<MemoryStore>, Room) {
+        let store = Arc::new(MemoryStore::new());
+        let (sender, _) = tokio::sync::broadcast::channel(1);
+        let room = Room::new(
+            user_id!("@me:localhost"),
+            SaveLockedStateStore::new(store.clone()),
+            room_id!("!hall:localhost"),
+            RoomState::Joined,
+            sender,
+        );
+        let join = member("$join", "join", "@me:localhost");
+        let mut changes = StateChanges::default();
+        changes.add_state_event(room.room_id(), join.deserialize().unwrap(), join);
+        store.save_changes(&changes).await.unwrap();
+        (store, room)
+    }
+
+    #[async_test]
+    async fn test_records_the_membership_and_its_event_together() {
+        let (store, room) = joined_room().await;
+        let before = room.own_membership().await.unwrap();
+        assert_eq!(
+            before,
+            OwnMembership {
+                state: RoomState::Joined,
+                member_event_id: Some("$join".try_into().unwrap())
+            }
+        );
+
+        let ban = member("$ban", "ban", "@me:localhost");
+        assert!(
+            room.set_own_membership_if_unchanged(&before, RoomState::Banned, Some(ban))
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Banned);
+        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
+        assert_eq!(*me.membership(), MembershipState::Ban);
+        assert_eq!(me.event().reason(), Some("spam"));
+        // Saved, not only in memory.
+        let saved = store.get_room_infos(&Default::default()).await.unwrap();
+        assert_eq!(saved[0].state(), RoomState::Banned);
+    }
+
+    #[async_test]
+    async fn test_a_newer_membership_is_never_overwritten() {
+        let (store, room) = joined_room().await;
+        let before = room.own_membership().await.unwrap();
+
+        // The sync stores a newer join while the homeserver is being asked.
+        let rejoin = member("$rejoin", "join", "@me:localhost");
+        let mut changes = StateChanges::default();
+        changes.add_state_event(room.room_id(), rejoin.deserialize().unwrap(), rejoin);
+        store.save_changes(&changes).await.unwrap();
+
+        let leave = member("$leave", "leave", "@me:localhost");
+        assert!(
+            !room
+                .set_own_membership_if_unchanged(&before, RoomState::Left, Some(leave))
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Joined);
+        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
+        assert_eq!(*me.membership(), MembershipState::Join);
+        assert_eq!(me.event().event_id().map(|id| id.as_str()), Some("$rejoin"));
+    }
+
+    #[async_test]
+    async fn test_someone_elses_event_changes_nothing() {
+        let (_, room) = joined_room().await;
+        let before = room.own_membership().await.unwrap();
+        let other = member("$ban", "ban", "@other:localhost");
+        room.set_own_membership_if_unchanged(&before, RoomState::Banned, Some(other))
+            .await
+            .unwrap_err();
+        room.set_own_membership_if_unchanged(&before, RoomState::Invited, None).await.unwrap_err();
+        assert_eq!(room.state(), RoomState::Joined);
+        assert_eq!(room.own_membership().await.unwrap(), before);
+    }
+
+    #[async_test]
+    async fn test_a_recorded_leave_can_be_taken_back() {
+        let (_, room) = joined_room().await;
+        let before = room.own_membership().await.unwrap();
+        assert!(
+            room.set_own_membership_if_unchanged(&before, RoomState::Left, None).await.unwrap()
+        );
+        let left = room.own_membership().await.unwrap();
+        assert_eq!(left.state, RoomState::Left);
+        let join = member("$join2", "join", "@me:localhost");
+        assert!(
+            room.set_own_membership_if_unchanged(&left, RoomState::Joined, Some(join))
+                .await
+                .unwrap()
+        );
+        assert_eq!(room.state(), RoomState::Joined);
+        assert_eq!(
+            room.own_membership().await.unwrap().member_event_id.as_deref().map(|id| id.as_str()),
+            Some("$join2")
+        );
+    }
 }
 
 #[cfg(test)]
