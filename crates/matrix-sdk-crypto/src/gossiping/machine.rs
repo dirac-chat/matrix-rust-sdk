@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -29,6 +30,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use matrix_sdk_common::locks::RwLock as StdRwLock;
@@ -39,7 +41,9 @@ use ruma::{
     events::secret::request::{
         RequestAction, SecretName, ToDeviceSecretRequestEvent as SecretRequestEvent,
     },
+    time::Instant,
 };
+use tokio::sync::Mutex;
 use tracing::{Span, debug, field::debug, info, instrument, trace, warn};
 use vodozemac::Curve25519PublicKey;
 
@@ -91,7 +95,25 @@ pub(crate) struct GossipMachineInner {
     room_key_requests_enabled: AtomicBool,
 
     identity_manager: IdentityManager,
+
+    /// Changed for Dirac: when each secret was last asked for anew, by name;
+    /// held while secrets are asked for anew or a request is marked as sent,
+    /// see [`GossipMachine::request_secrets_anew()`].
+    secrets_anew: Mutex<BTreeMap<String, Instant>>,
+
+    /// Changed for Dirac: the requests that requests asked anew replaced, and
+    /// when, so that an answer already on its way to one is still taken.
+    superseded: StdRwLock<Vec<(GossipRequest, Instant)>>,
 }
+
+/// Changed for Dirac: how long a secret asked for anew is not asked for
+/// anew again.
+const SECRETS_ANEW_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+
+/// Changed for Dirac: how long, and how many, replaced secret requests are
+/// kept for their answers.
+const SUPERSEDED_KEPT: Duration = Duration::from_secs(10 * 60);
+const MAX_SUPERSEDED: usize = 16;
 
 impl GossipMachine {
     pub fn new(
@@ -118,6 +140,8 @@ impl GossipMachine {
                 room_key_forwarding_enabled,
                 room_key_requests_enabled,
                 identity_manager,
+                secrets_anew: Mutex::new(BTreeMap::new()),
+                superseded: StdRwLock::new(Vec::new()),
             }),
         }
     }
@@ -927,6 +951,83 @@ impl GossipMachine {
         Ok(())
     }
 
+    /// Changed for Dirac: save a request, read from the store, as sent,
+    /// unless another request for the same key or secret replaced it since:
+    /// saved, it would take the place of the newer one, which the store keeps
+    /// one of per key or secret.
+    async fn mark_sent_unless_superseded(
+        &self,
+        mut request: GossipRequest,
+    ) -> Result<(), CryptoStoreError> {
+        let current = self.inner.store.get_secret_request_by_info(&request.info).await?;
+        if current.is_none_or(|current| current.request_id != request.request_id) {
+            debug!(
+                request_id = ?request.request_id,
+                "The request was replaced since, not marking it as sent"
+            );
+            return Ok(());
+        }
+        request.sent_out = true;
+        self.save_outgoing_key_info(request).await
+    }
+
+    /// Changed for Dirac: ask for the given secrets anew, those not asked for
+    /// anew within the last few minutes, replacing any request for each made
+    /// earlier, sent or not: one that went out may have been refused for
+    /// good. Returns the secrets asked for.
+    ///
+    /// Concurrent calls take turns, so a secret is asked for anew once. An
+    /// answer to a replaced request that is already on its way is still
+    /// taken, see `receive_secret_event()`.
+    pub(crate) async fn request_secrets_anew(
+        &self,
+        secrets: Vec<SecretName>,
+    ) -> Result<Vec<SecretName>, CryptoStoreError> {
+        let mut asked = self.inner.secrets_anew.lock().await;
+        asked.retain(|_, at| at.elapsed() < SECRETS_ANEW_COOLDOWN);
+        let secrets: Vec<SecretName> =
+            secrets.into_iter().filter(|secret| !asked.contains_key(secret.as_str())).collect();
+        let requests = Self::request_missing_secrets(self.user_id(), secrets.clone());
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut replaced = Vec::new();
+        for request in &requests {
+            if let Some(earlier) = self.inner.store.get_secret_request_by_info(&request.info).await?
+            {
+                replaced.push(earlier);
+            }
+        }
+        let changes = Changes { key_requests: requests, ..Default::default() };
+        self.inner.store.save_changes(changes).await?;
+
+        let now = Instant::now();
+        {
+            let mut superseded = self.inner.superseded.write();
+            superseded.retain(|(_, at)| at.elapsed() < SUPERSEDED_KEPT);
+            superseded.extend(replaced.into_iter().map(|request| (request, now)));
+            let excess = superseded.len().saturating_sub(MAX_SUPERSEDED);
+            superseded.drain(..excess);
+        }
+        for secret in &secrets {
+            asked.insert(secret.as_str().to_owned(), now);
+        }
+
+        Ok(secrets)
+    }
+
+    /// Changed for Dirac: a request that a request asked anew replaced a
+    /// little while ago, by its ID.
+    fn superseded_request(&self, request_id: &TransactionId) -> Option<GossipRequest> {
+        self.inner
+            .superseded
+            .read()
+            .iter()
+            .find(|(request, at)| request.request_id == request_id && at.elapsed() < SUPERSEDED_KEPT)
+            .map(|(request, _)| request.clone())
+    }
+
     /// Delete the given outgoing key info.
     async fn delete_key_info(&self, info: &GossipRequest) -> Result<(), CryptoStoreError> {
         self.inner.store.delete_outgoing_secret_requests(&info.request_id).await
@@ -937,17 +1038,19 @@ impl GossipMachine {
         &self,
         id: &TransactionId,
     ) -> Result<(), CryptoStoreError> {
+        // Changed for Dirac: not while secrets are asked for anew, which
+        // replaces requests, see `mark_sent_unless_superseded()`.
+        let _anew = self.inner.secrets_anew.lock().await;
         let info = self.inner.store.get_outgoing_secret_requests(id).await?;
 
-        if let Some(mut info) = info {
+        if let Some(info) = info {
             debug!(
                 recipient = ?info.request_recipient,
                 request_type = info.request_type(),
                 request_id = ?info.request_id,
                 "Marking outgoing secret request as sent"
             );
-            info.sent_out = true;
-            self.save_outgoing_key_info(info).await?;
+            self.mark_sent_unless_superseded(info).await?;
         } else if let Some(req) = self.inner.outgoing_requests.read().get(id) {
             // This outgoing event was not saved into the store. This is
             // expected: for example `m.secret.send` events are only stored in
@@ -1064,9 +1167,12 @@ impl GossipMachine {
 
         let request_id = &event.content.request_id;
 
-        let name = if let Some(request) =
-            self.inner.store.get_outgoing_secret_requests(request_id).await?
-        {
+        // Changed for Dirac: also an answer to a request replaced since.
+        let request = match self.inner.store.get_outgoing_secret_requests(request_id).await? {
+            Some(request) => Some(request),
+            None => self.superseded_request(request_id),
+        };
+        let name = if let Some(request) = request {
             match &request.info {
                 SecretInfo::KeyRequest(_) => {
                     warn!("Received a m.secret.send event but the request was for a room key");
@@ -2581,5 +2687,111 @@ mod tests {
             .unwrap();
 
         assert!(stream.next().now_or_never().flatten().is_none());
+    }
+
+    /// Changed for Dirac: of several calls at once, one asks for each secret
+    /// anew, and none asks for it again for a while.
+    #[async_test]
+    async fn test_secrets_are_asked_anew_once_in_a_while() {
+        let machine = get_machine_test_helper().await;
+        let secrets =
+            || vec![SecretName::CrossSigningMasterKey, SecretName::CrossSigningSelfSigningKey];
+
+        let (first, second) = futures_util::join!(
+            machine.request_secrets_anew(secrets()),
+            machine.request_secrets_anew(secrets())
+        );
+        assert_eq!(first.unwrap().len() + second.unwrap().len(), 2, "each asked for once");
+        assert!(machine.request_secrets_anew(secrets()).await.unwrap().is_empty());
+        assert_eq!(
+            machine
+                .request_secrets_anew(vec![SecretName::CrossSigningUserSigningKey])
+                .await
+                .unwrap(),
+            vec![SecretName::CrossSigningUserSigningKey]
+        );
+    }
+
+    /// Changed for Dirac: the homeserver's answer to a secret request is
+    /// processed while the secret is asked for anew: the request it read
+    /// before, saved as sent after, would take the place of the new one.
+    #[async_test]
+    async fn test_a_late_answer_leaves_a_request_asked_anew() {
+        let machine = get_machine_test_helper().await;
+        let earlier = GossipMachine::request_missing_secrets(
+            machine.user_id(),
+            vec![SecretName::CrossSigningMasterKey],
+        )
+        .remove(0);
+        machine.save_outgoing_key_info(earlier.clone()).await.unwrap();
+
+        let read = machine
+            .inner
+            .store
+            .get_outgoing_secret_requests(&earlier.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        machine.request_secrets_anew(vec![SecretName::CrossSigningMasterKey]).await.unwrap();
+        machine.mark_sent_unless_superseded(read).await.unwrap();
+
+        let current =
+            machine.inner.store.get_secret_request_by_info(&earlier.info).await.unwrap().unwrap();
+        assert_ne!(current.request_id, earlier.request_id, "the earlier request came back");
+        assert!(!current.sent_out);
+        assert!(
+            machine
+                .inner
+                .store
+                .get_outgoing_secret_requests(&earlier.request_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // An answer that comes later still marks nothing.
+        machine.mark_outgoing_request_as_sent(&earlier.request_id).await.unwrap();
+        let after =
+            machine.inner.store.get_secret_request_by_info(&earlier.info).await.unwrap().unwrap();
+        assert_eq!(after.request_id, current.request_id);
+        assert!(!after.sent_out);
+    }
+
+    /// Changed for Dirac: a verified device of ours answers a secret request
+    /// that was asked anew meanwhile: the answer is taken.
+    #[async_test]
+    async fn test_an_answer_to_a_request_asked_anew_is_taken() {
+        let machine = get_machine_test_helper().await;
+        let second = alice_2_account();
+        let device = DeviceData::from_account(&second);
+        device.set_trust_state(LocalTrust::Verified);
+        machine.inner.store.save_device_data(&[device]).await.unwrap();
+
+        let earlier =
+            GossipMachine::request_missing_secrets(machine.user_id(), vec![SecretName::RecoveryKey])
+                .remove(0);
+        machine.save_outgoing_key_info(earlier.clone()).await.unwrap();
+        let asked = machine.request_secrets_anew(vec![SecretName::RecoveryKey]).await.unwrap();
+        assert_eq!(asked, vec![SecretName::RecoveryKey]);
+
+        let keys = second.identity_keys();
+        let event = crate::types::events::olm_v1::DecryptedSecretSendEvent::new(
+            machine.user_id(),
+            machine.user_id(),
+            keys.ed25519,
+            None,
+            crate::types::events::secret_send::SecretSendContent::new(
+                earlier.request_id.clone(),
+                "the key".to_owned(),
+            ),
+        );
+        let cache = machine.inner.store.cache().await.unwrap();
+        let mut changes = crate::store::types::Changes::default();
+        let name = machine
+            .receive_secret_event(&cache, keys.curve25519, &event, &mut changes)
+            .await
+            .unwrap();
+        assert_eq!(name, Some(SecretName::RecoveryKey));
+        assert_eq!(changes.secrets.len(), 1);
     }
 }

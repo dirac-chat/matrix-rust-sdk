@@ -3552,8 +3552,10 @@ impl Encryption {
 
                 // Changed for Dirac: a device that starts verified while it
                 // misses secrets, because the requests of an earlier run were
-                // refused or never answered, asks for them again.
-                if this.client.inner.verification_state.get() == VerificationState::Verified {
+                // refused or never answered, asks for them again. One that
+                // becomes verified later asks then, see
+                // `update_state_after_keys_query()`.
+                if this.update_verification_state().await.1 == VerificationState::Verified {
                     this.request_secrets_once_verified().await;
                 }
 
@@ -3624,16 +3626,16 @@ impl Encryption {
             let contains_own_device = response.device_keys.contains_key(user_id);
 
             if contains_own_device {
-                // Changed for Dirac: see `request_secrets_once_verified`.
-                let was_unverified =
-                    self.client.inner.verification_state.get() == VerificationState::Unverified;
+                // Changed for Dirac: see `request_secrets_once_verified`. The
+                // state is changed and read in one step, so that of answers
+                // processed at once, one sees the device become verified,
+                // from unverified or from not knowing yet. It asks without
+                // holding up the answer, since it may ask the homeserver.
+                let (before, now) = self.update_verification_state().await;
 
-                self.update_verification_state().await;
-
-                if was_unverified
-                    && self.client.inner.verification_state.get() == VerificationState::Verified
-                {
-                    self.request_secrets_once_verified().await;
+                if before != VerificationState::Verified && now == VerificationState::Verified {
+                    let this = self.clone();
+                    spawn(async move { this.request_secrets_once_verified().await });
                 }
             }
         }
@@ -3647,45 +3649,58 @@ impl Encryption {
     /// arrived, and a request that reaches it before refuses for good. The
     /// signature that makes this device cross-signed is uploaded after the
     /// other device trusts it, so a request sent once we see it is served.
+    ///
+    /// The key of the key backup is asked for only if the homeserver has a
+    /// backup and the account does not have backups marked as turned off;
+    /// if either can't be told, it is not asked for.
     async fn request_secrets_once_verified(&self) {
+        let backup_key = matches!(self.backups().fetch_exists_on_server().await, Ok(true))
+            && matches!(self.recovery().are_backups_marked_as_disabled().await, Ok(false));
+
         let olm = self.client.olm_machine().await;
         let Some(olm) = olm.as_ref() else { return };
 
         // A request the verification made may have gone out without the
         // homeserver's answer having been processed yet: it is replaced.
-        match olm.request_missing_secrets_anew().await {
-            Ok(true) => info!("Asked our other devices again for the secrets we miss"),
-            Ok(false) => {}
+        match olm.request_missing_secrets_anew(backup_key).await {
+            Ok(asked) if !asked.is_empty() => {
+                info!(?asked, "Asked our other devices again for the secrets we miss")
+            }
+            Ok(_) => {}
             Err(error) => warn!(?error, "Couldn't ask our other devices for the secrets we miss"),
         }
     }
 
-    async fn update_verification_state(&self) {
-        match self.get_own_device().await {
+    /// Changed for Dirac: returns the state before and after, changed in one
+    /// step.
+    async fn update_verification_state(&self) -> (VerificationState, VerificationState) {
+        let now = match self.get_own_device().await {
             Ok(device) => {
                 if let Some(device) = device {
                     let is_verified = device.is_cross_signed_by_owner();
 
                     if is_verified {
-                        self.client.inner.verification_state.set(VerificationState::Verified);
+                        VerificationState::Verified
                     } else if matches!(self.get_user_identity(device.user_id()).await, Ok(None)) {
                         // We don't know our own identity yet, so we can't tell
                         // whether we're verified; it'll be updated after the
                         // next keys query.
-                        self.client.inner.verification_state.set(VerificationState::Unknown);
+                        VerificationState::Unknown
                     } else {
-                        self.client.inner.verification_state.set(VerificationState::Unverified);
+                        VerificationState::Unverified
                     }
                 } else {
                     warn!("Couldn't find out own device in the store.");
-                    self.client.inner.verification_state.set(VerificationState::Unknown);
+                    VerificationState::Unknown
                 }
             }
             Err(error) => {
                 warn!("Failed retrieving own device: {error}");
-                self.client.inner.verification_state.set(VerificationState::Unknown);
+                VerificationState::Unknown
             }
-        }
+        };
+
+        (self.client.inner.verification_state.set(now), now)
     }
 
     /// Sets up a handler to rotate room keys when a user leaves a room.

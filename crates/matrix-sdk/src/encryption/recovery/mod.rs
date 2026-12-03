@@ -1116,7 +1116,10 @@ impl Recovery {
 
     /// Run a network request to figure whether backups have been disabled at
     /// the account level.
-    async fn are_backups_marked_as_disabled(&self) -> Result<bool> {
+    ///
+    /// Changed for Dirac: also for the encryption module, see
+    /// `Encryption::request_secrets_once_verified()`.
+    pub(crate) async fn are_backups_marked_as_disabled(&self) -> Result<bool> {
         if let Some(key_backup_content) =
             self.client.account().fetch_account_data_static::<KeyBackupEventContent>().await?
         {

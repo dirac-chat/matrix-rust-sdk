@@ -1,2 +1,6 @@
-`OlmMachine::request_missing_secrets_anew()` requests the secrets we miss with
-new requests, replacing those that wait for the homeserver's acknowledgment.
+`OlmMachine::request_missing_secrets_anew()` requests the cross-signing keys we
+miss, and the key of the key backup if the caller says the account uses one,
+with new requests that replace any made earlier, sent or not. A secret is asked
+for anew at most once in five minutes, also when it is called several times at
+once, and an answer to a replaced request that is already on its way is still
+taken. It returns the secrets asked for.

@@ -445,6 +445,11 @@ async fn test_secrets_are_asked_for_again_once_signed() {
     server.mock_sync().ok_and_run(&second, |_builder| {}).await;
     let asked = secret_requests().await;
     assert!(asked > 0, "the signed device asks for the secrets it misses");
+    // The account has no key backup: its key is not asked for.
+    assert!(
+        !secret_request_names(&server, "SEC0ND").await.iter().any(|name| name == BACKUP_KEY),
+        "the key of a backup that does not exist is asked for"
+    );
 
     // It asks once, not on every later keys query.
     server
@@ -486,6 +491,41 @@ async fn secret_request_ids(server: &MatrixMockServer, device: &str) -> Vec<Stri
         }
     }
     ids
+}
+
+/// Changed for Dirac: the name of the secret that holds the key of the key
+/// backup.
+const BACKUP_KEY: &str = "m.megolm_backup.v1";
+
+/// Changed for Dirac: the names of the secrets the given device asked for,
+/// as the mock homeserver received the requests.
+async fn secret_request_names(server: &MatrixMockServer, device: &str) -> Vec<String> {
+    fn collect(value: &serde_json::Value, device: &str, names: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let (Some(serde_json::Value::String(name)), Some(from)) =
+                    (map.get("name"), map.get("requesting_device_id"))
+                {
+                    if from == device {
+                        names.push(name.clone());
+                    }
+                    return;
+                }
+                map.values().for_each(|value| collect(value, device, names));
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().for_each(|value| collect(value, device, names))
+            }
+            _ => {}
+        }
+    }
+    let mut names = Vec::new();
+    for request in server.server().received_requests().await.unwrap() {
+        if request.url.path().contains("/sendToDevice/m.secret.request/") {
+            collect(&request.body_json::<serde_json::Value>().unwrap(), device, &mut names);
+        }
+    }
+    names
 }
 
 /// Changed for Dirac: whether the device sends a secret request that is not
@@ -731,4 +771,101 @@ async fn test_request_user_identity() {
 
     assert_matches!(encryption.request_user_identity(bob_id).await, Ok(Some(_)));
     assert_matches!(encryption.get_user_identity(bob_id).await, Ok(Some(_)));
+}
+
+// Changed for Dirac: a device whose account uses a key backup asks for its
+// key with the rest, once verified.
+#[async_test]
+async fn test_the_backup_key_is_asked_for_when_a_backup_is_in_use() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+    server.mock_room_keys_version().expect_any_access_token().exists().mount().await;
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path_regex(r"/user/.*/account_data/"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND",
+            "error": "no such account data",
+        })))
+        .mount(server.server())
+        .await;
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+
+    let mut names = Vec::new();
+    for _ in 0..3 {
+        server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+        names = secret_request_names(&server, "SEC0ND").await;
+        if names.iter().any(|name| name == BACKUP_KEY) {
+            break;
+        }
+    }
+    assert!(names.iter().any(|name| name == BACKUP_KEY), "{names:?}");
+}
+
+// Changed for Dirac: a device that does not know its identity yet, and
+// learns at its first answer that it is verified, asks for the secrets it
+// misses as one that was unverified does.
+#[async_test]
+async fn test_a_device_verified_before_it_knew_its_identity_asks() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+
+    // The second device logs in before the account has an identity: it does
+    // not know one.
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Unknown);
+
+    // The first device sets one up and signs it meanwhile.
+    bootstrap_cross_signing(&first).await;
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    assert!(asks_anew(&server, &second, &[]).await, "the device asks for the secrets it misses");
 }
