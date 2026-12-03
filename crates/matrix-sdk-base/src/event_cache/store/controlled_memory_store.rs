@@ -16,8 +16,9 @@
 //! A [`MemoryStore`] whose writes can be blocked or made to fail, for tests.
 
 use std::{
+    collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -49,7 +50,8 @@ use super::{
 /// Only [`EventCacheStore::handle_linked_chunk_updates`],
 /// [`EventCacheStore::load_last_chunk`] and
 /// [`EventCacheStore::filter_duplicated_events`] are affected. All the other methods are
-/// forwarded to the inner [`MemoryStore`] as is.
+/// forwarded to the inner [`MemoryStore`] as is. Some calls are counted, see
+/// [`Self::calls_to`].
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
     inner: MemoryStore,
@@ -59,6 +61,7 @@ pub struct ControlledMemoryStore {
     fail_duplicate_lookups: Arc<AtomicBool>,
     write_started: Arc<Notify>,
     write_finished: Arc<Notify>,
+    calls: Arc<Mutex<BTreeMap<&'static str, usize>>>,
 }
 
 impl ControlledMemoryStore {
@@ -113,6 +116,17 @@ impl ControlledMemoryStore {
     /// fail.
     pub fn stop_failing_duplicate_lookups(&self) {
         self.fail_duplicate_lookups.store(false, Ordering::SeqCst);
+    }
+
+    /// How many times the method named `method` was called on this store.
+    /// Counted are `try_take_leased_lock`, `load_all_chunks_metadata`,
+    /// `load_last_chunk` and `filter_duplicated_events`.
+    pub fn calls_to(&self, method: &str) -> usize {
+        self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
+    }
+
+    fn count(&self, method: &'static str) {
+        *self.calls.lock().unwrap().entry(method).or_default() += 1;
     }
 
     /// Wait until a linked chunk write starts.
@@ -174,6 +188,7 @@ impl EventCacheStore for ControlledMemoryStore {
         key: &str,
         holder: &str,
     ) -> Result<Option<CrossProcessLockGeneration>, Self::Error> {
+        self.count("try_take_leased_lock");
         self.inner.try_take_leased_lock(lease_duration_ms, key, holder).await
     }
 
@@ -188,6 +203,7 @@ impl EventCacheStore for ControlledMemoryStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<Vec<ChunkMetadata>, Self::Error> {
+        self.count("load_all_chunks_metadata");
         self.inner.load_all_chunks_metadata(linked_chunk_id).await
     }
 
@@ -195,6 +211,7 @@ impl EventCacheStore for ControlledMemoryStore {
         &self,
         linked_chunk_id: LinkedChunkId<'_>,
     ) -> Result<(Option<RawChunk<Event, Gap>>, ChunkIdentifierGenerator), Self::Error> {
+        self.count("load_last_chunk");
         if self.fail_last_chunk_load.load(Ordering::SeqCst) {
             return Err(EventCacheStoreError::backend(std::io::Error::other(
                 "`load_last_chunk` failure requested by the test",
@@ -239,6 +256,7 @@ impl EventCacheStore for ControlledMemoryStore {
         linked_chunk_id: LinkedChunkId<'_>,
         events: Vec<OwnedEventId>,
     ) -> Result<Vec<(OwnedEventId, Position)>, Self::Error> {
+        self.count("filter_duplicated_events");
         if self.fail_duplicate_lookups.load(Ordering::SeqCst) {
             return Err(EventCacheStoreError::backend(std::io::Error::other(
                 "`filter_duplicated_events` failure requested by the test",

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,6 +58,11 @@ pub struct EventCacheStoreLock {
     ///
     /// That's the only place where the store exists.
     store: Arc<DynEventCacheStore>,
+
+    /// Whether this client is the only user of the store, see
+    /// [`EventCacheStoreLock::with_exclusive_access`].
+    exclusive_access: bool,
+
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -82,7 +88,33 @@ impl EventCacheStoreLock {
             "default".to_owned(),
             cross_process_lock_config,
         ));
-        Self { cross_process_lock, store }
+        Self {
+            cross_process_lock,
+            store,
+            exclusive_access: false,
+        }
+    }
+
+    /// Create a new lock around the [`EventCacheStore`], for a client that is
+    /// the only user of the store for as long as it lives: no other client,
+    /// in this process or another, has it open meanwhile, and none that had
+    /// it open before has a write still under way.
+    ///
+    /// No cross-process lock is taken (as with
+    /// [`CrossProcessLockConfig::SingleProcess`]), and the event cache trusts
+    /// what it holds in memory to tell what the store holds, where that
+    /// spares reading the store. Only the one who opens the store can know
+    /// that this holds; see `StoreConfig::exclusive_store_access`.
+    pub fn with_exclusive_access<S>(store: S) -> Self
+    where
+        S: IntoEventCacheStore,
+    {
+        Self { exclusive_access: true, ..Self::new(store, CrossProcessLockConfig::SingleProcess) }
+    }
+
+    /// The store this lock is around.
+    pub(crate) fn store(&self) -> Arc<DynEventCacheStore> {
+        self.store.clone()
     }
 
     /// Close the store, releasing database connections and file locks.
@@ -98,7 +130,11 @@ impl EventCacheStoreLock {
     /// Acquire a spin lock (see [`CrossProcessLock::spin_lock`]).
     pub async fn lock(&self) -> Result<EventCacheStoreLockState, CrossProcessLockError> {
         Ok(self.cross_process_lock.spin_lock(None).await??.map(|cross_process_lock_guard| {
-            EventCacheStoreLockGuard { cross_process_lock_guard, store: self.store.clone() }
+            EventCacheStoreLockGuard {
+                cross_process_lock_guard,
+                store: self.store.clone(),
+                exclusive_access: self.exclusive_access,
+            }
         }))
     }
 }
@@ -119,9 +155,21 @@ pub struct EventCacheStoreLockGuard {
 
     /// A reference to the store.
     store: Arc<DynEventCacheStore>,
+
+    /// Whether this client is the only user of the store.
+    exclusive_access: bool,
 }
 
 impl EventCacheStoreLockGuard {
+    /// Whether this client is the only user of the store, see
+    /// [`EventCacheStoreLock::with_exclusive_access`].
+    ///
+    /// This is an associated method to avoid colliding with the [`Deref`]
+    /// implementation.
+    pub fn has_exclusive_access(this: &Self) -> bool {
+        this.exclusive_access
+    }
+
     /// Forward to [`CrossProcessLockGuard::clear_dirty`].
     ///
     /// This is an associated method to avoid colliding with the [`Deref`]

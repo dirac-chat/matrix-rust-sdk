@@ -114,12 +114,14 @@ pub struct RoomEventCacheState {
     back_pagination_queue: Option<BackPaginationQueue>,
 
     /// Whether the in-memory linked chunk is known to be in step with the
-    /// store: true once it is loaded or reloaded from the store, false from a
-    /// failed write to the store until the next reload.
+    /// store: true once it is loaded or reloaded from the store, false from
+    /// the start of a write to the store until that write returned success,
+    /// and from a failed or abandoned one until the next reload.
     ///
     /// Shortcuts that trust the in-memory linked chunk to tell what the store
-    /// holds of this room are only taken while it is true (and the
-    /// cross-process lock is clean: another process may have written).
+    /// holds of this room are only taken while it is true, and only for a
+    /// client that is the only user of its store (see
+    /// [`EventCacheStoreLockGuard::has_exclusive_access`]).
     in_step_with_store: bool,
 }
 
@@ -613,10 +615,15 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         result
     }
 
-    /// Whether the in-memory linked chunk is known to tell what the store
-    /// holds of this room, see [`RoomEventCacheState::in_step_with_store`].
-    fn known_in_step_with_store(&self) -> bool {
-        self.state.in_step_with_store && !EventCacheStoreLockGuard::is_dirty(&self.store)
+    /// Whether the room is known to hold nothing at all, neither in memory
+    /// nor in the store, without asking the store: only for a client that is
+    /// the only user of its store, while the in-memory linked chunk is known
+    /// to be in step with it (see [`RoomEventCacheState::in_step_with_store`]).
+    /// Any other client asks the store, as it would without this.
+    fn known_to_hold_nothing(&self) -> bool {
+        EventCacheStoreLockGuard::has_exclusive_access(&self.store)
+            && self.state.in_step_with_store
+            && self.state.room_linked_chunk.holds_nothing()
     }
 
     /// Handle the result of a sync.
@@ -636,10 +643,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // Nothing before this sync, neither in memory nor in the store: then
         // no event can be a duplicate of a known one, and a new gap cannot
-        // fall between known events, see the shrink below. Memory tells what
-        // the store holds only while it is known to be in step with it.
-        let held_nothing =
-            self.known_in_step_with_store() && self.state.room_linked_chunk.holds_nothing();
+        // fall between known events, see the shrink below. One check for
+        // both, made before anything of this sync is written.
+        let held_nothing = self.known_to_hold_nothing();
 
         let DeduplicationOutcome {
             all_events: events,

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 Kévin Commaille
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -127,6 +128,11 @@ impl MediaStoreLock {
             cross_process_lock_config,
         ));
         Self { cross_process_lock, store }
+    }
+
+    /// The store this lock is around.
+    pub(crate) fn store(&self) -> Arc<DynMediaStore> {
+        self.store.clone()
     }
 
     /// Close the store, releasing database connections and file locks.

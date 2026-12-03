@@ -107,6 +107,9 @@ struct MemoryStoreInner {
 #[derive(Debug, Default)]
 pub struct MemoryStore {
     inner: RwLock<MemoryStoreInner>,
+    /// How many times some of the reads were called, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    calls: std::sync::Mutex<BTreeMap<&'static str, usize>>,
 }
 
 impl MemoryStore {
@@ -114,6 +117,23 @@ impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// How many times the read named `method` was called on this store, for
+    /// tests that count the reads a sync makes. Counted are
+    /// `holds_room_state` and the reads of state events, members, their
+    /// profiles and their display names.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn calls_to(&self, method: &str) -> usize {
+        self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    fn count(&self, method: &'static str) {
+        *self.calls.lock().unwrap().entry(method).or_default() += 1;
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    fn count(&self, _method: &'static str) {}
 
     fn get_user_room_receipt_event_impl(
         &self,
@@ -607,6 +627,7 @@ impl StateStore for MemoryStore {
         event_type: StateEventType,
         state_key: &str,
     ) -> Result<Option<RawAnySyncOrStrippedState>> {
+        self.count("get_state_event");
         Ok(self
             .get_state_events_for_keys(room_id, event_type, &[state_key])
             .await?
@@ -619,6 +640,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         event_type: StateEventType,
     ) -> Result<Vec<RawAnySyncOrStrippedState>> {
+        self.count("get_state_events");
         fn get_events<T>(
             state_map: &HashMap<OwnedRoomId, HashMap<StateEventType, HashMap<String, Raw<T>>>>,
             room_id: &RoomId,
@@ -648,6 +670,7 @@ impl StateStore for MemoryStore {
         event_type: StateEventType,
         state_keys: &[&str],
     ) -> Result<Vec<RawAnySyncOrStrippedState>, Self::Error> {
+        self.count("get_state_events_for_keys");
         let inner = self.inner.read().unwrap();
 
         if let Some(stripped_state_events) =
@@ -680,6 +703,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         user_id: &UserId,
     ) -> Result<Option<MinimalRoomMemberEvent>> {
+        self.count("get_profile");
         Ok(self
             .inner
             .read()
@@ -695,6 +719,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         user_ids: &'a [OwnedUserId],
     ) -> Result<BTreeMap<&'a UserId, MinimalRoomMemberEvent>> {
+        self.count("get_profiles");
         if user_ids.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -716,6 +741,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         memberships: RoomMemberships,
     ) -> Result<Vec<OwnedUserId>> {
+        self.count("get_user_ids");
         /// Get the user IDs for the given room with the given memberships and
         /// stripped state.
         ///
@@ -762,6 +788,7 @@ impl StateStore for MemoryStore {
     }
 
     async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool> {
+        self.count("holds_room_state");
         let inner = self.inner.read().unwrap();
         Ok(inner.room_info.contains_key(room_id)
             || inner.room_state.contains_key(room_id)
@@ -777,6 +804,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         display_name: &DisplayName,
     ) -> Result<BTreeSet<OwnedUserId>> {
+        self.count("get_users_with_display_name");
         Ok(self
             .inner
             .read()
@@ -792,6 +820,7 @@ impl StateStore for MemoryStore {
         room_id: &RoomId,
         display_names: &'a [DisplayName],
     ) -> Result<HashMap<&'a DisplayName, BTreeSet<OwnedUserId>>> {
+        self.count("get_users_with_display_names");
         if display_names.is_empty() {
             return Ok(HashMap::new());
         }

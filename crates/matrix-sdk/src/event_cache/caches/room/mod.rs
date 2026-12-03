@@ -1424,13 +1424,13 @@ mod timed_tests {
                 }
             }
 
-            // The room held nothing before, so the limited sync keeps the gap
-            // in memory instead of unloading the chunk.
-            assert_eq!(num_gaps, 1);
+            // The limited sync unloads the chunk, so it will appear as if there
+            // are only the events.
+            assert_eq!(num_gaps, 0);
             assert_eq!(num_events, 1);
         }
 
-        // And loading more of the chunk stops at that gap.
+        // But if I manually reload more of the chunk, the gap will be present.
         assert_matches!(
             room_event_cache.pagination().load_more_events_backwards().await.unwrap(),
             LoadMoreEventsBackwardsOutcome::Gap { .. }
@@ -2749,21 +2749,8 @@ mod timed_tests {
         let ev_c = f.text_msg("c").event_id(event_id!("$c")).into_event();
 
         let event_cache_store = ControlledMemoryStore::new();
-        let client = MockClientBuilder::new(None)
-            .on_builder({
-                let event_cache_store = event_cache_store.clone();
-                move |builder| {
-                    builder.store_config(
-                        StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
-                            .event_cache_store(event_cache_store),
-                    )
-                }
-            })
-            .build()
-            .await;
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
-        let (room_event_cache, _drop_handles) =
-            client.event_cache().unwrap().room(room_id).await.unwrap();
+        let (_client, room_event_cache, _drop_handles) =
+            client_with_room(&event_cache_store, room_id, true).await;
 
         // `$a` is in memory and in the store.
         sync(&room_event_cache, vec![ev_a.clone()], None).await.unwrap();
@@ -2790,19 +2777,23 @@ mod timed_tests {
     }
 
     /// A client whose event cache store is `event_cache_store`, with the room
-    /// `room_id`, and that room's event cache.
+    /// `room_id`, and that room's event cache. `exclusive_store_access` says
+    /// whether the client is built as the only user of its stores.
     async fn client_with_room(
         event_cache_store: &ControlledMemoryStore,
         room_id: &ruma::RoomId,
+        exclusive_store_access: bool,
     ) -> (crate::Client, RoomEventCache, Arc<crate::event_cache::EventCacheDropHandles>) {
         let client = MockClientBuilder::new(None)
             .on_builder({
                 let event_cache_store = event_cache_store.clone();
                 move |builder| {
-                    builder.store_config(
-                        StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
-                            .event_cache_store(event_cache_store),
-                    )
+                    builder
+                        .store_config(
+                            StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                                .event_cache_store(event_cache_store),
+                        )
+                        .exclusive_store_access(exclusive_store_access)
                 }
             })
             .build()
@@ -2822,7 +2813,7 @@ mod timed_tests {
 
         let event_cache_store = ControlledMemoryStore::new();
         let (_client, room_event_cache, _drop_handles) =
-            client_with_room(&event_cache_store, room_id).await;
+            client_with_room(&event_cache_store, room_id, true).await;
 
         // The store would fail if asked for duplicates: the first sync of a
         // room that holds nothing does not ask it, and still drops the
@@ -2841,6 +2832,23 @@ mod timed_tests {
     }
 
     #[async_test]
+    async fn test_without_exclusive_store_access_the_first_sync_asks_the_store() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let ev_a = f.text_msg("a").event_id(event_id!("$a")).into_event();
+
+        let event_cache_store = ControlledMemoryStore::new();
+        let (_client, room_event_cache, _drop_handles) =
+            client_with_room(&event_cache_store, room_id, false).await;
+
+        // Another client may have written the store: even the first sync of a
+        // room that holds nothing in memory asks it.
+        event_cache_store.fail_duplicate_lookups();
+        sync(&room_event_cache, vec![ev_a], Some("prev")).await.unwrap_err();
+        assert_eq!(event_cache_store.calls_to("filter_duplicated_events"), 1);
+    }
+
+    #[async_test]
     async fn test_a_replay_after_a_failed_write_is_still_a_duplicate() {
         let room_id = room_id!("!galette:saucisse.bzh");
         let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
@@ -2849,7 +2857,7 @@ mod timed_tests {
 
         let event_cache_store = ControlledMemoryStore::new();
         let (_client, room_event_cache, _drop_handles) =
-            client_with_room(&event_cache_store, room_id).await;
+            client_with_room(&event_cache_store, room_id, true).await;
 
         // `$a` is in memory and in the store.
         sync(&room_event_cache, vec![ev_a.clone()], None).await.unwrap();
@@ -2889,7 +2897,7 @@ mod timed_tests {
 
         let event_cache_store = ControlledMemoryStore::new();
         let (_client, room_event_cache, _drop_handles) =
-            client_with_room(&event_cache_store, room_id).await;
+            client_with_room(&event_cache_store, room_id, true).await;
 
         // `$a` is in memory and in the store.
         sync(&room_event_cache, vec![ev_a.clone()], None).await.unwrap();

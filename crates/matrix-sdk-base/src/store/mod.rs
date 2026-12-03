@@ -198,6 +198,10 @@ pub(crate) struct BaseStateStore {
     /// Which rooms have already logged a log line about missing room info, in
     /// the context of response processors?
     pub(crate) already_logged_missing_room: Arc<SyncMutex<HashSet<OwnedRoomId>>>,
+
+    /// Whether this client is the only user of the store, see
+    /// [`StoreConfig::exclusive_store_access`].
+    exclusive_access: bool,
 }
 
 impl BaseStateStore {
@@ -223,7 +227,15 @@ impl BaseStateStore {
             sync_token: Default::default(),
             rooms: Arc::new(StdRwLock::new(ObservableMap::new())),
             already_logged_missing_room: Default::default(),
+            exclusive_access: false,
         }
+    }
+
+    /// Make this store trust that its client is the only user of the
+    /// [`StateStore`], see [`StoreConfig::exclusive_store_access`].
+    pub(crate) fn with_exclusive_access(mut self, exclusive_access: bool) -> Self {
+        self.exclusive_access = exclusive_access;
+        self
     }
 
     /// Get access to the syncing lock.
@@ -367,11 +379,17 @@ impl BaseStateStore {
     }
 
     /// Whether the [`StateStore`] holds no state for the given room, as the
-    /// store itself says (see [`StateStore::holds_room_state`]): another
-    /// client on the same store may have written the room since this one
-    /// loaded its rooms. A store that cannot tell, or fails to, holds some.
+    /// store itself says (see [`StateStore::holds_room_state`]). A store that
+    /// cannot tell, or fails to, holds some.
+    ///
+    /// Only asked of a store this client is the only user of (see
+    /// [`StoreConfig::exclusive_store_access`]): the answer is trusted until
+    /// the room's first state is saved, which nothing but this client can do
+    /// meanwhile. Any other store is taken to hold some, as it would be read
+    /// without this.
     pub(crate) async fn holds_no_state_for(&self, room_id: &RoomId) -> bool {
-        !self.room_exists(room_id)
+        self.exclusive_access
+            && !self.room_exists(room_id)
             && matches!(self.inner.holds_room_state(room_id).await, Ok(false))
     }
 
@@ -820,6 +838,7 @@ pub struct StoreConfig {
     pub(crate) event_cache_store: event_cache_store::EventCacheStoreLock,
     pub(crate) media_store: media_store::MediaStoreLock,
     cross_process_lock_config: CrossProcessLockConfig,
+    pub(crate) exclusive_store_access: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -849,7 +868,39 @@ impl StoreConfig {
                 cross_process_lock_config.clone(),
             ),
             cross_process_lock_config,
+            exclusive_store_access: false,
         }
+    }
+
+    /// Say that the client built on this configuration is the only user of
+    /// its stores for as long as it lives: no other client, in this process
+    /// or in another, has them open meanwhile, and none that had them open
+    /// before has a write still under way.
+    ///
+    /// Only the one who opens the stores can know that, and should say so
+    /// only where it can prove it: an operating system lock on the stores'
+    /// directory held for the life of the process, say. Off by default.
+    ///
+    /// With it, no cross-process lock is taken on the stores (as with
+    /// [`CrossProcessLockConfig::SingleProcess`], whatever the configuration
+    /// given to [`StoreConfig::new`]), and the client trusts what it holds in
+    /// memory to tell what its stores hold where that spares reading them:
+    /// the state of a room the store holds nothing of, the events of a room
+    /// the event cache holds nothing of. Should another client write the
+    /// stores meanwhile, these would be wrong.
+    #[must_use]
+    pub fn exclusive_store_access(mut self) -> Self {
+        self.exclusive_store_access = true;
+        self.cross_process_lock_config = CrossProcessLockConfig::SingleProcess;
+        // The locks made so far, again without a cross-process lock.
+        self.event_cache_store = event_cache_store::EventCacheStoreLock::with_exclusive_access(
+            self.event_cache_store.store(),
+        );
+        self.media_store = media_store::MediaStoreLock::new(
+            self.media_store.store(),
+            CrossProcessLockConfig::SingleProcess,
+        );
+        self
     }
 
     /// Set a custom implementation of a `CryptoStore`.
@@ -872,10 +923,14 @@ impl StoreConfig {
     where
         S: event_cache_store::IntoEventCacheStore,
     {
-        self.event_cache_store = event_cache_store::EventCacheStoreLock::new(
-            event_cache_store,
-            self.cross_process_lock_config.clone(),
-        );
+        self.event_cache_store = if self.exclusive_store_access {
+            event_cache_store::EventCacheStoreLock::with_exclusive_access(event_cache_store)
+        } else {
+            event_cache_store::EventCacheStoreLock::new(
+                event_cache_store,
+                self.cross_process_lock_config.clone(),
+            )
+        };
         self
     }
 

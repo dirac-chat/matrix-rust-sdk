@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -1074,5 +1075,195 @@ mod tests {
 
         // Then the stream gets quiet.
         assert!(room_info_notable_update_stream.is_empty());
+    }
+
+    /// What the stores were asked while a client processed one sync of a
+    /// room new to them, with a limited timeline, as at login.
+    #[derive(Debug)]
+    struct FirstSyncCalls {
+        /// Whether the state store holds anything of the room.
+        state_probes: usize,
+        /// Reads of the room's state events, members, their profiles and
+        /// their display names.
+        member_and_power_level_reads: usize,
+        /// Event cache store: lookups of duplicates.
+        duplicate_lookups: usize,
+        /// Event cache store: reloads of the room's last chunk.
+        last_chunk_loads: usize,
+        /// Event cache store: leases of its cross-process lock.
+        leases: usize,
+        /// The reads of `member_and_power_level_reads`, by method.
+        reads_by_method: Vec<(&'static str, usize)>,
+    }
+
+    impl FirstSyncCalls {
+        /// The reads of the state store by `method`.
+        fn reads_of(&self, method: &str) -> usize {
+            self.reads_by_method.iter().find(|(m, _)| *m == method).map_or(0, |(_, reads)| *reads)
+        }
+    }
+
+    async fn first_sync_calls(
+        lock_config: matrix_sdk_common::cross_process_lock::CrossProcessLockConfig,
+        exclusive_store_access: bool,
+    ) -> (FirstSyncCalls, crate::Client) {
+        use matrix_sdk_base::{
+            event_cache::store::ControlledMemoryStore,
+            store::{MemoryStore, StoreConfig},
+        };
+        use ruma::RoomVersionId;
+
+        let state_store = std::sync::Arc::new(MemoryStore::new());
+        let event_cache_store = ControlledMemoryStore::new();
+        let client = MockClientBuilder::new(None)
+            .on_builder({
+                let state_store = state_store.clone();
+                let event_cache_store = event_cache_store.clone();
+                move |builder| {
+                    builder
+                        .store_config(
+                            StoreConfig::new(lock_config.clone())
+                                .state_store(state_store)
+                                .event_cache_store(event_cache_store),
+                        )
+                        .cross_process_store_config(lock_config)
+                        .exclusive_store_access(exclusive_store_access)
+                }
+            })
+            .build()
+            .await;
+        let reads_by_method = |store: &MemoryStore| {
+            [
+                "get_state_event",
+                "get_state_events",
+                "get_state_events_for_keys",
+                "get_profile",
+                "get_profiles",
+                "get_user_ids",
+                "get_users_with_display_name",
+                "get_users_with_display_names",
+            ]
+            .map(|method| (method, store.calls_to(method)))
+        };
+        let before_state = reads_by_method(&state_store);
+        let before_probes = state_store.calls_to("holds_room_state");
+        let before_leases = event_cache_store.calls_to("try_take_leased_lock");
+
+        let room_id = room_id!("!r:e.uk");
+        let alice = user_id!("@alice:e.uk");
+        let bob = user_id!("@bob:e.uk");
+        let f = EventFactory::new().room(room_id).sender(alice);
+        let room = assign!(http::response::Room::new(), {
+            required_state: vec![
+                f.create(alice, RoomVersionId::V11).into_raw_sync_state(),
+                f.power_levels().into_raw_sync_state(),
+                f.member(alice).display_name("Alice").into_raw_sync_state(),
+                f.member(bob).sender(bob).display_name("Alice").into_raw_sync_state(),
+            ],
+            timeline: vec![
+                f.text_msg("hello").event_id(event_id!("$1")).into_raw_sync(),
+                f.text_msg("world").event_id(event_id!("$2")).into_raw_sync(),
+            ],
+            limited: true,
+            prev_batch: Some("prev".to_owned()),
+        });
+        let mut response = http::Response::new("5".to_owned());
+        response.rooms.insert(room_id.to_owned(), room);
+        client
+            .process_sliding_sync_test_helper(&response, &RequestedRequiredStates::default())
+            .await
+            .unwrap();
+        let calls = FirstSyncCalls {
+            state_probes: state_store.calls_to("holds_room_state") - before_probes,
+            member_and_power_level_reads: reads_by_method(&state_store)
+                .iter()
+                .zip(before_state)
+                .map(|((_, after), (_, before))| after - before)
+                .sum(),
+            reads_by_method: reads_by_method(&state_store)
+                .iter()
+                .zip(before_state)
+                .map(|((method, after), (_, before))| (*method, after - before))
+                .filter(|(_, reads)| *reads > 0)
+                .collect(),
+            duplicate_lookups: event_cache_store.calls_to("filter_duplicated_events"),
+            last_chunk_loads: event_cache_store.calls_to("load_last_chunk"),
+            leases: event_cache_store.calls_to("try_take_leased_lock") - before_leases,
+        };
+
+        // The room's events are in its event cache, whichever way they came.
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room_id).await.unwrap();
+        let events = room_event_cache.events().await.unwrap();
+        let ids = events.iter().filter_map(|event| event.event_id()).collect::<Vec<_>>();
+        assert_eq!(ids, [event_id!("$1"), event_id!("$2")]);
+        let room = client.get_room(room_id).unwrap();
+        assert!(room.get_member_no_sync(bob).await.unwrap().unwrap().name_ambiguous());
+
+        (calls, client)
+    }
+
+    /// Without the statement that the client is the only user of its stores,
+    /// the first sync of a room takes upstream's paths: no state probe, and
+    /// the member, power level, duplicate and reload reads.
+    #[async_test]
+    async fn test_a_first_sync_without_exclusive_store_access_reads_as_upstream() {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let (calls, _client) =
+            first_sync_calls(CrossProcessLockConfig::multi_process("hodor"), false).await;
+        assert_eq!(calls.state_probes, 0, "{calls:?}");
+        assert!(calls.member_and_power_level_reads > 0, "{calls:?}");
+        assert_eq!(calls.duplicate_lookups, 1, "{calls:?}");
+        assert_eq!(calls.last_chunk_loads, 1, "{calls:?}");
+        assert!(calls.leases > 0, "{calls:?}");
+    }
+
+    /// A single process without the statement: no lease, and otherwise the
+    /// reads of upstream, since another client of the same process could
+    /// still write the stores.
+    #[async_test]
+    async fn test_a_first_sync_in_a_single_process_still_reads_as_upstream() {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let (calls, _client) = first_sync_calls(CrossProcessLockConfig::SingleProcess, false).await;
+        assert_eq!(calls.state_probes, 0, "{calls:?}");
+        assert!(calls.member_and_power_level_reads > 0, "{calls:?}");
+        assert_eq!(calls.duplicate_lookups, 1, "{calls:?}");
+        assert_eq!(calls.last_chunk_loads, 1, "{calls:?}");
+        assert_eq!(calls.leases, 0, "{calls:?}");
+    }
+
+    /// With the statement, the state store is asked once whether it holds
+    /// the room, and the reads of each member's profile and display name, and
+    /// most power level lookups, are skipped. The room-wide reads the probe
+    /// does not cover stay. The event cache asks the store for neither
+    /// duplicates nor the room's last chunk, and no lease is taken, whatever
+    /// cross-process configuration was given.
+    #[async_test]
+    async fn test_a_first_sync_with_exclusive_store_access_skips_the_needless_reads() {
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let (shared, _client) =
+            first_sync_calls(CrossProcessLockConfig::multi_process("hodor"), false).await;
+        let (calls, client) =
+            first_sync_calls(CrossProcessLockConfig::multi_process("hodor"), true).await;
+        assert_eq!(calls.state_probes, 1, "{calls:?}");
+        for method in ["get_profile", "get_users_with_display_name"] {
+            assert!(shared.reads_of(method) > 0, "{method}: {shared:?}");
+            assert_eq!(calls.reads_of(method), 0, "{method}: {calls:?}");
+        }
+        assert!(
+            calls.reads_of("get_state_event") < shared.reads_of("get_state_event"),
+            "{calls:?} {shared:?}"
+        );
+        assert!(
+            calls.member_and_power_level_reads < shared.member_and_power_level_reads,
+            "{calls:?} {shared:?}"
+        );
+        assert_eq!(calls.duplicate_lookups, 0, "{calls:?}");
+        assert_eq!(calls.last_chunk_loads, 0, "{calls:?}");
+        assert_eq!(calls.leases, 0, "{calls:?}");
+        assert_matches!(client.cross_process_lock_config(), CrossProcessLockConfig::SingleProcess);
     }
 }

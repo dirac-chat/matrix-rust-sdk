@@ -1,4 +1,3 @@
-// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1060,6 +1059,8 @@ async fn test_lazy_back_pagination() {
     // Only 20 items are broadcasted to the subscriber.
     assert_timeline_stream! {
         [timeline_stream]
+        clear;
+
         // `$ev11`, the 1st item.
         append "$ev11";
 

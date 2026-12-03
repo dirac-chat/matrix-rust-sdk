@@ -1,4 +1,3 @@
-// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -302,6 +301,7 @@ mod tests {
     use std::time::Duration;
 
     use assert_matches::assert_matches;
+    use eyeball_im::VectorDiff;
     use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
     use ruma::{MilliSecondsSinceUnixEpoch, event_id, room_id, time::SystemTime};
     use tokio::task::yield_now;
@@ -369,9 +369,10 @@ mod tests {
             )
             .await;
 
-        // The room held nothing, so the limited sync only adds a gap, which
-        // changes no event.
-        assert!(room_cache_updates.is_empty());
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(update)) = room_cache_updates.recv()
+        );
+        assert_matches!(update.diffs[0], VectorDiff::Clear);
 
         // `/messages` returns two events and no end token → start of timeline
         // reached.

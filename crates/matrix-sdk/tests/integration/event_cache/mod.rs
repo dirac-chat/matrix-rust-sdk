@@ -807,7 +807,12 @@ async fn test_limited_timeline_resets_pagination() {
 #[async_test]
 async fn test_first_limited_sync_of_an_empty_room_appends_without_reloading() {
     let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
+    // The shortcut is only for a client that is the only user of its stores.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.exclusive_store_access(true))
+        .build()
+        .await;
 
     let room_id = room_id!("!omelette:fromage.fr");
     let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
@@ -868,9 +873,48 @@ async fn test_first_limited_sync_of_an_empty_room_appends_without_reloading() {
 }
 
 #[async_test]
-async fn test_limited_sync_after_the_start_of_an_empty_room_resets_pagination() {
+async fn test_first_limited_sync_of_an_empty_room_is_reloaded_without_exclusive_store_access() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!omelette:fromage.fr");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    server.sync_joined_room(&client, room_id).await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    assert!(events.is_empty());
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("hello").event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("world").event_id(event_id!("$3")))
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev-batch".to_owned()),
+        )
+        .await;
+
+    // Another client may have written the store meanwhile: the room is
+    // reloaded from there, as upstream does.
+    assert_let_timeout!(
+        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+            room_stream.recv()
+    );
+    assert_matches!(&diffs[0], VectorDiff::Clear, "{diffs:?}");
+}
+
+#[async_test]
+async fn test_limited_sync_after_the_start_of_an_empty_room_resets_pagination() {
+    let server = MatrixMockServer::new().await;
+    // The shortcut is only for a client that is the only user of its stores.
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.exclusive_store_access(true))
+        .build()
+        .await;
 
     let room_id = room_id!("!omelette:fromage.fr");
     let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
@@ -2457,9 +2501,9 @@ async fn test_timeline_then_empty_timeline_then_deduplication_with_storage() {
         Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
             subscriber.recv()
     );
-    // The room held nothing, so the events are appended without a reload.
-    assert_eq!(diffs.len(), 1);
-    assert_let!(VectorDiff::Append { values } = &diffs[0]);
+    assert_eq!(diffs.len(), 2);
+    assert_let!(VectorDiff::Clear = &diffs[0]);
+    assert_let!(VectorDiff::Append { values } = &diffs[1]);
 
     assert_eq!(values.len(), 3);
     assert_event_matches_msg(&values[0], "latest3");

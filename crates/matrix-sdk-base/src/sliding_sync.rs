@@ -3235,9 +3235,29 @@ mod tests {
         .cast_unchecked()
     }
 
+    /// A logged-in client built as the only user of its stores.
+    async fn logged_in_exclusive_base_client() -> BaseClient {
+        let client = BaseClient::new(
+            StoreConfig::new(CrossProcessLockConfig::SingleProcess).exclusive_store_access(),
+            ThreadingSupport::Disabled,
+            DmRoomDefinition::default(),
+        );
+        client
+            .activate(
+                SessionMeta { user_id: owned_user_id!("@u:e.uk"), device_id: "FOOBAR".into() },
+                RoomLoadSettings::default(),
+                #[cfg(feature = "e2e-encryption")]
+                None,
+            )
+            .await
+            .expect("`activate` failed!");
+        client
+    }
+
     #[async_test]
     async fn test_members_of_a_room_new_to_the_store_are_disambiguated() {
-        let client = logged_in_base_client(None).await;
+        // The client skips reading the members of a room new to its store.
+        let client = logged_in_exclusive_base_client().await;
         let room_id = room_id!("!r:e.uk");
         let alice = user_id!("@alice:e.uk");
         let other_alice = user_id!("@other-alice:e.uk");
@@ -3281,7 +3301,19 @@ mod tests {
 
     #[async_test]
     async fn test_a_room_another_client_stored_is_read_from_the_store() {
-        let client = logged_in_base_client(None).await;
+        a_room_another_client_stored_is_read_from_the_store(logged_in_base_client(None).await)
+            .await;
+    }
+
+    #[async_test]
+    async fn test_a_room_the_store_holds_is_read_with_exclusive_store_access() {
+        a_room_another_client_stored_is_read_from_the_store(
+            logged_in_exclusive_base_client().await,
+        )
+        .await;
+    }
+
+    async fn a_room_another_client_stored_is_read_from_the_store(client: BaseClient) {
         let room_id = room_id!("!r:e.uk");
         let alice = user_id!("@alice:e.uk");
         let other_alice = user_id!("@other-alice:e.uk");

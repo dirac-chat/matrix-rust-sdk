@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 Damir Jelić
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
@@ -218,7 +219,8 @@ impl BaseClient {
         threading_support: ThreadingSupport,
         dm_room_definition: DmRoomDefinition,
     ) -> Self {
-        let store = BaseStateStore::new(config.state_store);
+        let store = BaseStateStore::new(config.state_store)
+            .with_exclusive_access(config.exclusive_store_access);
 
         BaseClient {
             state_store: store,

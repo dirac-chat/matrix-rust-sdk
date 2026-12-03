@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 // Copyright 2022 Kévin Commaille
 //
@@ -140,6 +141,7 @@ pub struct ClientBuilder {
     enable_automatic_back_pagination: bool,
     enable_event_cache: bool,
     cross_process_lock_config: CrossProcessLockConfig,
+    exclusive_store_access: bool,
     threading_support: ThreadingSupport,
     #[cfg(feature = "experimental-search")]
     search_index_store_kind: SearchIndexStoreKind,
@@ -186,6 +188,7 @@ impl ClientBuilder {
             cross_process_lock_config: CrossProcessLockConfig::MultiProcess {
                 holder_name: Self::DEFAULT_CROSS_PROCESS_STORE_LOCKS_HOLDER_NAME.to_owned(),
             },
+            exclusive_store_access: false,
             threading_support: ThreadingSupport::Disabled,
             #[cfg(feature = "experimental-search")]
             search_index_store_kind: SearchIndexStoreKind::InMemory,
@@ -643,6 +646,26 @@ impl ClientBuilder {
         self
     }
 
+    /// Say that the `Client` being built is the only user of its stores for
+    /// as long as it lives: no other client, in this process or in another,
+    /// has them open meanwhile, and none that had them open before has a
+    /// write still under way.
+    ///
+    /// Only the one who opens the stores can know that, and should say so
+    /// only where it can prove it, for instance with an operating system lock
+    /// on the stores' directory held for the life of the process. Off by
+    /// default. A `Client` built on [`Self::base_client`] keeps that client's
+    /// stores as they are configured.
+    ///
+    /// With it, no cross-process lock is taken on the stores, whatever
+    /// [`Self::cross_process_store_config`] says, and the client trusts what
+    /// it holds in memory to tell what its stores hold where that spares
+    /// reading them. See [`StoreConfig::exclusive_store_access`].
+    pub fn exclusive_store_access(mut self, exclusive_store_access: bool) -> Self {
+        self.exclusive_store_access = exclusive_store_access;
+        self
+    }
+
     /// Whether the threads feature is enabled throuoghout the SDK. This will
     /// affect how timelines are setup, how read receipts are sent and how room
     /// unreads are computed.
@@ -693,15 +716,26 @@ impl ClientBuilder {
         let homeserver_cfg = self.homeserver_cfg.ok_or(ClientBuildError::MissingHomeserver)?;
         Span::current().record("homeserver", debug(&homeserver_cfg));
 
+        let cross_process_lock_config = if self.exclusive_store_access {
+            CrossProcessLockConfig::SingleProcess
+        } else {
+            self.cross_process_lock_config
+        };
+
         let base_client = if let Some(base_client) = self.base_client {
             base_client
         } else {
+            let store_config =
+                build_store_config(self.store_config, &cross_process_lock_config).await?;
+            let store_config = if self.exclusive_store_access {
+                store_config.exclusive_store_access()
+            } else {
+                store_config
+            };
+
             #[allow(unused_mut)]
-            let mut client = BaseClient::new(
-                build_store_config(self.store_config, &self.cross_process_lock_config).await?,
-                self.threading_support,
-                self.dm_room_definition,
-            );
+            let mut client =
+                BaseClient::new(store_config, self.threading_support, self.dm_room_definition);
 
             #[cfg(feature = "e2e-encryption")]
             {
@@ -813,7 +847,7 @@ impl ClientBuilder {
             self.encryption_settings,
             #[cfg(feature = "e2e-encryption")]
             self.enable_share_history_on_invite,
-            self.cross_process_lock_config,
+            cross_process_lock_config,
             #[cfg(feature = "experimental-search")]
             search_index,
             thread_subscriptions_catchup,
