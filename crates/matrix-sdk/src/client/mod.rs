@@ -524,6 +524,10 @@ pub(crate) struct ClientInner {
 
     pub(crate) media_fetcher: RwLock<Arc<dyn MediaFetcher>>,
 
+    /// Told of the redactions [`Room::redact`] sends.
+    pub(crate) redaction_observer:
+        std::sync::RwLock<Option<Arc<dyn crate::room::RedactionObserver>>>,
+
     /// When `Some`, `m.call` auto-sync is enabled and the held
     /// [`AutomaticCallStatus`] owns the event handler registration. Dropping
     /// the `Option` (via [`Client::enable_automatic_call_status`]) drops the
@@ -619,6 +623,7 @@ impl ClientInner {
             #[cfg(feature = "e2e-encryption")]
             duplicate_key_upload_error_sender: broadcast::channel(1).0,
             media_fetcher: RwLock::new(media_fetcher),
+            redaction_observer: Default::default(),
             #[cfg(feature = "unstable-msc4426")]
             automatic_call_status: StdMutex::new(None),
         };
@@ -4675,6 +4680,20 @@ impl Client {
     /// the media server.
     pub async fn get_media_fetcher(&self) -> Arc<dyn MediaFetcher> {
         self.inner.media_fetcher.read().await.clone()
+    }
+
+    /// Sets what is told of every redaction [`Room::redact`] sends, before
+    /// it is sent and once it is answered; `None` tells nothing. The send
+    /// queue's redactions go through it too, under their transaction IDs.
+    pub fn set_redaction_observer(
+        &self,
+        observer: Option<Arc<dyn crate::room::RedactionObserver>>,
+    ) {
+        *self.inner.redaction_observer.write().unwrap() = observer;
+    }
+
+    pub(crate) fn redaction_observer(&self) -> Option<Arc<dyn crate::room::RedactionObserver>> {
+        self.inner.redaction_observer.read().unwrap().clone()
     }
 }
 

@@ -43,7 +43,7 @@ pub use matrix_sdk_base::store::StoredThreadSubscription;
 use matrix_sdk_base::{
     ComposerDraft, DmRoomDefinition, EncryptionSnapshot, EncryptionState,
     RoomInfoNotableUpdateReasons, RoomMemberships, SendOutsideWasm, StateStoreDataKey,
-    StateStoreDataValue,
+    StateStoreDataValue, SyncOutsideWasm,
     deserialized_responses::{
         RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
     },
@@ -3808,12 +3808,31 @@ impl Room {
         txn_id: Option<OwnedTransactionId>,
     ) -> HttpResult<redact_event::v3::Response> {
         let txn_id = txn_id.unwrap_or_else(TransactionId::new);
+        let observer = self.client.redaction_observer();
+        if let Some(observer) = &observer {
+            observer.sending(self.room_id(), event_id, &txn_id);
+        }
         let request = assign!(
-            redact_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned(), txn_id),
+            redact_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned(), txn_id.clone()),
             { reason: reason.map(ToOwned::to_owned) }
         );
 
-        self.client.send(request).await
+        let response = self.client.send(request).await;
+        if let Some(observer) = observer {
+            let outcome = match &response {
+                Ok(_) => RedactionOutcome::Accepted,
+                Err(error)
+                    if error
+                        .as_client_api_error()
+                        .is_some_and(|error| error.status_code.is_client_error()) =>
+                {
+                    RedactionOutcome::Refused
+                }
+                Err(_) => RedactionOutcome::Unknown,
+            };
+            observer.answered(&txn_id, outcome);
+        }
+        response
     }
 
     /// Get a list of servers that should know this room.
@@ -6816,4 +6835,27 @@ mod tests {
         assert!(sending.is_encrypted(), "decided to send in plaintext: {sending:?}");
         assert!(asking.await.unwrap().unwrap().is_encrypted());
     }
+}
+
+/// Told of each redaction [`Room::redact`] sends, as it happens: a client
+/// that keeps something derived from events (a search index) learns of a
+/// redaction before the homeserver has it, and whether it took it, whatever
+/// sent it (the send queue, a reaction's removal, a send aborted too late).
+pub trait RedactionObserver: SendOutsideWasm + SyncOutsideWasm {
+    /// `event_id` of `room_id` is about to be redacted, as `txn_id`.
+    fn sending(&self, room_id: &RoomId, event_id: &EventId, txn_id: &TransactionId);
+
+    /// The redaction sent as `txn_id` was answered.
+    fn answered(&self, txn_id: &TransactionId, outcome: RedactionOutcome);
+}
+
+/// How the homeserver answered a redaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedactionOutcome {
+    /// It took it.
+    Accepted,
+    /// It refused it: it will not apply.
+    Refused,
+    /// No answer that says: it may have applied.
+    Unknown,
 }
