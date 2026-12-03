@@ -77,6 +77,53 @@ struct AwaitingKeys {
     /// the user who ended it, and when that came: a request taken out to be
     /// retried while its end came is not taken in after it.
     ended: Vec<(OwnedRoomId, OwnedEventId, OwnedUserId, Instant)>,
+    /// The in-room requests being taken in, by room, event ID and sender,
+    /// from the check for their end to being admitted, see [`InFlight`]:
+    /// their ends are kept however many others come.
+    in_flight: Vec<(OwnedRoomId, OwnedEventId, OwnedUserId)>,
+}
+
+impl AwaitingKeys {
+    /// Whether a cancel or done from the given user ended the request with
+    /// the given flow, see [`VerificationMachine::forget_awaiting()`].
+    fn ended(&self, flow_id: &FlowId, sender: &UserId) -> bool {
+        let FlowId::InRoom(room_id, event_id) = flow_id else { return false };
+        self.ended.iter().any(|(room, event, by, at)| {
+            room == room_id && event == event_id && by == sender && at.elapsed() < ENDED_KEPT
+        })
+    }
+}
+
+/// Changed for Dirac: an in-room request being taken in, from the check for
+/// its end to being admitted, until dropped, see [`AwaitingKeys::in_flight`].
+struct InFlight {
+    awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
+    key: Option<(OwnedRoomId, OwnedEventId, OwnedUserId)>,
+}
+
+impl InFlight {
+    fn new(awaiting_keys: &Arc<StdRwLock<AwaitingKeys>>, flow_id: &FlowId, sender: &UserId) -> Self {
+        let key = match flow_id {
+            FlowId::InRoom(room_id, event_id) => {
+                Some((room_id.clone(), event_id.clone(), sender.to_owned()))
+            }
+            FlowId::ToDevice(_) => None,
+        };
+        if let Some(key) = &key {
+            awaiting_keys.write().in_flight.push(key.clone());
+        }
+        Self { awaiting_keys: awaiting_keys.clone(), key }
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let Some(key) = &self.key else { return };
+        let mut awaiting = self.awaiting_keys.write();
+        if let Some(index) = awaiting.in_flight.iter().position(|known| known == key) {
+            awaiting.in_flight.remove(index);
+        }
+    }
 }
 
 /// Changed for Dirac: how many requests wait for keys at most; the oldest
@@ -155,10 +202,17 @@ impl VerificationMachine {
                 && request.sender() == sender;
             !ended
         });
-        // Also one a retry took out meanwhile, see `ended_while_away()`.
+        // Also one a retry took out meanwhile, see `ended_while_away()`. The
+        // oldest end makes room, but not that of a request being taken in:
+        // it would be admitted after its end.
         awaiting.ended.retain(|(.., at)| at.elapsed() < ENDED_KEPT);
-        if awaiting.ended.len() == MAX_ENDED {
-            awaiting.ended.remove(0);
+        if awaiting.ended.len() >= MAX_ENDED {
+            let oldest = awaiting.ended.iter().position(|(room, event, by, _)| {
+                !awaiting.in_flight.iter().any(|(r, e, u)| r == room && e == event && u == by)
+            });
+            if let Some(oldest) = oldest {
+                awaiting.ended.remove(oldest);
+            }
         }
         awaiting.ended.push((
             room_id.clone(),
@@ -172,10 +226,25 @@ impl VerificationMachine {
     /// ended an in-room request before it was taken in, see
     /// `forget_awaiting()`.
     fn ended_while_away(&self, flow_id: &FlowId, sender: &UserId) -> bool {
-        let FlowId::InRoom(room_id, event_id) = flow_id else { return false };
-        self.awaiting_keys.read().ended.iter().any(|(room, event, by, at)| {
-            room == room_id && event == event_id && by == sender && at.elapsed() < ENDED_KEPT
-        })
+        self.awaiting_keys.read().ended(flow_id, sender)
+    }
+
+    /// Changed for Dirac: take a request in, unless a cancel or done from the
+    /// user who asked ended it, in one step with the check: an end processed
+    /// before is seen here, and one processed after finds the request. Says
+    /// whether the request was new and taken in.
+    fn admit_unless_ended(&self, request: VerificationRequest, sender: &UserId) -> bool {
+        let awaiting = self.awaiting_keys.write();
+        if awaiting.ended(request.flow_id(), sender) {
+            debug!(
+                flow_id = request.flow_id().as_str(),
+                "The verification request ended while it was being taken in, ignoring it"
+            );
+            return false;
+        }
+        let admitted = self.insert_request(request);
+        drop(awaiting);
+        admitted
     }
 
     /// Changed for Dirac: the senders of requests set aside whose keys should
@@ -533,6 +602,8 @@ impl VerificationMachine {
                     debug!("The verification request has ended already, ignoring it");
                     return Ok(());
                 }
+                // Its end is kept until it is admitted, see `forget_awaiting()`.
+                let _in_flight = InFlight::new(&self.awaiting_keys, &flow_id, event.sender());
 
                 let Some(device_data) =
                     self.store.get_device(event.sender(), r.from_device()).await?
@@ -567,8 +638,9 @@ impl VerificationMachine {
                 .sent(event.timestamp());
 
                 // Changed for Dirac: the request is announced, see
-                // `incoming_requests()`.
-                if self.insert_request(request.clone()) {
+                // `incoming_requests()`. An end that came while the device
+                // was looked up is checked in one step with taking it in.
+                if self.admit_unless_ended(request.clone(), event.sender()) {
                     let _ = self.incoming.send(request);
                 }
             }
@@ -1515,6 +1587,58 @@ mod tests {
                 "{kind} from {ender}"
             );
         }
+    }
+
+    /// Changed for Dirac: an in-room request from Bob, with the given event
+    /// ID, as Alice's machine builds it once it has his device.
+    async fn bob_request_in_room(machine: &VerificationMachine, flow_id: &FlowId) -> VerificationRequest {
+        let content = VerificationRequest::request(bob_id(), bob_device_id(), alice_id(), None);
+        let bob_device = machine.store.get_device(bob_id(), bob_device_id()).await.unwrap().unwrap();
+        #[allow(clippy::needless_borrow)]
+        VerificationRequest::from_request(
+            machine.verifications.clone(),
+            machine.store.clone(),
+            bob_id(),
+            flow_id.clone(),
+            &(&content).into(),
+            bob_device,
+        )
+    }
+
+    /// Changed for Dirac: the end of a request comes after the request passed
+    /// the check for it, while the device that sent it is looked up. The
+    /// request is not taken in after its end.
+    #[async_test]
+    async fn test_a_request_ended_while_it_is_taken_in_is_not_admitted() {
+        let (machine, _) = verification_machine().await;
+        let flow_id =
+            FlowId::InRoom(room_id!("!test:localhost").to_owned(), event_id!("$request").to_owned());
+
+        let in_flight = super::InFlight::new(&machine.awaiting_keys, &flow_id, bob_id());
+        machine.forget_awaiting(&flow_id, bob_id());
+        let request = bob_request_in_room(&machine, &flow_id).await;
+        assert!(!machine.admit_unless_ended(request, bob_id()));
+        drop(in_flight);
+        assert!(machine.get_request(bob_id(), "$request").is_none());
+    }
+
+    /// Changed for Dirac: many other ends come while a request is taken in,
+    /// after its own end. Its end is kept, and the request is not taken in.
+    #[async_test]
+    async fn test_the_end_of_a_request_taken_in_is_kept() {
+        let (machine, _) = verification_machine().await;
+        let room_id = room_id!("!test:localhost");
+        let flow_id = FlowId::InRoom(room_id.to_owned(), event_id!("$request").to_owned());
+
+        let _in_flight = super::InFlight::new(&machine.awaiting_keys, &flow_id, bob_id());
+        machine.forget_awaiting(&flow_id, bob_id());
+        for i in 0..super::MAX_ENDED + 8 {
+            let other = ruma::OwnedEventId::try_from(format!("$other{i}")).unwrap();
+            machine.forget_awaiting(&FlowId::InRoom(room_id.to_owned(), other), bob_id());
+        }
+        assert!(machine.ended_while_away(&flow_id, bob_id()));
+        let request = bob_request_in_room(&machine, &flow_id).await;
+        assert!(!machine.admit_unless_ended(request, bob_id()));
     }
 
     /// Changed for Dirac: a request a retry took out of the queue when its
