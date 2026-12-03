@@ -56,6 +56,12 @@ pub enum RecoveryError {
     #[error("The key backup changed on another device")]
     BackupChangedElsewhere,
 
+    /// Changed for Dirac: the homeserver's key backup is not the one the
+    /// caller expected to be deleted when turning recovery off, or it has one
+    /// where none was expected; nothing was turned off.
+    #[error("The key backup is not the one expected to be deleted")]
+    BackupNotExpected,
+
     /// Changed for Dirac: the new key of a change doesn't read every secret
     /// the old key does; the change was dropped, and the old key stays.
     #[error("The new recovery key does not read every secret of the old one")]

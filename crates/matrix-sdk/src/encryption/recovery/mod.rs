@@ -348,6 +348,21 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn disable(&self) -> Result<()> {
+        self.disable_checked(None).await
+    }
+
+    /// Changed for Dirac: [`Recovery::disable()`], deleting the key backup
+    /// the user was told would be deleted, or none: `expected_backup` is
+    /// the version of the backup the homeserver had then, `None` if it had
+    /// none. If the homeserver has another backup now, or one where it had
+    /// none, nothing is turned off, and [`RecoveryError::BackupNotExpected`]
+    /// is returned: another client set it up since.
+    #[instrument(skip_all)]
+    pub async fn disable_expecting(&self, expected_backup: Option<&str>) -> Result<()> {
+        self.disable_checked(Some(expected_backup)).await
+    }
+
+    async fn disable_checked(&self, expected_backup: Option<Option<&str>>) -> Result<()> {
         // Changed for Dirac: a device that missed another client's new backup
         // would otherwise mark it as turned off and delete its key from
         // secret storage, keeping the backup itself on the server.
@@ -359,14 +374,21 @@ impl Recovery {
         ) {
             return Err(RecoveryError::BackupChangedElsewhere);
         }
+        // Changed for Dirac: the backup the homeserver has, as the read
+        // above found it, is the one deleted, and only if it is the one the
+        // caller expects.
+        let backup = backups.current_version_id().await?;
+        if let Some(expected) = expected_backup
+            && backup.as_deref() != expected
+        {
+            info!(?backup, ?expected, "Not turning recovery off, the backup changed since");
+            return Err(RecoveryError::BackupNotExpected);
+        }
         // Changed for Dirac: recorded before the first write, with what is
         // turned off, so that a turn off that stopped half way is finished
         // unless another client set recovery up since, see
         // [`Recovery::resume_disable()`].
-        let disabling = Disabling {
-            key: self.default_key_id().await?,
-            backup: backups.current_version_id().await?,
-        };
+        let disabling = Disabling { key: self.default_key_id().await?, backup };
         self.save_disabling(Some(&disabling)).await?;
         if let Err(error) = self.disable_steps(&disabling).await {
             // Another client's recovery is left as it is, and the turn off

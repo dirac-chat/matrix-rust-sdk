@@ -1997,6 +1997,52 @@ async fn test_recovery_disabling_refused_when_the_backup_was_replaced() {
     assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
 }
 
+/// Changed for Dirac: the user was told which backup turning recovery off
+/// deletes, or that there is none, and the homeserver has another one by the
+/// time it is turned off. Nothing is turned off.
+#[async_test]
+async fn test_recovery_is_not_turned_off_when_the_backup_changed_since_the_warning() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let recovery = client.encryption().recovery();
+
+    let own_public_key = {
+        let olm = client.olm_machine_for_testing().await;
+        let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
+        keys.decryption_key.unwrap().megolm_v1_public_key().to_base64()
+    };
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": { "public_key": own_public_key },
+            "count": 0,
+            "etag": "0",
+            "version": "1",
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let _no_delete = Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+    let _no_write = Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount_as_scoped(&server)
+        .await;
+
+    assert_matches!(
+        recovery.disable_expecting(Some("2")).await,
+        Err(RecoveryError::BackupNotExpected)
+    );
+    assert_matches!(recovery.disable_expecting(None).await, Err(RecoveryError::BackupNotExpected));
+    assert_ne!(recovery.state(), RecoveryState::Disabled);
+}
+
 /// Changed for Dirac: a turn off that stopped half way is finished later.
 #[async_test]
 async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
