@@ -958,6 +958,11 @@ impl RoomInfo {
             // encrypted, but we cannot know if it _is not_ encrypted.
 
             self.mark_encryption_state_synced();
+            // Changed for Dirac: in any form, also redacted or without an
+            // algorithm (which leaves the room "not encrypted" here), it
+            // says the room's encryption changed: what the homeserver said
+            // before is asked again.
+            self.drop_encryption_state_confirmation();
         }
 
         base_info_has_been_modified
@@ -970,6 +975,11 @@ impl RoomInfo {
         &mut self,
         raw_event: &mut RawStateEventWithKeys<AnyStrippedStateEvent>,
     ) -> bool {
+        // Changed for Dirac: see `RoomInfo::handle_state_event`.
+        if raw_event.event_type == StateEventType::RoomEncryption && raw_event.state_key.is_empty()
+        {
+            self.drop_encryption_state_confirmation();
+        }
         self.base_info.handle_state_event(raw_event)
     }
 
@@ -2354,6 +2364,27 @@ mod tests {
         let stored: RoomInfo =
             serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
         assert!(!stored.encryption_state_confirmed());
+    }
+
+    // Changed for Dirac: an `m.room.encryption` event in any form, also one
+    // that leaves the room "not encrypted" here (redacted, without an
+    // algorithm), drops what the homeserver said of the room's encryption.
+    #[test]
+    fn test_encryption_state_confirmation_is_dropped_by_any_encryption_event() {
+        let mut info = RoomInfo::new(room_id!("!enc:server.tld"), RoomState::Joined);
+        info.mark_encryption_state_synced();
+        info.mark_encryption_state_confirmed(RoomInfo::encryption_moment());
+        assert!(info.encryption_state_confirmed());
+
+        let raw = Raw::<ruma::events::AnySyncStateEvent>::from_json_string(
+            r#"{"type":"m.room.encryption","state_key":"","content":{},"event_id":"$redacted","sender":"@alice:server.tld","origin_server_ts":1,"unsigned":{}}"#
+                .to_owned(),
+        )
+        .unwrap();
+        let mut raw = RawStateEventWithKeys::try_from_raw_state_event(raw).unwrap();
+        info.handle_state_event(&mut raw);
+        assert!(!info.encryption_state().is_encrypted(), "a redacted event encrypts nothing");
+        assert!(!info.encryption_state_confirmed());
     }
 
     // Changed for Dirac: an answer to a question asked before a change of

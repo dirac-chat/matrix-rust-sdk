@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -963,6 +964,31 @@ mod tests {
     #[test]
     fn test_room_load_settings_default() {
         assert_matches!(RoomLoadSettings::default(), RoomLoadSettings::All);
+    }
+
+    // Changed for Dirac: a room loaded from a store does not keep what the
+    // homeserver said of its encryption, also when the store hands back the
+    // room as it was saved (as the memory store does).
+    #[async_test]
+    async fn test_loaded_room_keeps_no_encryption_confirmation() {
+        let room_id = room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let memory_state_store = Arc::new(MemoryStore::new());
+        {
+            let store = BaseStateStore::new(memory_state_store.clone());
+            let mut info = RoomInfo::new(room_id, RoomState::Joined);
+            info.mark_encryption_state_synced();
+            info.mark_encryption_state_confirmed(RoomInfo::encryption_moment());
+            assert!(info.encryption_state_confirmed());
+            let mut changes = StateChanges::default();
+            changes.add_room(info);
+            store.inner.save_changes(&changes).await.unwrap();
+        }
+        let store = BaseStateStore::new(memory_state_store);
+        store.load_rooms(user_id, RoomLoadSettings::All).await.unwrap();
+        let room = store.rooms().pop().unwrap();
+        assert!(!room.encryption_state().is_unknown());
+        assert!(!room.encryption_state_confirmed());
     }
 
     #[async_test]

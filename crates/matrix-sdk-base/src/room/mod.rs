@@ -132,9 +132,13 @@ impl Room {
     pub(crate) fn restore(
         own_user_id: &UserId,
         store: SaveLockedStateStore,
-        room_info: RoomInfo,
+        mut room_info: RoomInfo,
         room_info_notable_update_sender: broadcast::Sender<RoomInfoNotableUpdate>,
     ) -> Self {
+        // Changed for Dirac: what the homeserver said of the room's
+        // encryption belongs to the room it was said to; a store may hand
+        // back what was saved with it.
+        room_info.drop_encryption_state_confirmation();
         let (room_member_updates_sender, _) = broadcast::channel(10);
         Self {
             own_user_id: own_user_id.into(),

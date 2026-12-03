@@ -1262,6 +1262,11 @@ impl Room {
             Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
             Err(err) => return Err(err.into()),
         };
+        // Changed for Dirac: the room is encrypted. Until that is saved, an
+        // earlier "not encrypted" no longer counts, also if saving fails.
+        if response.is_some() {
+            self.client.drop_encryption_confirmation(self.room_id());
+        }
         // Persist the event and the fact that we requested it from the
         // server in `RoomInfo`. An answer that there is none never clears an
         // event sync brought meanwhile (see `RoomInfo::set_encryption_event`).
@@ -6467,5 +6472,50 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         flipping.await.unwrap();
         assert!(decided > 0);
+    }
+
+    // Changed for Dirac: once the homeserver has said that the room is
+    // encrypted, an earlier "not encrypted" no longer counts, also while the
+    // answer is still being saved (or if saving it fails): a send at that
+    // moment waits for it instead of going in plaintext.
+    #[async_test]
+    async fn test_encrypted_answer_drops_not_encrypted_before_it_is_saved() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        {
+            let _plain = server.mock_room_state_encryption().plain().mount_as_scoped().await;
+            assert!(!room.confirm_encryption_state().await.unwrap().is_encrypted());
+        }
+        server.mock_room_state_encryption().encrypted().mount().await;
+        let lookups = || async {
+            server
+                .server()
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|request| request.url.path().contains("/state/m.room.encryption"))
+                .count()
+        };
+
+        let saving = client.base_client().state_store_lock().lock().await;
+        let asking = {
+            let room = room.clone();
+            tokio::spawn(async move { room.confirm_encryption_state().await })
+        };
+        while lookups().await < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sending = {
+            let room = room.clone();
+            tokio::spawn(async move { room.encryption_state_for_sending().await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(saving);
+        let sending = sending.await.unwrap().unwrap();
+        assert!(sending.is_encrypted(), "decided to send in plaintext: {sending:?}");
+        assert!(asking.await.unwrap().unwrap().is_encrypted());
     }
 }
