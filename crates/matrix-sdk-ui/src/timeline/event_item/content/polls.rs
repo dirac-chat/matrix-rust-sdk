@@ -88,13 +88,24 @@ impl PollState {
         }
     }
 
-    /// Applies an edit to a poll, returns `None` if the poll was already marked
-    /// as finished.
+    /// Applies an edit to a poll, returns `None` if the poll's creator ended
+    /// it before the edit was sent.
+    ///
+    /// Only the creator's own ends are sure to count (see
+    /// [`Self::ending_by`]), so an end anyone else sent never blocks an edit,
+    /// and an edit sent before the end applies in whichever order the two
+    /// are received. An edit without a timestamp, our own local echo, is
+    /// blocked by any end of the creator.
     pub(crate) fn edit(
         &self,
         replacement: NewUnstablePollStartEventContentWithoutRelation,
+        creator: &UserId,
+        sent_at: Option<MilliSecondsSinceUnixEpoch>,
     ) -> Option<Self> {
-        if self.end_event_timestamp.is_none() {
+        let ended_before = self.endings.iter().any(|ending| {
+            ending.sender == creator && sent_at.is_none_or(|sent_at| ending.timestamp < sent_at)
+        });
+        if !ended_before {
             let mut clone = self.clone();
             clone.poll_start = replacement.poll_start;
             clone.fallback_text = replacement.text;

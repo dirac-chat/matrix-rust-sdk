@@ -277,6 +277,52 @@ async fn test_the_end_that_counts_is_told_apart_by_its_event_id() {
 }
 
 #[async_test]
+async fn test_only_an_earlier_end_of_the_creator_blocks_an_edit() {
+    let timeline = TestTimeline::new().await;
+    let poll_id = event_id!("$poll");
+    let at = |ms: u32| MilliSecondsSinceUnixEpoch(ms.into());
+    let edit = |question: &str, ms: u32| {
+        timeline
+            .factory
+            .poll_edit(poll_id, question, vec!["Up", "Down"])
+            .sender(User::Alice)
+            .server_ts(at(ms))
+    };
+
+    // An end and an edit sent before it, both received before the poll: the
+    // edit applies.
+    timeline
+        .handle_live_event(
+            timeline.factory.poll_end("ENDED", poll_id).sender(User::Alice).server_ts(at(20)),
+        )
+        .await;
+    timeline.handle_live_event(edit("Before the end?", 10)).await;
+    timeline
+        .handle_live_event(
+            poll_a2(&timeline.factory).sender(User::Alice).event_id(poll_id).server_ts(at(1)),
+        )
+        .await;
+    assert_eq!(timeline.poll_state().await.poll_start.question.text, "Before the end?");
+
+    // An edit sent after the creator's end doesn't.
+    timeline.handle_live_event(edit("After the end?", 30)).await;
+    assert_eq!(timeline.poll_state().await.poll_start.question.text, "Before the end?");
+}
+
+#[async_test]
+async fn test_an_end_by_someone_else_does_not_block_an_edit() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+
+    // Bob may not have the right to end Alice's poll: only the caller can
+    // tell, so his end leaves her edits alone.
+    timeline.send_poll_end(User::Bob, "ENDED", &poll_id).await;
+    timeline.send_poll_edit(User::Alice, &poll_id, fakes::poll_b()).await;
+    assert_poll_start_eq(&timeline.poll_state().await.poll_start, &fakes::poll_b());
+}
+
+#[async_test]
 async fn test_a_poll_end_decrypted_late_in_a_focused_timeline_shows_its_item() {
     let timeline = TestTimeline::new().await;
     timeline.send_poll_start(User::Alice, fakes::poll_a()).await;

@@ -1224,7 +1224,12 @@ fn edit_item(
             MsgLikeContent { kind: MsgLikeKind::Poll(poll_state), .. },
         ) => {
             // Second combination: it's a poll edit for a poll. Good.
-            if let Some(new_poll_state) = poll_state.edit(replacement.new_content) {
+            let sent_at = edit_json.as_ref().and_then(|json| {
+                json.get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts").ok().flatten()
+            });
+            if let Some(new_poll_state) =
+                poll_state.edit(replacement.new_content, item.sender(), sent_at)
+            {
                 let mut new_item = item.with_content_and_latest_edit(
                     TimelineItemContent::MsgLike(
                         content.with_kind(MsgLikeKind::Poll(new_poll_state)),
@@ -1236,7 +1241,7 @@ fn edit_item(
                 }
                 *item = Cow::Owned(new_item);
             } else {
-                // The poll has ended, so we can't edit it anymore.
+                // Its creator ended the poll before the edit.
                 return false;
             }
         }
