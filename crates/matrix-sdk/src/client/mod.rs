@@ -132,7 +132,6 @@ use crate::{
     live_locations_observer::BeaconInfoUpdate,
     media::{MediaError, MediaFetcher},
     notification_settings::NotificationSettings,
-    room::RoomMember,
     room_preview::RoomPreview,
     send_queue::{SendQueue, SendQueueData},
     sliding_sync::Version as SlidingSyncVersion,
@@ -2158,8 +2157,10 @@ impl Client {
     async fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
         let room = self.get_room(room_id)?;
 
-        let inviter = match room.invite_details().await {
-            Ok(details) => details.inviter,
+        // Changed for Dirac: the inviter's ID from our own invite event,
+        // whether or not the inviter's member event is known here.
+        let inviter_id = match room.invite_details().await {
+            Ok(details) => Some(details.inviter_id),
             Err(Error::WrongRoomState(_)) => None,
             Err(e) => {
                 warn!("Error fetching invite details for room: {e:?}");
@@ -2167,7 +2168,7 @@ impl Client {
             }
         };
 
-        Some(PreJoinRoomInfo { inviter })
+        Some(PreJoinRoomInfo { inviter_id })
     }
 
     /// Finish joining a room.
@@ -2202,10 +2203,7 @@ impl Client {
             .base_client()
             .room_joined(
                 room_id,
-                pre_join_room_info
-                    .as_ref()
-                    .and_then(|info| info.inviter.as_ref())
-                    .map(|i| i.user_id().to_owned()),
+                pre_join_room_info.as_ref().and_then(|info| info.inviter_id.clone()),
             )
             .await?;
         let room = Room::new(self.clone(), base_room);
@@ -2223,15 +2221,14 @@ impl Client {
         #[cfg(feature = "e2e-encryption")]
         if self.inner.enable_share_history_on_invite
             && let Some(inviter) =
-                pre_join_room_info.as_ref().and_then(|info| info.inviter.as_ref())
+                pre_join_room_info.as_ref().and_then(|info| info.inviter_id.as_ref())
         {
-            crate::room::shared_room_history::maybe_accept_key_bundle(&room, inviter.user_id())
-                .await?;
+            crate::room::shared_room_history::maybe_accept_key_bundle(&room, inviter).await?;
         }
 
         // Suppress "unused variable" and "unused field" lints
         #[cfg(not(feature = "e2e-encryption"))]
-        let _ = pre_join_room_info.map(|i| i.inviter);
+        let _ = pre_join_room_info.map(|i| i.inviter_id);
 
         Ok(room)
     }
@@ -4808,10 +4805,12 @@ impl WeakClient {
 }
 
 /// Information about the state of a room before we joined it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct PreJoinRoomInfo {
-    /// The user who invited us to the room, if any.
-    pub inviter: Option<RoomMember>,
+    /// The user who invited us to the room, if any. Changed for Dirac: their
+    /// ID, from our own invite event, also when their member event is not
+    /// known here.
+    pub inviter_id: Option<OwnedUserId>,
 }
 
 // The http mocking library is not supported for wasm32

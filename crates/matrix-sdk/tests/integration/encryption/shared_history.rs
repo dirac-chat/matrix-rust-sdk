@@ -548,3 +548,42 @@ fn megolm_session_id(raw: &Raw<AnySyncTimelineEvent>) -> String {
         .expect("Encrypted event content should have `session_id` field")
         .to_owned()
 }
+
+// Changed for Dirac: who invited us is taken from our own invite event, so
+// it is known also when the inviter's member event is not in the invite.
+#[async_test]
+async fn test_join_remembers_an_inviter_whose_member_event_is_missing() {
+    let room_id = room_id!("!quiet:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+
+    // The invite carries Bob's own member event only.
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
+
+    let details = bob
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .unwrap()
+        .expect("the accepted invite should be remembered");
+    assert_eq!(details.inviter, alice_user_id);
+}
