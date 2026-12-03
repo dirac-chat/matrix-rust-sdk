@@ -45,7 +45,10 @@ use super::{
         super::{
             EventCacheError,
             back_pagination_queue::BackPaginationQueue,
-            deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            deduplicator::{
+                DeduplicationOutcome, filter_duplicate_events,
+                filter_duplicate_events_of_empty_linked_chunk,
+            },
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
                 load_linked_chunk_metadata, send_updates_to_store,
@@ -622,9 +625,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         let mut prev_batch_token = timeline.prev_batch.take();
 
         // Nothing before this sync, neither in memory nor in the store: then
-        // a new gap cannot fall between known events, see the shrink below.
-        // Memory tells what the store holds only while it is known to be in
-        // step with it.
+        // no event can be a duplicate of a known one, and a new gap cannot
+        // fall between known events, see the shrink below. Memory tells what
+        // the store holds only while it is known to be in step with it.
         let held_nothing =
             self.known_in_step_with_store() && self.state.room_linked_chunk.holds_nothing();
 
@@ -633,14 +636,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
-        } = filter_duplicate_events(
-            &self.state.own_user_id,
-            &self.store,
-            LinkedChunkId::Room(&self.state.room_id),
-            &self.state.room_linked_chunk,
-            timeline.events,
-        )
-        .await?;
+        } = if held_nothing {
+            filter_duplicate_events_of_empty_linked_chunk(timeline.events)
+        } else {
+            filter_duplicate_events(
+                &self.state.own_user_id,
+                &self.store,
+                LinkedChunkId::Room(&self.state.room_id),
+                &self.state.room_linked_chunk,
+                timeline.events,
+            )
+            .await?
+        };
 
         // If the timeline isn't limited, and we already knew about some past
         // events, then this definitely knows what the timeline head is (either

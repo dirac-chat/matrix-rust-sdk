@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -45,8 +46,9 @@ use super::{
 /// cache persists its data: for instance to check what the rest of the SDK
 /// does while the store is slow, or when it returns an error.
 ///
-/// Only [`EventCacheStore::handle_linked_chunk_updates`] and
-/// [`EventCacheStore::load_last_chunk`] are affected. All the other methods are
+/// Only [`EventCacheStore::handle_linked_chunk_updates`],
+/// [`EventCacheStore::load_last_chunk`] and
+/// [`EventCacheStore::filter_duplicated_events`] are affected. All the other methods are
 /// forwarded to the inner [`MemoryStore`] as is.
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
@@ -54,6 +56,7 @@ pub struct ControlledMemoryStore {
     writes_blocked: Arc<AtomicBool>,
     writes_failing: Arc<AtomicBool>,
     fail_last_chunk_load: Arc<AtomicBool>,
+    fail_duplicate_lookups: Arc<AtomicBool>,
     write_started: Arc<Notify>,
     write_finished: Arc<Notify>,
 }
@@ -98,6 +101,18 @@ impl ControlledMemoryStore {
     /// Stop making calls to [`EventCacheStore::load_last_chunk`] fail.
     pub fn stop_failing_next_last_chunk_load(&self) {
         self.fail_last_chunk_load.store(false, Ordering::SeqCst);
+    }
+
+    /// Make calls to [`EventCacheStore::filter_duplicated_events`] fail, to
+    /// show that the store is not asked.
+    pub fn fail_duplicate_lookups(&self) {
+        self.fail_duplicate_lookups.store(true, Ordering::SeqCst);
+    }
+
+    /// Stop making calls to [`EventCacheStore::filter_duplicated_events`]
+    /// fail.
+    pub fn stop_failing_duplicate_lookups(&self) {
+        self.fail_duplicate_lookups.store(false, Ordering::SeqCst);
     }
 
     /// Wait until a linked chunk write starts.
@@ -224,6 +239,12 @@ impl EventCacheStore for ControlledMemoryStore {
         linked_chunk_id: LinkedChunkId<'_>,
         events: Vec<OwnedEventId>,
     ) -> Result<Vec<(OwnedEventId, Position)>, Self::Error> {
+        if self.fail_duplicate_lookups.load(Ordering::SeqCst) {
+            return Err(EventCacheStoreError::backend(std::io::Error::other(
+                "`filter_duplicated_events` failure requested by the test",
+            )));
+        }
+
         self.inner.filter_duplicated_events(linked_chunk_id, events).await
     }
 

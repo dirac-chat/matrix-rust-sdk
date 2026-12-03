@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,27 +45,7 @@ pub async fn filter_duplicate_events(
     linked_chunk: &EventLinkedChunk,
     mut new_events: Vec<Event>,
 ) -> Result<DeduplicationOutcome, EventCacheError> {
-    // Remove all events with no ID, with no event type, or that are duplicated
-    // among the new events, i.e. `new_events` contains duplicated events in
-    // itself (e.g. `[$e0, $e1, $e0]`, here `$e0` is duplicated).
-    //
-    // Events with no ID or no event type are never persisted by the stores, so
-    // they must not reach the in-memory linked chunk either: otherwise the
-    // positions in memory and in the store would diverge.
-    {
-        let mut event_ids = BTreeSet::new();
-
-        new_events.retain(|event| {
-            // Only keep events with IDs and event types, and those for which
-            // `insert` returns `true` (meaning they were not in the set).
-            if is_valid_event(event) {
-                // SAFETY: if the event was considered valid, it has an event id
-                event_ids.insert(event.event_id().unwrap().to_owned())
-            } else {
-                false
-            }
-        });
-    }
+    retain_valid_and_unique_events(&mut new_events);
 
     // Let the store do its magic ✨
     let duplicated_event_ids = store_guard
@@ -112,6 +93,44 @@ pub async fn filter_duplicate_events(
         in_store_duplicated_event_ids,
         non_empty_all_duplicates,
     })
+}
+
+/// Like [`filter_duplicate_events`], for a linked chunk that holds nothing at
+/// all, neither in memory nor in the store: none of the new events can be a
+/// duplicate of a known one, so the store is not asked.
+pub fn filter_duplicate_events_of_empty_linked_chunk(
+    mut new_events: Vec<Event>,
+) -> DeduplicationOutcome {
+    retain_valid_and_unique_events(&mut new_events);
+
+    DeduplicationOutcome {
+        all_events: new_events,
+        in_memory_duplicated_event_ids: Vec::new(),
+        in_store_duplicated_event_ids: Vec::new(),
+        non_empty_all_duplicates: false,
+    }
+}
+
+/// Remove all events with no ID, with no event type, or that are duplicated
+/// among the new events, i.e. `new_events` contains duplicated events in itself
+/// (e.g. `[$e0, $e1, $e0]`, here `$e0` is duplicated).
+///
+/// Events with no ID or no event type are never persisted by the stores, so
+/// they must not reach the in-memory linked chunk either: otherwise the
+/// positions in memory and in the store would diverge.
+fn retain_valid_and_unique_events(new_events: &mut Vec<Event>) {
+    let mut event_ids = BTreeSet::new();
+
+    new_events.retain(|event| {
+        // Only keep events with IDs and event types, and those for which
+        // `insert` returns `true` (meaning they were not in the set).
+        if is_valid_event(event) {
+            // SAFETY: if the event was considered valid, it has an event id
+            event_ids.insert(event.event_id().unwrap().to_owned())
+        } else {
+            false
+        }
+    });
 }
 
 pub(super) struct DeduplicationOutcome {
@@ -188,6 +207,29 @@ mod tests {
             .sender(user_id!("@mnt_io:matrix.org"))
             .event_id(event_id)
             .into_event()
+    }
+
+    #[test]
+    fn test_events_of_an_empty_linked_chunk_are_only_deduplicated_among_themselves() {
+        let event_0 = timeline_event(event_id!("$ev0"));
+        let event_1 = timeline_event(event_id!("$ev1"));
+        // An invalid event (doesn't have an event id).
+        let invalid =
+            TimelineEvent::from_plaintext(Raw::from_json_string("{}".to_owned()).unwrap());
+
+        let outcome = filter_duplicate_events_of_empty_linked_chunk(vec![
+            event_0.clone(),
+            event_1,
+            event_0,
+            invalid,
+        ]);
+
+        assert_eq!(outcome.all_events.len(), 2);
+        assert_eq!(outcome.all_events[0].event_id(), Some(event_id!("$ev0")));
+        assert_eq!(outcome.all_events[1].event_id(), Some(event_id!("$ev1")));
+        assert!(outcome.in_memory_duplicated_event_ids.is_empty());
+        assert!(outcome.in_store_duplicated_event_ids.is_empty());
+        assert!(outcome.non_empty_all_duplicates.not());
     }
 
     #[async_test]
