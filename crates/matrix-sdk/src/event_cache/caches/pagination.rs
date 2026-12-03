@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,7 +15,11 @@
 
 //! The logic to paginate a cache (room, thread…) over the disk or the network.
 
-use std::{pin::Pin, sync::Arc, time::Duration};
+use std::{
+    pin::Pin,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use eyeball::{ObservableWriteGuard, SharedObservable};
 use futures_util::{
@@ -138,15 +143,36 @@ where
             SharedPaginationStatus::Paginating { shared_task: shared } => {
                 // There was already a back-pagination request in progress; wait
                 // for it to finish and return its result.
-                let shared = shared.clone();
-                drop(status_guard);
-                return Either::Right(shared.fut.clone());
+                //
+                // Unless every caller of it has gone away meanwhile, and it is
+                // being stopped: then a new one starts.
+                if let Some(waiters) = shared.waiters.upgrade() {
+                    let fut = shared.fut.clone();
+                    drop(status_guard);
+                    return Either::Right(waited(fut, waiters));
+                }
             }
         }
 
-        let reset_status_on_drop_guard = ResetStatusOnDrop {
-            prev_status: Some(status_guard.clone()),
+        // The status to go back to when the pagination is stopped or fails.
+        let prev_status = match &*status_guard {
+            SharedPaginationStatus::Idle { .. } => status_guard.clone(),
+            SharedPaginationStatus::Paginating { .. } => {
+                SharedPaginationStatus::Idle { hit_timeline_start: false }
+            }
+        };
+
+        // The callers waiting for this pagination: once none is left, it is
+        // stopped, with its request.
+        let waiters = Arc::new(Waiters {
+            prev_status: prev_status.clone(),
             pagination_status: status_observable.clone(),
+        });
+
+        let reset_status_on_drop_guard = ResetStatusOnDrop {
+            prev_status: Some(prev_status),
+            pagination_status: status_observable.clone(),
+            waiters: Arc::downgrade(&waiters),
         };
 
         let this = self.clone();
@@ -155,11 +181,10 @@ where
             match this.paginate_backwards_impl(batch_size).await? {
                 Some(outcome) => {
                     // Back-pagination's over and successful, don't reset the
-                    // status to the previous value.
-                    reset_status_on_drop_guard.disarm();
-
-                    // Notify subscribers that pagination ended.
-                    this.cache.status().set(SharedPaginationStatus::Idle {
+                    // status to the previous value; notify subscribers that
+                    // pagination ended (unless it was stopped meanwhile, and the
+                    // status is no longer this pagination's).
+                    reset_status_on_drop_guard.settle(SharedPaginationStatus::Idle {
                         hit_timeline_start: outcome.reached_start,
                     });
 
@@ -186,6 +211,7 @@ where
                 shared_task: SharedPaginationTask {
                     fut: shared_task.clone(),
                     _join_handle: Arc::new(AbortOnDrop::new(join_handle)),
+                    waiters: Arc::downgrade(&waiters),
                 },
             },
         );
@@ -193,7 +219,7 @@ where
         // Release the shared lock before waiting for the task to complete.
         drop(status_guard);
 
-        Either::Right(shared_task)
+        Either::Right(waited(shared_task, waiters))
     }
 
     /// Paginate from either the storage or the network.
@@ -318,6 +344,55 @@ pub(in super::super) struct SharedPaginationTask {
 
     /// The owned task that started the above future.
     _join_handle: Arc<AbortOnDrop<()>>,
+
+    /// The callers waiting for it; see [`Waiters`].
+    waiters: Weak<Waiters>,
+}
+
+impl SharedPaginationTask {
+    /// Whether these are the waiters of this task.
+    fn waited_by(&self, waiters: *const Waiters) -> bool {
+        std::ptr::eq(self.waiters.as_ptr(), waiters)
+    }
+}
+
+/// What every caller waiting for a pagination holds. When the last of them
+/// goes away (each dropped the future it was given), nobody wants the
+/// pagination any more: the status goes back to what it was, which drops the
+/// task running it, and its request with it. A pagination started for the
+/// counts of a room, say, stops when the room no longer needs it, instead of
+/// running on (and being tried again) in the background.
+struct Waiters {
+    prev_status: SharedPaginationStatus,
+    pagination_status: SharedObservable<SharedPaginationStatus>,
+}
+
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        let mut status = self.pagination_status.write();
+        let ours = matches!(
+            &*status,
+            SharedPaginationStatus::Paginating { shared_task } if shared_task.waited_by(self)
+        );
+        // What it replaces (the task) goes after the lock: dropping the task
+        // may drop the pagination, whose guard takes the lock too.
+        let replaced =
+            ours.then(|| ObservableWriteGuard::set(&mut status, self.prev_status.clone()));
+        drop(status);
+        drop(replaced);
+    }
+}
+
+/// The pagination's future, for one caller: holding it keeps the pagination
+/// wanted.
+fn waited(
+    fut: Shared<Pin<Box<dyn SharedPaginationFuture>>>,
+    waiters: Arc<Waiters>,
+) -> impl Future<Output = Result<Option<BackPaginationOutcome>>> {
+    fut.map(move |outcome| {
+        drop(waiters);
+        outcome
+    })
 }
 
 #[derive(Clone)]
@@ -380,19 +455,32 @@ pub enum PaginationStatus {
 struct ResetStatusOnDrop {
     prev_status: Option<SharedPaginationStatus>,
     pagination_status: SharedObservable<SharedPaginationStatus>,
+    /// The waiters of the pagination it belongs to: the status is reset only
+    /// while it is still that pagination's, never over a newer one.
+    waiters: Weak<Waiters>,
 }
 
 impl ResetStatusOnDrop {
-    /// Make the RAII guard have no effect.
-    fn disarm(mut self) {
-        self.prev_status = None;
+    /// Sets the status the pagination ended with, while the status is still
+    /// this pagination's, and makes the RAII guard have no effect.
+    fn settle(mut self, ended: SharedPaginationStatus) {
+        self.prev_status = Some(ended);
     }
 }
 
 impl Drop for ResetStatusOnDrop {
     fn drop(&mut self) {
-        if let Some(status) = self.prev_status.take() {
-            let _ = self.pagination_status.set(status);
+        if let Some(prev) = self.prev_status.take() {
+            let mut status = self.pagination_status.write();
+            let ours = matches!(
+                &*status,
+                SharedPaginationStatus::Paginating { shared_task }
+                    if shared_task.waited_by(self.waiters.as_ptr())
+            );
+            // What it replaces goes after the lock, as in `Waiters`.
+            let replaced = ours.then(|| ObservableWriteGuard::set(&mut status, prev));
+            drop(status);
+            drop(replaced);
         }
     }
 }

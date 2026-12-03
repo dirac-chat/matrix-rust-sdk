@@ -3132,6 +3132,144 @@ async fn test_concurrent_backpagination() {
     assert_event_matches_msg(&final_events[2], "latest");
 }
 
+/// Changed for Dirac: a back-pagination that nobody waits for any more stops
+/// at once, with its request: nothing of its response is added. A new one
+/// starts afresh instead of joining it.
+#[async_test]
+async fn test_backpagination_stops_when_nobody_waits_for_it() {
+    use futures_util::StreamExt as _;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!unwanted:test.com");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("latest").event_id(event_id!("$1")))
+                .set_timeline_prev_batch("prev_batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    wait_for_initial_events(events, &mut room_stream).await;
+
+    server
+        .mock_room_messages()
+        .match_from("prev_batch")
+        .with_delay(Duration::from_secs(2))
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("older").event_id(event_id!("$2"))]))
+        .mount()
+        .await;
+
+    let pagination = room_event_cache.pagination();
+    let mut status = pagination.status();
+
+    // A pagination starts, and its only caller goes away while its request is
+    // under way.
+    let caller = spawn({
+        let pagination = pagination.clone();
+        async move { pagination.run_backwards_once(10).await }
+    });
+    while status.get() != PaginationStatus::Paginating {
+        status.next().await;
+    }
+    caller.abort();
+
+    // It stops at once, long before the response would come.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        while status.get() != (PaginationStatus::Idle { hit_timeline_start: false }) {
+            status.next().await;
+        }
+    })
+    .await
+    .expect("the pagination went on without anybody waiting for it");
+
+    // Nothing of its response is ever added.
+    sleep(Duration::from_millis(2500)).await;
+    let (events, _) = room_event_cache.subscribe().await.unwrap();
+    assert_eq!(events.len(), 1);
+
+    // A new pagination asks again, and gets its events.
+    let outcome = pagination.run_backwards_once(10).await.unwrap();
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(outcome.events[0].event_id().unwrap(), "$2");
+    let asked = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/messages"))
+        .count();
+    assert_eq!(asked, 2);
+}
+
+/// Changed for Dirac: while one caller still waits for a back-pagination, the
+/// others going away leaves it running, and that caller gets its result.
+#[async_test]
+async fn test_backpagination_goes_on_while_someone_waits_for_it() {
+    use futures_util::StreamExt as _;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!wanted:test.com");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("latest").event_id(event_id!("$1")))
+                .set_timeline_prev_batch("prev_batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    wait_for_initial_events(events, &mut room_stream).await;
+
+    server
+        .mock_room_messages()
+        .match_from("prev_batch")
+        .with_delay(Duration::from_millis(500))
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("older").event_id(event_id!("$2"))]))
+        .mock_once()
+        .mount()
+        .await;
+
+    let pagination = room_event_cache.pagination();
+    let mut status = pagination.status();
+    let first = spawn({
+        let pagination = pagination.clone();
+        async move { pagination.run_backwards_once(10).await }
+    });
+    while status.get() != PaginationStatus::Paginating {
+        status.next().await;
+    }
+    let second = spawn({
+        let pagination = pagination.clone();
+        async move { pagination.run_backwards_once(10).await }
+    });
+    sleep(Duration::from_millis(100)).await;
+    first.abort();
+
+    let outcome = second.await.unwrap().unwrap();
+    assert_eq!(outcome.events.len(), 1);
+    assert_eq!(outcome.events[0].event_id().unwrap(), "$2");
+}
+
 #[async_test]
 async fn test_sequential_backpagination_after_concurrent() {
     let server = MatrixMockServer::new().await;
