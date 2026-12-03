@@ -77,7 +77,7 @@ use crate::{
     notification_settings::RoomNotificationMode,
     read_receipts::ReadReceipts,
     store::{Result as StoreResult, SaveLockedStateStore, StateStoreExt},
-    sync::UnreadNotificationsCount,
+    sync::{GivenNotificationCounts, UnreadNotificationsCount},
 };
 
 /// The underlying room data structure collecting state for joined, left and
@@ -213,6 +213,13 @@ impl Room {
     /// [`Self::num_unread_mentions`].
     pub fn unread_notification_counts(&self) -> UnreadNotificationsCount {
         self.info.read().notification_counts
+    }
+
+    /// Changed for Dirac: the unread notification counts as the server last
+    /// gave them, field by field: `None` for a count it never gave, where
+    /// [`Self::unread_notification_counts`] has a zero.
+    pub fn given_notification_counts(&self) -> GivenNotificationCounts {
+        self.info.read().given_notification_counts
     }
 
     /// Get the number of unread messages (computed client-side).

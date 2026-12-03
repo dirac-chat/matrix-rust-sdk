@@ -28,7 +28,9 @@ use matrix_sdk_common::{ROOM_VERSION_FALLBACK, ROOM_VERSION_RULES_FALLBACK};
 use ruma::{
     EventId, MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomAliasId, OwnedRoomId, OwnedUserId,
     RoomAliasId, RoomId, RoomVersionId,
-    api::client::sync::sync_events::v3::RoomSummary as RumaSummary,
+    api::client::sync::sync_events::{
+        UnreadNotificationsCount as RumaUnreadNotificationsCount, v3::RoomSummary as RumaSummary,
+    },
     events::{
         AnyPossiblyRedactedStateEventContent, AnyStrippedStateEvent, AnySyncStateEvent,
         AnySyncTimelineEvent, StateEventType,
@@ -78,7 +80,7 @@ use crate::{
     read_receipts::ReadReceipts,
     room::call::CallIntentConsensus,
     store::{IncorrectMutexGuardError, SaveLockedStateStore, StateStoreExt},
-    sync::UnreadNotificationsCount,
+    sync::{GivenNotificationCounts, UnreadNotificationsCount},
     utils::{AnyStateEventEnum, RawStateEventWithKeys},
 };
 
@@ -621,6 +623,11 @@ pub struct RoomInfo {
     /// have access to the content of the encrypted events.
     pub(crate) notification_counts: UnreadNotificationsCount,
 
+    /// Changed for Dirac: the unread notification counts as the server last
+    /// gave them, field by field; see [`GivenNotificationCounts`].
+    #[serde(default, skip_serializing_if = "GivenNotificationCounts::is_unknown")]
+    pub(crate) given_notification_counts: GivenNotificationCounts,
+
     /// The summary of this room.
     pub(crate) summary: RoomSummary,
 
@@ -707,6 +714,7 @@ impl RoomInfo {
             room_id: room_id.into(),
             room_state,
             notification_counts: Default::default(),
+            given_notification_counts: Default::default(),
             summary: Default::default(),
             members_synced: false,
             last_prev_batch: None,
@@ -1024,6 +1032,12 @@ impl RoomInfo {
     /// Update the notifications count.
     pub fn update_notification_count(&mut self, notification_counts: UnreadNotificationsCount) {
         self.notification_counts = notification_counts;
+    }
+
+    /// Changed for Dirac: takes in the counts a response gives, field by
+    /// field, and keeps those it leaves out; see [`GivenNotificationCounts`].
+    pub fn update_given_notification_counts(&mut self, given: &RumaUnreadNotificationsCount) {
+        self.given_notification_counts.take_given(given);
     }
 
     /// Update the RoomSummary from a Ruma `RoomSummary`.
@@ -1649,6 +1663,7 @@ mod tests {
                 highlight_count: 1,
                 notification_count: 2,
             },
+            given_notification_counts: Default::default(),
             summary: RoomSummary {
                 room_heroes: vec![RoomHero {
                     user_id: owned_user_id!("@somebody:example.org"),
