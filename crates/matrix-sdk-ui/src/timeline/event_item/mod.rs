@@ -878,6 +878,8 @@ pub struct ReactionInfo {
     /// Send state of the reaction when it's one of our own local echoes; `None`
     /// when it came from the server.
     pub send_state: Option<EventSendState>,
+    /// The shortcode a custom emoji was sent with (MSC4027), if any.
+    pub shortcode: Option<String>,
 }
 
 /// Reactions grouped by key first, then by sender.

@@ -559,3 +559,40 @@ async fn test_toggle_reaction_again_after_removing_a_sent_one() {
 
     assert_pending!(stream);
 }
+
+#[async_test]
+async fn test_a_custom_emoji_reaction_keeps_its_shortcode() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let message_id = event_id!("$message");
+    timeline.handle_live_event(f.text_msg("hi").sender(User::Bob).event_id(message_id)).await;
+
+    let reaction = serde_json::json!({
+        "type": "m.reaction",
+        "event_id": "$reaction",
+        "sender": User::Alice,
+        "origin_server_ts": 1,
+        "content": {
+            "m.relates_to": {
+                "rel_type": "m.annotation",
+                "event_id": message_id,
+                "key": "mxc://example.org/party",
+            },
+            "shortcode": "party",
+        },
+    });
+    timeline
+        .handle_live_event(matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(
+            ruma::serde::Raw::new(&reaction).unwrap().cast_unchecked(),
+        ))
+        .await;
+
+    let items = timeline.controller.items().await;
+    let message = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .find(|event| event.event_id() == Some(message_id))
+        .unwrap();
+    let by_sender = message.reactions().get("mxc://example.org/party").unwrap();
+    assert_eq!(by_sender.values().next().unwrap().shortcode.as_deref(), Some("party"));
+}
