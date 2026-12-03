@@ -14,7 +14,7 @@ use matrix_sdk_test::{
 use ruma::{
     OwnedEventId, RoomVersionId, device_id, event_id,
     events::{
-        AnySyncTimelineEvent,
+        AnySyncTimelineEvent, StateEventType,
         room::{
             history_visibility::HistoryVisibility, member::MembershipState,
             message::RoomMessageEventContent,
@@ -805,14 +805,21 @@ async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() 
         "the invite went through, its history did not: {error:?}"
     );
 
-    // Bob is invited now; sharing again sends him the bundle.
+    // Bob is invited now, as the homeserver says, while this client has not
+    // heard of the invite yet; sharing again sends him the bundle.
     let f = EventFactory::new().room(room.room_id()).sender(alice_user_id);
+    server.mock_get_members().ok(vec![f.member(alice_user_id).into_raw()]).mount().await;
     server
-        .mock_get_members()
-        .ok(vec![
-            f.member(alice_user_id).into_raw(),
-            f.member(alice_user_id).invited(bob_user_id).into_raw(),
-        ])
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(200, serde_json::json!({ "membership": "invite" }))
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
+        .expect_any_access_token()
+        .error_not_found()
         .mock_once()
         .mount()
         .await;

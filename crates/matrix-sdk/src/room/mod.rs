@@ -2544,12 +2544,29 @@ impl Room {
     /// shares history on invite. Use it to try again after
     /// `Error::InvitedWithoutHistory`. Shares nothing when the room's history
     /// is not visible to new members, or when there are no keys to share.
+    ///
+    /// The homeserver itself is asked for the user's membership: what this
+    /// client knows of the room can lag behind an invite made a moment ago.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn share_history_with(&self, user_id: &UserId) -> Result<()> {
-        use ruma::events::room::member::MembershipState;
+        use ruma::events::room::member::{MembershipState, PossiblyRedactedRoomMemberEventContent};
 
-        let membership = self.get_member(user_id).await?.map(|member| member.membership().clone());
+        let request = get_state_event_for_key::v3::Request::new(
+            self.room_id().to_owned(),
+            StateEventType::RoomMember,
+            user_id.to_string(),
+        );
+        let membership = match self.client.send(request).await {
+            Ok(response) => Some(
+                response
+                    .into_content()
+                    .deserialize_as_unchecked::<PossiblyRedactedRoomMemberEventContent>()?
+                    .membership,
+            ),
+            Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+            Err(err) => return Err(err.into()),
+        };
         if !matches!(membership, Some(MembershipState::Invite | MembershipState::Join)) {
             return Err(Error::HistoryRecipientNotInRoom);
         }
