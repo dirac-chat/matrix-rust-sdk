@@ -1402,6 +1402,53 @@ async fn test_refused_upload_of_a_pending_reset_again_keeps_it() {
     assert!(!has_pending_reset(&client).await);
 }
 
+/// Changed for Dirac: an account without an identity resets it, and the app
+/// stops before the keys reach the homeserver. Started again, the homeserver
+/// answers that it has no identity of ours, and another device sets one up
+/// right after. The pending reset's keys are not uploaded again: the
+/// homeserver is asked right before, and serves the other device's identity,
+/// which the upload would have replaced.
+#[async_test]
+async fn test_pending_reset_is_not_uploaded_again_over_a_new_identity() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pending = {
+        let client = alice_on_disk(&server, dir.path()).await;
+        server.mock_sync().ok_and_run(&client, |_| {}).await;
+        let lost = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(lost.matcher())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+        pending_master_key(&client).await.expect("the reset should be pending")
+    };
+    let none = json!({
+        "device_keys": {},
+        "failures": {},
+        "master_keys": {},
+        "self_signing_keys": {},
+        "user_signing_keys": {},
+    });
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    let their_key = reset_on_another_device(&server).await;
+    let _none = serve_keys_once(&server, none, Duration::ZERO).await;
+    let before = key_uploads(&server).await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+
+    assert_eq!(key_uploads(&server).await, before, "nothing should have gone out");
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert_eq!(pending_master_key(&client).await, Some(pending));
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query

@@ -2854,6 +2854,11 @@ impl Encryption {
     /// homeserver has no identity of ours, with `auth_data` if the homeserver
     /// asked for it, and commit the reset once it takes them.
     ///
+    /// The homeserver is asked right before the upload, which goes out only if
+    /// it serves no identity of ours and we know of none: one another device
+    /// set up since is never replaced. The upload goes out once, without the
+    /// client's retries, which would send it again later without asking.
+    ///
     /// A question of the homeserver goes back to the caller, and the reset
     /// stays pending, to be uploaded again with the answer. A refusal of this
     /// upload says nothing of the earlier one, which may have reached the
@@ -2865,12 +2870,30 @@ impl Encryption {
         pending: UncommittedCrossSigningReset,
         auth_data: Option<AuthData>,
     ) -> Result<()> {
-        info!("Uploading the keys of a pending reset again, the homeserver has no identity of ours");
-        let mut request: upload_signing_keys::v3::Request = pending.upload_signing_keys_req().into();
+        let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
+        let (_, served) = self.client.keys_query_served(&request_id, request.device_keys).await?;
+        match served {
+            ServedIdentity::Committed => return Ok(()),
+            ServedIdentity::None if self.own_master_key(olm).await.is_none() => {}
+            _ => {
+                return Err(Error::UnknownError(
+                    "the homeserver has an identity of ours now; a reset that may have reached \
+                     it is still pending"
+                        .into(),
+                ));
+            }
+        }
+
+        info!(
+            "Uploading the keys of a pending reset again, the homeserver has no identity of ours"
+        );
+        let mut request: upload_signing_keys::v3::Request =
+            pending.upload_signing_keys_req().into();
         request.auth = auth_data;
 
         let upload = self.client.inner.e2ee.reset_activity.upload();
-        match self.client.send(request).await {
+        let config = self.client.request_config().disable_retry();
+        match self.client.send(request).with_request_config(Some(config)).await {
             Ok(_) => self.commit_reset(olm, pending, None, upload).await,
             Err(error) => {
                 drop(upload);
