@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -636,24 +637,29 @@ mod tests {
             bob_user_id: OwnedUserId,
             sync_response_builder: SyncResponseBuilder,
             room: Room,
+            /// Changed for Dirac: the client's homeserver, kept for as long
+            /// as the client asks it: dropped, it goes back to wiremock's
+            /// pool, and a test running at the same time can take it and
+            /// replace its mocks.
+            _server: MockServer,
         }
 
         impl TestSetup {
             pub(super) async fn new_just_me_room() -> Self {
-                let (client, user_id, mut sync_response_builder) = Self::init().await;
+                let (client, user_id, mut sync_response_builder, _server) = Self::init().await;
                 let room = create_just_me_room(&client, &mut sync_response_builder).await;
-                Self { client, bob_user_id: user_id, sync_response_builder, room }
+                Self { client, bob_user_id: user_id, sync_response_builder, room, _server }
             }
 
             pub(super) async fn new_room_with_other_bob() -> Self {
-                let (client, bob_user_id, mut sync_response_builder) = Self::init().await;
+                let (client, bob_user_id, mut sync_response_builder, _server) = Self::init().await;
                 let room = create_room_with_other_member(
                     &mut sync_response_builder,
                     &client,
                     &bob_user_id,
                 )
                 .await;
-                Self { client, bob_user_id, sync_response_builder, room }
+                Self { client, bob_user_id, sync_response_builder, room, _server }
             }
 
             pub(super) fn bob_user_id(&self) -> &UserId {
@@ -801,8 +807,8 @@ mod tests {
                     .expect("Should be able to subscribe")
             }
 
-            async fn init() -> (Client, OwnedUserId, SyncResponseBuilder) {
-                let (client, _server) = create_client_and_server().await;
+            async fn init() -> (Client, OwnedUserId, SyncResponseBuilder, MockServer) {
+                let (client, server) = create_client_and_server().await;
 
                 // Ensure our user has cross-signing keys etc.
                 client
@@ -820,7 +826,7 @@ mod tests {
 
                 let sync_response_builder = SyncResponseBuilder::default();
 
-                (client, bob_user_id, sync_response_builder)
+                (client, bob_user_id, sync_response_builder, server)
             }
 
             async fn change_bob_identity(
