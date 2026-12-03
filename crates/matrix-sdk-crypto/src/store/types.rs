@@ -348,6 +348,24 @@ impl BackupDecryptionKey {
         Ok(key.decrypt(ciphertext, &data.iv))
     }
 
+    /// Changed for Dirac: decrypts data that was encrypted with this key the
+    /// way secret storage encrypts a secret, under `name` itself: as other
+    /// clients encrypt their own data with the backup key, which this
+    /// application wrote before [`BackupDecryptionKey::encrypt_app_data()`]
+    /// existed. Fails when it was encrypted with another key or for another
+    /// name, or was changed since.
+    pub fn decrypt_secret_storage_item(
+        &self,
+        data: &AesHmacSha2EncryptedData,
+        name: &str,
+    ) -> Result<Vec<u8>, MacError> {
+        let key = AesHmacSha2Key::from_secret_storage_key(&self.inner, name);
+        let ciphertext = data.ciphertext.to_owned().into_inner();
+        key.verify_mac(&ciphertext, &data.mac)?;
+
+        Ok(key.decrypt(ciphertext, &data.iv))
+    }
+
     fn app_data_key(&self, name: &str) -> AesHmacSha2Key {
         AesHmacSha2Key::from_secret_storage_key(&self.inner, &format!("app_data:{name}"))
     }
@@ -675,5 +693,31 @@ mod app_data_tests {
         let json = serde_json::to_value(&encrypted).unwrap();
         let back = serde_json::from_value(json).unwrap();
         assert_eq!(key.decrypt_app_data(&back, "com.example.recent").unwrap(), plaintext);
+    }
+
+    #[test]
+    fn test_secret_storage_items_decrypt_under_their_own_name() {
+        let key = BackupDecryptionKey::new();
+        let plaintext = b"{\"operations\":[]}".to_vec();
+        // Encrypted as secret storage encrypts a secret, under the name alone.
+        let cipher =
+            crate::ciphers::AesHmacSha2Key::from_secret_storage_key(&key.inner, "com.example.old");
+        let (ciphertext, iv) = cipher.encrypt(plaintext.clone());
+        let mac = cipher.create_mac_tag(&ciphertext).into_bytes();
+        let encrypted = crate::secret_storage::AesHmacSha2EncryptedData {
+            iv,
+            ciphertext: ruma::serde::Base64::new(ciphertext),
+            mac,
+        };
+
+        assert_eq!(
+            key.decrypt_secret_storage_item(&encrypted, "com.example.old").unwrap(),
+            plaintext
+        );
+        key.decrypt_secret_storage_item(&encrypted, "com.example.other").unwrap_err();
+        key.decrypt_app_data(&encrypted, "com.example.old").unwrap_err();
+        BackupDecryptionKey::new()
+            .decrypt_secret_storage_item(&encrypted, "com.example.old")
+            .unwrap_err();
     }
 }
