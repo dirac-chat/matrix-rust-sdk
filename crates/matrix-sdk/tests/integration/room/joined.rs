@@ -971,6 +971,37 @@ async fn test_encryption_answer_from_before_a_leave_and_rejoin_is_not_taken() {
     room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
 }
 
+// Changed for Dirac: a send that finds a lookup of the room's encryption
+// already on its way (another caller's, without a deadline of its own) waits
+// for it at most 20 seconds, then fails, to be tried again. Takes 20 seconds.
+#[async_test]
+async fn test_room_message_send_waits_for_another_lookup_at_most_the_deadline() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    mock.mock_room_state_encryption()
+        .respond_with(
+            wiremock::ResponseTemplate::new(404)
+                .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Event not found." }))
+                .set_delay(Duration::from_secs(40)),
+        )
+        .mount()
+        .await;
+    mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
+    let other = {
+        let room = room.clone();
+        spawn(async move { room.request_encryption_state().await })
+    };
+    matrix_sdk::sleep::sleep(Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
+    let waited = started.elapsed();
+    assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+    assert!(waited < Duration::from_secs(25), "waited {waited:?}");
+    other.abort();
+}
+
 // Changed for Dirac: a room whose encryption state became unknown after this
 // client turned encryption on (the sync did not tell in time) never gets a
 // message in plaintext, also when the homeserver had said "not encrypted"

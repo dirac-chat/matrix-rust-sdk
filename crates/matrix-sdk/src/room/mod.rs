@@ -1224,20 +1224,17 @@ impl Room {
 
     /// Asks the homeserver for the room's encryption state, once at a time
     /// per room. Bounded: a few quick tries, and a deadline also where the
-    /// transport has none (the browser's).
+    /// transport has none (the browser's). The deadline covers the whole
+    /// wait, also for a lookup of the room that another caller started.
     async fn ask_encryption_state(&self) -> Result<()> {
         const DEADLINE: Duration = Duration::from_secs(20);
         let config = RequestConfig::short_retry().timeout(Duration::from_secs(10));
-        let ask = async {
-            timeout(self.fetch_encryption_event(Some(config)), DEADLINE)
-                .await
-                .map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
-        };
-        self.client
+        let ask = self
+            .client
             .locks()
             .encryption_state_deduplicated_handler
-            .run(self.room_id().to_owned(), ask)
-            .await
+            .run(self.room_id().to_owned(), self.fetch_encryption_event(Some(config)));
+        timeout(ask, DEADLINE).await.map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
     }
 
     /// Reads the room's `m.room.encryption` state event from the homeserver
