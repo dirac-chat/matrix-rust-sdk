@@ -299,6 +299,43 @@ impl RetryKind {
     }
 }
 
+/// Changed for Dirac: why the history of a room was not shared with a user.
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum HistoryNotShared {
+    /// None of the user's devices could receive the keys: none is signed by
+    /// its owner, or none could be reached.
+    #[error("none of their devices can receive the keys")]
+    NoDevices,
+    /// This device holds no keys to the room's history.
+    #[error("there were no keys to share")]
+    NoKeys,
+    /// The room's history is not visible to new members.
+    #[error("the room's history is not visible to new members")]
+    NotVisible,
+    /// The account has not set up cross-signing.
+    #[error("cross-signing is not set up")]
+    NoCrossSigning,
+    /// The account is not in the room, as the homeserver sees it.
+    #[error("you are not in the room")]
+    NotInRoom,
+}
+
+/// Changed for Dirac: what became of a room's history with an invite that
+/// went through (`Room::invite_user_sharing_history`).
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InviteHistory {
+    /// The client was not built to share history on invite.
+    Off,
+    /// Nothing was sent, and the reason is the room's or this device's, not
+    /// the invitee's: no keys, history not visible to new members, no
+    /// cross-signing.
+    NotShared(HistoryNotShared),
+    /// The keys were sent to this many of the invitee's devices, never zero.
+    Sent(usize),
+}
+
 /// Internal representation of errors.
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -342,6 +379,23 @@ pub enum Error {
     #[cfg(feature = "e2e-encryption")]
     #[error("the user is neither invited to nor in the room")]
     HistoryRecipientNotInRoom,
+
+    /// Changed for Dirac: the keys of the room's history were sent to some of
+    /// the user's devices, then sending stopped; sharing again sends them to
+    /// all of them.
+    #[cfg(feature = "e2e-encryption")]
+    #[error("the keys were sent to {devices} of their devices, then: {error}")]
+    HistorySentInPart {
+        /// How many devices the homeserver took the keys for.
+        devices: usize,
+        /// Why sending stopped.
+        error: Box<Error>,
+    },
+
+    /// Changed for Dirac: the room's history was not shared, and why.
+    #[cfg(feature = "e2e-encryption")]
+    #[error("the room's history was not shared: {0}")]
+    HistoryNotShared(HistoryNotShared),
 
     /// Attempting to restore a session after the olm-machine has already been
     /// set up fails

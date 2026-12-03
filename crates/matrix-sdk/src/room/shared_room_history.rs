@@ -19,28 +19,80 @@ use matrix_sdk_base::{
     RoomState,
     crypto::{
         store::types::{Changes, RoomKeyBundleInfo, RoomPendingKeyBundleDetails},
-        types::events::room_key_bundle::RoomKeyBundleContent,
+        types::{events::room_key_bundle::RoomKeyBundleContent, requests::ToDeviceRequest},
     },
     media::{MediaFormat, MediaRequestParameters},
 };
 use ruma::{
-    OwnedUserId, UserId,
-    api::error::ErrorKind,
-    events::room::{MediaSource, history_visibility::HistoryVisibility},
+    RoomId, UserId,
+    api::{
+        client::{
+            membership::get_member_events,
+            state::get_state_event_for_key::{self, v3::StateEventFormat},
+        },
+        error::ErrorKind,
+    },
+    events::{
+        StateEventType,
+        room::{MediaSource, history_visibility::HistoryVisibility, member::MembershipState},
+    },
 };
+use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
-use crate::{Error, Result, Room};
+use crate::{Client, Error, HistoryNotShared, Result, Room};
 
-/// Share any shareable E2EE history in the given room with the given recipient,
-/// as per [MSC4268].
-///
-/// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
-#[instrument(skip(room), fields(room_id = ?room.room_id()))]
-pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Result<()> {
-    match prepare_room_history(room).await? {
-        Some(prepared) => deliver_room_history(room, &user_id, prepared).await,
-        None => Ok(()),
+/// Changed for Dirac: a user's member event in a room as the homeserver
+/// has it now, or `None` when the user has none.
+async fn current_member_event(
+    client: &Client,
+    room_id: &RoomId,
+    user_id: &UserId,
+) -> Result<Option<Value>> {
+    let mut request = get_state_event_for_key::v3::Request::new(
+        room_id.to_owned(),
+        StateEventType::RoomMember,
+        user_id.to_string(),
+    );
+    request.format = StateEventFormat::Event;
+    let event: Value = match client.send(request).await {
+        Ok(response) => serde_json::from_str(response.event_or_content.get())?,
+        Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if event.get("event_id").is_some() {
+        return Ok(Some(event));
+    }
+    // A homeserver that does not know the format answers with the content
+    // alone; the member list has the whole event.
+    let response = client.send(get_member_events::v3::Request::new(room_id.to_owned())).await?;
+    let listed = response
+        .chunk
+        .iter()
+        .filter_map(|event| serde_json::from_str::<Value>(event.json().get()).ok())
+        .find(|event| event["state_key"] == user_id.as_str());
+    Ok(Some(listed.unwrap_or_else(|| serde_json::json!({ "content": event }))))
+}
+
+/// Changed for Dirac: a user's membership in the room as the homeserver has
+/// it now.
+async fn current_membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>> {
+    Ok(current_member_event(&room.client, room.room_id(), user_id).await?.and_then(|event| {
+        event.pointer("/content/membership").and_then(Value::as_str).map(MembershipState::from)
+    }))
+}
+
+/// Changed for Dirac: whether the room's history may go from this account
+/// to `user_id` now, as the homeserver says: this account is in the room,
+/// and the user is invited to it or in it. Nothing else binds a share: any
+/// member may share a room's history that is shared.
+async fn may_share(room: &Room, user_id: &UserId) -> Result<()> {
+    if current_membership(room, room.own_user_id()).await? != Some(MembershipState::Join) {
+        return Err(Error::HistoryNotShared(HistoryNotShared::NotInRoom));
+    }
+    match current_membership(room, user_id).await? {
+        Some(MembershipState::Invite | MembershipState::Join) => Ok(()),
+        _ => Err(Error::HistoryRecipientNotInRoom),
     }
 }
 
@@ -50,14 +102,18 @@ pub(super) struct PreparedRoomHistory {
     content: RoomKeyBundleContent,
 }
 
-/// Changed for Dirac: the first part of [`share_room_history`], which sends
-/// nothing to the recipient: it builds the room's key bundle and uploads it
-/// encrypted. `None` when there is nothing to share. An invite runs this
-/// before `/invite`, and [`deliver_room_history`] only once the invite was
-/// taken, so the bundle's key never reaches someone the homeserver did not
-/// invite.
+/// Changed for Dirac: the first part of sharing a room's history as per
+/// [MSC4268], which sends nothing to the recipient: it builds the room's key
+/// bundle and uploads it encrypted, or says why there is nothing to share.
+/// An invite runs this before `/invite`, and [`deliver_room_history`] only
+/// once the invite was taken, so the bundle's key never reaches someone the
+/// homeserver did not invite.
+///
+/// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
 #[instrument(skip(room), fields(room_id = ?room.room_id()))]
-pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedRoomHistory>> {
+pub(super) async fn prepare_room_history(
+    room: &Room,
+) -> Result<std::result::Result<PreparedRoomHistory, HistoryNotShared>> {
     let client = &room.client;
 
     // 0.a. We can only share room history if our user has set up cross signing
@@ -68,7 +124,7 @@ pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedR
 
     if own_identity.is_none() {
         warn!("Not sharing message history as cross-signing is not set up");
-        return Ok(None);
+        return Ok(Err(HistoryNotShared::NoCrossSigning));
     }
 
     // 0.b. We should only share room history if the _current_ visibility allows
@@ -80,7 +136,7 @@ pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedR
         HistoryVisibility::Joined | HistoryVisibility::Invited
     ) {
         debug!("Not sharing message history as the room history visibility is currently unshared");
-        return Ok(None);
+        return Ok(Err(HistoryNotShared::NotVisible));
     }
 
     info!("Sharing message history");
@@ -104,9 +160,11 @@ pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedR
     // 2. Construct the key bundle
     let bundle = olm_machine.store().build_room_key_bundle(room.room_id()).await?;
 
-    if bundle.is_empty() {
+    // Changed for Dirac: a bundle of withheld notices alone gives the
+    // recipient no key to read anything with.
+    if bundle.room_keys.is_empty() {
         info!("No keys to share");
-        return Ok(None);
+        return Ok(Err(HistoryNotShared::NoKeys));
     }
 
     // 3. Upload to the server as an encrypted file
@@ -120,19 +178,24 @@ pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedR
         "Uploaded encrypted key blob"
     );
 
-    Ok(Some(PreparedRoomHistory {
+    Ok(Ok(PreparedRoomHistory {
         content: RoomKeyBundleContent { room_id: room.room_id().to_owned(), file: upload },
     }))
 }
 
-/// Changed for Dirac: the second part of [`share_room_history`]: sends the
-/// prepared bundle's location and key to every device of the recipient.
+/// Changed for Dirac: the second part of sharing a room's history: sends the
+/// prepared bundle's location and key to every device of the recipient that
+/// can receive it, and answers how many devices the homeserver took it for.
+/// Nothing is sent unless the homeserver, asked right before the first
+/// batch, says this account is in the room and the recipient invited to it
+/// or in it. A batch that fails after others went out gives
+/// `Error::HistorySentInPart`.
 #[instrument(skip(room, prepared), fields(room_id = ?room.room_id()))]
 pub(super) async fn deliver_room_history(
     room: &Room,
     user_id: &UserId,
     prepared: PreparedRoomHistory,
-) -> Result<()> {
+) -> Result<usize> {
     let client = &room.client;
     let olm_machine = client.olm_machine().await;
     let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -161,12 +224,53 @@ pub(super) async fn deliver_room_history(
             .await?
     };
 
-    for request in requests {
-        let response = client.send_to_device(&request).await?;
-        client.mark_request_as_sent(&request.txn_id, &response).await?;
+    let devices: usize = requests
+        .iter()
+        .flat_map(|request| request.messages.values())
+        .map(|devices| devices.len())
+        .sum();
+    if devices == 0 {
+        return Err(Error::HistoryNotShared(HistoryNotShared::NoDevices));
     }
 
-    Ok(())
+    // 7. Ask the homeserver right before the keys leave: someone who is no
+    // longer invited or in the room, or an account that left it, sends or
+    // gets nothing. What remains is the moment between this answer and the
+    // send.
+    may_share(room, user_id).await?;
+
+    send_in_batches(requests, |request| async move {
+        let response = client.send_to_device(&request).await?;
+        if let Err(error) = client.mark_request_as_sent(&request.txn_id, &response).await {
+            // The homeserver took the batch: it counts as sent.
+            warn!(%error, "Could not mark the history keys' to-device request as sent");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Changed for Dirac: sends the to-device batches one after the other and
+/// answers how many devices they were for. A batch that fails after others
+/// went out gives `Error::HistorySentInPart` with the devices sent to.
+async fn send_in_batches<F, Fut>(requests: Vec<ToDeviceRequest>, mut send: F) -> Result<usize>
+where
+    F: FnMut(ToDeviceRequest) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let mut sent = 0;
+    for request in requests {
+        let batch: usize = request.messages.values().map(|devices| devices.len()).sum();
+        if let Err(error) = send(request).await {
+            return Err(if sent > 0 {
+                Error::HistorySentInPart { devices: sent, error: Box::new(error) }
+            } else {
+                error
+            });
+        }
+        sent += batch;
+    }
+    Ok(sent)
 }
 
 /// Determines whether a room key bundle should be accepted for a given room.
@@ -441,5 +545,64 @@ mod test {
             shared_room_history::should_accept_key_bundle(&room, &bundle_info).await,
             "We should accept a bundle if we just joined the room and did so from this very Client object"
         );
+    }
+}
+
+#[cfg(test)]
+mod dirac_tests {
+    use matrix_sdk_base::crypto::types::requests::ToDeviceRequest;
+    use matrix_sdk_test::async_test;
+    use ruma::{OwnedDeviceId, serde::Raw, user_id};
+
+    use super::send_in_batches;
+    use crate::{Error, HistoryNotShared};
+
+    fn batch(devices: &[&str]) -> ToDeviceRequest {
+        let content =
+            Raw::from_json(serde_json::value::to_raw_value(&serde_json::json!({})).unwrap());
+        let mut request = ToDeviceRequest::new(
+            user_id!("@bob:localhost"),
+            OwnedDeviceId::from(devices[0]),
+            "m.room_key_bundle",
+            content.clone(),
+        );
+        let messages = request.messages.values_mut().next().unwrap();
+        for device in &devices[1..] {
+            messages.insert(OwnedDeviceId::from(*device).into(), content.clone());
+        }
+        request
+    }
+
+    // A later batch failing after an earlier one went out is a share in
+    // part, with the devices the earlier ones reached; a first batch failing
+    // is the failure itself.
+    #[async_test]
+    async fn test_a_batch_failing_after_another_went_out_is_a_share_in_part() {
+        let requests = vec![batch(&["ONE", "TWO"]), batch(&["THREE"])];
+        let mut calls = 0;
+        let error = send_in_batches(requests, |_| {
+            calls += 1;
+            let ok = calls == 1;
+            async move { if ok { Ok(()) } else { Err(Error::InsufficientData) } }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::HistorySentInPart { devices: 2, error } if matches!(**error, Error::InsufficientData)),
+            "{error:?}"
+        );
+
+        let error = send_in_batches(vec![batch(&["ONE"]), batch(&["TWO"])], |_| async {
+            Err(Error::HistoryNotShared(HistoryNotShared::NoDevices))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(error, Error::HistoryNotShared(HistoryNotShared::NoDevices)), "{error:?}");
+
+        let sent =
+            send_in_batches(vec![batch(&["ONE", "TWO"]), batch(&["THREE"])], |_| async { Ok(()) })
+                .await
+                .unwrap();
+        assert_eq!(sent, 3);
     }
 }

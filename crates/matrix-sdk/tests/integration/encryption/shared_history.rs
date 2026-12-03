@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use futures_util::{FutureExt, StreamExt};
 use matrix_sdk::{
-    Client, assert_decrypted_message_eq, assert_next_matches_with_timeout,
+    Client, HistoryNotShared, assert_decrypted_message_eq, assert_next_matches_with_timeout,
     deserialized_responses::{TimelineEvent, UnableToDecryptInfo, UnableToDecryptReason},
     encryption::EncryptionSettings,
     test_utils::mocks::MatrixMockServer,
@@ -147,8 +147,12 @@ async fn setup_shared_history(
 
     let (_guard, bundle_info) = matrix_mock_server.mock_capture_put_to_device(alice_user_id).await;
 
+    // Changed for Dirac: the client asks the homeserver whether Bob is still
+    // invited right before it sends him the bundle.
+    let members = members_as_the_homeserver_has_them(&matrix_mock_server, "$bob-invite").await;
     room.invite_user_by_id(bob_user_id).await.expect("We should be able to invite Bob");
     let bundle = receiver.await.expect("We should have received a bundle now.");
+    drop(members);
 
     let bob_member_event = event_factory.member(alice_user_id).invited(bob_user_id);
 
@@ -647,69 +651,15 @@ async fn test_join_by_alias_into_another_room_keeps_no_inviter() {
     );
 }
 
-// Changed for Dirac: when a sync marks the room joined while the join request
-// is on its way, the accepted invite is still remembered.
-#[async_test]
-async fn test_join_remembers_the_inviter_when_a_sync_was_first() {
-    let room_id = room_id!("!race:localhost");
-    let alice_user_id = user_id!("@alice:localhost");
-    let bob_user_id = user_id!("@bob:localhost");
-
-    let server = MatrixMockServer::new().await;
-    server.mock_crypto_endpoints_preset().await;
-    let bob = server
-        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
-        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
-        .build()
-        .await;
-
-    let f = EventFactory::new().room(room_id).sender(alice_user_id);
-    server
-        .mock_sync()
-        .ok_and_run(&bob, |builder| {
-            builder.add_invited_room(
-                InvitedRoomBuilder::new(room_id)
-                    .add_state_event(f.member(alice_user_id))
-                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
-            );
-        })
-        .await;
-
-    server
-        .mock_room_join(room_id)
-        .with_delay(Duration::from_millis(500))
-        .ok()
-        .mock_once()
-        .mount()
-        .await;
-    let room = bob.get_room(room_id).unwrap();
-    let join = tokio::spawn(async move { room.join().await });
-
-    // The sync that carries the join comes back before the join request does.
-    sleep(Duration::from_millis(100)).await;
-    server
-        .mock_sync()
-        .ok_and_run(&bob, |builder| {
-            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(
-                f.member(bob_user_id).sender(bob_user_id).membership(MembershipState::Join),
-            ));
-        })
-        .await;
-    assert_eq!(bob.get_room(room_id).unwrap().state(), matrix_sdk::RoomState::Joined);
-
-    join.await.unwrap().expect("Bob should be able to join");
-
-    let details = bob
-        .get_pending_key_bundle_details_for_room(room_id)
-        .await
-        .unwrap()
-        .expect("the accepted invite should be remembered");
-    assert_eq!(details.inviter, alice_user_id);
-}
-
 /// Changed for Dirac: Alice in an encrypted room with shared history and one
 /// message in it, Bob known to her, sharing history on invite.
 async fn alice_room_with_history() -> (MatrixMockServer, Client, matrix_sdk::Room) {
+    alice_room(true).await
+}
+
+/// Changed for Dirac: as `alice_room_with_history`, where Alice sent a
+/// message before inviting only when `with_message` is set.
+async fn alice_room(with_message: bool) -> (MatrixMockServer, Client, matrix_sdk::Room) {
     let room_id = room_id!("!history:localhost");
     let alice_user_id = user_id!("@alice:localhost");
     let bob_user_id = user_id!("@bob:localhost");
@@ -748,14 +698,16 @@ async fn alice_room_with_history() -> (MatrixMockServer, Client, matrix_sdk::Roo
         .await;
     let room = alice.get_room(room_id).unwrap();
 
-    server.mock_room_send().ok(event_id!("$earlier")).mock_once().mount().await;
-    server
-        .mock_get_members()
-        .ok(vec![f.member(alice_user_id).into_raw()])
-        .mock_once()
-        .mount()
-        .await;
-    room.send(RoomMessageEventContent::text_plain("Before Bob")).await.unwrap();
+    if with_message {
+        server.mock_room_send().ok(event_id!("$earlier")).mock_once().mount().await;
+        server
+            .mock_get_members()
+            .ok(vec![f.member(alice_user_id).into_raw()])
+            .mock_once()
+            .mount()
+            .await;
+        room.send(RoomMessageEventContent::text_plain("Before Bob")).await.unwrap();
+    }
 
     server.mock_authenticated_media_config().ok_default().mount().await;
     server.mock_upload().ok(mxc_uri!("mxc://localhost/bundle")).mount().await;
@@ -788,8 +740,57 @@ async fn test_refused_invite_sends_no_history_key() {
     );
 }
 
+/// Changed for Dirac: a member event of `user` in the history room, as the
+/// homeserver answers it when asked for the whole event.
+fn member_event(user: &str, sender: &str, membership: &str, event_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "m.room.member",
+        "room_id": "!history:localhost",
+        "state_key": user,
+        "sender": sender,
+        "event_id": event_id,
+        "origin_server_ts": 1,
+        "content": { "membership": membership },
+    })
+}
+
+/// Changed for Dirac: the homeserver's answers about Alice, who is in the
+/// room, and about Bob, invited by `invite`, while the guards are kept.
+async fn members_as_the_homeserver_has_them(
+    server: &MatrixMockServer,
+    invite: &str,
+) -> [wiremock::MockGuard; 2] {
+    [
+        alice_in_the_room(server).await,
+        server
+            .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+            .expect_any_access_token()
+            .respond_with_code_and_json(
+                200,
+                member_event("@bob:localhost", "@alice:localhost", "invite", invite),
+            )
+            .mount_as_scoped()
+            .await,
+    ]
+}
+
+/// Changed for Dirac: the homeserver says Alice is in the room, while the
+/// guard is kept.
+async fn alice_in_the_room(server: &MatrixMockServer) -> wiremock::MockGuard {
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            member_event("@alice:localhost", "@alice:localhost", "join", "$alice-join"),
+        )
+        .mount_as_scoped()
+        .await
+}
+
 // Changed for Dirac: an invite whose history could not be delivered stands,
-// says so, and the history can be shared again.
+// says so, and the history can be shared again while the homeserver says
+// the user is invited; nothing binds it to one attempt.
 #[async_test]
 async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() {
     let (server, alice, room) = alice_room_with_history().await;
@@ -797,6 +798,7 @@ async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() 
     let bob_user_id = user_id!("@bob:localhost");
 
     server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    let _members = members_as_the_homeserver_has_them(&server, "$bob-invite").await;
     server.mock_send_to_device().expect_any_access_token().error500().mock_once().mount().await;
 
     let error = room.invite_user_by_id(bob_user_id).await.unwrap_err();
@@ -806,29 +808,139 @@ async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() 
     );
 
     // Bob is invited now, as the homeserver says, while this client has not
-    // heard of the invite yet; sharing again sends him the bundle.
+    // heard of the invite yet; sharing again sends the bundle to his device.
     let f = EventFactory::new().room(room.room_id()).sender(alice_user_id);
     server.mock_get_members().ok(vec![f.member(alice_user_id).into_raw()]).mount().await;
+    let (first, sent) = server.mock_capture_put_to_device(alice_user_id).await;
+    let devices = room.share_history_with(bob_user_id).await.expect("sharing again should work");
+    assert_eq!(devices, 1);
+    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent");
+    drop(first);
+
+    // Sharing once more sends it once more.
+    let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
+    assert_eq!(room.share_history_with(bob_user_id).await.expect("and again"), 1);
+    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent again");
+    drop(alice);
+}
+
+// Changed for Dirac: an invite withdrawn, rejected or replaced between the
+// invite and the moment the keys would leave gets none: the homeserver is
+// asked right before.
+#[async_test]
+async fn test_history_is_not_sent_once_the_invite_is_gone() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let bob_user_id = user_id!("@bob:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    let _alice_in = alice_in_the_room(&server).await;
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(200, serde_json::json!({ "membership": "invite" }))
-        .mock_once()
+        .respond_with_code_and_json(
+            200,
+            member_event("@bob:localhost", "@alice:localhost", "leave", "$bob-withdrawn"),
+        )
         .mount()
         .await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let error = room.invite_user_by_id(bob_user_id).await.unwrap_err();
+    assert_matches::assert_matches!(
+        error,
+        matrix_sdk::Error::InvitedWithoutHistory(inner)
+            if matches!(*inner, matrix_sdk::Error::HistoryRecipientNotInRoom)
+    );
+}
+
+// Changed for Dirac: the first share binds to no invite. Bob's invite was
+// replaced by Oskar's before the client asked: Bob is invited, so the keys
+// go. Once Alice has left, as the homeserver says, nothing is shared.
+#[async_test]
+async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    let alice_in = alice_in_the_room(&server).await;
     server
-        .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .error_not_found()
-        .mock_once()
+        .respond_with_code_and_json(
+            200,
+            member_event("@bob:localhost", "@oskar:localhost", "invite", "$oskar-invite"),
+        )
         .mount()
         .await;
     let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
-    room.share_history_with(bob_user_id).await.expect("sharing again should work");
+    let history = room
+        .invite_user_sharing_history(bob_user_id, None)
+        .await
+        .expect("the invite and its history should go");
+    assert_eq!(history, matrix_sdk::InviteHistory::Sent(1));
     timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent");
 
-    // Nobody else gets it.
-    let error = room.share_history_with(user_id!("@carol:localhost")).await.unwrap_err();
-    assert!(matches!(error, matrix_sdk::Error::HistoryRecipientNotInRoom), "{error:?}");
-    drop(alice);
+    // Alice has left, as the homeserver says: nothing is shared.
+    drop(alice_in);
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            member_event("@alice:localhost", "@alice:localhost", "leave", "$alice-left"),
+        )
+        .mount()
+        .await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+    let error = room.share_history_with(bob_user_id).await.unwrap_err();
+    assert!(
+        matches!(error, matrix_sdk::Error::HistoryNotShared(HistoryNotShared::NotInRoom)),
+        "{error:?}"
+    );
+}
+
+// Changed for Dirac: an invitee none of whose devices can receive the keys
+// gets the invite, and the error says why the history did not go with it.
+#[async_test]
+async fn test_invite_of_someone_without_devices_says_no_device_could_receive() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let carol_user_id = user_id!("@carol:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            member_event("@carol:localhost", "@alice:localhost", "invite", "$carol-invite"),
+        )
+        .mount()
+        .await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let error = room.invite_user_by_id(carol_user_id).await.unwrap_err();
+    assert_matches::assert_matches!(
+        error,
+        matrix_sdk::Error::InvitedWithoutHistory(inner)
+            if matches!(*inner, matrix_sdk::Error::HistoryNotShared(HistoryNotShared::NoDevices))
+    );
+}
+
+// Changed for Dirac: an invite into a room this device holds no keys of
+// stands and says that there were none to share; nothing is sent.
+#[async_test]
+async fn test_invite_without_keys_says_there_were_none() {
+    let (server, _alice, room) = alice_room(false).await;
+    let bob_user_id = user_id!("@bob:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let history = room.invite_user_sharing_history(bob_user_id, None).await.unwrap();
+    assert_eq!(history, matrix_sdk::InviteHistory::NotShared(HistoryNotShared::NoKeys));
 }

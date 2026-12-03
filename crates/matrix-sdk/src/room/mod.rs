@@ -2506,17 +2506,48 @@ impl Room {
         user_id: &UserId,
         reason: Option<&str>,
     ) -> Result<()> {
-        // Changed for Dirac: the room's history is prepared first, and its
-        // key goes to the invitee only once the homeserver took the invite.
-        // When that last part fails, the invite stands and the error is
-        // `Error::InvitedWithoutHistory`; `share_history_with` tries again.
         #[cfg(feature = "e2e-encryption")]
+        self.invite_user_sharing_history(user_id, reason).await?;
+        #[cfg(not(feature = "e2e-encryption"))]
+        self.send_invite(user_id, reason).await?;
+        Ok(())
+    }
+
+    /// Changed for Dirac: invites a user, saying why, and shares the room's
+    /// history with them, if the client was built to, answering what became
+    /// of it.
+    ///
+    /// The room's history is prepared first, and its key goes to the
+    /// invitee only once the homeserver took the invite. When that last
+    /// part fails, the invite stands and the error is
+    /// `Error::InvitedWithoutHistory`; `share_history_with` tries again.
+    #[cfg(feature = "e2e-encryption")]
+    #[instrument(skip_all)]
+    pub async fn invite_user_sharing_history(
+        &self,
+        user_id: &UserId,
+        reason: Option<&str>,
+    ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            shared_room_history::prepare_room_history(self).await?
+            Some(shared_room_history::prepare_room_history(self).await?)
         } else {
             None
         };
 
+        self.send_invite(user_id, reason).await?;
+
+        Ok(match prepared {
+            None => crate::InviteHistory::Off,
+            Some(Err(why)) => crate::InviteHistory::NotShared(why),
+            Some(Ok(prepared)) => crate::InviteHistory::Sent(
+                shared_room_history::deliver_room_history(self, user_id, prepared)
+                    .await
+                    .map_err(|error| Error::InvitedWithoutHistory(Box::new(error)))?,
+            ),
+        })
+    }
+
+    async fn send_invite(&self, user_id: &UserId, reason: Option<&str>) -> Result<()> {
         let mut invitee = InviteUserId::new(user_id.to_owned());
         invitee.reason = reason.map(ToOwned::to_owned);
         let recipient = InvitationRecipient::UserId(invitee);
@@ -2528,49 +2559,26 @@ impl Room {
         // member has been invited but before the /sync request could fetch the
         // membership change event.
         self.mark_members_missing();
-
-        #[cfg(feature = "e2e-encryption")]
-        if let Some(prepared) = prepared {
-            shared_room_history::deliver_room_history(self, user_id, prepared)
-                .await
-                .map_err(|error| Error::InvitedWithoutHistory(Box::new(error)))?;
-        }
-
         Ok(())
     }
 
     /// Changed for Dirac: shares the keys of the room's history with a user
-    /// who is invited to or in the room, as an invite does when the client
-    /// shares history on invite. Use it to try again after
-    /// `Error::InvitedWithoutHistory`. Shares nothing when the room's history
-    /// is not visible to new members, or when there are no keys to share.
+    /// again, after an invite that could not send them
+    /// (`Error::InvitedWithoutHistory`), and answers how many of their devices
+    /// they were sent to.
     ///
-    /// The homeserver itself is asked for the user's membership: what this
-    /// client knows of the room can lag behind an invite made a moment ago.
+    /// Any member may share a room's history that is shared: the keys go
+    /// when the homeserver, asked right before they leave, says that this
+    /// account is in the room and the user is invited to it or in it.
+    /// `Error::HistoryNotShared` says why nothing was sent, and
+    /// `Error::HistorySentInPart` that sending stopped part-way.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
-    pub async fn share_history_with(&self, user_id: &UserId) -> Result<()> {
-        use ruma::events::room::member::{MembershipState, PossiblyRedactedRoomMemberEventContent};
-
-        let request = get_state_event_for_key::v3::Request::new(
-            self.room_id().to_owned(),
-            StateEventType::RoomMember,
-            user_id.to_string(),
-        );
-        let membership = match self.client.send(request).await {
-            Ok(response) => Some(
-                response
-                    .into_content()
-                    .deserialize_as_unchecked::<PossiblyRedactedRoomMemberEventContent>()?
-                    .membership,
-            ),
-            Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
-            Err(err) => return Err(err.into()),
-        };
-        if !matches!(membership, Some(MembershipState::Invite | MembershipState::Join)) {
-            return Err(Error::HistoryRecipientNotInRoom);
-        }
-        shared_room_history::share_room_history(self, user_id.to_owned()).await
+    pub async fn share_history_with(&self, user_id: &UserId) -> Result<usize> {
+        let prepared = shared_room_history::prepare_room_history(self)
+            .await?
+            .map_err(Error::HistoryNotShared)?;
+        shared_room_history::deliver_room_history(self, user_id, prepared).await
     }
 
     /// Invite the specified user by third party id to this room.
@@ -4319,6 +4327,11 @@ impl Room {
             .get_member_no_sync(self.own_user_id())
             .await?
             .ok_or_else(|| Error::UnknownError(Box::new(InvitationError::EventMissing)))?;
+        // Changed for Dirac: only an invite names an inviter; a stale or
+        // inconsistent own member event of another membership names nobody.
+        if *invitee.membership() != ruma::events::room::member::MembershipState::Invite {
+            return Err(Error::UnknownError(Box::new(InvitationError::NotAnInvite)));
+        }
         let event = invitee.event();
 
         let inviter_id = event.sender().to_owned();
@@ -5539,6 +5552,9 @@ pub struct Invite {
 enum InvitationError {
     #[error("No membership event found")]
     EventMissing,
+    /// Changed for Dirac: the own member event is not an invite.
+    #[error("The membership event is not an invite")]
+    NotAnInvite,
 }
 
 /// Receipts to send all at once.
