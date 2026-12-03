@@ -1424,13 +1424,13 @@ mod timed_tests {
                 }
             }
 
-            // The limited sync unloads the chunk, so it will appear as if there
-            // are only the events.
-            assert_eq!(num_gaps, 0);
+            // The room held nothing before, so the limited sync keeps the gap
+            // in memory instead of unloading the chunk.
+            assert_eq!(num_gaps, 1);
             assert_eq!(num_events, 1);
         }
 
-        // But if I manually reload more of the chunk, the gap will be present.
+        // And loading more of the chunk stops at that gap.
         assert_matches!(
             room_event_cache.pagination().load_more_events_backwards().await.unwrap(),
             LoadMoreEventsBackwardsOutcome::Gap { .. }
@@ -2683,6 +2683,77 @@ mod timed_tests {
 
         // The only way to test this behaviour is to see that the dirty block in
         // `RoomEventCacheStateLock` is covered by this test.
+    }
+
+    /// Syncs `events` into `room_event_cache`, as a limited timeline when
+    /// `prev_batch` is given.
+    async fn sync(
+        room_event_cache: &RoomEventCache,
+        events: Vec<matrix_sdk_base::event_cache::Event>,
+        prev_batch: Option<&str>,
+    ) -> crate::event_cache::Result<()> {
+        room_event_cache
+            .handle_joined_room_update(
+                Timeline {
+                    limited: prev_batch.is_some(),
+                    prev_batch: prev_batch.map(ToOwned::to_owned),
+                    events,
+                },
+                MaybeReceiptEventContent::none(),
+                Vec::new(),
+                Default::default(),
+                Default::default(),
+            )
+            .await
+    }
+
+    #[async_test]
+    async fn test_a_room_out_of_step_with_the_store_is_reloaded_after_a_limited_sync() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let ev_a = f.text_msg("a").event_id(event_id!("$a")).into_event();
+        let ev_b = f.text_msg("b").event_id(event_id!("$b")).into_event();
+        let ev_c = f.text_msg("c").event_id(event_id!("$c")).into_event();
+
+        let event_cache_store = ControlledMemoryStore::new();
+        let client = MockClientBuilder::new(None)
+            .on_builder({
+                let event_cache_store = event_cache_store.clone();
+                move |builder| {
+                    builder.store_config(
+                        StoreConfig::new(CrossProcessLockConfig::multi_process("hodor"))
+                            .event_cache_store(event_cache_store),
+                    )
+                }
+            })
+            .build()
+            .await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let (room_event_cache, _drop_handles) =
+            client.event_cache().unwrap().room(room_id).await.unwrap();
+
+        // `$a` is in memory and in the store.
+        sync(&room_event_cache, vec![ev_a.clone()], None).await.unwrap();
+
+        // `$a` comes again with `$b`, but the store fails: `$a` has left the
+        // memory, not the store.
+        event_cache_store.fail_writes();
+        sync(&room_event_cache, vec![ev_a, ev_b], None).await.unwrap_err();
+        event_cache_store.stop_failing_writes();
+
+        let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+        assert!(events.is_empty(), "{events:?}");
+
+        // A limited sync: though nothing is in memory, the room is not known to
+        // be in step with the store, so its last chunk is reloaded from there,
+        // as for any room that held something before.
+        sync(&room_event_cache, vec![ev_c], Some("prev")).await.unwrap();
+
+        assert_let_timeout!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                stream.recv()
+        );
+        assert_matches!(&diffs[0], VectorDiff::Clear, "{diffs:?}");
     }
 
     #[async_test]

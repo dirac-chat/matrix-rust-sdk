@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -108,6 +109,15 @@ pub struct RoomEventCacheState {
 
     /// A handle to the shared back-pagination queue.
     back_pagination_queue: Option<BackPaginationQueue>,
+
+    /// Whether the in-memory linked chunk is known to be in step with the
+    /// store: true once it is loaded or reloaded from the store, false from a
+    /// failed write to the store until the next reload.
+    ///
+    /// Shortcuts that trust the in-memory linked chunk to tell what the store
+    /// holds of this room are only taken while it is true (and the
+    /// cross-process lock is clean: another process may have written).
+    in_step_with_store: bool,
 }
 
 impl RoomEventCacheState {
@@ -199,6 +209,7 @@ impl RoomEventCacheState {
             waited_for_initial_prev_token: false,
             subscribers_handle: Default::default(),
             back_pagination_queue,
+            in_step_with_store: true,
         })
     }
 
@@ -450,6 +461,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             self.state.room_linked_chunk.reset();
             self.propagate_changes().await?;
 
+            // Empty in memory as in the store.
+            self.state.in_step_with_store = true;
+
             // Reset the pagination state too: pretend we never waited for the
             // initial prev-batch token, and indicate that we're not at the
             // start of the timeline, since we don't know about that anymore.
@@ -462,6 +476,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             return Ok(());
         }
+
+        // Reloaded from the store.
+        self.state.in_step_with_store = true;
 
         // Let pagination observers know that we may have not reached the start
         // of the timeline. This may cancel an ongoing pagination.
@@ -566,13 +583,27 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<(), EventCacheError> {
         let linked_chunk_id = OwnedLinkedChunkId::Room(self.state.room_id.clone());
 
-        send_updates_to_store(
+        let result = send_updates_to_store(
             &self.store,
             linked_chunk_id,
             &self.state.linked_chunk_update_sender,
             updates,
         )
-        .await
+        .await;
+
+        if result.is_err() {
+            // What is in memory may no longer be what is in the store, until
+            // the next reload.
+            self.state.in_step_with_store = false;
+        }
+
+        result
+    }
+
+    /// Whether the in-memory linked chunk is known to tell what the store
+    /// holds of this room, see [`RoomEventCacheState::in_step_with_store`].
+    fn known_in_step_with_store(&self) -> bool {
+        self.state.in_step_with_store && !EventCacheStoreLockGuard::is_dirty(&self.store)
     }
 
     /// Handle the result of a sync.
@@ -589,6 +620,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         read_receipt_event: &MaybeReceiptEventContent,
     ) -> Result<(bool, Vec<VectorDiff<Event>>), EventCacheError> {
         let mut prev_batch_token = timeline.prev_batch.take();
+
+        // Nothing before this sync, neither in memory nor in the store: then
+        // a new gap cannot fall between known events, see the shrink below.
+        // Memory tells what the store holds only while it is known to be in
+        // step with it.
+        let held_nothing =
+            self.known_in_step_with_store() && self.state.room_linked_chunk.holds_nothing();
 
         let DeduplicationOutcome {
             all_events: events,
@@ -662,13 +700,25 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         self.post_process_upserted_events(events.iter(), read_receipt_event.as_ref()).await?;
 
         if timeline.limited && has_new_gap {
-            // If there was a previous batch token for a limited timeline,
-            // unload the chunks so it only contains the last one; otherwise,
-            // there might be a valid gap in between, and observers may not
-            // render it (yet).
-            //
-            // We must do this _after_ persisting these events to storage.
-            self.shrink_to_last_reloaded_chunk().await?;
+            if held_nothing {
+                // A room that held nothing before has no event the gap could
+                // be in between: it starts with the gap, as a back-pagination
+                // expects, and reloading its last chunk would only read back
+                // what was just written (a room's first sync, as at login).
+                // Only the start of the timeline is no longer reached, as the
+                // shrink would tell.
+                self.state
+                    .pagination_status
+                    .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+            } else {
+                // If there was a previous batch token for a limited timeline,
+                // unload the chunks so it only contains the last one;
+                // otherwise, there might be a valid gap in between, and
+                // observers may not render it (yet).
+                //
+                // We must do this _after_ persisting these events to storage.
+                self.shrink_to_last_reloaded_chunk().await?;
+            }
         }
 
         let timeline_event_diffs = self.room_linked_chunk.updates_as_vector_diffs();

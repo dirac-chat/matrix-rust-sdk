@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -176,6 +177,15 @@ impl EventLinkedChunk {
     /// Return the first chunk.
     pub fn first_chunk(&self) -> &Chunk<DEFAULT_CHUNK_CAPACITY, Event, Gap> {
         self.chunks.first_chunk()
+    }
+
+    /// Whether this linked chunk holds nothing at all: no event and no gap,
+    /// and nothing in the store before its first chunk.
+    pub fn holds_nothing(&self) -> bool {
+        self.first_chunk().is_definitive_head()
+            && self.chunks().all(
+                |chunk| matches!(chunk.content(), ChunkContent::Items(events) if events.is_empty()),
+            )
     }
 
     /// Iterate over the chunks, forward.

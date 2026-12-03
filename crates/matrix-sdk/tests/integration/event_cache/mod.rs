@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{ops::Not, sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
@@ -801,6 +802,116 @@ async fn test_limited_timeline_resets_pagination() {
     );
 
     assert!(room_stream.is_empty());
+}
+
+#[async_test]
+async fn test_first_limited_sync_of_an_empty_room_appends_without_reloading() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!omelette:fromage.fr");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    server.sync_joined_room(&client, room_id).await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    assert!(events.is_empty());
+
+    // The room's first sync with events is limited, with a previous-batch
+    // token, as at login.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("hello").event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("world").event_id(event_id!("$3")))
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev-batch".to_owned()),
+        )
+        .await;
+
+    // The events are appended: nothing is cleared and reloaded, since the
+    // room held nothing the gap could be in between.
+    assert_let_timeout!(
+        Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+            room_stream.recv()
+    );
+    assert_eq!(diffs.len(), 1);
+    assert_matches!(&diffs[0], VectorDiff::Append { values: events } => {
+        assert_eq!(events.len(), 2);
+        assert_event_matches_msg(&events[0], "hello");
+        assert_event_matches_msg(&events[1], "world");
+    });
+
+    // The gap is there for a back-pagination, which fetches what came before.
+    server
+        .mock_room_messages()
+        .match_from("prev-batch")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("before").event_id(event_id!("$1")).into_raw_timeline()]))
+        .mock_once()
+        .mount()
+        .await;
+    let pagination = room_event_cache.pagination();
+    assert_eq!(pagination.status().get(), PaginationStatus::Idle { hit_timeline_start: false });
+    let BackPaginationOutcome { events, reached_start } =
+        pagination.run_backwards_once(20).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(reached_start);
+
+    let events = room_event_cache.events().await.unwrap();
+    assert_eq!(events.len(), 3);
+    assert_event_matches_msg(&events[0], "before");
+    assert_event_matches_msg(&events[1], "hello");
+    assert_event_matches_msg(&events[2], "world");
+}
+
+#[async_test]
+async fn test_limited_sync_after_the_start_of_an_empty_room_resets_pagination() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!omelette:fromage.fr");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+    server.sync_joined_room(&client, room_id).await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+
+    // The room is paginated to its start, and holds nothing.
+    server
+        .mock_room_messages()
+        .ok(RoomMessagesResponseTemplate::default())
+        .mock_once()
+        .mount()
+        .await;
+    let pagination = room_event_cache.pagination();
+    let outcome = pagination.run_backwards_once(20).await.unwrap();
+    assert!(outcome.reached_start);
+    assert!(outcome.events.is_empty());
+    let mut pagination_status = pagination.status();
+    assert_eq!(pagination_status.get(), PaginationStatus::Idle { hit_timeline_start: true });
+
+    // A limited sync brings events after a gap: the start is no longer
+    // reached.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("hello").event_id(event_id!("$2")))
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev-batch".to_owned()),
+        )
+        .await;
+
+    assert_next_matches_with_timeout!(
+        pagination_status,
+        PaginationStatus::Idle { hit_timeline_start: false }
+    );
+    let events = room_event_cache.events().await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_event_matches_msg(&events[0], "hello");
 }
 
 #[async_test]
@@ -2346,9 +2457,9 @@ async fn test_timeline_then_empty_timeline_then_deduplication_with_storage() {
         Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
             subscriber.recv()
     );
-    assert_eq!(diffs.len(), 2);
-    assert_let!(VectorDiff::Clear = &diffs[0]);
-    assert_let!(VectorDiff::Append { values } = &diffs[1]);
+    // The room held nothing, so the events are appended without a reload.
+    assert_eq!(diffs.len(), 1);
+    assert_let!(VectorDiff::Append { values } = &diffs[0]);
 
     assert_eq!(values.len(), 3);
     assert_event_matches_msg(&values[0], "latest3");
