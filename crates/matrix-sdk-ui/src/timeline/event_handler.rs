@@ -226,7 +226,7 @@ pub(super) enum TimelineAction {
 
 impl TimelineAction {
     /// Create a new [`TimelineEventKind::AddItem`].
-    fn add_item(content: TimelineItemContent) -> Self {
+    pub(in crate::timeline) fn add_item(content: TimelineItemContent) -> Self {
         Self::AddItem { content }
     }
 

@@ -596,6 +596,82 @@ async fn test_discarding_our_unsent_poll_end_opens_the_poll_again() {
 }
 
 #[async_test]
+async fn test_our_failed_poll_end_shows_on_its_item_and_can_be_discarded() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+
+    // Our end has an item of its own while it is sent, as its echo will.
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id),
+        ))
+        .await;
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].transaction_id(), Some(&*txn_id));
+    assert_let!(
+        Some(MsgLikeContent { kind: MsgLikeKind::Other(other), .. }) =
+            items[1].content().as_msglike()
+    );
+    assert_eq!(other.event_type().to_string(), "org.matrix.msc3381.poll.end");
+    assert!(timeline.poll_state().await.ending_by(|_| true).is_some());
+
+    // It fails to send: its item says so.
+    let failed = EventSendState::SendingFailed {
+        error: Arc::new(matrix_sdk::Error::SendQueueWedgeError(Box::new(
+            matrix_sdk::store::QueueWedgeError::GenericApiError { msg: "nope".to_owned() },
+        ))),
+        is_recoverable: false,
+    };
+    timeline.controller.update_event_send_state(&txn_id, failed).await;
+    assert_let!(Some(send_state) = timeline.event_items().await[1].send_state().cloned());
+    assert_let!(EventSendState::SendingFailed { .. } = send_state);
+
+    // Discarding it removes its item and opens the poll again.
+    assert!(timeline.controller.discard_local_echo(&txn_id).await);
+    assert_eq!(timeline.event_items().await.len(), 1);
+    let state = timeline.poll_state().await;
+    assert_eq!(state.ending_by(|_| true), None);
+    assert!(state.results().end_time.is_none());
+}
+
+#[async_test]
+async fn test_our_poll_end_item_is_replaced_by_its_echo() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id.clone()),
+        ))
+        .await;
+    let end_id = event_id!("$end");
+    timeline
+        .controller
+        .update_event_send_state(&txn_id, EventSendState::Sent { event_id: end_id.to_owned() })
+        .await;
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .poll_end("ENDED", &*poll_id)
+                .sender(User::Alice)
+                .event_id(end_id)
+                .unsigned_transaction_id(&txn_id),
+        )
+        .await;
+
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].event_id(), Some(end_id));
+    assert!(items[1].send_state().is_none());
+    assert_let!(Some(ending) = timeline.poll_state().await.ending_by(|_| true));
+    assert_eq!(ending.event_id.as_deref(), Some(end_id));
+    assert!(!ending.local);
+}
+
+#[async_test]
 async fn test_a_poll_end_moved_by_the_event_cache_keeps_its_item() {
     let timeline = TestTimeline::new().await;
     let f = &timeline.factory;

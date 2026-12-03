@@ -23,14 +23,14 @@ use matrix_sdk::{
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
-    events::{AnyMessageLikeEventContent, receipt::ReceiptEventContent},
+    events::{AnyMessageLikeEventContent, MessageLikeEventContent, receipt::ReceiptEventContent},
     room_version_rules::RoomVersionRules,
 };
 use tracing::{instrument, trace};
 
 use super::{
     super::{
-        Profile,
+        MsgLikeContent, MsgLikeKind, OtherMessageLike, Profile, TimelineItemContent,
         date_dividers::DateDividerAdjuster,
         event_handler::{
             Flow, HandleAggregationKind, TimelineAction, TimelineEventContext, TimelineEventHandler,
@@ -204,6 +204,18 @@ impl<P: RoomDataProvider> TimelineState<P> {
             should_add_new_items,
         };
 
+        // Our poll end also has an item of its own, as the homeserver's echo
+        // does: it shows where the poll was ended, and whether the end failed
+        // to send.
+        let end_item =
+            matches!(content, AnyMessageLikeEventContent::UnstablePollEnd(_)).then(|| {
+                TimelineAction::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Other(OtherMessageLike { event_type: content.event_type() }),
+                    thread_root: thread_root.clone(),
+                    in_reply_to: in_reply_to.clone(),
+                    thread_summary: None,
+                }))
+            });
         let mut timeline_action =
             TimelineAction::from_content(content, in_reply_to, thread_root, None);
         if let TimelineAction::HandleAggregation {
@@ -213,9 +225,11 @@ impl<P: RoomDataProvider> TimelineState<P> {
         {
             *shortcode = reaction_shortcode;
         }
-        TimelineEventHandler::new(&mut txn, &ctx)
-            .handle_event(&mut date_divider_adjuster, timeline_action, None)
-            .await;
+        for action in std::iter::once(timeline_action).chain(end_item) {
+            TimelineEventHandler::new(&mut txn, &ctx)
+                .handle_event(&mut date_divider_adjuster, action, None)
+                .await;
+        }
         txn.adjust_date_dividers(date_divider_adjuster);
 
         txn.commit();

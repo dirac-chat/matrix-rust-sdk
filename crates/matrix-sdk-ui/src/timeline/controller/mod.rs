@@ -1056,7 +1056,18 @@ impl<P: RoomDataProvider> TimelineController<P> {
             txn.meta.aggregations.mark_target_as_sent(txn_id.to_owned(), new_event_id.to_owned());
         }
 
-        let new_item = item.with_inner_kind(local_item.with_send_state(send_state));
+        let new_item = item.with_inner_kind(local_item.with_send_state(send_state.clone()));
+
+        // A poll end is also an aggregation on its poll, with the same send
+        // state.
+        txn.meta.aggregations.update_send_state(
+            txn_id.to_owned(),
+            send_state,
+            &mut txn.items,
+            &txn.meta.room_version_rules,
+        );
+
+        // That replaced the poll's item, leaving this one where it was.
         txn.items.replace(idx, new_item);
 
         txn.commit();
@@ -1071,6 +1082,12 @@ impl<P: RoomDataProvider> TimelineController<P> {
             let mut txn = state.transaction();
 
             txn.items.remove(idx);
+
+            // A poll end is also an aggregation on its poll: take it back too.
+            let _ = txn.meta.aggregations.try_remove_aggregation(
+                &TimelineEventItemId::TransactionId(txn_id.to_owned()),
+                &mut txn.items,
+            );
 
             // A read marker or a date divider may have been inserted before the
             // local echo. Ensure both are up to date.
