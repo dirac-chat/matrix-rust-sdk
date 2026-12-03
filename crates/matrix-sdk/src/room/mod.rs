@@ -2472,11 +2472,15 @@ impl Room {
                 content = content.with_encrypted_state();
             }
             // Changed for Dirac: nothing goes out in plaintext from here on
-            // until the homeserver confirms the encryption.
-            self.client.expect_room_encryption(self.room_id());
-            if let Err(error) = self.send_state_event(content).await {
-                self.client.stop_expecting_room_encryption(self.room_id());
-                return Err(error);
+            // until the homeserver confirms the encryption, and a failed write
+            // that may have been taken keeps it so.
+            let writing = self.client.begin_encryption_write(self.room_id());
+            match self.send_state_event(content).await {
+                Ok(_) => writing.succeeded(),
+                Err(error) => {
+                    writing.failed(&error);
+                    return Err(error);
+                }
             }
 
             // Spin on the sync beat event, since the first sync we receive

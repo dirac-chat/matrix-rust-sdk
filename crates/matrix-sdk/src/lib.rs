@@ -82,7 +82,7 @@ pub use client::{
     TileServerInfo, ToDeviceMessage, WeakClient, sanitize_server_name,
 };
 // Changed for Dirac: held while an encrypted room is being created.
-pub use client::EncryptedCreateGuard;
+pub use client::{EncryptedCreateGuard, EncryptionWriteGuard};
 pub use error::{
     BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, RefreshTokenError,
     Result, RumaApiError,

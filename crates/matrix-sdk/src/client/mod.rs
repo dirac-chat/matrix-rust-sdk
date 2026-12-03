@@ -295,6 +295,10 @@ pub(crate) struct ClientLocks {
     /// making encrypted (see [`Client::expect_room_encryption`]).
     pub(crate) encryption_expected: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
 
+    /// Changed for Dirac: by room, how many writes of its encryption state
+    /// event are on their way (see [`Client::begin_encryption_write`]).
+    pub(crate) encryption_writes: std::sync::Mutex<BTreeMap<OwnedRoomId, usize>>,
+
     /// Changed for Dirac: the encrypted rooms this client is creating now
     /// (see [`Client::begin_encrypted_create`]).
     pub(crate) encrypted_creates: std::sync::Mutex<Vec<EncryptedCreate>>,
@@ -4193,21 +4197,36 @@ impl Client {
         }
     }
 
-    /// Changed for Dirac: takes back [`Client::expect_room_encryption`], for
-    /// encryption this client tried and failed to turn on.
-    pub fn stop_expecting_room_encryption(&self, room_id: &RoomId) {
-        if let Ok(mut expected) = self.locks().encryption_expected.lock() {
-            expected.remove(room_id);
+    /// Changed for Dirac: says that this client is writing the room's
+    /// `m.room.encryption` state event. Until the returned guard is told how
+    /// the write ended, the room is expected to be encrypted (see
+    /// [`Client::expect_room_encryption`]); each write is counted on its own,
+    /// so one that fails does not undo another.
+    ///
+    /// - [`EncryptionWriteGuard::succeeded`]: the homeserver took it; the room
+    ///   is expected to be encrypted from now on.
+    /// - [`EncryptionWriteGuard::refused`]: the homeserver answered that it
+    ///   did not take it; nothing more is expected.
+    /// - dropped otherwise (no answer, or one that does not say): the write
+    ///   may have been taken, so what the homeserver said of the room's
+    ///   encryption before is dropped, and the next send asks again.
+    pub fn begin_encryption_write(&self, room_id: &RoomId) -> EncryptionWriteGuard {
+        if let Ok(mut writes) = self.locks().encryption_writes.lock() {
+            *writes.entry(room_id.to_owned()).or_default() += 1;
         }
+        EncryptionWriteGuard { client: self.clone(), room_id: room_id.to_owned(), ended: false }
     }
 
-    /// Changed for Dirac: whether [`Client::expect_room_encryption`] holds
-    /// for the room.
+    /// Changed for Dirac: whether the room is expected to be encrypted:
+    /// [`Client::expect_room_encryption`] holds for it, or a write of its
+    /// encryption is on its way ([`Client::begin_encryption_write`]).
     pub fn expects_room_encryption(&self, room_id: &RoomId) -> bool {
-        self.locks()
-            .encryption_expected
-            .lock()
-            .is_ok_and(|expected| expected.contains(room_id))
+        self.locks().encryption_expected.lock().map_or(true, |expected| expected.contains(room_id))
+            || self
+                .locks()
+                .encryption_writes
+                .lock()
+                .map_or(true, |writes| writes.get(room_id).is_some_and(|count| *count > 0))
     }
 
     /// Changed for Dirac: says that this client is creating an encrypted
@@ -4746,6 +4765,54 @@ pub(crate) struct EncryptedCreate {
     id: u64,
     known: BTreeSet<OwnedRoomId>,
     done: tokio::sync::watch::Receiver<bool>,
+}
+
+/// Changed for Dirac: held while this client writes a room's encryption state
+/// event (see [`Client::begin_encryption_write`]).
+#[derive(Debug)]
+pub struct EncryptionWriteGuard {
+    client: Client,
+    room_id: OwnedRoomId,
+    ended: bool,
+}
+
+impl EncryptionWriteGuard {
+    /// The homeserver took the write: the room is expected to be encrypted
+    /// from now on.
+    pub fn succeeded(mut self) {
+        self.client.expect_room_encryption(&self.room_id);
+        self.ended = true;
+    }
+
+    /// The homeserver answered that it did not take the write.
+    pub fn refused(mut self) {
+        self.ended = true;
+    }
+
+    /// Ends the write as its error says: [`EncryptionWriteGuard::refused`] if
+    /// the homeserver answered with a refusal (a 4xx status), else as if
+    /// dropped (the write may have been taken).
+    pub fn failed(self, error: &Error) {
+        if error.as_client_api_error().is_some_and(|error| error.status_code.is_client_error()) {
+            self.refused();
+        }
+    }
+}
+
+impl Drop for EncryptionWriteGuard {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.client.drop_encryption_confirmation(&self.room_id);
+        }
+        if let Ok(mut writes) = self.client.locks().encryption_writes.lock()
+            && let Some(count) = writes.get_mut(&self.room_id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                writes.remove(&self.room_id);
+            }
+        }
+    }
 }
 
 /// Changed for Dirac: held while an encrypted room is being created (see

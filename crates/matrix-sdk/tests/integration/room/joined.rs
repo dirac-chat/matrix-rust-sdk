@@ -1014,14 +1014,63 @@ async fn test_room_message_send_waits_for_an_expected_encryption() {
     mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
     let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
     assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+}
 
-    // Once it is no longer expected (turning encryption on failed), the
-    // homeserver's answer decides.
-    mock.verify_and_reset().await;
-    client.stop_expecting_room_encryption(room.room_id());
-    mock.mock_room_state_encryption().plain().mount().await;
-    mock.mock_room_send().ok(event_id!("$plain:example.com")).expect(1).mount().await;
-    room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
+// Changed for Dirac: turning encryption on with a write whose answer is lost
+// (a 500) may have turned it on: the homeserver's earlier "not encrypted" no
+// longer counts, and the next send asks again. A write the homeserver refused
+// (a 403) leaves the earlier answer as it was. Two writes at once are counted
+// apart: the refused one does not undo the one taken.
+#[async_test]
+async fn test_a_failed_encryption_write_keeps_the_room_protected() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    let room_id = room.room_id().to_owned();
+    let ask = || async {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        assert_matches!(
+            room.latest_encryption_state().await.unwrap(),
+            EncryptionState::NotEncrypted
+        );
+        room.encryption_state_for_sending().await.unwrap();
+    };
+    ask().await;
+    assert!(room.encryption_state_confirmed());
+
+    // Refused: the earlier answer stands, and a send goes without asking.
+    {
+        let _refused = mock
+            .mock_set_room_state_encryption()
+            .respond_with_code_and_json(
+                403,
+                json!({ "errcode": "M_FORBIDDEN", "error": "You may not." }),
+            )
+            .mount_as_scoped()
+            .await;
+        room.enable_encryption().await.unwrap_err();
+    }
+    assert!(!client.expects_room_encryption(&room_id));
+    {
+        let _asked = mock.mock_room_state_encryption().plain().never().mount_as_scoped().await;
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+    }
+
+    // No answer that says: the room is asked about again, and is encrypted.
+    {
+        let _lost = mock.mock_set_room_state_encryption().error500().mount_as_scoped().await;
+        room.enable_encryption().await.unwrap_err();
+    }
+    let _encrypted =
+        mock.mock_room_state_encryption().encrypted().expect(1).mount_as_scoped().await;
+    assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
+
+    // Two writes at once.
+    let taken = client.begin_encryption_write(&room_id);
+    let refused = client.begin_encryption_write(&room_id);
+    taken.succeeded();
+    refused.refused();
+    assert!(client.expects_room_encryption(&room_id));
 }
 
 #[async_test]
