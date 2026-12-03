@@ -2506,10 +2506,16 @@ impl Room {
         user_id: &UserId,
         reason: Option<&str>,
     ) -> Result<()> {
+        // Changed for Dirac: the room's history is prepared first, and its
+        // key goes to the invitee only once the homeserver took the invite.
+        // When that last part fails, the invite stands and the error is
+        // `Error::InvitedWithoutHistory`; `share_history_with` tries again.
         #[cfg(feature = "e2e-encryption")]
-        if self.client.inner.enable_share_history_on_invite {
-            shared_room_history::share_room_history(self, user_id.to_owned()).await?;
-        }
+        let prepared = if self.client.inner.enable_share_history_on_invite {
+            shared_room_history::prepare_room_history(self).await?
+        } else {
+            None
+        };
 
         let mut invitee = InviteUserId::new(user_id.to_owned());
         invitee.reason = reason.map(ToOwned::to_owned);
@@ -2523,7 +2529,31 @@ impl Room {
         // membership change event.
         self.mark_members_missing();
 
+        #[cfg(feature = "e2e-encryption")]
+        if let Some(prepared) = prepared {
+            shared_room_history::deliver_room_history(self, user_id, prepared)
+                .await
+                .map_err(|error| Error::InvitedWithoutHistory(Box::new(error)))?;
+        }
+
         Ok(())
+    }
+
+    /// Changed for Dirac: shares the keys of the room's history with a user
+    /// who is invited to or in the room, as an invite does when the client
+    /// shares history on invite. Use it to try again after
+    /// `Error::InvitedWithoutHistory`. Shares nothing when the room's history
+    /// is not visible to new members, or when there are no keys to share.
+    #[cfg(feature = "e2e-encryption")]
+    #[instrument(skip_all)]
+    pub async fn share_history_with(&self, user_id: &UserId) -> Result<()> {
+        use ruma::events::room::member::MembershipState;
+
+        let membership = self.get_member(user_id).await?.map(|member| member.membership().clone());
+        if !matches!(membership, Some(MembershipState::Invite | MembershipState::Join)) {
+            return Err(Error::HistoryRecipientNotInRoom);
+        }
+        shared_room_history::share_room_history(self, user_id.to_owned()).await
     }
 
     /// Invite the specified user by third party id to this room.

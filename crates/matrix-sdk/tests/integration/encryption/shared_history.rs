@@ -706,3 +706,122 @@ async fn test_join_remembers_the_inviter_when_a_sync_was_first() {
         .expect("the accepted invite should be remembered");
     assert_eq!(details.inviter, alice_user_id);
 }
+
+/// Changed for Dirac: Alice in an encrypted room with shared history and one
+/// message in it, Bob known to her, sharing history on invite.
+async fn alice_room_with_history() -> (MatrixMockServer, Client, matrix_sdk::Room) {
+    let room_id = room_id!("!history:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let encryption_settings =
+        EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
+    let alice = server
+        .client_builder_for_crypto_end_to_end(alice_user_id, device_id!("ALICEDEVICE"))
+        .on_builder(|builder| {
+            builder
+                .with_enable_share_history_on_invite(true)
+                .with_encryption_settings(encryption_settings)
+        })
+        .build()
+        .await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_encryption_settings(encryption_settings))
+        .build()
+        .await;
+    server.exchange_e2ee_identities(&alice, &bob).await;
+
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.create(alice_user_id, RoomVersionId::V1))
+                    .add_state_event(f.room_encryption())
+                    .add_state_event(f.room_history_visibility(HistoryVisibility::Shared)),
+            );
+        })
+        .await;
+    let room = alice.get_room(room_id).unwrap();
+
+    server.mock_room_send().ok(event_id!("$earlier")).mock_once().mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![f.member(alice_user_id).into_raw()])
+        .mock_once()
+        .mount()
+        .await;
+    room.send(RoomMessageEventContent::text_plain("Before Bob")).await.unwrap();
+
+    server.mock_authenticated_media_config().ok_default().mount().await;
+    server.mock_upload().ok(mxc_uri!("mxc://localhost/bundle")).mount().await;
+
+    (server, alice, room)
+}
+
+// Changed for Dirac: the key of the history bundle goes out only once the
+// homeserver took the invite.
+#[async_test]
+async fn test_refused_invite_sends_no_history_key() {
+    let (server, _alice, room) = alice_room_with_history().await;
+
+    server
+        .mock_invite_user_by_id()
+        .respond_with_code_and_json(
+            403,
+            serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "No" }),
+        )
+        .mock_once()
+        .mount()
+        .await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let error = room.invite_user_by_id(user_id!("@bob:localhost")).await.unwrap_err();
+    assert!(
+        !matches!(error, matrix_sdk::Error::InvitedWithoutHistory(_)),
+        "a refused invite is not an invite: {error:?}"
+    );
+}
+
+// Changed for Dirac: an invite whose history could not be delivered stands,
+// says so, and the history can be shared again.
+#[async_test]
+async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() {
+    let (server, alice, room) = alice_room_with_history().await;
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    server.mock_send_to_device().expect_any_access_token().error500().mock_once().mount().await;
+
+    let error = room.invite_user_by_id(bob_user_id).await.unwrap_err();
+    assert!(
+        matches!(error, matrix_sdk::Error::InvitedWithoutHistory(_)),
+        "the invite went through, its history did not: {error:?}"
+    );
+
+    // Bob is invited now; sharing again sends him the bundle.
+    let f = EventFactory::new().room(room.room_id()).sender(alice_user_id);
+    server
+        .mock_get_members()
+        .ok(vec![
+            f.member(alice_user_id).into_raw(),
+            f.member(alice_user_id).invited(bob_user_id).into_raw(),
+        ])
+        .mock_once()
+        .mount()
+        .await;
+    let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
+    room.share_history_with(bob_user_id).await.expect("sharing again should work");
+    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent");
+
+    // Nobody else gets it.
+    let error = room.share_history_with(user_id!("@carol:localhost")).await.unwrap_err();
+    assert!(matches!(error, matrix_sdk::Error::HistoryRecipientNotInRoom), "{error:?}");
+    drop(alice);
+}

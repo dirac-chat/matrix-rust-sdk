@@ -330,6 +330,19 @@ pub enum Error {
     #[error("the room's encryption is not on: {0}")]
     EncryptionHeld(crate::EncryptionHold),
 
+    /// Changed for Dirac: the user was invited, but the keys of the room's
+    /// history could not be sent to them. `Room::share_history_with` tries
+    /// again.
+    #[cfg(feature = "e2e-encryption")]
+    #[error("the user was invited, but the room's history could not be shared with them: {0}")]
+    InvitedWithoutHistory(Box<Error>),
+
+    /// Changed for Dirac: the room's history is shared only with a user who
+    /// is invited to or in the room.
+    #[cfg(feature = "e2e-encryption")]
+    #[error("the user is neither invited to nor in the room")]
+    HistoryRecipientNotInRoom,
+
     /// Attempting to restore a session after the olm-machine has already been
     /// set up fails
     #[cfg(feature = "e2e-encryption")]

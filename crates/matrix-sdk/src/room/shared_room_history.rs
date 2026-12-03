@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,6 +38,26 @@ use crate::{Error, Result, Room};
 /// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
 #[instrument(skip(room), fields(room_id = ?room.room_id()))]
 pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Result<()> {
+    match prepare_room_history(room).await? {
+        Some(prepared) => deliver_room_history(room, &user_id, prepared).await,
+        None => Ok(()),
+    }
+}
+
+/// Changed for Dirac: a key bundle that is built and uploaded, and not yet
+/// sent to anyone.
+pub(super) struct PreparedRoomHistory {
+    content: RoomKeyBundleContent,
+}
+
+/// Changed for Dirac: the first part of [`share_room_history`], which sends
+/// nothing to the recipient: it builds the room's key bundle and uploads it
+/// encrypted. `None` when there is nothing to share. An invite runs this
+/// before `/invite`, and [`deliver_room_history`] only once the invite was
+/// taken, so the bundle's key never reaches someone the homeserver did not
+/// invite.
+#[instrument(skip(room), fields(room_id = ?room.room_id()))]
+pub(super) async fn prepare_room_history(room: &Room) -> Result<Option<PreparedRoomHistory>> {
     let client = &room.client;
 
     // 0.a. We can only share room history if our user has set up cross signing
@@ -47,7 +68,7 @@ pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Res
 
     if own_identity.is_none() {
         warn!("Not sharing message history as cross-signing is not set up");
-        return Ok(());
+        return Ok(None);
     }
 
     // 0.b. We should only share room history if the _current_ visibility allows
@@ -59,7 +80,7 @@ pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Res
         HistoryVisibility::Joined | HistoryVisibility::Invited
     ) {
         debug!("Not sharing message history as the room history visibility is currently unshared");
-        return Ok(());
+        return Ok(None);
     }
 
     info!("Sharing message history");
@@ -85,7 +106,7 @@ pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Res
 
     if bundle.is_empty() {
         info!("No keys to share");
-        return Ok(());
+        return Ok(None);
     }
 
     // 3. Upload to the server as an encrypted file
@@ -99,24 +120,41 @@ pub(super) async fn share_room_history(room: &Room, user_id: OwnedUserId) -> Res
         "Uploaded encrypted key blob"
     );
 
+    Ok(Some(PreparedRoomHistory {
+        content: RoomKeyBundleContent { room_id: room.room_id().to_owned(), file: upload },
+    }))
+}
+
+/// Changed for Dirac: the second part of [`share_room_history`]: sends the
+/// prepared bundle's location and key to every device of the recipient.
+#[instrument(skip(room, prepared), fields(room_id = ?room.room_id()))]
+pub(super) async fn deliver_room_history(
+    room: &Room,
+    user_id: &UserId,
+    prepared: PreparedRoomHistory,
+) -> Result<()> {
+    let client = &room.client;
+    let olm_machine = client.olm_machine().await;
+    let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+
     // 4. Ensure that we get a fresh list of devices for the invited user.
-    let (req_id, request) = olm_machine.query_keys_for_users(iter::once(user_id.as_ref()));
+    let (req_id, request) = olm_machine.query_keys_for_users(iter::once(user_id));
 
     if !request.device_keys.is_empty() {
         room.client.keys_query(&req_id, request.device_keys).await?;
     }
 
     // 5. Establish Olm sessions with all of the recipient's devices.
-    client.claim_one_time_keys(iter::once(user_id.as_ref())).await?;
+    client.claim_one_time_keys(iter::once(user_id)).await?;
 
     // 6. Send to-device messages to the recipient to share the keys.
-    let content = RoomKeyBundleContent { room_id: room.room_id().to_owned(), file: upload };
+    let content = prepared.content;
     let requests = {
         let olm_machine = client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
         olm_machine
             .share_room_key_bundle_data(
-                &user_id,
+                user_id,
                 &client.base_client().room_key_recipient_strategy,
                 content,
             )
