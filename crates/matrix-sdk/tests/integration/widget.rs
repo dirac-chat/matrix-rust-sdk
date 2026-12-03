@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1515,6 +1516,59 @@ async fn test_alice_send_encrypted_to_device_that_and_carl_and_bob_receive() {
         assert_eq!(event.event_type().to_string(), "my.custom.to_device_type");
         assert!(encryption_info.is_some());
     }
+}
+
+/// A widget that asks for its to-device message to be encrypted gets it
+/// encrypted in a room in the clear too (MSC3819's `encrypted` flag).
+#[async_test]
+async fn test_encrypted_flag_encrypts_to_device_in_clear_room() {
+    let (alice, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_with_room_encryption(false, false).await;
+    let alice_id = alice.user_id().unwrap();
+    let bob_id = bob.user_id().unwrap();
+    let bob_device_id = bob.device_id().unwrap();
+
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type",]),
+    )
+    .await;
+
+    let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
+    let guard = mock_server.capture_put_to_device_traffic(alice_id, queue.clone()).await;
+
+    let bob_received: Arc<Mutex<(Option<AnyToDeviceEvent>, Option<EncryptionInfo>)>> =
+        Default::default();
+    bob.add_event_handler({
+        let handled_event_info = bob_received.clone();
+        move |ev: AnyToDeviceEvent, encryption_info: Option<EncryptionInfo>| {
+            *handled_event_info.lock() = (Some(ev), encryption_info);
+            future::ready(())
+        }
+    });
+
+    send_request(
+        &driver_handle,
+        "0000001",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": true,
+            "messages": { bob_id: { bob_device_id: { "param1": "test" } } },
+        }),
+    );
+
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["action"], "send_to_device");
+    assert_eq!(serde_json::to_string(&msg["response"]).unwrap(), "{}");
+
+    mock_server.sync_back_pending_to_device_messages(queue.clone(), &bob).await;
+    drop(guard);
+
+    let (event, encryption_info) = bob_received.lock().clone();
+    assert_let!(Some(event) = event);
+    assert_eq!(event.event_type().to_string(), "my.custom.to_device_type");
+    assert!(encryption_info.is_some(), "sent in the clear");
 }
 
 /// Test that a `*` device in the widget's recipient list is expanded to every

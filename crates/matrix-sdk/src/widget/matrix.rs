@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -498,9 +499,9 @@ impl MatrixDriver {
         }
     }
 
-    /// If the room the widget is in is encrypted, then the to-device message
-    /// will be encrypted. If one of the named devices does not exist, then the
-    /// call will fail with an error.
+    /// If the room the widget is in is encrypted, or the widget asked for it,
+    /// then the to-device message will be encrypted. If one of the named
+    /// devices does not exist, then the call will fail with an error.
     pub(crate) async fn send_to_device(
         &self,
         event_type: ToDeviceEventType,
@@ -508,6 +509,7 @@ impl MatrixDriver {
             OwnedUserId,
             BTreeMap<DeviceIdOrAllDevices, Raw<AnyToDeviceEventContent>>,
         >,
+        encrypted: bool,
     ) -> Result<SendToDeviceEventResponse> {
         // TODO: block this at the negotiation stage, no reason to let widget
         // believe they can do that
@@ -528,14 +530,14 @@ impl MatrixDriver {
             // Default consider encrypted
             .unwrap_or(true);
 
-        if !room_encrypted {
+        if !room_encrypted && !encrypted {
             // Send in clear, as a single request.
             let request = RumaToDeviceRequest::new_raw(event_type, TransactionId::new(), messages);
             client.send(request).await?;
             return Ok(Default::default());
         }
 
-        trace!("Sending to-device message in encrypted room <{}>", self.room.room_id());
+        trace!("Sending encrypted to-device message for room <{}>", self.room.room_id());
 
         // The widget-api uses a [user -> device -> content] map, but the SDK
         // API sends a given content to multiple recipients. Let's convert the

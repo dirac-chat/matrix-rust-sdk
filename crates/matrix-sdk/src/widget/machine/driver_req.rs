@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -370,6 +371,10 @@ pub(crate) struct SendToDeviceRequest {
     /// device ID -> content like the cs api request.
     pub(crate) messages:
         BTreeMap<OwnedUserId, BTreeMap<DeviceIdOrAllDevices, Raw<AnyToDeviceEventContent>>>,
+    /// Whether the widget asked for the messages to be encrypted (MSC3819).
+    /// They are encrypted anyway in an encrypted room.
+    #[serde(default)]
+    pub(crate) encrypted: bool,
 }
 
 impl From<SendToDeviceRequest> for MatrixDriverRequestData {

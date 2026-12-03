@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -291,6 +292,7 @@ impl WidgetDriver {
                             .send_to_device(
                                 send_to_device_request.event_type.into(),
                                 send_to_device_request.messages,
+                                send_to_device_request.encrypted,
                             )
                             .await
                             .map(MatrixDriverResponse::ToDeviceSent)
