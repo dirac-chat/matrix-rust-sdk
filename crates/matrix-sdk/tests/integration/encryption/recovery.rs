@@ -26,11 +26,11 @@ use matrix_sdk::{
     config::RequestConfig,
     encryption::{
         BackupDownloadStrategy, CrossSigningResetAuthType,
-        backups::BackupState,
-        recovery::{DisablePlan, EnableProgress, RecoveryError, RecoveryState},
+        backups::{BackupDeletion, BackupState},
+        recovery::{EnableProgress, RecoveryError, RecoveryState},
     },
     test_utils::{
-        client::mock_session_tokens, no_retry_test_client_with_server,
+        client::mock_session_tokens, no_retry_test_client_with_server, test_client_builder,
         test_client_builder_with_server,
     },
 };
@@ -49,22 +49,40 @@ use wiremock::{
 use crate::{encryption::mock_secret_store_with_backup_key, logged_in_client_with_server};
 
 async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
-    let session = MatrixSession {
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = started_client(user_id, builder, &server).await;
+    (client, server)
+}
+
+/// Changed for Dirac: the session of the test clients of `user_id`.
+fn test_session(user_id: &UserId) -> MatrixSession {
+    MatrixSession {
         meta: SessionMeta { user_id: user_id.into(), device_id: owned_device_id!("DEVICEID") },
         tokens: mock_session_tokens(),
-    };
+    }
+}
 
-    let (builder, server) = test_client_builder_with_server().await;
-    let client = builder
-        .request_config(RequestConfig::new().disable_retry())
-        .with_encryption_settings(matrix_sdk::encryption::EncryptionSettings {
+/// Changed for Dirac: the builder of a test client configured as every test
+/// client of this file is.
+fn configured(builder: matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder {
+    builder.request_config(RequestConfig::new().disable_retry()).with_encryption_settings(
+        matrix_sdk::encryption::EncryptionSettings {
             auto_enable_cross_signing: true,
             backup_download_strategy: BackupDownloadStrategy::Manual,
             auto_enable_backups: true,
-        })
-        .build()
-        .await
-        .unwrap();
+        },
+    )
+}
+
+/// Changed for Dirac: a test client from `builder`, logged in on `server`
+/// for the first time, with a cross-signing identity.
+async fn started_client(
+    user_id: &UserId,
+    builder: matrix_sdk::ClientBuilder,
+    server: &wiremock::MockServer,
+) -> Client {
+    let session = test_session(user_id);
+    let client = configured(builder).build().await.unwrap();
 
     let _guard = Mock::given(method("GET"))
         .and(path(format!(
@@ -77,7 +95,7 @@ async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
         })))
         .expect(2)
         .named("m.secret_storage.default_key account data GET")
-        .mount_as_scoped(&server)
+        .mount_as_scoped(server)
         .await;
 
     let _guard = Mock::given(method("POST"))
@@ -90,7 +108,7 @@ async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
         })))
         .expect(1)
         .named("/keys/upload POST")
-        .mount_as_scoped(&server)
+        .mount_as_scoped(server)
         .await;
 
     let _guard = Mock::given(method("POST"))
@@ -99,7 +117,7 @@ async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
         .expect(1)
         .named("/keys/device_signing/upload POST")
-        .mount_as_scoped(&server)
+        .mount_as_scoped(server)
         .await;
 
     let _guard = Mock::given(method("POST"))
@@ -110,7 +128,7 @@ async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
         })))
         .expect(1)
         .named("/keys/signatures/upload POST")
-        .mount_as_scoped(&server)
+        .mount_as_scoped(server)
         .await;
 
     client.restore_session(session).await.unwrap();
@@ -122,7 +140,7 @@ async fn test_client(user_id: &UserId) -> (Client, wiremock::MockServer) {
         .expect("We should be able to bootstrap our cross-signing");
     assert_eq!(client.encryption().recovery().state(), RecoveryState::Disabled);
 
-    (client, server)
+    client
 }
 
 async fn mock_put_new_default_secret_storage_key(user_id: &UserId, server: &wiremock::MockServer) {
@@ -709,9 +727,6 @@ async fn test_recovery_disabling() {
 
     let recovery = client.encryption().recovery();
     assert_eq!(recovery.state(), RecoveryState::Enabled);
-    // Changed for Dirac: the server's current backup is the one this device
-    // uses.
-    mock_current_backup(&client, &server, "1").await;
 
     Mock::given(method("DELETE"))
         .and(path("_matrix/client/r0/room_keys/version/1"))
@@ -800,39 +815,11 @@ async fn test_recovery_disabling() {
             if let Some(content) = default_key_content.lock().unwrap().as_ref() {
                 ResponseTemplate::new(200).set_body_json(content)
             } else {
-                // Changed for Dirac: the key the turn off records, and
-                // turns off.
-                ResponseTemplate::new(200).set_body_json(json!({ "key": "KEYID" }))
+                ResponseTemplate::new(404)
             }
         })
-        // Changed for Dirac: read again before every write of the turn off.
-        .expect(1..)
+        .expect(3)
         .named("m.secret_storage.default_key account data GET")
-        .mount(&server)
-        .await;
-
-    // Changed for Dirac: the turn off empties the description of the key it
-    // turns off, and the secrets that key alone holds.
-    Mock::given(method("PUT"))
-        .and(path(format!(
-            "_matrix/client/r0/user/{user_id}/account_data/m.secret_storage.key.KEYID"
-        )))
-        .and(header("authorization", "Bearer 1234"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex(format!(
-            r"_matrix/client/r0/user/{user_id}/account_data/{}$",
-            r"m\.(cross_signing\..+|megolm_backup\.v1)"
-        )))
-        .and(header("authorization", "Bearer 1234"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "encrypted": { "KEYID": { "iv": "a", "ciphertext": "b", "mac": "c" } }
-        })))
-        .with_priority(1)
-        .expect(4)
         .mount(&server)
         .await;
 
@@ -847,69 +834,6 @@ async fn test_recovery_disabling() {
     recovery.disable().await.expect("We should be able to disable recovery again.");
     assert_eq!(client.encryption().backups().state(), BackupState::Unknown);
     assert_eq!(recovery.state(), RecoveryState::Disabled);
-
-    server.verify().await
-}
-
-// Changed for Dirac: turning recovery off works on an account whose key
-// backup is off, where this device has never had a backup.
-#[async_test]
-async fn test_recovery_disabling_without_a_backup() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    assert!(!client.encryption().backups().are_enabled().await);
-
-    let written = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
-    Mock::given(method("PUT"))
-        .and(path_regex(format!(r"_matrix/client/r0/user/{user_id}/account_data/.*")))
-        .and(header("authorization", "Bearer 1234"))
-        .and({
-            let written = written.clone();
-            move |request: &wiremock::Request| {
-                let event_type = request.url.path().rsplit('/').next().unwrap().to_owned();
-                let content: Value = request.body_json().expect("The body should be a JSON body");
-                written.lock().unwrap().push((event_type, content));
-                true
-            }
-        })
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex(format!(r"_matrix/client/r0/user/{user_id}/account_data/.*")))
-        .and(header("authorization", "Bearer 1234"))
-        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
-            "errcode": "M_NOT_FOUND",
-            "error": "Account data not found"
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .named("no backup to delete")
-        .mount(&server)
-        .await;
-    mock_no_backup(&server).await;
-
-    client
-        .encryption()
-        .recovery()
-        .disable()
-        .await
-        .expect("Recovery without a backup should be turned off as well");
-
-    let written = written.lock().unwrap().clone();
-    let content_of = |event_type: &str| {
-        written.iter().rev().find(|(t, _)| t == event_type).map(|(_, content)| content.clone())
-    };
-    assert_eq!(content_of("m.secret_storage.default_key"), Some(json!({})));
-    assert_eq!(content_of("m.key_backup"), Some(json!({ "enabled": false })));
-    assert_eq!(
-        content_of("m.org.matrix.custom.backup_disabled"),
-        Some(json!({ "disabled": true }))
-    );
-    assert_eq!(client.encryption().recovery().state(), RecoveryState::Disabled);
 
     server.verify().await
 }
@@ -1562,13 +1486,7 @@ struct AccountData {
     /// How many more writes of an event type are stored but answered with a
     /// server error, as if the answer was lost on the way back.
     lost_answers: Arc<Mutex<std::collections::HashMap<String, usize>>>,
-    /// What another client writes once an event type is written.
-    after_writes: Arc<Mutex<std::collections::HashMap<String, Writes>>>,
 }
-
-/// Changed for Dirac: account data events, by type, as another client writes
-/// them.
-type Writes = Vec<(String, Value)>;
 
 impl AccountData {
     async fn mount(&self, user_id: &UserId, server: &wiremock::MockServer) {
@@ -1593,18 +1511,12 @@ impl AccountData {
 
         let events = self.events.clone();
         let lost_answers = self.lost_answers.clone();
-        let after_writes = self.after_writes.clone();
         Mock::given(method("PUT"))
             .and(path_regex(format!("^{prefix}.+$")))
             .respond_with(move |request: &wiremock::Request| {
                 let event_type = request.url.path().trim_start_matches(&prefix).to_owned();
                 let content: Value = request.body_json().unwrap();
-                let mut events = events.lock().unwrap();
-                events.insert(event_type.clone(), content);
-                if let Some(writes) = after_writes.lock().unwrap().remove(&event_type) {
-                    events.extend(writes);
-                }
-                drop(events);
+                events.lock().unwrap().insert(event_type.clone(), content);
                 let mut lost_answers = lost_answers.lock().unwrap();
                 match lost_answers.get_mut(&event_type) {
                     Some(left) if *left > 0 => {
@@ -1644,28 +1556,6 @@ impl AccountData {
 
     fn lose_the_answer_to(&self, event_type: &str) {
         self.lost_answers.lock().unwrap().insert(event_type.to_owned(), 1);
-    }
-
-    /// Recovery under the key with the given ID: its description, the default
-    /// key, and the cross-signing secrets stored under it.
-    fn seed_recovery(&self, key_id: &str) {
-        let copy = json!({ "encrypted": { key_id: { "iv": "a", "ciphertext": "b", "mac": "c" } } });
-        let mut events = self.events.lock().unwrap();
-        events.insert(
-            format!("m.secret_storage.key.{key_id}"),
-            json!({ "algorithm": "m.secret_storage.v1.aes-hmac-sha2" }),
-        );
-        events.insert("m.secret_storage.default_key".to_owned(), json!({ "key": key_id }));
-        for secret in ["master", "self_signing", "user_signing"] {
-            events.insert(format!("m.cross_signing.{secret}"), copy.clone());
-        }
-    }
-
-    /// Once the given event type is written, another client writes the
-    /// given events, as if both clients wrote at the same moment.
-    fn on_write(&self, event_type: &str, writes: Vec<(&str, Value)>) {
-        let writes = writes.into_iter().map(|(t, content)| (t.to_owned(), content)).collect();
-        self.after_writes.lock().unwrap().insert(event_type.to_owned(), writes);
     }
 }
 
@@ -1901,298 +1791,6 @@ async fn test_key_change_refused_when_another_client_changed_the_key() {
     assert_matches!(recovery.confirm_key(&staged.key_id).await, Err(RecoveryError::NoKeyChange));
 }
 
-/// Changed for Dirac: the server's current backup, as the given version of the
-/// one this device created.
-async fn mock_current_backup(client: &Client, server: &wiremock::MockServer, version: &str) {
-    let olm = client.olm_machine_for_testing().await;
-    let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
-    let public_key = keys.decryption_key.unwrap().megolm_v1_public_key().to_base64();
-    Mock::given(method("GET"))
-        .and(path("_matrix/client/r0/room_keys/version"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
-            "auth_data": { "public_key": public_key },
-            "count": 0,
-            "etag": "0",
-            "version": version,
-        })))
-        .with_priority(1)
-        .mount(server)
-        .await;
-}
-
-/// Changed for Dirac: a device that missed another client's new backup does
-/// not turn recovery off over it, and stops showing the old one.
-#[async_test]
-async fn test_recovery_disabling_refused_when_the_backup_was_replaced() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-
-    let own_public_key = {
-        let olm = client.olm_machine_for_testing().await;
-        let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
-        keys.decryption_key.unwrap().megolm_v1_public_key().to_base64()
-    };
-    let backup_on = |public_key: String, version: &str| {
-        json!({
-            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
-            "auth_data": { "public_key": public_key },
-            "count": 0,
-            "etag": "0",
-            "version": version,
-        })
-    };
-
-    // Another client replaced the backup with one under another key.
-    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
-    let current = Arc::new(Mutex::new(backup_on(other.megolm_v1_public_key().to_base64(), "2")));
-    Mock::given(method("GET"))
-        .and(path("_matrix/client/r0/room_keys/version"))
-        .respond_with({
-            let current = current.clone();
-            move |_: &wiremock::Request| {
-                ResponseTemplate::new(200).set_body_json(current.lock().unwrap().clone())
-            }
-        })
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    let guard = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-    let guard2 = Mock::given(method("PUT"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-
-    // Changed for Dirac: no plan promises to delete a backup that turning
-    // recovery off would not delete.
-    assert_matches!(recovery.disable_plan().await, Err(RecoveryError::BackupChangedElsewhere));
-    assert_matches!(recovery.disable().await, Err(RecoveryError::BackupChangedElsewhere));
-    assert_eq!(client.encryption().backups().state(), BackupState::Unknown);
-    assert!(!client.encryption().backups().are_enabled().await);
-    assert_matches!(recovery.stage_key(None).await, Err(RecoveryError::BackupChangedElsewhere));
-    drop((guard, guard2));
-
-    // The other client deleted its backup, and ours is the current one again:
-    // the device takes it up again.
-    *current.lock().unwrap() = backup_on(own_public_key, "1");
-    assert_eq!(
-        client.encryption().backups().follow_server().await.unwrap(),
-        matrix_sdk::encryption::backups::HeldBackup::Current
-    );
-    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
-}
-
-/// Changed for Dirac: the user was told which backup turning recovery off
-/// deletes, or that there is none, and the homeserver has another one by the
-/// time it is turned off. Nothing is turned off.
-#[async_test]
-async fn test_recovery_is_not_turned_off_when_the_backup_changed_since_the_warning() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-
-    let own_public_key = {
-        let olm = client.olm_machine_for_testing().await;
-        let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
-        keys.decryption_key.unwrap().megolm_v1_public_key().to_base64()
-    };
-    Mock::given(method("GET"))
-        .and(path("_matrix/client/r0/room_keys/version"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
-            "auth_data": { "public_key": own_public_key },
-            "count": 0,
-            "etag": "0",
-            "version": "1",
-        })))
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-    let _no_write = Mock::given(method("PUT"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-
-    for told in [fresh(Some("2")), fresh(None), finishing(Some("1"))] {
-        assert_matches!(
-            recovery.disable_as_planned(&told).await,
-            Err(RecoveryError::BackupNotExpected)
-        );
-    }
-    assert_ne!(recovery.state(), RecoveryState::Disabled);
-}
-
-/// Changed for Dirac: the plan of a turn off from the start.
-fn fresh(backup: Option<&str>) -> DisablePlan {
-    DisablePlan { backup: backup.map(ToOwned::to_owned), finishing: false }
-}
-
-/// Changed for Dirac: the plan of the finishing of a turn off that stopped.
-fn finishing(backup: Option<&str>) -> DisablePlan {
-    DisablePlan { backup: backup.map(ToOwned::to_owned), finishing: true }
-}
-
-/// Changed for Dirac: another client replaces the backup while recovery is
-/// being turned off, between the homeserver's answer the device compared its
-/// key with and the next one. The user was told the new backup is deleted,
-/// whose key the device never held: nothing is turned off, as the version
-/// and the key compared come from one answer.
-#[async_test]
-async fn test_recovery_is_not_turned_off_over_a_backup_whose_key_was_not_compared() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-
-    let own_public_key = {
-        let olm = client.olm_machine_for_testing().await;
-        let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await.unwrap();
-        keys.decryption_key.unwrap().megolm_v1_public_key().to_base64()
-    };
-    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
-    let backup_on = |public_key: String, version: &str| {
-        json!({
-            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
-            "auth_data": { "public_key": public_key },
-            "count": 0,
-            "etag": "0",
-            "version": version,
-        })
-    };
-    // Ours for the device's first two reads, the other client's after.
-    let reads = Arc::new(Mutex::new(0));
-    Mock::given(method("GET"))
-        .and(path("_matrix/client/r0/room_keys/version"))
-        .respond_with({
-            let reads = reads.clone();
-            let ours = backup_on(own_public_key, "1");
-            let theirs = backup_on(other.megolm_v1_public_key().to_base64(), "2");
-            move |_: &wiremock::Request| {
-                let mut reads = reads.lock().unwrap();
-                *reads += 1;
-                let current = if *reads <= 2 { ours.clone() } else { theirs.clone() };
-                ResponseTemplate::new(200).set_body_json(current)
-            }
-        })
-        .with_priority(1)
-        .mount(&server)
-        .await;
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-    let _no_write = Mock::given(method("PUT"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-
-    assert_matches!(
-        recovery.disable_as_planned(&fresh(Some("2"))).await,
-        Err(RecoveryError::BackupNotExpected)
-    );
-    assert!(!recovery.disabling().await.unwrap());
-    assert_ne!(recovery.state(), RecoveryState::Disabled);
-}
-
-/// Changed for Dirac: a turn off that stopped half way is finished later.
-#[async_test]
-async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-    mock_current_backup(&client, &server, "1").await;
-    Mock::given(method("DELETE"))
-        .and(path("_matrix/client/r0/room_keys/version/1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(&server)
-        .await;
-    let account_data = AccountData::default();
-    account_data.mount(user_id, &server).await;
-    account_data.seed_recovery("KEYID");
-    account_data.lose_the_answer_to("m.org.matrix.custom.backup_disabled");
-
-    recovery.disable().await.unwrap_err();
-    assert!(recovery.disabling().await.unwrap());
-    assert_eq!(account_data.get("m.key_backup"), Some(json!({ "enabled": false })));
-    assert_eq!(account_data.master_key_copies(), vec!["KEYID".to_owned()], "not deleted yet");
-
-    recovery.resume_disable().await.unwrap();
-
-    assert!(!recovery.disabling().await.unwrap());
-    assert_eq!(account_data.get("m.cross_signing.master"), Some(json!({ "encrypted": {} })));
-    assert_eq!(recovery.state(), RecoveryState::Disabled);
-    assert!(!recovery.resume_disable().await.unwrap(), "nothing is left to finish");
-}
-
-/// Changed for Dirac: a turn off stopped before it deleted the backup, and the
-/// dialog the user confirms now said the backup stays, or that another one
-/// is deleted. The turn off is not finished: it would delete the backup. It
-/// is finished once the user confirms a dialog that says so.
-#[async_test]
-async fn test_recovery_disabling_is_finished_only_as_the_user_was_told() {
-    let user_id = user_id!("@example:morpheus.localhost");
-    let (client, server) = test_client(user_id).await;
-    enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-    mock_current_backup(&client, &server, "1").await;
-    let account_data = AccountData::default();
-    account_data.mount(user_id, &server).await;
-    account_data.seed_recovery("KEYID");
-    {
-        let _refused = Mock::given(method("DELETE"))
-            .and(path("_matrix/client/r0/room_keys/version/1"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-        recovery.disable().await.unwrap_err();
-    }
-    assert!(recovery.disabling().await.unwrap());
-
-    {
-        let _no_delete = Mock::given(method("DELETE"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount_as_scoped(&server)
-            .await;
-        for told in [finishing(None), finishing(Some("2")), fresh(Some("1")), fresh(None)] {
-            assert_matches!(
-                recovery.disable_as_planned(&told).await,
-                Err(RecoveryError::BackupNotExpected)
-            );
-        }
-    }
-    assert!(recovery.disabling().await.unwrap(), "the turn off is kept for later");
-    assert_eq!(recovery.disable_plan().await.unwrap(), finishing(Some("1")));
-
-    Mock::given(method("DELETE"))
-        .and(path("_matrix/client/r0/room_keys/version/1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    recovery.disable_as_planned(&finishing(Some("1"))).await.unwrap();
-    assert!(!recovery.disabling().await.unwrap());
-    assert_eq!(recovery.state(), RecoveryState::Disabled);
-}
-
 /// Changed for Dirac: the homeserver's current key backup, as a test serves
 /// it.
 #[derive(Clone, Copy, Debug)]
@@ -2253,250 +1851,197 @@ async fn serve_backups(
     answers
 }
 
-/// Changed for Dirac: a test account whose turn off of recovery stopped
-/// before it deleted version 1 of its backup, with the queue the
-/// homeserver's current backup is served from.
-async fn a_turn_off_that_stopped()
--> (Client, wiremock::MockServer, AccountData, Arc<Mutex<std::collections::VecDeque<Served>>>) {
+/// Changed for Dirac: the homeserver answers every delete of a backup version
+/// with the given status.
+async fn mock_delete_backup(server: &wiremock::MockServer, status: u16) {
+    let body = if status == 404 {
+        json!({ "errcode": "M_NOT_FOUND", "error": "Unknown backup version" })
+    } else {
+        json!({})
+    };
+    Mock::given(method("DELETE"))
+        .and(path_regex(r"^/_matrix/client/r0/room_keys/version/.+$"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(server)
+        .await;
+}
+
+/// Changed for Dirac: how many requests `server` received so far.
+async fn received(server: &wiremock::MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+/// Changed for Dirac: the paths of the requests with the given method that
+/// `server` received after the first `from`.
+async fn sent_since(server: &wiremock::MockServer, from: usize, method: &str) -> Vec<String> {
+    server.received_requests().await.unwrap()[from..]
+        .iter()
+        .filter(|request| request.method.as_str() == method)
+        .map(|request| request.url.path().to_owned())
+        .collect()
+}
+
+/// Changed for Dirac: the writes of account data among `paths`.
+fn account_data_in(paths: Vec<String>) -> Vec<String> {
+    paths.into_iter().filter(|path| path.contains("/account_data/")).collect()
+}
+
+/// Changed for Dirac: the backup the user confirmed is deleted by its
+/// version, and no account data is written: the recovery key and its copies
+/// of the secrets stay.
+#[async_test]
+async fn test_backup_deleted_as_confirmed() {
     let user_id = user_id!("@example:morpheus.localhost");
     let (client, server) = test_client(user_id).await;
     enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
+    let served = serve_backups(&client, &server).await;
+    // Read for the plan, read again by the delete, and gone after it.
+    *served.lock().unwrap() = [Served::Ours("1"), Served::Ours("1"), Served::Nothing].into();
+    mock_delete_backup(&server, 200).await;
+
+    let plan = backups.deletion_plan().await.unwrap().expect("the account has a backup");
+    assert_eq!(plan.version, "1");
+    assert!(plan.public_key.is_some());
+    let from = received(&server).await;
+    assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::Deleted);
+
+    assert_eq!(
+        sent_since(&server, from, "DELETE").await,
+        ["/_matrix/client/r0/room_keys/version/1"]
+    );
+    assert_eq!(account_data_in(sent_since(&server, from, "PUT").await), Vec::<String>::new());
+    assert!(!backups.are_enabled().await, "the device stops using the deleted backup");
+    // Recovery holds every secret there is: the device misses no backup key.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(client.encryption().recovery().state(), RecoveryState::Enabled);
+}
+
+/// Changed for Dirac: a device that still holds the key of a backup that is
+/// gone, as one it deleted, changes the recovery key: the change is made for
+/// no backup.
+#[async_test]
+async fn test_key_change_after_the_backup_was_deleted() {
+    let (client, _server, account_data, _old_id, old_key) = recovery_with_a_first_key().await;
+    let olm = client.olm_machine_for_testing().await;
+    let deleted = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
+    olm.as_ref()
+        .unwrap()
+        .backup_machine()
+        .save_decryption_key(Some(deleted), Some("1".to_owned()))
+        .await
+        .unwrap();
+    drop(olm);
+    let recovery = client.encryption().recovery();
+
+    let staged = recovery.stage_key(None).await.unwrap();
+    recovery.confirm_key(&staged.key_id).await.unwrap();
+
+    assert_eq!(account_data.default_key(), staged.key_id);
+    assert!(client.encryption().secret_storage().open_secret_store(&old_key).await.is_err());
+}
+
+/// Changed for Dirac: a backup that is gone already when the delete arrives
+/// counts as deleted.
+#[async_test]
+async fn test_backup_deletion_answered_not_found_is_done() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
     let served = serve_backups(&client, &server).await;
     *served.lock().unwrap() = [Served::Ours("1")].into();
-    let account_data = AccountData::default();
-    account_data.mount(user_id, &server).await;
-    account_data.seed_recovery("KEYID");
-    {
-        let _refused = Mock::given(method("DELETE"))
-            .and(path("_matrix/client/r0/room_keys/version/1"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(1)
-            .mount_as_scoped(&server)
-            .await;
-        client.encryption().recovery().disable().await.unwrap_err();
-    }
-    assert!(client.encryption().recovery().disabling().await.unwrap());
-    (client, server, account_data, served)
+    mock_delete_backup(&server, 404).await;
+
+    let plan = backups.deletion_plan().await.unwrap().unwrap();
+    assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::Deleted);
+    assert!(!backups.are_enabled().await);
 }
 
-/// Changed for Dirac: no delete is sent for the backup a turn off that
-/// stopped recorded, once the homeserver has none: the plan says that none is
-/// deleted, and the turn off is finished as it says.
+/// Changed for Dirac: an account without a backup has nothing to delete.
 #[async_test]
-async fn test_a_turn_off_whose_backup_is_gone_deletes_nothing() {
-    let (client, server, account_data, served) = a_turn_off_that_stopped().await;
-    let recovery = client.encryption().recovery();
-    *served.lock().unwrap() = [Served::Nothing].into();
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
+async fn test_no_backup_has_no_deletion_plan() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    mock_no_backup(&server).await;
 
-    assert_eq!(recovery.disable_plan().await.unwrap(), finishing(None));
-    recovery.disable_as_planned(&finishing(None)).await.unwrap();
-
-    assert!(!recovery.disabling().await.unwrap());
-    assert_eq!(recovery.state(), RecoveryState::Disabled);
-    assert_eq!(account_data.get("m.key_backup"), Some(json!({ "enabled": false })));
-    assert_eq!(account_data.get("m.cross_signing.master"), Some(json!({ "encrypted": {} })));
+    assert_eq!(client.encryption().backups().deletion_plan().await.unwrap(), None);
 }
 
-/// Changed for Dirac: what a turn off that stopped would do, as the plan
-/// says, for each backup the homeserver may have by then.
+/// Changed for Dirac: a backup whose version or key changed after the user
+/// confirmed it, or that another client deleted meanwhile, is not deleted,
+/// and the one there is now is returned to confirm again.
 #[async_test]
-async fn test_the_plan_of_a_turn_off_that_stopped_names_the_backup_read() {
-    let (client, _server, _account_data, served) = a_turn_off_that_stopped().await;
-    let recovery = client.encryption().recovery();
-
-    for (now, plan) in
-        [(Served::Ours("1"), finishing(Some("1"))), (Served::Nothing, finishing(None))]
-    {
-        *served.lock().unwrap() = [now].into();
-        assert_eq!(recovery.disable_plan().await.unwrap(), plan, "with {now:?}");
-    }
-    // Another client set a backup up since: the turn off that stopped is
-    // overtaken, and this device has no key of the new backup, which a new
-    // turn off would not delete: there is no plan.
-    *served.lock().unwrap() = [Served::Theirs("2")].into();
-    assert_matches!(recovery.disable_plan().await, Err(RecoveryError::BackupChangedElsewhere));
-    assert!(recovery.disabling().await.unwrap(), "reading the plan changes nothing");
-}
-
-/// Changed for Dirac: the backup a turn off that stopped recorded comes back
-/// right after the read the turn off is decided from, which found the one
-/// the user was told of. Nothing is deleted: the backup a turn off deletes
-/// is the one of that read, never one read later.
-#[async_test]
-async fn test_a_turn_off_deletes_no_backup_read_after_the_one_it_decided_from() {
-    let (client, server, _account_data, served) = a_turn_off_that_stopped().await;
-    let recovery = client.encryption().recovery();
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-
-    // The user was told of another client's backup. Two reads before the
-    // decision: the one that brings the device in line with the homeserver,
-    // and the one the turn off is decided from.
-    *served.lock().unwrap() = [Served::Theirs("2"), Served::Theirs("2"), Served::Ours("1")].into();
-    assert_matches!(
-        recovery.disable_as_planned(&fresh(Some("2"))).await,
-        Err(RecoveryError::BackupChangedElsewhere)
-    );
-    assert!(!recovery.disabling().await.unwrap(), "the turn off that stopped is overtaken");
-    assert_ne!(recovery.state(), RecoveryState::Disabled);
-}
-
-/// Changed for Dirac: the user was told that finishing a turn off that
-/// stopped deletes no backup, as the homeserver had none, and the backup the
-/// turn off recorded comes back right after the read it is decided from.
-/// Nothing is deleted, and the turn off stops before its first write.
-#[async_test]
-async fn test_a_turn_off_told_to_delete_nothing_deletes_nothing() {
-    let (client, server, account_data, served) = a_turn_off_that_stopped().await;
-    let recovery = client.encryption().recovery();
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-    let key_backup = account_data.get("m.key_backup");
-
-    *served.lock().unwrap() = [Served::Nothing, Served::Nothing, Served::Ours("1")].into();
-    assert_matches!(
-        recovery.disable_as_planned(&finishing(None)).await,
-        Err(RecoveryError::BackupChangedElsewhere)
-    );
-    assert_eq!(account_data.get("m.key_backup"), key_backup, "nothing was written");
-    assert_eq!(account_data.default_key(), "KEYID");
-
-    // At start, without a plan, the same.
-    let (client, server, account_data, served) = a_turn_off_that_stopped().await;
-    let recovery = client.encryption().recovery();
-    let _no_delete = Mock::given(method("DELETE"))
-        .respond_with(ResponseTemplate::new(500))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
-    *served.lock().unwrap() = [Served::Nothing, Served::Ours("1")].into();
-    assert!(!recovery.resume_disable().await.unwrap());
-    assert_eq!(account_data.default_key(), "KEYID");
-}
-
-/// Changed for Dirac: another client sets recovery up again after a turn off
-/// stopped half way. Resuming the turn off leaves the new recovery as it is.
-#[async_test]
-async fn test_recovery_disabling_that_stopped_leaves_a_newer_recovery() {
+async fn test_backup_deletion_refused_when_the_backup_changed_after_the_confirmation() {
     let user_id = user_id!("@example:morpheus.localhost");
     let (client, server) = test_client(user_id).await;
     enable(user_id, &client, &server, true).await;
-    let recovery = client.encryption().recovery();
-    mock_current_backup(&client, &server, "1").await;
-    Mock::given(method("DELETE"))
-        .and(path("_matrix/client/r0/room_keys/version/1"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .mount(&server)
-        .await;
-    let account_data = AccountData::default();
-    account_data.mount(user_id, &server).await;
-    account_data.lose_the_answer_to("m.org.matrix.custom.backup_disabled");
+    let backups = client.encryption().backups();
+    let served = serve_backups(&client, &server).await;
+    mock_delete_backup(&server, 200).await;
 
-    recovery.disable().await.unwrap_err();
-    assert!(recovery.disabling().await.unwrap());
-
-    // Another client sets recovery up with a new key and a new backup.
-    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
+    for (now, version) in
+        [(Served::Ours("2"), Some("2")), (Served::Theirs("1"), Some("1")), (Served::Nothing, None)]
     {
-        let mut events = account_data.events.lock().unwrap();
-        events.insert("m.secret_storage.default_key".to_owned(), json!({ "key": "NEWKEY" }));
-        events.insert("m.cross_signing.master".to_owned(), newer.clone());
+        *served.lock().unwrap() = [Served::Ours("1")].into();
+        let plan = backups.deletion_plan().await.unwrap().unwrap();
+        *served.lock().unwrap() = [now].into();
+        let from = received(&server).await;
+
+        assert_let!(Ok(BackupDeletion::Changed(changed)) = backups.delete_as_planned(&plan).await);
+        assert_eq!(changed.as_ref().map(|now| now.version.as_str()), version, "with {now:?}");
+        if let Served::Theirs(_) = now {
+            assert_ne!(changed.unwrap().public_key, plan.public_key);
+        }
+        assert_eq!(sent_since(&server, from, "DELETE").await, Vec::<String>::new(), "{now:?}");
+        assert_eq!(account_data_in(sent_since(&server, from, "PUT").await), Vec::<String>::new());
     }
-    let other = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new();
-    Mock::given(method("GET"))
-        .and(path("_matrix/client/r0/room_keys/version"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
-            "auth_data": { "public_key": other.megolm_v1_public_key().to_base64() },
-            "count": 0,
-            "etag": "0",
-            "version": "2",
-        })))
-        .with_priority(1)
+}
+
+/// Changed for Dirac: a device a backup was deleted from makes no new one on
+/// its own when it starts again, although the account's backup setting is
+/// still on.
+#[async_test]
+async fn test_no_backup_made_on_its_own_after_one_was_deleted() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = started_client(user_id, builder.sqlite_store(dir.path(), None), &server).await;
+    enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
+    let served = serve_backups(&client, &server).await;
+    *served.lock().unwrap() = [Served::Ours("1")].into();
+    mock_delete_backup(&server, 200).await;
+    let plan = backups.deletion_plan().await.unwrap().unwrap();
+    assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::Deleted);
+    drop(backups);
+    drop(client);
+
+    *served.lock().unwrap() = [Served::Nothing].into();
+    let account_data = AccountData::default();
+    account_data
+        .events
+        .lock()
+        .unwrap()
+        .insert("m.key_backup".to_owned(), json!({ "enabled": true }));
+    account_data.mount(user_id, &server).await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.+/room_keys/version$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "version": "2" })))
+        .expect(0)
+        .named("no new backup")
         .mount(&server)
         .await;
-    let guard = Mock::given(method("DELETE"))
-        .and(path("_matrix/client/r0/room_keys/version/2"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
-        .expect(0)
-        .mount_as_scoped(&server)
-        .await;
 
-    assert!(!recovery.resume_disable().await.unwrap(), "the newer recovery stays");
+    let client = configured(test_client_builder(Some(server.uri())).sqlite_store(dir.path(), None))
+        .build()
+        .await
+        .unwrap();
+    client.restore_session(test_session(user_id)).await.unwrap();
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
 
-    assert!(!recovery.disabling().await.unwrap());
-    assert_eq!(account_data.default_key(), "NEWKEY");
-    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
-    drop(guard);
-}
-
-/// Changed for Dirac: another client sets recovery up with a new key while a
-/// turn off that stopped half way is being finished. The turn off stops at
-/// the next write, and leaves the new recovery as it is.
-#[async_test]
-async fn test_recovery_disabling_being_finished_stops_for_a_newer_recovery() {
-    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
-    let recovery = client.encryption().recovery();
-    account_data.lose_the_answer_to(&format!("m.secret_storage.key.{old_id}"));
-
-    recovery.disable().await.unwrap_err();
-    assert!(recovery.disabling().await.unwrap());
-
-    // Right after the turn off empties its key, another client's new
-    // recovery lands.
-    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
-    account_data.on_write(
-        &format!("m.secret_storage.key.{old_id}"),
-        vec![
-            ("m.secret_storage.default_key", json!({ "key": "NEWKEY" })),
-            ("m.cross_signing.master", newer.clone()),
-        ],
-    );
-    assert!(!recovery.resume_disable().await.unwrap(), "the newer recovery stays");
-
-    assert!(!recovery.disabling().await.unwrap());
-    assert_eq!(account_data.default_key(), "NEWKEY");
-    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
-    assert_eq!(account_data.get("m.key_backup"), None, "the backup is not marked as off");
-}
-
-/// Changed for Dirac: a turn off finished later empties the secrets the key
-/// it turned off holds alone, and none that another client stored under
-/// another key meanwhile.
-#[async_test]
-async fn test_recovery_disabling_being_finished_keeps_secrets_of_another_key() {
-    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
-    let recovery = client.encryption().recovery();
-    account_data.lose_the_answer_to("m.secret_storage.default_key");
-
-    recovery.disable().await.unwrap_err();
-    assert!(recovery.disabling().await.unwrap());
-
-    // Another client, setting recovery up, stored a secret under its key
-    // before making the key the default one.
-    let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
-    account_data.events.lock().unwrap().insert("m.cross_signing.master".to_owned(), newer.clone());
-
-    assert!(recovery.resume_disable().await.unwrap());
-
-    assert_eq!(account_data.get("m.cross_signing.master"), Some(newer));
-    assert_eq!(
-        account_data.get("m.cross_signing.self_signing"),
-        Some(json!({ "encrypted": {} })),
-        "the turned off key's own copy goes"
-    );
-    assert_eq!(account_data.get(&format!("m.secret_storage.key.{old_id}")), Some(json!({})));
+    assert!(!client.encryption().backups().are_enabled().await);
+    server.verify().await;
 }
 
 /// Changed for Dirac: the server has no key backup.

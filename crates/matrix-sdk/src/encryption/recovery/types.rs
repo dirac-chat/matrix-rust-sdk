@@ -56,21 +56,14 @@ pub enum RecoveryError {
     #[error("The key backup changed on another device")]
     BackupChangedElsewhere,
 
-    /// Changed for Dirac: the homeserver's key backup is not the one the
-    /// caller expected to be deleted when turning recovery off, or it has one
-    /// where none was expected; nothing was turned off.
-    #[error("The key backup is not the one expected to be deleted")]
-    BackupNotExpected,
-
     /// Changed for Dirac: the new key of a change doesn't read every secret
     /// the old key does; the change was dropped, and the old key stays.
     #[error("The new recovery key does not read every secret of the old one")]
     StagedKeyIncomplete,
 
     /// Changed for Dirac: the default key is no longer the one a change was
-    /// staged to replace, or a turn off of recovery was for: another client
-    /// changed the recovery key meanwhile. The change or the turn off was
-    /// dropped, and the other client's key stays.
+    /// staged to replace: another client changed the recovery key meanwhile.
+    /// The change was dropped, and the other client's key stays.
     #[error("The recovery key was changed on another device")]
     KeyChangeSuperseded,
 }
@@ -108,33 +101,6 @@ pub(super) struct KeyChange {
     /// Changed for Dirac: the version of the backup whose key the new key
     /// stores, if there was one.
     #[serde(default)]
-    pub backup: Option<String>,
-}
-
-/// Changed for Dirac: what turning recovery off does, decided from one read
-/// of the homeserver's key backup, see [`Recovery::disable_plan()`]. It is
-/// what the user is told, and handed back to
-/// [`Recovery::disable_as_planned()`], which does it only if its own read
-/// decides the same.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DisablePlan {
-    /// The version of the key backup deleted from the homeserver: its
-    /// current one when it was read. `None` when none is deleted, because it
-    /// has none or because recovery is turned off already.
-    pub backup: Option<String>,
-    /// Whether the turn off finishes one that stopped before its last write.
-    /// Its backup is the one that turn off recorded, if the homeserver still
-    /// has it, or none when it is gone.
-    pub finishing: bool,
-}
-
-/// Changed for Dirac: a turn off of recovery in progress, as the crypto store
-/// keeps it: what it turned off, see [`Recovery::resume_disable()`].
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-pub(super) struct Disabling {
-    /// The default secret storage key, if there was one.
-    pub key: Option<String>,
-    /// The version of the key backup, if there was one.
     pub backup: Option<String>,
 }
 
