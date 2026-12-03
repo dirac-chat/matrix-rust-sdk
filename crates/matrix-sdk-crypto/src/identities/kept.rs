@@ -38,13 +38,12 @@
 //!    came from recovery or another device: an answer that serves another
 //!    identity, a reset, or keys imported over it ([`keep_before_import()`]).
 //!    Nothing that held private keys is dropped by what an answer serves.
-//!    Copies are never put together: a copy whose keys an entry holds adds
-//!    nothing, one with the same master key and every key of an entry takes
-//!    its place, and any other is an entry of its own. Of the entries that
-//!    hold keys of an identity an answer serves, the one with the most keys
-//!    is put in use. A setup or reset that makes the keys
-//!    keeps them in the same step, before the request that uploads them
-//!    exists, so the identity kept is the one uploaded.
+//!    Copies are never put together: a copy with the very keys of an entry
+//!    adds nothing, and any other, with fewer keys or more, is an entry of
+//!    its own. Of the entries that hold keys of an identity an answer
+//!    serves, the one with the most keys is put in use. A setup or reset
+//!    that makes the keys keeps them in the same step, before the request
+//!    that uploads them exists, so the identity kept is the one uploaded.
 //! 2. **Decided on every answer.** On every `/keys/query` answer about the
 //!    account's own user, with no memory of earlier answers
 //!    (`IdentityManager::check_private_identity()`):
@@ -118,7 +117,9 @@
 //!   as made by the older identity. Only reading again closes that, and the
 //!   next answer does.
 //! - **Growth.** Every upload attempt and every identity replaced adds an
-//!   entry, and nothing but age and [`settle()`] removes one: a device whose
+//!   entry, and so does each copy of a kept identity with other keys than
+//!   its entries, such as subkeys recovered before the master key. Nothing
+//!   but age and [`settle()`] removes one: a device whose
 //!   answers never settle on an identity it completed keeps each entry for
 //!   [`MAX_AGE`]. An entry is three private keys and a time. An entry past
 //!   its age is dropped from the store with the next change of the set, not
@@ -237,16 +238,6 @@ impl Parts {
             && fits(&self.user_signing, &served.user_signing)
     }
 
-    /// Whether these private keys include every one of `other`'s.
-    fn holds(&self, other: &Parts) -> bool {
-        fn has(own: &Option<String>, other: &Option<String>) -> bool {
-            other.is_none() || own == other
-        }
-        has(&self.master, &other.master)
-            && has(&self.self_signing, &other.self_signing)
-            && has(&self.user_signing, &other.user_signing)
-    }
-
     /// The master key, unpadded base64.
     pub(crate) fn master(&self) -> Option<&str> {
         self.master.as_deref()
@@ -340,12 +331,12 @@ async fn with_parts(
     out
 }
 
-/// Keep `identity`, unless it holds no private key or an entry holds its
-/// keys already. An entry with the same master key whose keys `identity`
-/// holds takes its keys, and keeps its time and completion; any other copy is
-/// kept beside the entries there are. Copies are never put together: the
-/// entry with the most keys of an identity an answer serves is the one put
-/// in use, see [`find()`].
+/// Keep `identity`, unless it holds no private key or an entry has the very
+/// same keys. Any other copy is kept beside the entries there are, also one
+/// with fewer or more keys of an identity kept already: a copy with fewer keys
+/// can serve identities that share them and differ in another, and copies are
+/// never put together. The entry with the most keys of an identity an answer
+/// serves is the one put in use, see [`find()`].
 pub(crate) async fn keep(
     store: &Store,
     identity: &PrivateCrossSigningIdentity,
@@ -359,27 +350,12 @@ pub(crate) async fn keep(
     let _lock = wrapper.lock_kept_identities().await;
     let mut entries = with_parts(load(store).await?).await;
 
-    if entries.iter().any(|(_, kept, identity)| identity.is_some() && kept.holds(&parts)) {
+    if entries.iter().any(|(_, kept, identity)| identity.is_some() && *kept == parts) {
         return Ok(());
     }
-    let grows = entries.iter().position(|(_, kept, identity)| {
-        identity.is_some()
-            && kept.master().is_some()
-            && kept.master() == parts.master()
-            && parts.holds(kept)
-    });
-    match grows {
-        Some(i) => {
-            let (entry, kept, _) = &mut entries[i];
-            entry.identity = identity.pickle().await;
-            *kept = parts;
-        }
-        None => {
-            debug!(master_key = ?parts.master(), "Keeping a cross-signing identity");
-            let entry = Entry { identity: identity.pickle().await, kept: now(), completed: None };
-            entries.push((entry, parts, None));
-        }
-    }
+    debug!(master_key = ?parts.master(), "Keeping a cross-signing identity");
+    let entry = Entry { identity: identity.pickle().await, kept: now(), completed: None };
+    entries.push((entry, parts, None));
 
     let entries: Vec<Entry> = entries.into_iter().map(|(entry, _, _)| entry).collect();
     save(store, &entries).await
@@ -551,14 +527,6 @@ mod tests {
         assert!(!parts(Some("N"), Some("S"), Some("U")).serve(&served));
     }
 
-    #[test]
-    fn keys_hold_another_set_only_with_each_of_its_keys() {
-        let full = parts(Some("M"), Some("S"), Some("U"));
-        assert!(full.holds(&parts(Some("M"), None, Some("U"))));
-        assert!(!parts(Some("M"), Some("S"), None).holds(&parts(Some("M"), None, Some("U"))));
-        assert!(parts(Some("M"), None, None).holds(&parts(None, None, None)));
-    }
-
     /// The identity of `full` with only the given private keys.
     async fn with_keys(
         full: &PrivateCrossSigningIdentity,
@@ -581,12 +549,12 @@ mod tests {
         partial
     }
 
-    /// Two copies of one identity, each with a private key the other lacks,
-    /// are kept as two entries, never put together: the one with the most
-    /// keys is the one an answer puts in use. A copy with fewer keys adds
-    /// nothing, and one with every key of an entry takes its place.
+    /// Copies of one identity with different keys are kept as entries of
+    /// their own, never put together: the one with the most keys of the
+    /// served identity is the one an answer puts in use. A copy with the very
+    /// keys of an entry adds nothing.
     #[async_test]
-    async fn test_two_copies_of_one_identity_are_kept_apart() {
+    async fn test_copies_of_one_identity_are_kept_apart() {
         let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
         let store = machine.store();
         let full = PrivateCrossSigningIdentity::new(store.user_id().to_owned());
@@ -604,15 +572,19 @@ mod tests {
         .await;
         keep(store, &one).await.unwrap();
         keep(store, &other).await.unwrap();
-        assert_eq!(load(store).await.unwrap().len(), 2, "both copies, as they are");
+        keep(store, &one).await.unwrap();
+        assert_eq!(load(store).await.unwrap().len(), 2, "each copy once, as it is");
         let found = find(store, &served).await.unwrap().expect("the identity is kept");
         assert_eq!(found.parts.count(), 2, "{:?}", found.parts);
 
-        keep(store, &with_keys(&full, &[SecretName::CrossSigningMasterKey]).await).await.unwrap();
-        assert_eq!(load(store).await.unwrap().len(), 2, "a copy with fewer keys adds nothing");
+        // A copy with only the self-signing key serves an identity that
+        // shares it and has another master key, which neither entry does.
+        let subkey = with_keys(&full, &[SecretName::CrossSigningSelfSigningKey]).await;
+        keep(store, &subkey).await.unwrap();
+        assert_eq!(load(store).await.unwrap().len(), 3);
 
         keep(store, &full).await.unwrap();
-        assert_eq!(load(store).await.unwrap().len(), 2, "the whole copy takes one's place");
+        assert_eq!(load(store).await.unwrap().len(), 4);
         let found = find(store, &served).await.unwrap().expect("the identity is kept");
         assert_eq!(found.parts, Parts::served(&served));
     }

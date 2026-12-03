@@ -1,4 +1,4 @@
-Keeping a copy of a kept identity that holds a private key the kept one lacks
-keeps it beside the kept one, instead of dropping it; the copy with the most
-keys of the identity the homeserver serves is the one put in use. Copies are
-never put together.
+Keeping a copy of a kept identity with other private keys than the kept one,
+fewer or more, keeps it beside the kept one instead of dropping it or putting
+the two together; the copy with the most keys of the identity the homeserver
+serves is the one put in use. A copy with the very same keys adds nothing.
