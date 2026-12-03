@@ -887,7 +887,15 @@ async fn test_the_backup_key_is_asked_for_when_a_backup_is_in_use() {
             builder.add_change_device(&user_id);
         })
         .await;
-    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -955,7 +963,15 @@ async fn test_the_backup_key_is_asked_for_once_the_backup_can_be_told() {
             builder.add_change_device(&user_id);
         })
         .await;
-    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -1017,7 +1033,15 @@ async fn test_a_device_verified_before_it_knew_its_identity_asks() {
             builder.add_change_device(&user_id);
         })
         .await;
-    first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap().verify().await.unwrap();
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
 
     server
         .mock_sync()

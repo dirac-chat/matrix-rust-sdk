@@ -18,6 +18,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use assert_matches::assert_matches;
 use futures_util::StreamExt;
 use matrix_sdk::{
     Client,
@@ -35,7 +36,6 @@ use matrix_sdk::{
 };
 use matrix_sdk_base::SessionMeta;
 use matrix_sdk_test::async_test;
-use assert_matches::assert_matches;
 use ruma::{UserId, events::secret::request::SecretName, owned_device_id, user_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -658,13 +658,7 @@ async fn test_recovery_enabled_while_backups_are_being_enabled_creates_one_backu
 
     enabled.expect("We should be able to enable recovery");
     // Whichever caller came second found the backup the first one created.
-    assert!(
-        matches!(
-            backup,
-            Ok(()) | Err(RecoveryError::BackupExistsOnServer)
-        ),
-        "{backup:?}"
-    );
+    assert!(matches!(backup, Ok(()) | Err(RecoveryError::BackupExistsOnServer)), "{backup:?}");
     assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
     assert_eq!(recovery.state(), RecoveryState::Enabled);
 
@@ -1791,12 +1785,7 @@ async fn test_key_change_refused_when_the_new_key_misses_a_secret() {
 
     let staged = recovery.stage_key(None).await.unwrap();
     // The new key's copy of the master key went missing.
-    account_data
-        .events
-        .lock()
-        .unwrap()
-        .get_mut("m.cross_signing.master")
-        .unwrap()["encrypted"]
+    account_data.events.lock().unwrap().get_mut("m.cross_signing.master").unwrap()["encrypted"]
         .as_object_mut()
         .unwrap()
         .remove(&staged.key_id);
@@ -2267,12 +2256,8 @@ async fn serve_backups(
 /// Changed for Dirac: a test account whose turn off of recovery stopped
 /// before it deleted version 1 of its backup, with the queue the
 /// homeserver's current backup is served from.
-async fn a_turn_off_that_stopped() -> (
-    Client,
-    wiremock::MockServer,
-    AccountData,
-    Arc<Mutex<std::collections::VecDeque<Served>>>,
-) {
+async fn a_turn_off_that_stopped()
+-> (Client, wiremock::MockServer, AccountData, Arc<Mutex<std::collections::VecDeque<Served>>>) {
     let user_id = user_id!("@example:morpheus.localhost");
     let (client, server) = test_client(user_id).await;
     enable(user_id, &client, &server, true).await;
@@ -2324,10 +2309,9 @@ async fn test_the_plan_of_a_turn_off_that_stopped_names_the_backup_read() {
     let (client, _server, _account_data, served) = a_turn_off_that_stopped().await;
     let recovery = client.encryption().recovery();
 
-    for (now, plan) in [
-        (Served::Ours("1"), finishing(Some("1"))),
-        (Served::Nothing, finishing(None)),
-    ] {
+    for (now, plan) in
+        [(Served::Ours("1"), finishing(Some("1"))), (Served::Nothing, finishing(None))]
+    {
         *served.lock().unwrap() = [now].into();
         assert_eq!(recovery.disable_plan().await.unwrap(), plan, "with {now:?}");
     }
@@ -2502,11 +2486,7 @@ async fn test_recovery_disabling_being_finished_keeps_secrets_of_another_key() {
     // Another client, setting recovery up, stored a secret under its key
     // before making the key the default one.
     let newer = json!({ "encrypted": { "NEWKEY": { "iv": "a", "ciphertext": "b", "mac": "c" } } });
-    account_data
-        .events
-        .lock()
-        .unwrap()
-        .insert("m.cross_signing.master".to_owned(), newer.clone());
+    account_data.events.lock().unwrap().insert("m.cross_signing.master".to_owned(), newer.clone());
 
     assert!(recovery.resume_disable().await.unwrap());
 
