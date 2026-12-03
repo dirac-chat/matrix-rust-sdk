@@ -1132,4 +1132,47 @@ pub(crate) mod tests {
         done.await.unwrap();
         assert!(!alice_store.inner.get_unsent_secret_requests().await.unwrap().is_empty());
     }
+
+    /// Changed for Dirac: a reset of our own identity while a verification
+    /// goes on ends it as the result is stored. Nothing is marked as
+    /// verified, and no signature is made with the new identity's keys over
+    /// keys compared under the old one.
+    #[async_test]
+    async fn test_a_reset_of_our_identity_during_a_verification_stores_nothing() {
+        let (alice, alice_store, _, _) = setup_stores().await;
+        let bob_device = alice_store.get_device(bob_id(), bob_device_id()).await.unwrap().unwrap();
+        let identities = alice_store.get_identities(bob_device.clone()).await.unwrap();
+        let bob_identity = alice_store.get_user_identity(bob_id()).await.unwrap().unwrap();
+
+        // Another device resets our identity, and a key query tells this one
+        // before the verification's result is stored.
+        let reset = PrivateCrossSigningIdentity::for_account(
+            &alice,
+            #[cfg(feature = "experimental-x509-identity-verification")]
+            None,
+        )
+        .await
+        .unwrap();
+        let reset = OwnUserIdentityData::from_private(&reset).await;
+        alice_store
+            .save_changes(Changes {
+                identities: IdentityChanges {
+                    new: vec![],
+                    changed: vec![reset.into()],
+                    unchanged: vec![],
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let result =
+            identities.mark_as_done(Some(&[bob_device]), Some(&[bob_identity])).await.unwrap();
+        assert!(
+            matches!(result, super::VerificationResult::Cancel(super::CancelCode::KeyMismatch)),
+            "{result:?}"
+        );
+        let stored = alice_store.get_device(bob_id(), bob_device_id()).await.unwrap().unwrap();
+        assert!(!stored.is_locally_trusted(), "the other device is not marked as verified");
+    }
 }
