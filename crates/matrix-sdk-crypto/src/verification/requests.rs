@@ -584,21 +584,26 @@ impl VerificationRequest {
     /// Changed for Dirac: note that another device of ours took the request
     /// up, or ended it, which the caller made sure of: a request in a room
     /// takes room events only from the user who asked, so it learns of
-    /// neither by itself. A request still waiting for an answer becomes
-    /// passive, as one sent to our devices does when another of them answers
-    /// it: it can no longer be accepted, and neither a cancel nor its timing
-    /// out sends anything. Returns whether it did.
+    /// neither by itself. A request still waiting for an answer, or one we
+    /// accepted that the user who asked took up with that device instead,
+    /// ends here as one sent to our devices does when the device that asked
+    /// says another one answered: cancelled with [`CancelCode::Accepted`],
+    /// by them. Nothing is sent, now or when it would have timed out, and it
+    /// is no longer ongoing: another request from the same user is not
+    /// cancelled with it. Returns whether it ended.
     pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
         let mut guard = self.inner.write();
-        let InnerRequest::Requested(s) = &*guard else { return false };
-        let passive = InnerRequest::Passive(RequestState {
-            verification_cache: s.verification_cache.clone(),
-            store: s.store.clone(),
-            flow_id: s.flow_id.clone(),
-            other_user_id: s.other_user_id.clone(),
-            state: Passive { other_device_id: device_id.to_owned() },
-        });
-        ObservableWriteGuard::set(&mut guard, passive);
+        let cancelled = match &*guard {
+            InnerRequest::Requested(s) => s.clone().into_canceled(false, &CancelCode::Accepted),
+            InnerRequest::Ready(s) => s.clone().into_canceled(false, &CancelCode::Accepted),
+            _ => return false,
+        };
+        debug!(
+            flow_id = self.flow_id().as_str(),
+            device_id = device_id.as_str(),
+            "Another device of ours took the verification request up, ending it here"
+        );
+        ObservableWriteGuard::set(&mut guard, InnerRequest::Cancelled(cancelled));
         true
     }
 
@@ -617,6 +622,12 @@ impl VerificationRequest {
 
         let send_to_everyone = self.we_started() && matches!(*guard, InnerRequest::Created(_));
         let other_device = guard.other_device_id();
+        // Changed for Dirac: a passive request ends here too, but another
+        // device of ours is the one in the verification: nothing is sent.
+        // Nor for one that had ended already, such as one another device of
+        // ours took up: its cancel would end their verification.
+        let was_passive = matches!(*guard, InnerRequest::Passive(_));
+        let mut ended_here = false;
 
         debug!(
             other_user = self.other_user().as_str(),
@@ -626,11 +637,13 @@ impl VerificationRequest {
 
         if let Some(updated) = guard.cancel(true, &cancel_code) {
             ObservableWriteGuard::set(&mut guard, updated);
+            ended_here = true;
         }
 
         let content = as_variant!(&*guard, InnerRequest::Cancelled(c) => {
             c.state.as_content(self.flow_id())
-        });
+        })
+        .filter(|_| ended_here && !was_passive);
 
         let request = content.map(|c| match c {
             OutgoingContent::ToDevice(content) => {
@@ -676,9 +689,11 @@ impl VerificationRequest {
         if self.is_cancelled() || self.is_done() {
             None
         } else if self.timed_out() {
+            // Changed for Dirac: a passive request ends, sending nothing.
+            let was_passive = self.is_passive();
             let request = self.cancel_with_code(CancelCode::Timeout);
 
-            if self.is_passive() {
+            if was_passive {
                 None
             } else {
                 trace!(
@@ -1073,7 +1088,14 @@ impl InnerRequest {
                 print_info();
                 s.clone().into_canceled(cancelled_by_us, cancel_code)
             }
-            InnerRequest::Passive(_) | InnerRequest::Done(_) | InnerRequest::Cancelled(_) => {
+            // Changed for Dirac: another device of ours answered it, and the
+            // user who asked cancelled it, or it timed out: it ends here too,
+            // instead of staying ongoing for good.
+            InnerRequest::Passive(s) => {
+                print_info();
+                s.clone().into_canceled(cancelled_by_us, cancel_code)
+            }
+            InnerRequest::Done(_) | InnerRequest::Cancelled(_) => {
                 return None;
             }
         });
@@ -1791,6 +1813,7 @@ mod tests {
     use std::time::Duration;
 
     use assert_matches::assert_matches;
+    use eyeball::ObservableWriteGuard;
     #[cfg(feature = "qrcode")]
     use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
@@ -1802,7 +1825,7 @@ mod tests {
     };
     use strass::assert_let;
 
-    use super::VerificationRequest;
+    use super::{InnerRequest, Passive, RequestState, VerificationRequest};
     use crate::{
         DeviceData, VerificationRequestState,
         types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest},
@@ -1873,11 +1896,9 @@ mod tests {
         assert!(alice_request.is_ready());
     }
 
-    /// Changed for Dirac: an in-room request another device of ours took up
-    /// can no longer be accepted, and neither a cancel nor its timing out
-    /// sends anything.
-    #[async_test]
-    async fn test_request_answered_elsewhere_is_passive() {
+    /// Changed for Dirac: Bob's in-room request to Alice, as Alice's side has
+    /// it.
+    async fn in_room_request_to_alice() -> VerificationRequest {
         let (_alice, alice_store, bob, bob_store) = setup_stores().await;
         let bob_device_data = DeviceData::from_account(&bob);
         let content = VerificationRequest::request(
@@ -1889,23 +1910,86 @@ mod tests {
         let flow_id =
             FlowId::InRoom(owned_room_id!("!test:localhost"), owned_event_id!("$1234localhost"));
         #[allow(clippy::needless_borrow)]
-        let alice_request = VerificationRequest::from_request(
+        VerificationRequest::from_request(
             VerificationCache::new(),
             alice_store,
             bob_id(),
             flow_id,
             &(&content).into(),
             bob_device_data,
-        );
+        )
+    }
+
+    /// Changed for Dirac: whether the request ended as one another device of
+    /// ours took up, without sending anything, now or when it times out.
+    fn ended_quietly(request: &VerificationRequest) {
+        assert!(request.is_cancelled());
+        let info = request.cancel_info().unwrap();
+        assert_eq!(info.cancel_code(), &CancelCode::Accepted);
+        assert!(!info.cancelled_by_us());
+        assert!(request.accept().is_none());
+        assert!(request.cancel().is_none());
+        assert!(request.cancel_if_timed_out().is_none());
+        assert!(request.is_cancelled());
+    }
+
+    /// Changed for Dirac: an in-room request another device of ours took up
+    /// ends here, sending nothing, as one sent to our devices does when the
+    /// device that asked says so.
+    #[async_test]
+    async fn test_request_answered_elsewhere_ends_quietly() {
+        let alice_request = in_room_request_to_alice().await;
         assert_matches!(alice_request.state(), VerificationRequestState::Requested { .. });
 
         assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
-        assert!(alice_request.is_passive());
         assert!(!alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
-        assert!(alice_request.accept().is_none());
-        assert!(alice_request.cancel().is_none());
-        assert!(alice_request.cancel_if_timed_out().is_none());
-        assert!(alice_request.is_passive());
+        ended_quietly(&alice_request);
+    }
+
+    /// Changed for Dirac: Alice accepted, and before Bob had her answer,
+    /// another device of hers answered first, which Bob took up. Her request
+    /// ends quietly too.
+    #[async_test]
+    async fn test_accepted_request_answered_elsewhere_first_ends_quietly() {
+        let alice_request = in_room_request_to_alice().await;
+        assert!(alice_request.accept().is_some());
+        assert!(alice_request.is_ready());
+
+        assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+        ended_quietly(&alice_request);
+    }
+
+    /// Changed for Dirac: a request another device of ours answered, which
+    /// the user who asked cancels, or which the user gives up on, ends too,
+    /// sending nothing: it used to stay ongoing.
+    #[async_test]
+    async fn test_passive_request_ends_without_sending_anything() {
+        for by_them in [true, false] {
+            let request = in_room_request_to_alice().await;
+            {
+                let mut guard = request.inner.write();
+                let InnerRequest::Requested(s) = &*guard else { panic!("a new request") };
+                let passive = InnerRequest::Passive(RequestState {
+                    verification_cache: s.verification_cache.clone(),
+                    store: s.store.clone(),
+                    flow_id: s.flow_id.clone(),
+                    other_user_id: s.other_user_id.clone(),
+                    state: Passive { other_device_id: device_id!("ALICEOTHER").to_owned() },
+                });
+                ObservableWriteGuard::set(&mut guard, passive);
+            }
+            assert!(request.is_passive());
+
+            if by_them {
+                let content = crate::verification::Cancelled::new(false, CancelCode::User)
+                    .as_content(request.flow_id());
+                request.receive_cancel(bob_id(), &CancelContent::try_from(&content).unwrap());
+            } else {
+                assert!(request.cancel().is_none());
+            }
+            assert!(request.is_cancelled(), "the passive request should have ended");
+            assert!(request.cancel_if_timed_out().is_none());
+        }
     }
 
     #[async_test]

@@ -1,4 +1,5 @@
 `VerificationRequest::answered_elsewhere()` notes that another device of ours
 took an in-room request up or ended it, which the caller made sure of: the
-request becomes passive, so it can no longer be accepted, and neither a cancel
-nor its timing out sends anything into the room.
+request ends as cancelled with `m.accepted`, also one we accepted that the
+user who asked took up with that device instead, and nothing is sent into the
+room, now or when it would have timed out.

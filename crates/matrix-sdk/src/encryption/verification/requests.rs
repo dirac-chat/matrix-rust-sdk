@@ -117,8 +117,8 @@ impl VerificationRequest {
     }
 
     /// Changed for Dirac: note that another device of ours took the request
-    /// up, or ended it, which the caller made sure of, see
-    /// [`BaseVerificationRequest::answered_elsewhere()`].
+    /// up, or ended it, which the caller made sure of: it ends here, sending
+    /// nothing, see [`BaseVerificationRequest::answered_elsewhere()`].
     pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
         self.inner.answered_elsewhere(device_id)
     }

@@ -1297,6 +1297,35 @@ mod tests {
             .unwrap()
     }
 
+    /// Changed for Dirac: a request another device of ours took up is over
+    /// here: a new request from the same user is not cancelled with it, and
+    /// the next garbage collection drops it, sending nothing.
+    #[async_test]
+    async fn test_request_answered_elsewhere_is_over() {
+        let (machine, bob_store) = verification_machine().await;
+        machine.receive_any_event(&in_room_request_from_bob(alice_id())).await.unwrap();
+        let first = machine.get_request(bob_id(), "$request").unwrap();
+        assert!(first.answered_elsewhere(device_id!("ALICEOTHER")));
+
+        let bob_request = VerificationRequest::new(
+            VerificationCache::new(),
+            bob_store,
+            FlowId::ToDevice("SECOND_FLOW_ID".into()),
+            alice_id(),
+            vec![],
+            None,
+        );
+        let content: OutgoingContent = bob_request.request_to_device().try_into().unwrap();
+        machine.receive_any_event(&wrap_any_to_device_content(bob_id(), content)).await.unwrap();
+        let second = machine.get_request(bob_id(), "SECOND_FLOW_ID").unwrap();
+        assert!(!second.is_cancelled(), "the new request should not be cancelled");
+
+        assert!(machine.garbage_collect().is_empty());
+        assert!(sent_by(&machine).is_empty());
+        assert!(machine.get_request(bob_id(), "$request").is_none());
+        assert!(machine.get_request(bob_id(), "SECOND_FLOW_ID").is_some());
+    }
+
     #[async_test]
     async fn test_in_room_verification_request_for_us() {
         let (machine, _) = verification_machine().await;
