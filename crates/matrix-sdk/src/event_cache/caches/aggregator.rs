@@ -144,27 +144,38 @@ pub async fn aggregate_timeline_and_read_receipts_for_threads<'sync, 'state>(
                 // Otherwise, this event might be a redaction that applies to a thread.
                 else if let Some(redaction_target) =
                     extract_redaction_target(event.raw(), redaction_rules)
-                    && match &maybe_room {
-                        Some(room) => room.find_event(&redaction_target).await?.is_some(),
-                        None => false,
+                    && let Some((_location, target)) = match &maybe_room {
+                        Some(room) => room.find_event(&redaction_target).await?,
+                        None => None,
                     }
                 {
                     // The redacted event exists (in the room, because it
-                    // contains _all_ the events) **but** the event has been
-                    // redacted (in the room). It's no more possible to extract
-                    // its thread root (because this information has been
-                    // removed).
-                    //
-                    // But we need to know if the event is part of a thread to
-                    // apply the redaction in the thread too. No other choice
-                    // than doing a full search…
+                    // contains _all_ the events). If it is not redacted there
+                    // yet, it says which thread it is in.
+                    let mut associated_thread_root = extract_thread_root(target.raw());
 
-                    let mut associated_thread_root = None;
-
-                    for thread in existing_threads.values() {
-                        if thread.find_event(&redaction_target).await?.is_some() {
-                            associated_thread_root = Some(thread.thread_id.clone());
-                            break;
+                    // Otherwise the event has been redacted (in the room), and
+                    // it's no more possible to extract its thread root
+                    // (because this information has been removed). But we need
+                    // to know if the event is part of a thread to apply the
+                    // redaction in the thread too. No other choice than doing
+                    // a full search… of each thread's loaded events only: the
+                    // store is shared by all the threads of the room, so a
+                    // lookup there finds the event whichever thread is asked,
+                    // and the redaction would go to a thread that does not
+                    // hold it, leaving the copy of the one that does as it
+                    // was. An event no thread holds in memory is redacted in
+                    // the store by the room.
+                    if associated_thread_root.is_none() {
+                        for thread in existing_threads.values() {
+                            if thread
+                                .thread_linked_chunk()
+                                .revents()
+                                .any(|(_, event)| event.event_id() == Some(&redaction_target))
+                            {
+                                associated_thread_root = Some(thread.thread_id.clone());
+                                break;
+                            }
                         }
                     }
 
