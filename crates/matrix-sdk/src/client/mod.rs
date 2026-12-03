@@ -295,6 +295,10 @@ pub(crate) struct ClientLocks {
     /// making encrypted (see [`Client::expect_room_encryption`]).
     pub(crate) encryption_expected: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
 
+    /// Changed for Dirac: set once `ClientLocks::encryption_expected` holds what
+    /// the store kept of it, and held while it is written to the store.
+    pub(crate) encryption_expected_stored: Mutex<bool>,
+
     /// Changed for Dirac: by room, how many writes of its encryption state
     /// event are on their way (see [`Client::begin_encryption_write`]).
     pub(crate) encryption_writes: std::sync::Mutex<BTreeMap<OwnedRoomId, usize>>,
@@ -4187,13 +4191,88 @@ impl Client {
 
     /// Changed for Dirac: says that the room is, or is about to be,
     /// encrypted because this client made it so (created it with
-    /// encryption, or is turning encryption on). Until the homeserver
-    /// confirms it, nothing is sent to the room in plaintext: a send fails
+    /// encryption, or turned encryption on). Until its encryption event is
+    /// known here, nothing is sent to the room in plaintext: a send fails
     /// with [`Error::EncryptionStateUnconfirmed`], which the send queue
-    /// retries. Held for as long as the client runs.
-    pub fn expect_room_encryption(&self, room_id: &RoomId) {
-        if let Ok(mut expected) = self.locks().encryption_expected.lock() {
-            expected.insert(room_id.to_owned());
+    /// retries.
+    ///
+    /// Kept in the store, so that it also holds after a restart for what is
+    /// still queued: loaded before the first send decides.
+    pub async fn expect_room_encryption(&self, room_id: &RoomId) {
+        let mut stored = self.locks().encryption_expected_stored.lock().await;
+        self.load_expected_room_encryption(&mut stored).await;
+        let inserted = self
+            .locks()
+            .encryption_expected
+            .lock()
+            .map(|mut expected| expected.insert(room_id.to_owned()))
+            .unwrap_or(false);
+        if inserted {
+            self.store_expected_room_encryption().await;
+        }
+    }
+
+    /// Changed for Dirac: the room's encryption event is known here: it is
+    /// no longer expected (see [`Client::expect_room_encryption`]).
+    pub(crate) async fn room_encryption_known(&self, room_id: &RoomId) {
+        let mut stored = self.locks().encryption_expected_stored.lock().await;
+        self.load_expected_room_encryption(&mut stored).await;
+        let removed = self
+            .locks()
+            .encryption_expected
+            .lock()
+            .map(|mut expected| expected.remove(room_id))
+            .unwrap_or(false);
+        if removed {
+            self.store_expected_room_encryption().await;
+        }
+    }
+
+    /// Changed for Dirac: makes sure the rooms the store kept as expected to
+    /// be encrypted are known (see [`Client::expect_room_encryption`]).
+    pub(crate) async fn expected_room_encryption_loaded(&self) {
+        let mut stored = self.locks().encryption_expected_stored.lock().await;
+        self.load_expected_room_encryption(&mut stored).await;
+    }
+
+    /// The store key of [`Client::expect_room_encryption`].
+    const EXPECTED_ROOM_ENCRYPTION_KEY: &[u8] = b"dirac.expected_room_encryption";
+
+    async fn load_expected_room_encryption(&self, loaded: &mut bool) {
+        if *loaded {
+            return;
+        }
+        match self.state_store().get_custom_value(Self::EXPECTED_ROOM_ENCRYPTION_KEY).await {
+            Ok(value) => {
+                let rooms: Vec<OwnedRoomId> =
+                    value.and_then(|value| serde_json::from_slice(&value).ok()).unwrap_or_default();
+                if let Ok(mut expected) = self.locks().encryption_expected.lock() {
+                    expected.extend(rooms);
+                }
+                *loaded = true;
+            }
+            Err(error) => warn!(%error, "could not load the rooms expected to be encrypted"),
+        }
+    }
+
+    async fn store_expected_room_encryption(&self) {
+        let rooms: Vec<OwnedRoomId> = self
+            .locks()
+            .encryption_expected
+            .lock()
+            .map(|expected| expected.iter().cloned().collect())
+            .unwrap_or_default();
+        let result = match serde_json::to_vec(&rooms) {
+            Ok(value) => self
+                .state_store()
+                .set_custom_value(Self::EXPECTED_ROOM_ENCRYPTION_KEY, value)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = result {
+            warn!(%error, "could not store the rooms expected to be encrypted");
         }
     }
 
@@ -4779,8 +4858,8 @@ pub struct EncryptionWriteGuard {
 impl EncryptionWriteGuard {
     /// The homeserver took the write: the room is expected to be encrypted
     /// from now on.
-    pub fn succeeded(mut self) {
-        self.client.expect_room_encryption(&self.room_id);
+    pub async fn succeeded(mut self) {
+        self.client.expect_room_encryption(&self.room_id).await;
         self.ended = true;
     }
 
@@ -4829,8 +4908,8 @@ impl EncryptedCreateGuard {
     /// The room was created: it is expected to be encrypted from now on
     /// ([`Client::expect_room_encryption`]), and the sends waiting for the
     /// creation are decided.
-    pub fn created(mut self, room_id: &RoomId) {
-        self.client.expect_room_encryption(room_id);
+    pub async fn created(mut self, room_id: &RoomId) {
+        self.client.expect_room_encryption(room_id).await;
         self.created = true;
     }
 }

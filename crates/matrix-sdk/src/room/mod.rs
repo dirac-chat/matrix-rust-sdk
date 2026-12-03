@@ -1185,9 +1185,12 @@ impl Room {
     async fn decide_encryption_state(&self, always_ask: bool) -> Result<SendingEncryption> {
         /// How long a send waits for an encrypted room being created.
         const CREATE_DEADLINE: Duration = Duration::from_secs(20);
+        // What an earlier run expected to be encrypted counts from the first
+        // send on.
+        self.client.expected_room_encryption_loaded().await;
         let mut decision = self.sending_encryption();
         if let Some(encrypted) = decision.filter(|decision| decision.is_encrypted()) {
-            return Ok(encrypted);
+            return Ok(self.known_as(encrypted).await);
         }
         if always_ask || decision.is_none() {
             self.ask_encryption_state().await?;
@@ -1208,7 +1211,17 @@ impl Room {
                 decision = self.sending_encryption();
             }
         }
-        decision.ok_or(Error::EncryptionStateUnconfirmed)
+        let decision = decision.ok_or(Error::EncryptionStateUnconfirmed)?;
+        Ok(self.known_as(decision).await)
+    }
+
+    /// Changed for Dirac: a room known here as encrypted is no longer
+    /// expected to be (see [`Client::expect_room_encryption`]).
+    async fn known_as(&self, decision: SendingEncryption) -> SendingEncryption {
+        if decision.is_encrypted() && self.client.expects_room_encryption(self.room_id()) {
+            self.client.room_encryption_known(self.room_id()).await;
+        }
+        decision
     }
 
     /// Changed for Dirac: how something goes to the room as far as is known
@@ -2478,7 +2491,7 @@ impl Room {
             // that may have been taken keeps it so.
             let writing = self.client.begin_encryption_write(self.room_id());
             match self.send_state_event(content).await {
-                Ok(_) => writing.succeeded(),
+                Ok(_) => writing.succeeded().await,
                 Err(error) => {
                     writing.failed(&error);
                     return Err(error);

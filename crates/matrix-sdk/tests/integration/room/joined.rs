@@ -845,7 +845,7 @@ async fn test_room_message_send_waits_for_an_encrypted_create_in_flight() {
         .expect(1)
         .mount()
         .await;
-    creating.created(room_id);
+    creating.created(room_id).await;
     sending.await.unwrap().unwrap();
     let sent = sent.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
@@ -1039,12 +1039,59 @@ async fn test_room_message_send_waits_for_an_expected_encryption() {
     let mock = MatrixMockServer::new().await;
     let client = mock.client_builder().build().await;
     let room = mock.sync_default_joined_room(&client).await;
-    client.expect_room_encryption(room.room_id());
+    client.expect_room_encryption(room.room_id()).await;
 
     mock.mock_room_state_encryption().plain().mount().await;
     mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
     let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
     assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+}
+
+// Changed for Dirac: a room this client made encrypted is still expected to
+// be after a restart, until its encryption event is known here: what is still
+// queued for it never goes out in plaintext on a "not found" from the
+// homeserver.
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_expected_encryption_holds_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MatrixMockServer::new().await;
+    let room_id = {
+        let client = mock
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+            .build()
+            .await;
+        let room = mock.sync_default_joined_room(&client).await;
+        client.expect_room_encryption(room.room_id()).await;
+        room.room_id().to_owned()
+    };
+
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+        .build()
+        .await;
+    let room = client.get_room(&room_id).expect("the room is in the store");
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
+    let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
+    assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+
+    // Once its encryption is known here, it is no longer kept.
+    mock.verify_and_reset().await;
+    mock.mock_room_state_encryption().encrypted().mount().await;
+    assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
+    assert!(!client.expects_room_encryption(&room_id));
+    drop(client);
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+        .build()
+        .await;
+    let room = client.get_room(&room_id).unwrap();
+    assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
+    assert!(!client.expects_room_encryption(&room_id));
 }
 
 // Changed for Dirac: turning encryption on with a write whose answer is lost
@@ -1099,7 +1146,7 @@ async fn test_a_failed_encryption_write_keeps_the_room_protected() {
     // Two writes at once.
     let taken = client.begin_encryption_write(&room_id);
     let refused = client.begin_encryption_write(&room_id);
-    taken.succeeded();
+    taken.succeeded().await;
     refused.refused();
     assert!(client.expects_room_encryption(&room_id));
 }
