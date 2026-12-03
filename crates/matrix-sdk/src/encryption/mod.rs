@@ -2855,9 +2855,10 @@ impl Encryption {
     /// asked for it, and commit the reset once it takes them.
     ///
     /// A question of the homeserver goes back to the caller, and the reset
-    /// stays pending, to be uploaded again with the answer. A refusal for
-    /// good notes that the homeserver took none of its keys, so that a new
-    /// identity can be set up. Without an answer, the reset stays pending.
+    /// stays pending, to be uploaded again with the answer. A refusal of this
+    /// upload says nothing of the earlier one, which may have reached the
+    /// homeserver all the same: the reset stays pending as it was, also
+    /// without an answer.
     async fn resume_reset_upload(
         &self,
         olm: &OlmMachine,
@@ -2873,9 +2874,6 @@ impl Encryption {
             Ok(_) => self.commit_reset(olm, pending, None, upload).await,
             Err(error) => {
                 drop(upload);
-                if error.as_uiaa_response().is_none() && is_final_refusal(&error) {
-                    pending.mark_refused().await?;
-                }
                 Err(error.into())
             }
         }

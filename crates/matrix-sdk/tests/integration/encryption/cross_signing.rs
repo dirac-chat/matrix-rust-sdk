@@ -1351,6 +1351,57 @@ async fn test_first_identity_uploads_a_reset_that_never_arrived_again() {
     assert!(!has_pending_reset(&client).await);
 }
 
+/// Changed for Dirac: an account without an identity resets it, and the app
+/// stops before the answer to the upload of the keys comes. Started again,
+/// the homeserver has no identity of ours, and refuses the keys when they are
+/// uploaded again. The first upload may have reached the homeserver all the
+/// same: the reset stays pending, and the next setup uploads its keys again
+/// instead of setting up another identity, which would replace them.
+#[async_test]
+async fn test_refused_upload_of_a_pending_reset_again_keeps_it() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let pending = {
+        let client = alice_on_disk(&server, dir.path()).await;
+        server.mock_sync().ok_and_run(&client, |_| {}).await;
+        let lost = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(lost.matcher())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let reset =
+            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
+                .await;
+        assert!(reset.is_err(), "the reset should still wait for its answer");
+        pending_master_key(&client).await.expect("the reset should be pending")
+    };
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    let refused = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(refused.matcher())
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "errcode": "M_INVALID_PARAM",
+            "error": "Refused",
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+    assert_eq!(pending_master_key(&client).await, Some(pending.clone()));
+
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, pending);
+    assert!(!has_pending_reset(&client).await);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query
