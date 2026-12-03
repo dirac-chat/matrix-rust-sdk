@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 
+use futures_core::Stream;
 use itertools::Itertools;
 #[cfg(feature = "experimental-send-custom-to-device")]
 use matrix_sdk_common::deserialized_responses::WithheldCode;
@@ -59,7 +60,6 @@ use ruma::{
 };
 use serde::Serialize;
 use serde_json::{Value, value::to_raw_value};
-use futures_core::Stream;
 use tokio::sync::Mutex;
 use tracing::{
     Span, debug, enabled, error,
@@ -812,7 +812,10 @@ impl OlmMachine {
         // `bootstrap_cross_signing()` on `account` if a sync task is already
         // running (which locks `account`), or we will deadlock in
         // `upload_device_keys()` which locks private identity again.
-        let identity = self.inner.user_identity.lock().await.clone();
+        // Changed for Dirac: a copy that shares no key with the installed
+        // identity, so that an answer clearing or replacing it meanwhile
+        // leaves what is kept, uploaded and signed below one identity.
+        let identity = self.own_identity_copy().await?;
 
         let mut requests = if reset || identity.is_empty().await {
             let handle = self.reset_cross_signing().await?;
@@ -894,8 +897,18 @@ impl OlmMachine {
     /// Changed for Dirac: keep the installed cross-signing identity in the
     /// kept set, see `identities::kept`, before an upload of it goes out.
     pub async fn keep_own_identity(&self) -> Result<(), CryptoStoreError> {
-        let identity = self.inner.user_identity.lock().await.clone();
+        let identity = self.own_identity_copy().await?;
         kept::keep(&self.inner.store, &identity).await
+    }
+
+    /// Changed for Dirac: a copy of the installed cross-signing identity
+    /// that shares no key with it, read in one step under its lock: a clone
+    /// shares the keys, which a change of the installed identity changes in
+    /// the clone too.
+    async fn own_identity_copy(&self) -> Result<PrivateCrossSigningIdentity, CryptoStoreError> {
+        let pickle = self.inner.user_identity.lock().await.pickle().await;
+        PrivateCrossSigningIdentity::from_pickle(pickle)
+            .map_err(|error| CryptoStoreError::Backend(Box::new(error)))
     }
 
     /// Changed for Dirac: note that an upload of the kept identity with the
@@ -2426,7 +2439,8 @@ impl OlmMachine {
 
         let gossip = &self.inner.key_request_machine;
         let asked = gossip.request_secrets_anew(secrets.clone()).await?;
-        let skipped: Vec<_> = secrets.into_iter().filter(|secret| !asked.contains(secret)).collect();
+        let skipped: Vec<_> =
+            secrets.into_iter().filter(|secret| !asked.contains(secret)).collect();
         let wait = gossip.secrets_anew_wait(&skipped).await;
 
         Ok((asked, wait))

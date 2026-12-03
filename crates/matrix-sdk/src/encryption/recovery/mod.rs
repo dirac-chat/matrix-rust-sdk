@@ -874,8 +874,7 @@ impl Recovery {
             Some(RecoveryError::KeyChangeSuperseded)
         } else if !store.reads_everything_of(&change.old, &secrets).await? {
             Some(RecoveryError::StagedKeyIncomplete)
-        } else if self.client.encryption().backups().current_version_id().await? != change.backup
-        {
+        } else if self.client.encryption().backups().current_version_id().await? != change.backup {
             Some(RecoveryError::BackupChangedElsewhere)
         } else {
             None

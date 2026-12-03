@@ -38,9 +38,11 @@
 //!    came from recovery or another device: an answer that serves another
 //!    identity, a reset, or keys imported over it ([`keep_before_import()`]).
 //!    Nothing that held private keys is dropped by what an answer serves.
-//!    The keys of one identity kept twice, say once whole and once in part,
-//!    are one entry with every key of both; two copies whose keys cannot be
-//!    put together stay two entries. A setup or reset that makes the keys
+//!    Copies are never put together: a copy whose keys an entry holds adds
+//!    nothing, one with the same master key and every key of an entry takes
+//!    its place, and any other is an entry of its own. Of the entries that
+//!    hold keys of an identity an answer serves, the one with the most keys
+//!    is put in use. A setup or reset that makes the keys
 //!    keeps them in the same step, before the request that uploads them
 //!    exists, so the identity kept is the one uploaded.
 //! 2. **Decided on every answer.** On every `/keys/query` answer about the
@@ -133,10 +135,9 @@
 
 use std::time::Duration;
 
-use ruma::{MilliSecondsSinceUnixEpoch, events::secret::request::SecretName};
+use ruma::MilliSecondsSinceUnixEpoch;
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
-use zeroize::Zeroizing;
+use tracing::{debug, info};
 
 use crate::{
     CryptoStoreError, OwnUserIdentityData,
@@ -246,23 +247,6 @@ impl Parts {
             && has(&self.user_signing, &other.user_signing)
     }
 
-    /// Whether two sets of private keys belong to the same identity: they
-    /// share a key, and no key of one is another key in the other's place.
-    fn same_identity(&self, other: &Parts) -> bool {
-        fn shared(a: &Option<String>, b: &Option<String>) -> bool {
-            a.is_some() && a == b
-        }
-        fn clash(a: &Option<String>, b: &Option<String>) -> bool {
-            a.is_some() && b.is_some() && a != b
-        }
-        (shared(&self.master, &other.master)
-            || shared(&self.self_signing, &other.self_signing)
-            || shared(&self.user_signing, &other.user_signing))
-            && !clash(&self.master, &other.master)
-            && !clash(&self.self_signing, &other.self_signing)
-            && !clash(&self.user_signing, &other.user_signing)
-    }
-
     /// The master key, unpadded base64.
     pub(crate) fn master(&self) -> Option<&str> {
         self.master.as_deref()
@@ -356,10 +340,12 @@ async fn with_parts(
     out
 }
 
-/// Keep `identity`, unless it holds no private key or is kept already. An
-/// entry of the same identity takes the keys it lacks from `identity`, and
-/// keeps its time and completion: no key either holds is dropped, also when
-/// each holds one the other does not.
+/// Keep `identity`, unless it holds no private key or an entry holds its
+/// keys already. An entry with the same master key whose keys `identity`
+/// holds takes its keys, and keeps its time and completion; any other copy is
+/// kept beside the entries there are. Copies are never put together: the
+/// entry with the most keys of an identity an answer serves is the one put
+/// in use, see [`find()`].
 pub(crate) async fn keep(
     store: &Store,
     identity: &PrivateCrossSigningIdentity,
@@ -373,70 +359,30 @@ pub(crate) async fn keep(
     let _lock = wrapper.lock_kept_identities().await;
     let mut entries = with_parts(load(store).await?).await;
 
-    let new_entry = |identity| Entry { identity, kept: now(), completed: None };
-    match entries.iter().position(|(_, kept, _)| kept.same_identity(&parts)) {
-        Some(i) if entries[i].1.holds(&parts) => return Ok(()),
-        Some(i) if parts.holds(&entries[i].1) => {
+    if entries.iter().any(|(_, kept, identity)| identity.is_some() && kept.holds(&parts)) {
+        return Ok(());
+    }
+    let grows = entries.iter().position(|(_, kept, identity)| {
+        identity.is_some()
+            && kept.master().is_some()
+            && kept.master() == parts.master()
+            && parts.holds(kept)
+    });
+    match grows {
+        Some(i) => {
             let (entry, kept, _) = &mut entries[i];
             entry.identity = identity.pickle().await;
             *kept = parts;
         }
-        // Each holds a key the other lacks: the entry takes the ones it lacks,
-        // or, if it cannot, `identity` is kept beside it.
-        Some(i) => {
-            let merged = match &mut entries[i] {
-                (entry, kept, Some(kept_identity)) => {
-                    let added = add_missing_keys(kept_identity, identity).await;
-                    if added {
-                        entry.identity = kept_identity.pickle().await;
-                        *kept = Parts::of(kept_identity).await;
-                    }
-                    added
-                }
-                _ => false,
-            };
-            if !merged {
-                entries.push((new_entry(identity.pickle().await), parts, None));
-            }
-        }
         None => {
             debug!(master_key = ?parts.master(), "Keeping a cross-signing identity");
-            entries.push((new_entry(identity.pickle().await), parts, None));
+            let entry = Entry { identity: identity.pickle().await, kept: now(), completed: None };
+            entries.push((entry, parts, None));
         }
     }
 
     let entries: Vec<Entry> = entries.into_iter().map(|(entry, _, _)| entry).collect();
     save(store, &entries).await
-}
-
-/// Gives `kept` the private keys of `more`, an identity with the same public
-/// keys, that it lacks. Returns whether it took them.
-async fn add_missing_keys(
-    kept: &PrivateCrossSigningIdentity,
-    more: &PrivateCrossSigningIdentity,
-) -> bool {
-    let mut missing: [Option<Zeroizing<String>>; 3] = Default::default();
-    for (slot, name) in missing.iter_mut().zip([
-        SecretName::CrossSigningMasterKey,
-        SecretName::CrossSigningSelfSigningKey,
-        SecretName::CrossSigningUserSigningKey,
-    ]) {
-        if kept.export_secret(&name).await.map(Zeroizing::new).is_none() {
-            *slot = more.export_secret(&name).await.map(Zeroizing::new);
-        }
-    }
-    let [master, self_signing, user_signing] = &missing;
-    let added = kept
-        .import_secrets_unchecked(
-            master.as_deref().map(String::as_str),
-            self_signing.as_deref().map(String::as_str),
-            user_signing.as_deref().map(String::as_str),
-        )
-        .await;
-    if let Err(error) = &added {
-        warn!(?error, "Couldn't add the keys an identity lacks to the one kept");
-    }
-    added.is_ok()
 }
 
 /// Keep the installed `identity` before keys imported from recovery, another
@@ -464,12 +410,18 @@ pub(crate) async fn complete(store: &Store, master_key: &str) -> Result<(), Cryp
     let _lock = wrapper.lock_kept_identities().await;
     let mut entries = with_parts(load(store).await?).await;
 
-    let Some((entry, _, _)) =
-        entries.iter_mut().find(|(_, parts, _)| parts.master() == Some(master_key))
-    else {
+    // Every copy of the identity kept: the one put in use is any of them.
+    let completed = now();
+    let mut found = false;
+    for (entry, _, _) in
+        entries.iter_mut().filter(|(_, parts, _)| parts.master() == Some(master_key))
+    {
+        entry.completed = Some(completed);
+        found = true;
+    }
+    if !found {
         return Ok(());
-    };
-    entry.completed = Some(now());
+    }
 
     let entries: Vec<Entry> = entries.into_iter().map(|(entry, _, _)| entry).collect();
     save(store, &entries).await
@@ -538,8 +490,8 @@ pub(crate) async fn settle(store: &Store, master_key: &str) -> Result<(), Crypto
 
     let Some(completed) = entries
         .iter()
-        .find(|(_, parts, _)| parts.master() == Some(master_key))
-        .and_then(|(entry, _, _)| entry.completed)
+        .filter(|(_, parts, _)| parts.master() == Some(master_key))
+        .find_map(|(entry, _, _)| entry.completed)
     else {
         return Ok(());
     };
@@ -578,7 +530,7 @@ mod tests {
     use matrix_sdk_test::async_test;
     use ruma::{device_id, events::secret::request::SecretName, user_id};
 
-    use super::{Parts, find, keep};
+    use super::{Parts, find, keep, load};
     use crate::{OlmMachine, olm::PrivateCrossSigningIdentity};
 
     fn parts(master: Option<&str>, ssk: Option<&str>, usk: Option<&str>) -> Parts {
@@ -630,9 +582,11 @@ mod tests {
     }
 
     /// Two copies of one identity, each with a private key the other lacks,
-    /// are kept one after the other: the entry holds every key of both.
+    /// are kept as two entries, never put together: the one with the most
+    /// keys is the one an answer puts in use. A copy with fewer keys adds
+    /// nothing, and one with every key of an entry takes its place.
     #[async_test]
-    async fn test_keeping_two_copies_of_one_identity_keeps_every_key_of_both() {
+    async fn test_two_copies_of_one_identity_are_kept_apart() {
         let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
         let store = machine.store();
         let full = PrivateCrossSigningIdentity::new(store.user_id().to_owned());
@@ -650,22 +604,16 @@ mod tests {
         .await;
         keep(store, &one).await.unwrap();
         keep(store, &other).await.unwrap();
-
+        assert_eq!(load(store).await.unwrap().len(), 2, "both copies, as they are");
         let found = find(store, &served).await.unwrap().expect("the identity is kept");
-        assert_eq!(found.parts.count(), 3, "{:?}", found.parts);
-        assert_eq!(found.parts, Parts::served(&served));
+        assert_eq!(found.parts.count(), 2, "{:?}", found.parts);
 
-        // A copy with fewer keys takes none away.
         keep(store, &with_keys(&full, &[SecretName::CrossSigningMasterKey]).await).await.unwrap();
-        let found = find(store, &served).await.unwrap().expect("the identity is kept");
-        assert_eq!(found.parts.count(), 3);
-    }
+        assert_eq!(load(store).await.unwrap().len(), 2, "a copy with fewer keys adds nothing");
 
-    #[test]
-    fn the_same_identity_shares_a_key_and_clashes_in_none() {
-        let full = parts(Some("M"), Some("S"), Some("U"));
-        assert!(full.same_identity(&parts(None, Some("S"), None)));
-        assert!(!full.same_identity(&parts(Some("M"), Some("X"), None)));
-        assert!(!full.same_identity(&parts(Some("N"), None, None)));
+        keep(store, &full).await.unwrap();
+        assert_eq!(load(store).await.unwrap().len(), 2, "the whole copy takes one's place");
+        let found = find(store, &served).await.unwrap().expect("the identity is kept");
+        assert_eq!(found.parts, Parts::served(&served));
     }
 }
