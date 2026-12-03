@@ -143,6 +143,14 @@ async fn test_reset_cross_signing_resets_verification() {
     let device_id = owned_device_id!("AliceDevice2");
     let alice2 = server.client_builder_for_crypto_end_to_end(&user_id, &device_id).build().await;
 
+    // Changed for Dirac: the second device knows the identity it replaces
+    // before it bootstraps its own. An answer that serves an identity this
+    // device did not make, taken in once its reset has begun, ends the reset
+    // as a conflict, see `identities::kept`.
+    alice2.encryption().wait_for_e2ee_initialization_tasks().await;
+    let first = alice2.encryption().request_user_identity(&user_id).await.unwrap();
+    assert!(first.is_some(), "the second device knows the first identity");
+
     // Have Alice bootstrap cross-signing again, this time on her second device.
     bootstrap_cross_signing(&alice2).await;
 
