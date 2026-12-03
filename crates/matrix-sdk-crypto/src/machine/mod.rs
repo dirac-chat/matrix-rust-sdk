@@ -1597,7 +1597,23 @@ impl OlmMachine {
     /// [`OlmMachine::query_keys_for_users`], sending the request, and
     /// processing the response with [`OlmMachine::mark_request_as_sent`].
     pub async fn receive_verification_event(&self, event: &AnyMessageLikeEvent) -> StoreResult<()> {
-        self.inner.verification_machine.receive_any_event(event).await?;
+        self.receive_verification_event_from(event, None).await
+    }
+
+    /// Changed for Dirac: as [`OlmMachine::receive_verification_event()`],
+    /// for a room event in our own name that the caller tied to a device of
+    /// ours, see [`own_sending_device()`]: another device's answer, cancel or
+    /// done ends a request from another user here, in the order the events
+    /// come, and this device's own answer coming back makes a later one from
+    /// another device the spare one.
+    ///
+    /// [`own_sending_device()`]: crate::verification::own_sending_device
+    pub async fn receive_verification_event_from(
+        &self,
+        event: &AnyMessageLikeEvent,
+        own_device: Option<&DeviceId>,
+    ) -> StoreResult<()> {
+        self.inner.verification_machine.receive_any_event_from(event, own_device).await?;
 
         // Changed for Dirac: a request from a device whose keys we don't have
         // waits for them; ask for them.
@@ -1725,6 +1741,12 @@ impl OlmMachine {
     /// Get all the verification requests of a given user.
     pub fn get_verification_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.inner.verification_machine.get_requests(user_id)
+    }
+
+    /// Changed for Dirac: the requests other users sent in a room that are
+    /// still going on here, shown or not.
+    pub fn open_room_verification_requests(&self) -> Vec<VerificationRequest> {
+        self.inner.verification_machine.open_room_requests()
     }
 
     // Changed for Dirac: so that no request another device sends is missed,

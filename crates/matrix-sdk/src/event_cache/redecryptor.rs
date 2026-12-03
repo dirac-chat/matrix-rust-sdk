@@ -755,8 +755,14 @@ impl EventCacheInner {
                 if let Some(client) = room.as_ref().map(|room| room.client())
                     && let Ok(AnyTimelineEvent::MessageLike(event)) =
                         decrypted_event.event.deserialize()
-                    && let Err(error) =
-                        client.encryption().receive_late_verification_event(&event).await
+                    && let Err(error) = client
+                        .encryption()
+                        .receive_late_verification_event(
+                            &event,
+                            Some(&decrypted_event.encryption_info),
+                            false,
+                        )
+                        .await
                 {
                     warn!(?error, "Failed to take in a verification event decrypted late");
                 }

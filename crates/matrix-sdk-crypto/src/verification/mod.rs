@@ -25,10 +25,15 @@ use std::{collections::HashMap, ops::Deref, sync::Arc};
 
 use as_variant::as_variant;
 use event_enums::OutgoingContent;
+use matrix_sdk_common::deserialized_responses::{
+    EncryptionInfo, VerificationLevel, VerificationState,
+};
 pub use machine::VerificationMachine;
 #[cfg(feature = "qrcode")]
 pub use qrcode::{QrVerification, QrVerificationState, ScanError};
-pub use requests::{VerificationRequest, VerificationRequestState};
+pub use requests::{
+    ElsewhereAction, EndedElsewhere, VerificationRequest, VerificationRequestState,
+};
 #[cfg(feature = "qrcode")]
 use ruma::events::key::verification::done::{
     KeyVerificationDoneEventContent, ToDeviceKeyVerificationDoneEventContent,
@@ -289,18 +294,49 @@ impl Verification {
         }
     }
 
-    /// Changed for Dirac: cancels with the code that says why.
-    #[cfg(feature = "qrcode")]
-    pub(crate) fn cancel_with_code(
-        &self,
-        code: CancelCode,
-    ) -> Option<OutgoingVerificationRequest> {
+    /// Changed for Dirac: cancels the method alone, leaving its request to
+    /// the caller, who holds the request's lock, see the lock order in
+    /// `requests`.
+    pub(crate) fn cancel_alone(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
         match self {
-            Verification::SasV1(v) => v.cancel_with_code(code),
+            Verification::SasV1(v) => v.cancel_alone(code),
             #[cfg(feature = "qrcode")]
-            Verification::QrV1(v) => v.cancel_with_code(code),
+            Verification::QrV1(v) => v.cancel_alone(code),
         }
     }
+}
+
+/// Changed for Dirac: the device of ours that sent a room event of a
+/// verification in our own name, `own_user`, as far as it can be told: the
+/// event was decrypted with a room key that device sent us, naming that
+/// device if it names one (`named`, as a ready or a start does), and its
+/// sender checks out; or it is a plaintext event in a room known not to be
+/// encrypted (`plaintext_room`) that names the device. The homeserver could
+/// make up a plaintext event in our name in an encrypted room: that one
+/// counts for nothing. See `VerificationMachine::receive_any_event_from()`.
+pub fn own_sending_device<'a>(
+    own_user: &UserId,
+    sender: &UserId,
+    encryption_info: Option<&'a EncryptionInfo>,
+    plaintext_room: bool,
+    named: Option<&'a DeviceId>,
+) -> Option<&'a DeviceId> {
+    if sender != own_user {
+        return None;
+    }
+    let Some(info) = encryption_info else {
+        return named.filter(|_| plaintext_room);
+    };
+    let device = info.sender_device.as_deref()?;
+    let checks_out = *info.sender == *sender
+        && named.is_none_or(|named| named == device)
+        && !matches!(
+            info.verification_state,
+            VerificationState::Unverified(
+                VerificationLevel::None(_) | VerificationLevel::MismatchedSender
+            )
+        );
+    checks_out.then_some(device)
 }
 
 impl From<Sas> for Verification {

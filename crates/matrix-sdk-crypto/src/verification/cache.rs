@@ -18,8 +18,6 @@ use std::{collections::BTreeMap, sync::Arc};
 use as_variant::as_variant;
 use matrix_sdk_common::locks::RwLock as StdRwLock;
 use ruma::{DeviceId, OwnedTransactionId, OwnedUserId, TransactionId, UserId};
-#[cfg(feature = "qrcode")]
-use tracing::debug;
 use tracing::{trace, warn};
 
 use super::{FlowId, Sas, Verification, event_enums::OutgoingContent};
@@ -77,7 +75,23 @@ impl VerificationCache {
     /// Add a new `Verification` object to the cache, this will cancel any
     /// duplicates we have going on, including the newly inserted one, with a
     /// given user.
+    ///
+    /// Changed for Dirac: they are cancelled once the cache's lock is
+    /// released, see [`VerificationCache::insert_conflicting()`].
     pub fn insert(&self, verification: impl Into<Verification>) {
+        let verification = verification.into();
+        let conflicts = self.insert_conflicting(verification.clone());
+        self.cancel_conflicts(Some(&verification), conflicts);
+    }
+
+    /// Changed for Dirac: add a new `Verification` object to the cache, and
+    /// return the verifications going on with the same user, which it
+    /// conflicts with. Nothing is cancelled here: cancelling one takes the
+    /// lock of its request, which is never taken under the cache's, see the
+    /// lock order in `verification::requests`. The caller cancels them, and
+    /// the new one, once it holds no lock, or the new one alone under the
+    /// lock of its own request.
+    pub fn insert_conflicting(&self, verification: impl Into<Verification>) -> Vec<Verification> {
         let verification = verification.into();
 
         let mut verification_write_guard = self.inner.verification.write();
@@ -87,57 +101,49 @@ impl VerificationCache {
         // Cancel all the old verifications as well as the new one we have for
         // this user if someone tries to have two verifications going on at
         // once.
-        for old_verification in user_verifications.values() {
+        let conflicts: Vec<Verification> = user_verifications
+            .values()
             // Changed for Dirac: one that is over, done or cancelled, is not
             // going on; the next garbage collection drops it.
-            if !old_verification.is_over() {
-                warn!(
-                    user_id = ?verification.other_user(),
-                    old_flow_id = old_verification.flow_id(),
-                    new_flow_id = verification.flow_id(),
-                    "Received a new verification whilst another one with \
-                    the same user is ongoing. Cancelling both verifications"
-                );
-
-                if let Some(r) = old_verification.cancel() {
-                    self.add_request(r.into())
-                }
-
-                if let Some(r) = verification.cancel() {
-                    self.add_request(r.into())
-                }
-            }
+            .filter(|old_verification| !old_verification.is_over())
+            .cloned()
+            .collect();
+        for old_verification in &conflicts {
+            warn!(
+                user_id = ?verification.other_user(),
+                old_flow_id = old_verification.flow_id(),
+                new_flow_id = verification.flow_id(),
+                "Received a new verification whilst another one with \
+                the same user is ongoing. Cancelling both verifications"
+            );
         }
 
         // We still want to add the new verification, in case users want to
         // inspect the verification object a matching `m.key.verification.start`
         // produced.
         user_verifications.insert(verification.flow_id().to_owned(), verification);
+        conflicts
+    }
+
+    /// Changed for Dirac: cancel the verifications `insert_conflicting()`
+    /// found, and the new one if it found any, queueing what they send.
+    /// The caller holds no lock.
+    pub fn cancel_conflicts(&self, new: Option<&Verification>, conflicts: Vec<Verification>) {
+        if conflicts.is_empty() {
+            return;
+        }
+        for old_verification in conflicts {
+            if let Some(r) = old_verification.cancel() {
+                self.add_request(r.into())
+            }
+        }
+        if let Some(r) = new.and_then(Verification::cancel) {
+            self.add_request(r.into())
+        }
     }
 
     pub fn insert_sas(&self, sas: Sas) {
         self.insert(sas);
-    }
-
-    #[cfg(feature = "qrcode")]
-    pub fn insert_qr(&self, qr: QrVerification) {
-        debug!(
-            user_id = ?qr.other_user_id(),
-            flow_id = qr.flow_id().as_str(),
-            "Inserting new QR verification"
-        );
-        self.insert(qr)
-    }
-
-    #[cfg(feature = "qrcode")]
-    pub fn replace_qr(&self, qr: QrVerification) {
-        debug!(
-            user_id = ?qr.other_user_id(),
-            flow_id = qr.flow_id().as_str(),
-            "Replacing existing QR verification"
-        );
-        let verification: Verification = qr.into();
-        self.replace(verification);
     }
 
     #[cfg(feature = "qrcode")]
@@ -163,19 +169,26 @@ impl VerificationCache {
     }
 
     pub fn garbage_collect(&self) -> Vec<OutgoingVerificationRequest> {
-        let verification = &mut self.inner.verification.write();
+        // Changed for Dirac: the comparisons that time out are cancelled once
+        // the cache's lock is released, see the lock order in
+        // `verification::requests`.
+        let comparisons: Vec<Box<Sas>> = {
+            let verification = &mut self.inner.verification.write();
 
-        for user_verification in verification.values_mut() {
-            user_verification.retain(|_, s| !(s.is_done() || s.is_cancelled()));
-        }
+            for user_verification in verification.values_mut() {
+                user_verification.retain(|_, s| !(s.is_done() || s.is_cancelled()));
+            }
 
-        verification.retain(|_, m| !m.is_empty());
+            verification.retain(|_, m| !m.is_empty());
 
-        verification
-            .values()
-            .flat_map(BTreeMap::values)
-            .filter_map(|s| as_variant!(s, Verification::SasV1)?.cancel_if_timed_out())
-            .collect()
+            verification
+                .values()
+                .flat_map(BTreeMap::values)
+                .filter_map(|s| as_variant!(s, Verification::SasV1).cloned())
+                .collect()
+        };
+
+        comparisons.iter().filter_map(|sas| sas.cancel_if_timed_out()).collect()
     }
 
     pub fn get_sas(&self, user_id: &UserId, flow_id: &str) -> Option<Box<Sas>> {

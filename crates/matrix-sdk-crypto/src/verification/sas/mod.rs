@@ -586,11 +586,20 @@ impl Sas {
     ///
     /// [`cancel()`]: #method.cancel
     pub fn cancel_with_code(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
-        let mut guard = self.inner.write();
-
+        // Changed for Dirac: the request first, then the comparison, one after
+        // the other: a request's lock is never taken under a method's, see
+        // the lock order in `verification::requests`.
         if let Some(request) = &self.request_handle {
             request.cancel_with_code(&code);
         }
+        self.cancel_alone(code)
+    }
+
+    /// Changed for Dirac: cancel the comparison alone, leaving its request to
+    /// the caller, who may hold the request's lock, see the lock order in
+    /// `verification::requests`.
+    pub(crate) fn cancel_alone(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
+        let mut guard = self.inner.write();
 
         let sas: InnerSas = (*guard).clone();
         let (sas, content) = match sas {

@@ -295,11 +295,20 @@ impl QrVerification {
     ///
     /// [`cancel()`]: #method.cancel
     pub fn cancel_with_code(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
-        let mut state = self.state.write();
-
+        // Changed for Dirac: the request first, then the code, one after the
+        // other: a request's lock is never taken under a method's, see the
+        // lock order in `verification::requests`.
         if let Some(request) = &self.request_handle {
             request.cancel_with_code(&code);
         }
+        self.cancel_alone(code)
+    }
+
+    /// Changed for Dirac: cancel the verification alone, leaving its request
+    /// to the caller, who may hold the request's lock, see the lock order in
+    /// `verification::requests`.
+    pub(crate) fn cancel_alone(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
+        let mut state = self.state.write();
 
         let new_state = QrState::<Cancelled>::new(true, code);
         let content = new_state.as_content(self.flow_id());

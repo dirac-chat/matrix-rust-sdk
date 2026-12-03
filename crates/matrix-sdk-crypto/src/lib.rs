@@ -116,8 +116,9 @@ pub use store::{
     types::{CrossSigningKeyExport, TrackedUser},
 };
 pub use verification::{
-    AcceptSettings, AcceptedProtocols, CancelInfo, Emoji, EmojiShortAuthString, Sas, SasState,
-    Verification, VerificationRequest, VerificationRequestState, format_emojis,
+    AcceptSettings, AcceptedProtocols, CancelInfo, ElsewhereAction, Emoji, EmojiShortAuthString,
+    EndedElsewhere, Sas, SasState, Verification, VerificationRequest, VerificationRequestState,
+    format_emojis, own_sending_device,
 };
 #[cfg(feature = "qrcode")]
 pub use verification::{QrVerification, QrVerificationState, ScanError};

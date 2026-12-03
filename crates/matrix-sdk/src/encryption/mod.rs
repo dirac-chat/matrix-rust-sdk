@@ -42,6 +42,7 @@ use futures_util::{
 };
 #[cfg(feature = "experimental-send-custom-to-device")]
 use matrix_sdk_base::crypto::CollectStrategy;
+use matrix_sdk_base::deserialized_responses::EncryptionInfo;
 use matrix_sdk_base::{
     StateStoreDataKey, StateStoreDataValue,
     cross_process_lock::{AcquireCrossProcessLockFn, CrossProcessLock, CrossProcessLockError},
@@ -1921,6 +1922,21 @@ impl Encryption {
             .map(|r| VerificationRequest { inner: r, client: self.client.clone() })
     }
 
+    /// Changed for Dirac: the requests other users sent in a room that are
+    /// still going on here, whether the application shows them or not: one
+    /// whose answer from another device of ours could be read only later,
+    /// for instance once its room key came, can be handed over with
+    /// [`Encryption::receive_room_verification_event()`].
+    pub async fn open_room_verification_requests(&self) -> Vec<VerificationRequest> {
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return Vec::new() };
+
+        olm.open_room_verification_requests()
+            .into_iter()
+            .map(|inner| VerificationRequest { inner, client: self.client.clone() })
+            .collect()
+    }
+
     // Changed for Dirac: so that no request another device sends is missed,
     // whichever way it reaches us.
     /// Receive the verification requests other devices send us, as they are
@@ -1963,13 +1979,42 @@ impl Encryption {
     /// and a request gets the checks of one from a sync: one that is too old,
     /// addressed to someone else or from a device whose keys are unknown is
     /// not taken.
+    ///
+    /// Changed for Dirac: also, from any room, an answer, cancel or done in
+    /// the user's own name, with how it was encrypted, `encryption_info`:
+    /// one that another device of the user sent ends the request it answers
+    /// here, as when the sync brings it, see
+    /// [`matrix_sdk_base::crypto::own_sending_device()`]. The application
+    /// can read a request's answers from the homeserver's relations of its
+    /// event, for instance once a room key came, and hand them over, oldest
+    /// first.
     pub async fn receive_room_verification_event(
         &self,
         room_id: &RoomId,
         event: &AnySyncMessageLikeEvent,
+        encryption_info: Option<&EncryptionInfo>,
     ) -> Result<()> {
         let Some(room) = self.client.get_room(room_id) else { return Ok(()) };
         let Some(own) = self.client.user_id() else { return Ok(()) };
+        let own_answer = event.sender() == own
+            && matches!(
+                event,
+                AnySyncMessageLikeEvent::KeyVerificationReady(_)
+                    | AnySyncMessageLikeEvent::KeyVerificationStart(_)
+                    | AnySyncMessageLikeEvent::KeyVerificationCancel(_)
+                    | AnySyncMessageLikeEvent::KeyVerificationDone(_)
+            );
+        if own_answer {
+            let state = room.latest_encryption_state().await?;
+            let plaintext_room = !state.is_encrypted() && !state.is_unknown();
+            return self
+                .receive_late_verification_event(
+                    &event.clone().into_full_event(room_id.to_owned()),
+                    encryption_info,
+                    plaintext_room,
+                )
+                .await;
+        }
         let Some(other) = direct_chat_partner(&room).await? else {
             debug!(%room_id, "Not taking a verification event from the history of a group room");
             return Ok(());
@@ -1989,8 +2034,12 @@ impl Encryption {
         if !allowed {
             return Ok(());
         }
-        self.receive_late_verification_event(&event.clone().into_full_event(room_id.to_owned()))
-            .await
+        self.receive_late_verification_event(
+            &event.clone().into_full_event(room_id.to_owned()),
+            encryption_info,
+            false,
+        )
+        .await
     }
 
     /// Changed for Dirac: hands a verification event that the sync did not
@@ -2000,9 +2049,15 @@ impl Encryption {
     /// decrypt only after its room key arrived; the sync had seen it as
     /// undecryptable, and a request, or a step of a verification under way,
     /// was lost.
+    ///
+    /// `encryption_info` says how the event was encrypted, if it was, and
+    /// `plaintext_room` whether its room is known not to be encrypted, see
+    /// [`matrix_sdk_base::crypto::own_sending_device()`].
     pub(crate) async fn receive_late_verification_event(
         &self,
         event: &AnyMessageLikeEvent,
+        encryption_info: Option<&EncryptionInfo>,
+        plaintext_room: bool,
     ) -> Result<()> {
         if !self.client.base_client().handle_verification_events {
             return Ok(());
@@ -2028,7 +2083,23 @@ impl Encryption {
             let Some(olm) = olm.as_ref() else {
                 return Ok(());
             };
-            olm.receive_verification_event(event).await?;
+            let named = match event {
+                AnyMessageLikeEvent::KeyVerificationReady(MessageLikeEvent::Original(e)) => {
+                    Some(&*e.content.from_device)
+                }
+                AnyMessageLikeEvent::KeyVerificationStart(MessageLikeEvent::Original(e)) => {
+                    Some(&*e.content.from_device)
+                }
+                _ => None,
+            };
+            let own_device = matrix_sdk_base::crypto::own_sending_device(
+                olm.user_id(),
+                event.sender(),
+                encryption_info,
+                plaintext_room,
+                named,
+            );
+            olm.receive_verification_event_from(event, own_device).await?;
         }
         // No sync response carries what the verification answers to it (the
         // next step, or the signatures of what it verified), so it would wait

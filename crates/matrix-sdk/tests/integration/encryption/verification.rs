@@ -332,7 +332,7 @@ async fn test_request_read_from_the_history_is_taken_in() {
     assert!(alice.encryption().get_verification_request(&bob_id, event_id).await.is_none());
 
     let asked = request(event_id, bob_id.as_str());
-    alice.encryption().receive_room_verification_event(room_id, &asked).await.unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &asked, None).await.unwrap();
 
     let taken = alice
         .encryption()
@@ -356,7 +356,7 @@ async fn test_request_read_from_the_history_is_taken_in() {
         },
     }))
     .unwrap();
-    alice.encryption().receive_room_verification_event(room_id, &cancel).await.unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &cancel, None).await.unwrap();
     assert!(taken.is_cancelled(), "the cancel later in the history ends the request");
 
     // A message that is not a request is not one.
@@ -368,14 +368,14 @@ async fn test_request_read_from_the_history_is_taken_in() {
         "content": { "msgtype": "m.text", "body": "hello" },
     }))
     .unwrap();
-    alice.encryption().receive_room_verification_event(room_id, &message).await.unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &message, None).await.unwrap();
     assert!(alice.encryption().get_verification_request(&bob_id, "$hello").await.is_none());
 
     // Nor is a request from someone who is not the other member of the
     // direct chat.
     let carol = "@carol:example.org";
     let from_carol = request("$from_carol", carol);
-    alice.encryption().receive_room_verification_event(room_id, &from_carol).await.unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &from_carol, None).await.unwrap();
     let carol_id = user_id!("@carol:example.org");
     assert!(alice.encryption().get_verification_request(carol_id, "$from_carol").await.is_none());
 
@@ -385,8 +385,80 @@ async fn test_request_read_from_the_history_is_taken_in() {
     server.mock_get_members().ok(members).mount().await;
     server.sync_room(&alice, group).await;
     let in_a_group = request("$in_a_group", bob_id.as_str());
-    alice.encryption().receive_room_verification_event(group_id, &in_a_group).await.unwrap();
+    alice.encryption().receive_room_verification_event(group_id, &in_a_group, None).await.unwrap();
     assert!(alice.encryption().get_verification_request(&bob_id, "$in_a_group").await.is_none());
+
+    // Changed for Dirac: Bob asks again, and another device of Alice's
+    // answers, which this device reads only late, from the request's
+    // relations, say. The request ends here, sending nothing, and Bob's next
+    // request is not cancelled with it. An answer from a device Alice's does
+    // not know ends nothing.
+    let other_id = owned_device_id!("0TH3R");
+    let other = server.client_builder_for_crypto_end_to_end(&alice_id, &other_id).build().await;
+    server.mock_sync().ok_and_run(&other, |_builder| {}).await;
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_change_device(&alice_id);
+        })
+        .await;
+    assert!(alice.encryption().get_device(&alice_id, &other_id).await.unwrap().is_some());
+
+    let asked = request("$asked_again", bob_id.as_str());
+    alice.encryption().receive_room_verification_event(room_id, &asked, None).await.unwrap();
+    let asked = alice.encryption().get_verification_request(&bob_id, "$asked_again").await.unwrap();
+    assert!(!asked.is_cancelled(), "the request Bob cancelled before is over");
+
+    let answer = |event_id: &str, device: &str| -> AnySyncMessageLikeEvent {
+        serde_json::from_value(json!({
+            "type": "m.key.verification.ready",
+            "event_id": event_id,
+            "sender": alice_id,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": {
+                "from_device": device,
+                "methods": ["m.sas.v1"],
+                "m.relates_to": { "rel_type": "m.reference", "event_id": "$asked_again" },
+            },
+        }))
+        .unwrap()
+    };
+    let sent_by = |device: &str| matrix_sdk::deserialized_responses::EncryptionInfo {
+        sender: alice_id.clone(),
+        sender_device: Some(device.into()),
+        forwarder: None,
+        algorithm_info: matrix_sdk::deserialized_responses::AlgorithmInfo::MegolmV1AesSha2 {
+            curve25519_key: "key".to_owned(),
+            sender_claimed_keys: Default::default(),
+            session_id: None,
+        },
+        verification_state: matrix_sdk::deserialized_responses::VerificationState::Verified,
+    };
+    let unknown = sent_by("UNKN0WN");
+    let from_unknown = answer("$from_unknown", "UNKN0WN");
+    alice
+        .encryption()
+        .receive_room_verification_event(room_id, &from_unknown, Some(&unknown))
+        .await
+        .unwrap();
+    assert!(!asked.is_cancelled(), "an unknown device's answer ends nothing");
+
+    let other_info = sent_by("0TH3R");
+    let from_other = answer("$from_other", "0TH3R");
+    alice
+        .encryption()
+        .receive_room_verification_event(room_id, &from_other, Some(&other_info))
+        .await
+        .unwrap();
+    assert!(asked.is_cancelled());
+    let ended = asked.ended_elsewhere().expect("the other device took it up");
+    assert_eq!(ended.device_id.as_deref(), Some(other_id.as_ref()));
+    assert_eq!(ended.action, matrix_sdk::encryption::verification::ElsewhereAction::Answered);
+
+    let next = request("$asked_once_more", bob_id.as_str());
+    alice.encryption().receive_room_verification_event(room_id, &next, None).await.unwrap();
+    let next = alice.encryption().get_verification_request(&bob_id, "$asked_once_more").await;
+    assert!(!next.unwrap().is_cancelled(), "the request that ended here does not cancel the next");
 }
 
 // Changed for Dirac: a device asks again for the secrets it misses once

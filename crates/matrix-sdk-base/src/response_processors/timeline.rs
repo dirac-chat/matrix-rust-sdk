@@ -108,10 +108,16 @@ pub async fn build<'notification, 'e2ee>(
                             }
 
                             _ => {
+                                // Changed for Dirac: a plaintext event, in a
+                                // room known not to be encrypted or not.
+                                let state = room_info.encryption_state();
+                                let plaintext_room = !state.is_encrypted() && !state.is_unknown();
                                 Box::pin(verification::process_if_relevant(
                                     &sync_timeline_event,
                                     e2ee,
                                     room_id,
+                                    None,
+                                    plaintext_room,
                                 ))
                                 .await?;
                             }

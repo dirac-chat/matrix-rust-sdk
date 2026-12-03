@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -50,7 +51,16 @@ pub async fn sync_timeline_event(
                 let timeline_event = event.to_decrypted(decrypted, None);
 
                 if let Ok(sync_timeline_event) = timeline_event.raw().deserialize() {
-                    verification::process_if_relevant(&sync_timeline_event, e2ee, room_id).await?;
+                    // Changed for Dirac: with how it was encrypted.
+                    let info = timeline_event.encryption_info().map(|info| &**info);
+                    verification::process_if_relevant(
+                        &sync_timeline_event,
+                        e2ee,
+                        room_id,
+                        info,
+                        false,
+                    )
+                    .await?;
                 }
 
                 timeline_event

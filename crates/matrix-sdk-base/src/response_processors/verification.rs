@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use matrix_sdk_common::deserialized_responses::EncryptionInfo;
 use ruma::{
     RoomId,
     events::{
@@ -34,10 +36,17 @@ use crate::Result;
 /// device info by calling [`OlmMachine::query_keys_for_users`], sending the
 /// request, and processing the response with
 /// [`OlmMachine::mark_request_as_sent`].
+///
+/// Changed for Dirac: `encryption_info` says how the event was encrypted, if
+/// it was, and `plaintext_room` whether the room is known not to be
+/// encrypted, so that an event in our own name can be tied to the device of
+/// ours that sent it, see [`matrix_sdk_crypto::own_sending_device()`].
 pub async fn process_if_relevant(
     event: &AnySyncTimelineEvent,
     e2ee: &E2EE<'_>,
     room_id: &RoomId,
+    encryption_info: Option<&EncryptionInfo>,
+    plaintext_room: bool,
 ) -> Result<()> {
     if !e2ee.verification_is_allowed {
         return Ok(());
@@ -72,5 +81,29 @@ pub async fn process_if_relevant(
         }
     }
 
-    Ok(olm.receive_verification_event(&event.clone().into_full_event(room_id.to_owned())).await?)
+    // Changed for Dirac: the device of ours that sent an event in our own
+    // name, as far as it can be told.
+    let named = match event {
+        AnySyncMessageLikeEvent::KeyVerificationReady(SyncMessageLikeEvent::Original(e)) => {
+            Some(&*e.content.from_device)
+        }
+        AnySyncMessageLikeEvent::KeyVerificationStart(SyncMessageLikeEvent::Original(e)) => {
+            Some(&*e.content.from_device)
+        }
+        _ => None,
+    };
+    let own_device = matrix_sdk_crypto::own_sending_device(
+        olm.user_id(),
+        event.sender(),
+        encryption_info,
+        plaintext_room,
+        named,
+    );
+
+    Ok(olm
+        .receive_verification_event_from(
+            &event.clone().into_full_event(room_id.to_owned()),
+            own_device,
+        )
+        .await?)
 }
