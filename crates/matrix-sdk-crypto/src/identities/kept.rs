@@ -88,6 +88,13 @@
 //! - Two attempts whose answers were both lost: both are kept, and whichever
 //!   the homeserver serves is put in use.
 //!
+//! The client still sends an upload again after refreshing its token, as it
+//! sends any request: if another device set up an identity in between, the
+//! replayed upload replaces it. For a reset, that is what the user asked for;
+//! for a first setup, it is the race of two devices setting up at once, as
+//! upstream. The keys of both identities are where they were made, so neither
+//! is lost: the device whose identity was replaced needs verification.
+//!
 //! The device can still be left without the private keys of the identity the
 //! homeserver serves when that identity was made on another device (the
 //! ordinary "needs verification" case, as upstream), or when an entry left
