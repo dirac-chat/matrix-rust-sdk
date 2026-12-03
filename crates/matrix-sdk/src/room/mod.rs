@@ -6258,4 +6258,49 @@ mod tests {
             .await
             .unwrap_err();
     }
+
+    // Changed for Dirac: sync saves the event that turned encryption on, and
+    // then a lookup that read "no encryption" before it saves its answer: the
+    // room stays encrypted.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_late_lookup_never_turns_encryption_off() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!late:b.c");
+        let room = server.sync_joined_room(&client, room_id).await;
+        server
+            .mock_room_state_encryption()
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(
+                        serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "not found" }),
+                    )
+                    .set_delay(Duration::from_millis(200)),
+            )
+            .mount()
+            .await;
+
+        // While the store is held, sync's save queues up first, then the
+        // lookup's, which has its answer by then.
+        let store = client.base_client().state_store_lock().lock().await;
+        let sync = server.sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(
+                EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
+            ),
+        );
+        let lookup = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            room.request_encryption_state().await
+        };
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            drop(store);
+        };
+        let (_, lookup, ()) = tokio::join!(sync, lookup, release);
+
+        lookup.unwrap();
+        assert!(room.encryption_state().is_encrypted());
+    }
 }
