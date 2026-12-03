@@ -128,16 +128,18 @@ impl VerificationMachine {
     }
 
     /// Changed for Dirac: drop a request set aside for keys that a cancel or
-    /// done of its flow ended, sent by its sender or by another device of
-    /// ours: taken in once the keys arrive, it would ask for a verification
-    /// that is over.
+    /// done of its flow, in its room, from the user who asked ended: taken in
+    /// once the keys arrive, it would ask for a verification that is over.
+    /// The user who asked is the one whose room events of a request are
+    /// taken once it is in, see `get_request()`. An event in our own name is
+    /// left to the caller, who can tell whether one of our devices sent it:
+    /// in a room, such an event may be one the homeserver made up.
     fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
         let FlowId::InRoom(room_id, event_id) = flow_id else { return };
-        let own = self.own_user_id();
         self.awaiting_keys.write().events.retain(|request| {
             let ended = request.room_id() == room_id
                 && request.event_id() == event_id
-                && (request.sender() == sender || sender == own);
+                && request.sender() == sender;
             !ended
         });
     }
@@ -1347,15 +1349,18 @@ mod tests {
         assert!(machine.get_request(carol.user_id(), "$carol").is_some());
     }
 
-    /// Changed for Dirac: a cancel or done that comes while a request waits
-    /// for the keys of its device ends it: it is not taken in once they
-    /// arrive.
+    /// Changed for Dirac: a cancel or done from the user who asked that comes
+    /// while a request waits for the keys of its device ends it: it is not
+    /// taken in once they arrive. One in our own name, or from anyone else,
+    /// does not.
     #[async_test]
     async fn test_a_request_ended_while_it_waits_for_keys_is_dropped() {
-        for (kind, ender) in [
-            ("m.key.verification.cancel", user_id!("@carol:example.org")),
-            ("m.key.verification.done", user_id!("@carol:example.org")),
-            ("m.key.verification.cancel", alice_id()),
+        for (kind, ender, ends) in [
+            ("m.key.verification.cancel", user_id!("@carol:example.org"), true),
+            ("m.key.verification.done", user_id!("@carol:example.org"), true),
+            ("m.key.verification.cancel", alice_id(), false),
+            ("m.key.verification.done", alice_id(), false),
+            ("m.key.verification.cancel", user_id!("@dave:example.org"), false),
         ] {
             let (machine, _) = verification_machine().await;
             let carol =
@@ -1402,9 +1407,10 @@ mod tests {
             };
             machine.store.inner.save_changes(changes).await.unwrap();
             machine.retry_requests_awaiting_keys().await.unwrap();
-            assert!(
+            assert_eq!(
                 machine.get_request(carol.user_id(), "$carol").is_none(),
-                "{kind} from {ender} ends the request"
+                ends,
+                "{kind} from {ender}"
             );
         }
     }
