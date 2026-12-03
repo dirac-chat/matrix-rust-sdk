@@ -604,11 +604,10 @@ async fn test_thread_msg_edit_reflects_in_summary() {
 
     assert_let_timeout!(Some(timeline_updates) = stream.next());
     //   thread root
-    // + new implicit read receipt
     // + date divider
     // + new thread summary update from `RoomEventCacheUpdate`
-    // = 4
-    assert_eq!(timeline_updates.len(), 4);
+    // = 3
+    assert_eq!(timeline_updates.len(), 3);
 
     // Sanity check the timeline diffs.
     {
@@ -625,20 +624,15 @@ async fn test_thread_msg_edit_reflects_in_summary() {
         // And it only has the read receipt of its author.
         assert_eq!(event_item.read_receipts().len(), 1);
 
-        // Then, a read-receipt "set" because Bob having sent a reply means he's
-        // seen the thread root.
-        assert_let!(VectorDiff::Set { index: 0, value } = &timeline_updates[1]);
-        let event_item = value.as_event().unwrap();
-        assert_eq!(event_item.event_id().unwrap(), thread_event_id);
-        // Now, with Bob's read receipt.
-        assert_eq!(event_item.read_receipts().len(), 2);
+        // No read receipt "set": a reply in the thread is no reading of the
+        // room's own timeline.
 
         // The date divider is added.
-        assert_let!(VectorDiff::PushFront { value } = &timeline_updates[2]);
+        assert_let!(VectorDiff::PushFront { value } = &timeline_updates[1]);
         assert!(value.is_date_divider());
 
         // The thread summary update (because the in-thread event is received).
-        assert_let!(VectorDiff::Set { index: 1, value } = &timeline_updates[3]);
+        assert_let!(VectorDiff::Set { index: 1, value } = &timeline_updates[2]);
         let event_item = value.as_event().unwrap();
         assert_eq!(event_item.event_id().unwrap(), thread_event_id);
         assert_let!(Some(summary) = event_item.content().thread_summary());
@@ -754,11 +748,10 @@ async fn test_thread_poll_edit_reflects_in_summary() {
 
     assert_let_timeout!(Some(timeline_updates) = stream.next());
     //   thread root
-    // + new implicit read receipt
     // + date divider
     // + new thread summary update from `RoomEventCacheUpdate`
-    // = 4
-    assert_eq!(timeline_updates.len(), 4);
+    // = 3
+    assert_eq!(timeline_updates.len(), 3);
 
     assert_let!(VectorDiff::PushBack { value } = &timeline_updates[0]);
     let event_item = value.as_event().unwrap();
@@ -773,20 +766,15 @@ async fn test_thread_poll_edit_reflects_in_summary() {
     // And it only has the read receipt of its author.
     assert_eq!(event_item.read_receipts().len(), 1);
 
-    // Then, a read-receipt "set" because Bob having sent a reply means he's
-    // seen the thread root.
-    assert_let!(VectorDiff::Set { index: 0, value } = &timeline_updates[1]);
-    let event_item = value.as_event().unwrap();
-    assert_eq!(event_item.event_id().unwrap(), thread_event_id);
-    // Now, with Bob's read receipt.
-    assert_eq!(event_item.read_receipts().len(), 2);
+    // No read receipt "set": a reply in the thread is no reading of the
+    // room's own timeline.
 
     // The date divider is added.
-    assert_let!(VectorDiff::PushFront { value } = &timeline_updates[2]);
+    assert_let!(VectorDiff::PushFront { value } = &timeline_updates[1]);
     assert!(value.is_date_divider());
 
     // The thread summary update (because the in-thread event is received).
-    assert_let!(VectorDiff::Set { index: 1, value } = &timeline_updates[3]);
+    assert_let!(VectorDiff::Set { index: 1, value } = &timeline_updates[2]);
     let event_item = value.as_event().unwrap();
     assert_eq!(event_item.event_id().unwrap(), thread_event_id);
     assert_let!(Some(summary) = event_item.content().thread_summary());

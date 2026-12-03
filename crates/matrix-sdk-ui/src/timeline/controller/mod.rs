@@ -174,6 +174,19 @@ impl TimelineFocusKind {
             TimelineFocusKind::PinnedEvents { event_cache } => event_cache.room_id(),
         }
     }
+
+    /// Whether a read receipt in this thread is about this timeline: a
+    /// thread's own receipts in a thread, and in a timeline that hides
+    /// in-thread events, the receipts that are not in a thread.
+    pub(super) fn counts_receipt_thread(&self, thread: &ReceiptThread) -> bool {
+        match (self.thread_root(), thread) {
+            (Some(root), ReceiptThread::Thread(thread)) => root == thread,
+            (Some(_), _) => false,
+            (None, ReceiptThread::Thread(_)) => !self.hide_threaded_events(),
+            (None, _) => true,
+        }
+    }
+
     /// Returns the [`ReceiptThread`] that should be used for the current
     /// timeline focus.
     ///

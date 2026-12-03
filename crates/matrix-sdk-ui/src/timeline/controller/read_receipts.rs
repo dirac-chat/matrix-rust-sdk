@@ -563,6 +563,9 @@ impl<P: RoomDataProvider> TimelineStateTransaction<'_, P> {
                 }
 
                 for (user_id, receipt) in receipts {
+                    if !self.focus.counts_receipt_thread(&receipt.thread) {
+                        continue;
+                    }
                     let is_own_user_id = user_id == own_user_id;
                     let full_receipt = FullReceipt {
                         event_id: &event_id,

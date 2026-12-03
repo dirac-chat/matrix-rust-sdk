@@ -965,3 +965,93 @@ async fn test_unthreaded_client_updates_threaded_read_receipts() {
 
     assert_pending!(stream);
 }
+
+#[async_test]
+async fn test_reacting_in_a_thread_is_not_reading_the_main_timeline() {
+    let timeline = TestTimelineBuilder::new()
+        .settings(TimelineSettings {
+            track_read_receipts: TimelineReadReceiptTracking::AllEvents,
+            ..Default::default()
+        })
+        .focus(TimelineFocus::Live { hide_threaded_events: true })
+        .build()
+        .await;
+
+    let f = &timeline.factory;
+    let event_a = event_id!("$a");
+    let event_c = event_id!("$c");
+    let thread = event_id!("$thread");
+    timeline.handle_live_event(f.text_msg("A").sender(User::Alice).event_id(event_a)).await;
+    timeline
+        .handle_live_event(
+            f.text_msg("C").sender(User::Alice).event_id(event_c).in_thread(thread, thread),
+        )
+        .await;
+    // Bob reacts to the reply in the thread, and edits nothing in the room.
+    timeline.handle_live_event(f.reaction(event_c, "👍").sender(User::Bob)).await;
+
+    let items = timeline.controller.items().await;
+    assert!(
+        items
+            .iter()
+            .filter_map(|item| item.as_event())
+            .all(|event| event.read_receipts().get(&User::Bob).is_none())
+    );
+}
+
+#[async_test]
+async fn test_a_thread_receipt_does_not_move_the_main_timeline_receipt() {
+    let timeline = TestTimelineBuilder::new()
+        .settings(TimelineSettings {
+            track_read_receipts: TimelineReadReceiptTracking::AllEvents,
+            ..Default::default()
+        })
+        .focus(TimelineFocus::Live { hide_threaded_events: true })
+        .build()
+        .await;
+
+    let f = &timeline.factory;
+    let event_z = event_id!("$z");
+    let event_a = event_id!("$a");
+    let event_c = event_id!("$c");
+    let thread = event_id!("$thread");
+    timeline.handle_live_event(f.text_msg("Z").sender(User::Alice).event_id(event_z)).await;
+    timeline.handle_live_event(f.text_msg("A").sender(User::Alice).event_id(event_a)).await;
+    timeline
+        .handle_live_event(
+            f.text_msg("C").sender(User::Alice).event_id(event_c).in_thread(thread, thread),
+        )
+        .await;
+
+    // Bob read the room up to Z, then a reply in a thread: he has not read A.
+    timeline
+        .handle_read_receipts([(
+            event_z.to_owned(),
+            ReceiptType::Read,
+            User::Bob,
+            ReceiptThread::Main,
+        )])
+        .await;
+    timeline
+        .handle_read_receipts([(
+            event_c.to_owned(),
+            ReceiptType::Read,
+            User::Bob,
+            ReceiptThread::Thread(thread.to_owned()),
+        )])
+        .await;
+
+    let items = timeline.controller.items().await;
+    let on = |id: &ruma::EventId| {
+        items
+            .iter()
+            .filter_map(|item| item.as_event())
+            .find(|event| event.event_id() == Some(id))
+            .unwrap()
+            .read_receipts()
+            .get(&User::Bob)
+            .is_some()
+    };
+    assert!(on(event_z));
+    assert!(!on(event_a));
+}

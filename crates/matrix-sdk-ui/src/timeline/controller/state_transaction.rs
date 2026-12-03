@@ -737,6 +737,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 // [`ObservableItems::all_remote_events`].
                 self.add_or_update_remote_event(
                     EventMeta::new(event_id, sender.as_deref(), false, false, None),
+                    None,
                     sender.as_deref(),
                     origin_server_ts,
                     position,
@@ -922,6 +923,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         };
 
         // Remember the event. See [`ObservableItems::all_remote_events`].
+        let related_to = related_event_id(&raw);
         self.add_or_update_remote_event(
             EventMeta::new(
                 event_id.clone(),
@@ -930,6 +932,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 can_show_read_receipts,
                 thread_root,
             ),
+            related_to.as_deref(),
             Some(&sender),
             Some(timestamp),
             position,
@@ -1108,6 +1111,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
     async fn add_or_update_remote_event(
         &mut self,
         event_meta: EventMeta,
+        related_to: Option<&EventId>,
         sender: Option<&UserId>,
         timestamp: Option<MilliSecondsSinceUnixEpoch>,
         position: TimelineItemPosition,
@@ -1115,6 +1119,7 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         settings: &TimelineSettings,
     ) {
         let event_id = event_meta.event_id.clone();
+        let implicit_receipt = self.reads_here(&event_meta, related_to);
 
         match position {
             TimelineItemPosition::Start { .. } => self.items.push_front_remote_event(event_meta),
@@ -1156,7 +1161,25 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
         {
             self.load_read_receipts_for_event(&event_id, room_data_provider).await;
 
-            self.maybe_add_implicit_read_receipt(&event_id, sender, timestamp);
+            if implicit_receipt {
+                self.maybe_add_implicit_read_receipt(&event_id, sender, timestamp);
+            }
+        }
+    }
+
+    /// Whether sending this event counts as reading this timeline: a live
+    /// timeline that hides in-thread events leaves out the events of threads,
+    /// thread replies and the reactions and edits to them alike, and a thread
+    /// leaves out those of other threads.
+    fn reads_here(&self, event_meta: &EventMeta, related_to: Option<&EventId>) -> bool {
+        let thread = event_meta.thread_root_id.clone().or_else(|| {
+            let related = self.items.all_remote_events().get_by_event_id(related_to?)?;
+            related.thread_root_id.clone()
+        });
+        match (&self.focus, thread) {
+            (TimelineFocusKind::Live { hide_threaded_events: true, .. }, Some(_)) => false,
+            (TimelineFocusKind::Thread { thread_id, .. }, Some(thread)) => thread == *thread_id,
+            _ => true,
         }
     }
 
@@ -1417,4 +1440,21 @@ mod tests {
             TimelineUniqueId(timeline_id),
         )
     }
+}
+
+/// The event this one relates to other than by a thread (a reaction, an edit,
+/// a reference), if any.
+fn related_event_id(raw: &Raw<AnySyncTimelineEvent>) -> Option<OwnedEventId> {
+    #[derive(serde::Deserialize)]
+    struct Content {
+        #[serde(rename = "m.relates_to")]
+        relates_to: Option<Relation>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Relation {
+        rel_type: Option<String>,
+        event_id: Option<OwnedEventId>,
+    }
+    let relation = raw.get_field::<Content>("content").ok()??.relates_to?;
+    (relation.rel_type.as_deref() != Some("m.thread")).then_some(relation.event_id).flatten()
 }
