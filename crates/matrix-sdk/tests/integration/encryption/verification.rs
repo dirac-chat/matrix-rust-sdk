@@ -670,13 +670,20 @@ async fn test_a_verified_device_missing_secrets_asks_at_start() {
     assert!(!asked.is_empty());
     drop(second);
 
-    // Nobody answered. The device starts again, signed already.
+    // Nobody answered. The device starts again, signed already. The homeserver
+    // can't tell whether the account has a backup, so the device asks again
+    // later too; the setup at start does not wait for that.
     let second = server
         .client_builder_for_crypto_end_to_end(&user_id, &second_id)
         .on_builder(|builder| builder.sqlite_store(dir.path(), None))
         .build()
         .await;
-    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        second.encryption().wait_for_e2ee_initialization_tasks(),
+    )
+    .await
+    .expect("the setup at start should not wait for the later attempts");
     assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
     assert!(
         asks_anew(&server, &second, &asked).await,

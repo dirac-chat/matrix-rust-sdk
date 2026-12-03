@@ -3401,59 +3401,82 @@ impl Encryption {
     /// times at most: when that couldn't be told, when the requests couldn't
     /// be saved, and when secrets we miss were asked for anew too recently,
     /// once they may be asked for again.
+    ///
+    /// The first attempt is made before this returns; the later ones in the
+    /// background, so that the setup at start never waits for them, and
+    /// without keeping a client that is dropped meanwhile.
     async fn request_secrets_once_verified(&self) {
-        // How long until a failed attempt is tried again, and how many
-        // attempts are made at most.
-        const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
+        // How many attempts are made at most.
         const ATTEMPTS: u32 = 5;
 
-        for attempt in 1..=ATTEMPTS {
-            let in_use = match self.backups().fetch_exists_on_server().await {
-                Ok(false) => Ok(false),
-                Ok(true) => self.recovery().are_backups_marked_as_disabled().await.map(|off| !off),
-                Err(error) => Err(error.into()),
-            };
-            let (backup_known, backup_key) = match in_use {
-                Ok(in_use) => (true, in_use),
-                Err(error) => {
-                    warn!(?error, "Couldn't tell whether the account uses a backup");
-                    (false, false)
-                }
-            };
+        let Some(mut wait) = self.ask_for_missing_secrets().await else { return };
+        let weak = WeakClient::from_inner(&self.client.inner);
+        spawn(
+            async move {
+                for _ in 2..=ATTEMPTS {
+                    let Some(cap) =
+                        weak.get().map(|client| *client.inner.e2ee.secrets_retry_cap.lock())
+                    else {
+                        return;
+                    };
+                    sleep(wait.min(cap)).await;
 
-            let olm = self.client.olm_machine().await;
-            let Some(olm) = olm.as_ref() else { return };
-
-            // A request the verification made may have gone out without the
-            // homeserver's answer having been processed yet: it is replaced.
-            let mut retry_in = match olm.request_missing_secrets_anew(backup_key).await {
-                Ok((asked, wait)) => {
-                    if !asked.is_empty() {
-                        info!(?asked, "Asked our other devices again for the secrets we miss");
+                    let Some(client) = weak.get() else { return };
+                    let this = client.encryption();
+                    if this.verification_state().get() != VerificationState::Verified {
+                        return;
                     }
-                    wait
+                    match this.ask_for_missing_secrets().await {
+                        Some(next) => wait = next,
+                        None => return,
+                    }
                 }
-                Err(error) => {
-                    warn!(?error, "Couldn't ask our other devices for the secrets we miss");
-                    Some(RETRY_AFTER_FAILURE)
-                }
-            };
-            if !backup_known {
-                retry_in = Some(
-                    retry_in.map_or(RETRY_AFTER_FAILURE, |wait| wait.min(RETRY_AFTER_FAILURE)),
-                );
-            }
-
-            let Some(wait) = retry_in else { return };
-            if attempt == ATTEMPTS {
                 warn!("Gave up asking our other devices again for the secrets we miss");
-                return;
             }
-            let cap = *self.client.inner.e2ee.secrets_retry_cap.lock();
-            sleep(wait.min(cap)).await;
-            if self.verification_state().get() != VerificationState::Verified {
-                return;
+            .instrument(Span::current()),
+        );
+    }
+
+    /// Changed for Dirac: one attempt of `request_secrets_once_verified()`.
+    /// Returns how long until it is to be tried again, if it is.
+    async fn ask_for_missing_secrets(&self) -> Option<Duration> {
+        // How long until a failed attempt is tried again.
+        const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
+
+        let in_use = match self.backups().fetch_exists_on_server().await {
+            Ok(false) => Ok(false),
+            Ok(true) => self.recovery().are_backups_marked_as_disabled().await.map(|off| !off),
+            Err(error) => Err(error.into()),
+        };
+        let (backup_known, backup_key) = match in_use {
+            Ok(in_use) => (true, in_use),
+            Err(error) => {
+                warn!(?error, "Couldn't tell whether the account uses a backup");
+                (false, false)
             }
+        };
+
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref()?;
+
+        // A request the verification made may have gone out without the
+        // homeserver's answer having been processed yet: it is replaced.
+        let retry_in = match olm.request_missing_secrets_anew(backup_key).await {
+            Ok((asked, wait)) => {
+                if !asked.is_empty() {
+                    info!(?asked, "Asked our other devices again for the secrets we miss");
+                }
+                wait
+            }
+            Err(error) => {
+                warn!(?error, "Couldn't ask our other devices for the secrets we miss");
+                Some(RETRY_AFTER_FAILURE)
+            }
+        };
+        if backup_known {
+            retry_in
+        } else {
+            Some(retry_in.map_or(RETRY_AFTER_FAILURE, |wait| wait.min(RETRY_AFTER_FAILURE)))
         }
     }
 
