@@ -896,15 +896,14 @@ async fn test_second_reset_fails_while_an_earlier_one_is_unsettled() {
 
 /// Changed for Dirac: the app stops while the homeserver takes the keys of a
 /// reset, and the answers to the key queries after the restart leave our
-/// identity out. They settle nothing: a second reset fails rather than
-/// forget the first one, whose keys the homeserver may hold, and once the
-/// homeserver answers in full, the first one is committed.
+/// identity out. They settle nothing, and the reset stays pending, until the
+/// user starts a new reset: it replaces the pending one with its own.
 #[async_test]
-async fn test_answers_without_our_identity_keep_an_unsettled_reset() {
+async fn test_reset_the_user_starts_replaces_an_unsettled_one() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
-    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let (client, _) = alice_with_identity(&server, dir.path()).await;
 
     {
         let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
@@ -917,47 +916,28 @@ async fn test_answers_without_our_identity_keep_an_unsettled_reset() {
     }
     drop(client);
 
-    // Two answers of 200 without our master key. A second reset would wait
-    // for the password, and the user gives up on it.
-    let silent = MockSwitch::new();
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/query"))
-        .and(silent.matcher())
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+    let silent = serve_keys(
+        &server,
+        serde_json::json!({
             "device_keys": {},
             "failures": {},
             "master_keys": {},
             "self_signing_keys": {},
             "user_signing_keys": {},
-        })))
-        .with_priority(1)
-        .mount(server.server())
-        .await;
-    let password = MockSwitch::new();
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
-        .and(password.matcher())
-        .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
-            "flows": [{ "stages": ["m.login.password"] }],
-            "params": {},
-            "session": "second",
-        })))
-        .with_priority(1)
-        .mount(server.server())
-        .await;
+        }),
+    )
+    .await;
+    let password = uploads_want_the_password(&server).await;
     let client = alice_on_disk(&server, dir.path()).await;
-    let second = client.encryption().reset_cross_signing().await;
-    assert!(second.is_err(), "the second reset should fail: {second:?}");
-    let olm = client.olm_machine_for_testing().await;
-    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap();
-    assert!(pending.is_some(), "the first reset should still be pending");
-    drop(olm);
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    let first = pending_master_key(&client).await.expect("the reset should still be pending");
+
+    let second = client.encryption().reset_cross_signing().await.unwrap();
+    assert!(second.is_some(), "the second reset should wait for the password");
+    let replacing = pending_master_key(&client).await.expect("the second reset is pending");
+    assert_ne!(replacing, first, "the second reset should replace the first one");
     drop(password);
     drop(silent);
-
-    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
-    assert!(holds_its_identity(&client).await);
-    assert_ne!(own_master_key(&client).await, old_key);
 }
 
 /// Changed for Dirac: the app stops while the homeserver takes the keys of a
@@ -1095,6 +1075,13 @@ async fn uploads_want_the_password(server: &MatrixMockServer) -> MockSwitch {
     switch
 }
 
+/// Changed for Dirac: the master key of the client's pending reset, if any.
+async fn pending_master_key(client: &matrix_sdk::Client) -> Option<String> {
+    let olm = client.olm_machine_for_testing().await;
+    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap()?;
+    pending.master_key().map(|key| key.to_base64())
+}
+
 /// Changed for Dirac: whether the client still holds a pending reset.
 async fn has_pending_reset(client: &matrix_sdk::Client) -> bool {
     let olm = client.olm_machine_for_testing().await;
@@ -1104,9 +1091,9 @@ async fn has_pending_reset(client: &matrix_sdk::Client) -> bool {
 /// Changed for Dirac: the app stops while the homeserver takes the keys of a
 /// reset, and after the restart the homeserver answers every key query with
 /// the new master key and a self-signing key the reset did not make. Such
-/// answers serve no identity but the pending one's, as it was not made: a
-/// second reset fails rather than forget the first one, which holds the only
-/// private keys of the identity the homeserver may have.
+/// answers serve no identity but the pending one's, as it was not made: the
+/// reset stays pending, as it holds the only private keys of the identity the
+/// homeserver may have, and is committed once the homeserver serves its keys.
 #[async_test]
 async fn test_answers_with_the_new_master_key_among_other_keys_keep_a_reset() {
     let server = MatrixMockServer::new().await;
@@ -1123,13 +1110,12 @@ async fn test_answers_with_the_new_master_key_among_other_keys_keep_a_reset() {
         *key = new_key.clone();
     }
     let mixed = serve_keys(&server, served).await;
-    let password = uploads_want_the_password(&server).await;
 
     let client = alice_on_disk(&server, dir.path()).await;
-    let second = client.encryption().reset_cross_signing().await;
-    assert!(second.is_err(), "the second reset should fail: {second:?}");
-    assert!(has_pending_reset(&client).await, "the first reset should still be pending");
-    drop(password);
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(has_pending_reset(&client).await, "the reset should still be pending");
+    assert_eq!(own_master_key(&client).await, old_key);
     drop(mixed);
 
     assert!(holds_its_identity(&client).await);
@@ -1375,10 +1361,11 @@ async fn test_identity_in_an_answer_that_overlapped_a_reset_is_asked_again() {
 
 /// The app stops while it uploads the keys of a reset, which never reach the
 /// homeserver, and another device resets the identity meanwhile. Started
-/// again, the device takes the other device's identity, and forgets the
-/// reset that never took.
+/// again, the device takes the other device's identity, and keeps the
+/// pending reset: an answer from the homeserver does not show which identity
+/// is newer, and only a commit or a reset the user starts replaces it.
 #[async_test]
-async fn test_pending_reset_is_forgotten_when_another_device_reset() {
+async fn test_pending_reset_is_kept_when_another_device_reset() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1408,9 +1395,11 @@ async fn test_pending_reset_is_forgotten_when_another_device_reset() {
     client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
     assert_eq!(own_master_key(&client).await, their_key);
     assert!(!client.encryption().cross_signing_status().await.unwrap().has_master);
-    let olm = client.olm_machine_for_testing().await;
-    let pending = olm.as_ref().unwrap().pending_cross_signing_reset().await.unwrap();
-    assert!(pending.is_none(), "the reset that never took should be forgotten");
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(
+        has_pending_reset(&client).await,
+        "the pending reset should be kept: nothing shows it is older than the other identity"
+    );
 }
 
 /// Another device resets the identity while this one waits for the user to

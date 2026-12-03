@@ -484,9 +484,23 @@ pub(crate) enum ServedIdentity {
     Inconclusive,
     /// The identity of the pending reset, which was committed.
     Committed,
-    /// Another identity than a pending reset's, which passes the checks the
-    /// `OlmMachine` makes before it takes one of ours.
+    /// Another identity than a pending reset's, neither one a reset replaced
+    /// nor the one we have, which passes the checks the `OlmMachine` makes
+    /// before it takes one of ours. A pending reset stays even then: those
+    /// checks prove neither that the identity is newer than the reset's nor
+    /// that the account made it, see [`Encryption::settle_before_reset()`].
     Another,
+}
+
+/// Changed for Dirac: what [`Encryption::settle_before_reset()`] left to do.
+pub(crate) enum Settled {
+    /// No pending reset whose keys may have reached the homeserver is left,
+    /// or one the caller replaces.
+    Nothing,
+    /// A pending reset whose keys may have gone out, while the homeserver
+    /// serves no identity of ours: its keys never arrived, or not yet. The
+    /// setup of a first identity sets up none meanwhile.
+    Resume,
 }
 
 /// Changed for Dirac: the request that uploads the signatures of a new
@@ -1348,8 +1362,7 @@ impl Client {
         // neither committed nor taken as another identity than a pending
         // reset's.
         let is_valid = olm.valid_own_identity(&response).is_some();
-        let mut served =
-            if is_valid { ServedIdentity::Another } else { ServedIdentity::Inconclusive };
+        let mut served = ServedIdentity::Inconclusive;
 
         if resets.replaced(&own_master_key) {
             // A homeserver may serve an identity we replaced for a while, and
@@ -1433,14 +1446,21 @@ impl Client {
             // checks, which the `OlmMachine` doesn't take either. It settles
             // nothing about a pending reset.
             debug!("The /keys/query response has a third identity that doesn't pass the checks");
-        } else if !activity.is_open()
-            && let Some(pending) = pending
-        {
-            // A third identity, and no upload was under way: another device
-            // reset it. The pending reset, which no one waits for anymore,
-            // never took.
-            info!("The homeserver has another identity than a pending reset, discarding it");
-            pending.discard().await?;
+        } else {
+            // Changed for Dirac: a third identity, and no upload was under
+            // way: another device may have reset it, which the `OlmMachine`
+            // takes. A pending reset is kept even then: nothing in the
+            // response shows that its identity is older than this one, and
+            // its keys may be the only private keys of the identity the
+            // homeserver settles on. Only a commit, or a reset the user
+            // starts, replaces it.
+            if pending.as_ref().is_some() {
+                info!(
+                    "The homeserver serves another identity than a pending reset's, \
+                     keeping the pending reset"
+                );
+            }
+            served = ServedIdentity::Another;
         }
 
         self.mark_request_as_sent(request_id, &response).await?;
@@ -2574,7 +2594,11 @@ impl Encryption {
         // homeserver. If it doesn't settle, nothing is set up.
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
-        self.settle_before_reset(olm).await?;
+        if let Settled::Resume = self.settle_before_reset(olm, false).await? {
+            return Err(Error::UnknownError(
+                "a reset whose keys may have reached the homeserver is still pending".into(),
+            ));
+        }
 
         let CrossSigningBootstrapRequests {
             upload_signing_keys_req,
@@ -2647,7 +2671,7 @@ impl Encryption {
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
         let generation = activity.next_generation();
-        self.settle_before_reset(olm).await?;
+        self.settle_before_reset(olm, true).await?;
         let mut replaced_master_key = self.own_master_key(olm).await;
         if replaced_master_key.is_none() || olm.pending_cross_signing_reset().await?.is_some() {
             self.query_own_keys(olm).await;
@@ -2804,55 +2828,51 @@ impl Encryption {
     }
 
     /// Changed for Dirac: settles a pending reset whose keys may have reached
-    /// the homeserver, before a new reset saves its own identity in its
-    /// place: the pending one may hold the only private keys of the identity
-    /// the homeserver has.
+    /// the homeserver, before a reset or the setup of a first identity: the
+    /// pending one may hold the only private keys of the identity the
+    /// homeserver has.
     ///
     /// Our own keys are queried, which commits it if the homeserver serves
-    /// its keys. It is forgotten only once the homeserver has served another
-    /// identity twice, a little apart, as one that just took the keys may
-    /// still answer from before, and only one that passes the checks the
-    /// `OlmMachine` makes. A query that fails, such as offline, or whose
-    /// answer settles nothing, fails the new reset, and the pending one
-    /// stays: an answer without an identity of ours, one with the pending
-    /// master key among other keys, or one whose keys don't pass the checks.
-    async fn settle_before_reset(&self, olm: &OlmMachine) -> Result<()> {
-        const SETTLE_DELAY: Duration = Duration::from_secs(2);
-
-        let mut served_another = 0;
-        for attempt in 0..2 {
-            let Some(pending) = olm.pending_cross_signing_reset().await? else { return Ok(()) };
-            if !pending.may_have_been_sent().await? {
-                return Ok(());
-            }
-            if attempt > 0 {
-                sleep(SETTLE_DELAY).await;
-            }
-            let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
-            let (_, served) =
-                self.client.keys_query_served(&request_id, request.device_keys).await?;
-            // An answer that has the pending identity commits it; only another
-            // identity that passes the checks counts against it.
-            if served == ServedIdentity::Another {
-                served_another += 1;
-            }
+    /// its keys, see [`Client::keys_query()`]. What else the homeserver
+    /// serves never forgets it: an identity that passes the checks the
+    /// `OlmMachine` makes is not shown to be newer than the pending one, nor
+    /// made by the account, however often it is served.
+    ///
+    /// A reset the user starts, `replace`, then goes on and replaces the
+    /// pending one with its own. The setup of a first identity doesn't: it
+    /// fails, leaving it pending. A query that fails, such as offline, fails
+    /// both.
+    async fn settle_before_reset(&self, olm: &OlmMachine, replace: bool) -> Result<Settled> {
+        let Some(pending) = olm.pending_cross_signing_reset().await? else {
+            return Ok(Settled::Nothing);
+        };
+        if !pending.may_have_been_sent().await? {
+            return Ok(Settled::Nothing);
         }
+        let (request_id, request) = olm.query_keys_for_users([olm.user_id()]);
+        let (_, served) = self.client.keys_query_served(&request_id, request.device_keys).await?;
 
-        if let Some(pending) = olm.pending_cross_signing_reset().await?
-            && pending.may_have_been_sent().await?
-        {
-            if served_another < 2 {
-                return Err(Error::UnknownError(
-                    "the homeserver did not say which identity it has; a reset that may \
-                     have reached it is still pending"
-                        .into(),
-                ));
-            }
-            info!("The homeserver serves another identity than a pending reset's, forgetting it");
-            pending.discard().await?;
+        let Some(pending) = olm.pending_cross_signing_reset().await? else {
+            return Ok(Settled::Nothing);
+        };
+        if !pending.may_have_been_sent().await? {
+            return Ok(Settled::Nothing);
         }
-
-        Ok(())
+        if replace {
+            info!(
+                "A reset the user started replaces a pending one whose keys may have reached \
+                 the homeserver"
+            );
+            return Ok(Settled::Nothing);
+        }
+        if served == ServedIdentity::None {
+            return Ok(Settled::Resume);
+        }
+        Err(Error::UnknownError(
+            "the homeserver did not say which identity it has; a reset that may have reached \
+             it is still pending"
+                .into(),
+        ))
     }
 
     /// The master key of our own identity as we know it, unpadded base64.
