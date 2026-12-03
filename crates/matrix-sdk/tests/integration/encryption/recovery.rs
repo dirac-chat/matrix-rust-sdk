@@ -2138,6 +2138,57 @@ async fn test_recovery_disabling_that_stopped_half_way_is_finished() {
     assert!(!recovery.resume_disable().await.unwrap(), "nothing is left to finish");
 }
 
+/// Changed for Dirac: a turn off stopped before it deleted the backup, and the
+/// dialog the user confirms now said the backup stays, or that another one
+/// is deleted. The turn off is not finished: it would delete the backup. It
+/// is finished once the user confirms a dialog that says so.
+#[async_test]
+async fn test_recovery_disabling_is_finished_only_as_the_user_was_told() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let recovery = client.encryption().recovery();
+    mock_current_backup(&client, &server, "1").await;
+    let account_data = AccountData::default();
+    account_data.mount(user_id, &server).await;
+    account_data.seed_recovery("KEYID");
+    {
+        let _refused = Mock::given(method("DELETE"))
+            .and(path("_matrix/client/r0/room_keys/version/1"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        recovery.disable().await.unwrap_err();
+    }
+    assert!(recovery.disabling().await.unwrap());
+
+    {
+        let _no_delete = Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount_as_scoped(&server)
+            .await;
+        for told in [None, Some("2")] {
+            assert_matches!(
+                recovery.resume_disable_expecting(told).await,
+                Err(RecoveryError::BackupNotExpected)
+            );
+        }
+    }
+    assert!(recovery.disabling().await.unwrap(), "the turn off is kept for later");
+
+    Mock::given(method("DELETE"))
+        .and(path("_matrix/client/r0/room_keys/version/1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(recovery.resume_disable_expecting(Some("1")).await.unwrap());
+    assert!(!recovery.disabling().await.unwrap());
+    assert_eq!(recovery.state(), RecoveryState::Disabled);
+}
+
 /// Changed for Dirac: another client sets recovery up again after a turn off
 /// stopped half way. Resuming the turn off leaves the new recovery as it is.
 #[async_test]

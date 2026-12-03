@@ -421,7 +421,28 @@ impl Recovery {
     /// the turn off is being finished, which is left as it is, and the turn
     /// off forgotten. Does nothing either when no turn off stopped half way.
     pub async fn resume_disable(&self) -> Result<bool> {
+        self.resume_checked(None).await
+    }
+
+    /// Changed for Dirac: [`Recovery::resume_disable()`], only when the
+    /// homeserver's backup is still the one the user was told would be
+    /// deleted, or none, as for [`Recovery::disable_expecting()`]: the turn
+    /// off then deletes that one, or none. Otherwise nothing is done, the
+    /// turn off is kept for later, and [`RecoveryError::BackupNotExpected`]
+    /// is returned.
+    pub async fn resume_disable_expecting(&self, expected_backup: Option<&str>) -> Result<bool> {
+        self.resume_checked(Some(expected_backup)).await
+    }
+
+    async fn resume_checked(&self, expected_backup: Option<Option<&str>>) -> Result<bool> {
         let Some(value) = self.load_disabling().await? else { return Ok(false) };
+        if let Some(expected) = expected_backup {
+            let backup = self.client.encryption().backups().current_version_id().await?;
+            if backup.as_deref() != expected {
+                info!(?backup, ?expected, "Not finishing turning recovery off, the backup changed");
+                return Err(RecoveryError::BackupNotExpected);
+            }
+        }
         // One recorded without what it turned off is forgotten.
         let result = match serde_json::from_slice::<Disabling>(&value) {
             Ok(disabling) => {
