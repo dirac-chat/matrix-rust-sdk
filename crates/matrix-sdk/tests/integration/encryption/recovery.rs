@@ -1981,6 +1981,9 @@ async fn test_recovery_disabling_refused_when_the_backup_was_replaced() {
         .mount_as_scoped(&server)
         .await;
 
+    // Changed for Dirac: no plan promises to delete a backup that turning
+    // recovery off would not delete.
+    assert_matches!(recovery.disable_plan().await, Err(RecoveryError::BackupChangedElsewhere));
     assert_matches!(recovery.disable().await, Err(RecoveryError::BackupChangedElsewhere));
     assert_eq!(client.encryption().backups().state(), BackupState::Unknown);
     assert!(!client.encryption().backups().are_enabled().await);
@@ -2324,13 +2327,15 @@ async fn test_the_plan_of_a_turn_off_that_stopped_names_the_backup_read() {
     for (now, plan) in [
         (Served::Ours("1"), finishing(Some("1"))),
         (Served::Nothing, finishing(None)),
-        // Another client set a backup up since: the turn off that stopped is
-        // overtaken, and a new one would delete that backup.
-        (Served::Theirs("2"), fresh(Some("2"))),
     ] {
         *served.lock().unwrap() = [now].into();
         assert_eq!(recovery.disable_plan().await.unwrap(), plan, "with {now:?}");
     }
+    // Another client set a backup up since: the turn off that stopped is
+    // overtaken, and this device has no key of the new backup, which a new
+    // turn off would not delete: there is no plan.
+    *served.lock().unwrap() = [Served::Theirs("2")].into();
+    assert_matches!(recovery.disable_plan().await, Err(RecoveryError::BackupChangedElsewhere));
     assert!(recovery.disabling().await.unwrap(), "reading the plan changes nothing");
 }
 

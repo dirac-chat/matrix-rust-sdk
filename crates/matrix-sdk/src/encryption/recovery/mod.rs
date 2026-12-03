@@ -420,11 +420,22 @@ impl Recovery {
     /// from one read of the homeserver's key backup, see the
     /// [module docs](self#turning-recovery-off). Show it to the user, and
     /// hand it to [`Recovery::disable_as_planned()`].
+    ///
+    /// Returns [`RecoveryError::BackupChangedElsewhere`] for a backup this
+    /// device has no key of, which [`Recovery::disable_as_planned()`] would
+    /// not delete: there is no plan to promise.
     pub async fn disable_plan(&self) -> Result<DisablePlan> {
         let recorded = self.recorded_disabling().await?;
         let (stored, backup) =
             self.client.encryption().backups().compare_stored_key_with_version().await?;
-        Ok(self.decide(recorded.as_ref().and_then(Option::as_ref), backup, stored).plan())
+        let decision = self.decide(recorded.as_ref().and_then(Option::as_ref), backup, stored);
+        if matches!(
+            decision,
+            Decision::Fresh { stored: StoredBackupKey::Differs | StoredBackupKey::NotStored, .. }
+        ) {
+            return Err(RecoveryError::BackupChangedElsewhere);
+        }
+        Ok(decision.plan())
     }
 
     /// Changed for Dirac: turns recovery off as `plan` says, the
