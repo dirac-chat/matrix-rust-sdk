@@ -1165,6 +1165,33 @@ async fn test_third_identity_that_does_not_hold_keeps_a_reset() {
     assert_eq!(json!(own_master_key(&client).await), new_key);
 }
 
+/// Changed for Dirac: the app stops while the homeserver takes the keys of a
+/// reset, and after the restart the homeserver serves exactly the keys the
+/// reset made, but without the master key's signature of the self-signing
+/// key. An identity that does not hold is not committed: the reset stays
+/// pending, and is committed once the homeserver serves the keys as made.
+#[async_test]
+async fn test_reset_is_not_committed_on_keys_whose_signatures_do_not_hold() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let old_key = stop_while_a_reset_goes_out(&server, dir.path()).await;
+
+    let mut served = served_keys(&server).await;
+    let new_key = first_key(&served, "master_keys");
+    served["self_signing_keys"]["@alice:example.org"]["signatures"] = json!({});
+    let unsigned = serve_keys(&server, served).await;
+
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().request_user_identity(client.user_id().unwrap()).await.unwrap();
+    assert!(has_pending_reset(&client).await, "the reset should still be pending");
+    assert_eq!(own_master_key(&client).await, old_key);
+    drop(unsigned);
+
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(json!(own_master_key(&client).await), new_key);
+}
+
 /// A homeserver keeps serving the identity a reset replaced for a while,
 /// also after the app is started again. The device keeps the new private
 /// keys: without the replaced identity kept in the store, the first query

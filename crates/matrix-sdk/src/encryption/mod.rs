@@ -479,9 +479,8 @@ pub(crate) enum ServedIdentity {
     /// No identity of ours: the response settles nothing.
     None,
     /// An identity that settles nothing: the master key of a pending reset
-    /// with other keys than it made, another identity that doesn't pass the
-    /// checks the `OlmMachine` makes, or one the homeserver may have served
-    /// from before an upload of ours.
+    /// with other keys than it made, keys whose signatures don't hold, or an
+    /// identity the homeserver may have served from before an upload of ours.
     Inconclusive,
     /// The identity of the pending reset, which was committed.
     Committed,
@@ -1368,7 +1367,10 @@ impl Client {
                 response.self_signing_keys.remove(user_id);
                 response.user_signing_keys.remove(user_id);
             }
-        } else if is_pending && let Some(pending) = pending {
+        } else if is_pending
+            && is_valid
+            && let Some(pending) = pending
+        {
             // The homeserver accepted the keys of a reset we didn't hear the
             // answer of: the app stopped, or the answer was lost. Commit it
             // before the response, which has its identity.
@@ -1380,12 +1382,13 @@ impl Client {
             served = ServedIdentity::Committed;
         } else if names_pending {
             // Changed for Dirac: the pending reset's master key, but not with
-            // the rest of the keys it made. Nothing settles on such an
-            // answer: the pending reset stays, and our own cross-signing keys
-            // are left out.
+            // the rest of the keys it made, or with signatures that don't
+            // hold. Nothing settles on such an answer: the pending reset
+            // stays, and our own cross-signing keys are left out.
             warn!(
                 "The /keys/query response names the master key of a pending reset \
-                 with other keys, ignoring our own cross-signing keys in it"
+                 with other keys, or keys that don't pass the checks, ignoring our own \
+                 cross-signing keys in it"
             );
             served = ServedIdentity::Inconclusive;
 
