@@ -366,6 +366,15 @@ impl BaseStateStore {
         self.rooms.read().unwrap().get(room_id).is_some()
     }
 
+    /// Whether the [`StateStore`] holds no state for the given room, as the
+    /// store itself says (see [`StateStore::holds_room_state`]): another
+    /// client on the same store may have written the room since this one
+    /// loaded its rooms. A store that cannot tell, or fails to, holds some.
+    pub(crate) async fn holds_no_state_for(&self, room_id: &RoomId) -> bool {
+        !self.room_exists(room_id)
+            && matches!(self.inner.holds_room_state(room_id).await, Ok(false))
+    }
+
     /// Lookup the `Room` for the given `RoomId`, or create one, if it didn't
     /// exist yet in the store
     pub fn get_or_create_room(&self, room_id: &RoomId, room_state: RoomState) -> Room {

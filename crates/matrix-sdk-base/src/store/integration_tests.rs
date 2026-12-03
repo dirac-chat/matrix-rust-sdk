@@ -99,6 +99,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_receipts_saving(&self) -> TestResult;
     /// Test custom storage.
     async fn test_custom_storage(&self) -> TestResult;
+    /// Test whether the store says it holds something of a room.
+    async fn test_holds_room_state(&self) -> TestResult;
     /// Test stripped and non-stripped room member saving.
     async fn test_stripped_non_stripped(&self) -> TestResult;
     /// Test that a stripped room keeps its stripped state across saves.
@@ -1110,6 +1112,55 @@ impl StateStoreIntegrationTests for DynStateStore {
         );
         assert_eq!(second_event_threaded_receipts[0].0, user_id());
         assert_eq!(second_event_threaded_receipts[0].1.ts.unwrap().0, third_receipt_ts);
+
+        Ok(())
+    }
+
+    async fn test_holds_room_state(&self) -> TestResult {
+        let user_id = user_id();
+        let room_info = room_id!("!holds_room_info:localhost");
+        let state = room_id!("!holds_state:localhost");
+        let stripped = room_id!("!holds_stripped_state:localhost");
+        let display_name = room_id!("!holds_display_name:localhost");
+        let untouched = room_id!("!holds_nothing:localhost");
+        let rooms = [room_info, state, stripped, display_name];
+
+        for room_id in rooms.iter().chain([&untouched]) {
+            assert!(!self.holds_room_state(room_id).await?, "{room_id} holds nothing yet");
+        }
+
+        let mut changes = StateChanges::default();
+        changes.add_room(RoomInfo::new(room_info, RoomState::Joined));
+        changes
+            .state
+            .entry(state.to_owned())
+            .or_default()
+            .entry(StateEventType::RoomMember)
+            .or_default()
+            .insert(user_id.into(), membership_event().cast());
+        changes.add_stripped_member(stripped, user_id, custom_stripped_membership_event(user_id));
+        changes
+            .profiles
+            .entry(state.to_owned())
+            .or_default()
+            .insert(user_id.to_owned(), membership_event().deserialize()?.into());
+        changes
+            .ambiguity_maps
+            .entry(display_name.to_owned())
+            .or_default()
+            .insert(DisplayName::new("Alice"), [user_id.to_owned()].into());
+        self.save_changes(&changes).await?;
+
+        for room_id in rooms {
+            assert!(self.holds_room_state(room_id).await?, "{room_id} holds something");
+        }
+        assert!(!self.holds_room_state(untouched).await?, "{untouched} still holds nothing");
+
+        // A room that was removed holds nothing again.
+        for room_id in rooms {
+            self.remove_room(room_id).await?;
+            assert!(!self.holds_room_state(room_id).await?, "{room_id} was removed");
+        }
 
         Ok(())
     }
@@ -2869,6 +2920,12 @@ macro_rules! statestore_integration_tests {
             async fn test_custom_storage() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_custom_storage().await
+            }
+
+            #[async_test]
+            async fn test_holds_room_state() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_holds_room_state().await
             }
 
             #[async_test]

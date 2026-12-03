@@ -1964,6 +1964,28 @@ impl StateStore for SqliteStateStore {
             .collect()
     }
 
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool> {
+        let room_info = self.encode_key(keys::ROOM_INFO, room_id);
+        let state_event = self.encode_key(keys::STATE_EVENT, room_id);
+        let member = self.encode_key(keys::MEMBER, room_id);
+        let profile = self.encode_key(keys::PROFILE, room_id);
+        let display_name = self.encode_key(keys::DISPLAY_NAME, room_id);
+
+        Ok(self
+            .read()
+            .await?
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM room_info WHERE room_id = ?)
+                     OR EXISTS (SELECT 1 FROM state_event WHERE room_id = ?)
+                     OR EXISTS (SELECT 1 FROM member WHERE room_id = ?)
+                     OR EXISTS (SELECT 1 FROM profile WHERE room_id = ?)
+                     OR EXISTS (SELECT 1 FROM display_name WHERE room_id = ?)",
+                (room_info, state_event, member, profile, display_name),
+                |row| row.get::<_, bool>(0),
+            )
+            .await?)
+    }
+
     async fn get_room_infos(&self, room_load_settings: &RoomLoadSettings) -> Result<Vec<RoomInfo>> {
         self.read()
             .await?

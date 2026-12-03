@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,6 +82,15 @@ pub async fn update_any_room(
 
     // Find or create the room in the store
     let is_new_room = !state_store.room_exists(room_id);
+
+    if is_new_room && state_store.holds_no_state_for(room_id).await {
+        // The store holds no state for this room: the member and power level
+        // lookups below can skip it, which saves a few store reads per room
+        // when many rooms come at once, as after a login.
+        context.rooms_new_to_store.insert(room_id.to_owned());
+        ambiguity_cache.add_room_new_to_store(room_id);
+        avatar_cache.add_room_new_to_store(room_id);
+    }
 
     let mut raw_invite_state_events =
         room_response.invite_state.as_ref().map(|events| state_events::stripped::collect(events));

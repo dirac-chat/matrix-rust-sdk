@@ -1443,6 +1443,45 @@ impl_state_store!({
         Ok(profiles)
     }
 
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool> {
+        const BY_ROOM: [&str; 6] = [
+            keys::ROOM_STATE,
+            keys::STRIPPED_ROOM_STATE,
+            keys::USER_IDS,
+            keys::STRIPPED_USER_IDS,
+            keys::PROFILES,
+            keys::DISPLAY_NAMES,
+        ];
+
+        let tx = self
+            .inner
+            .transaction([
+                keys::ROOM_INFOS,
+                keys::ROOM_STATE,
+                keys::STRIPPED_ROOM_STATE,
+                keys::USER_IDS,
+                keys::STRIPPED_USER_IDS,
+                keys::PROFILES,
+                keys::DISPLAY_NAMES,
+            ])
+            .with_mode(TransactionMode::Readonly)
+            .build()?;
+
+        let room_info_key = self.encode_key(keys::ROOM_INFOS, room_id);
+        if tx.object_store(keys::ROOM_INFOS)?.count().with_query(&room_info_key).await? > 0 {
+            return Ok(true);
+        }
+
+        for name in BY_ROOM {
+            let range = self.encode_to_range(name, room_id);
+            if tx.object_store(name)?.count().with_query(&range).await? > 0 {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
     async fn get_room_infos(&self, room_load_settings: &RoomLoadSettings) -> Result<Vec<RoomInfo>> {
         let transaction = self
             .inner

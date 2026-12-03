@@ -350,8 +350,9 @@ mod tests {
     use super::http;
     use crate::{
         BaseClient, DmRoomDefinition, EncryptionState, RequestedRequiredStates,
-        RoomInfoNotableUpdate, RoomState, SessionMeta,
+        RoomInfoNotableUpdate, RoomState, SessionMeta, StateChanges,
         client::ThreadingSupport,
+        deserialized_responses::DisplayName,
         room::{RoomHero, RoomInfoNotableUpdateReasons},
         store::{RoomLoadSettings, StoreConfig},
         test_utils::logged_in_base_client,
@@ -3219,6 +3220,107 @@ mod tests {
         }))
         .expect("Failed to create state event")
         .cast_unchecked()
+    }
+
+    fn member_named<K>(user_id: &UserId, display_name: &str, event_id: &str) -> Raw<K> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "state_key": user_id,
+            "content": { "membership": "join", "displayname": display_name },
+            "event_id": event_id,
+            "sender": user_id,
+            "origin_server_ts": 10,
+        }))
+        .expect("Failed to create member event")
+        .cast_unchecked()
+    }
+
+    #[async_test]
+    async fn test_members_of_a_room_new_to_the_store_are_disambiguated() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let alice = user_id!("@alice:e.uk");
+        let other_alice = user_id!("@other-alice:e.uk");
+        let third_alice = user_id!("@third-alice:e.uk");
+
+        // The first response of a room brings two members with the same name.
+        let mut room = http::response::Room::new();
+        room.required_state.push(member_named(alice, "Alice", "$a"));
+        room.required_state.push(member_named(other_alice, "Alice", "$b"));
+        let response = response_with_room(room_id, room);
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        let room = client.get_room(room_id).unwrap();
+        assert!(room.get_member(alice).await.unwrap().unwrap().name_ambiguous());
+        assert!(room.get_member(other_alice).await.unwrap().unwrap().name_ambiguous());
+
+        // The room is in the store now: a later member with the same name is
+        // compared with the stored ones.
+        let mut room = http::response::Room::new();
+        room.required_state.push(member_named(third_alice, "Alice", "$c"));
+        let response = response_with_room(room_id, room);
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        let room = client.get_room(room_id).unwrap();
+        assert!(room.get_member(third_alice).await.unwrap().unwrap().name_ambiguous());
+    }
+
+    #[async_test]
+    async fn test_a_room_another_client_stored_is_read_from_the_store() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let alice = user_id!("@alice:e.uk");
+        let other_alice = user_id!("@other-alice:e.uk");
+
+        // Behind the client's back, as another client on the same store would,
+        // the store gets a member named Alice in a room the client does not
+        // know.
+        let mut changes = StateChanges::default();
+        changes.ambiguity_maps.insert(
+            room_id.to_owned(),
+            [(DisplayName::new("Alice"), [alice.to_owned()].into())].into(),
+        );
+        client.state_store().save_changes(&changes).await.unwrap();
+
+        // The first response of that room brings another Alice: the store says
+        // it holds something of the room, so it is read, and the stored Alice
+        // survives next to the new one.
+        let mut room = http::response::Room::new();
+        room.required_state.push(member_named(other_alice, "Alice", "$b"));
+        let response = response_with_room(room_id, room);
+        client
+            .process_sliding_sync(
+                &response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+
+        let room = client.get_room(room_id).unwrap();
+        assert!(room.get_member(other_alice).await.unwrap().unwrap().name_ambiguous());
+        assert_eq!(
+            client
+                .state_store()
+                .get_users_with_display_name(room_id, &DisplayName::new("Alice"))
+                .await
+                .unwrap(),
+            [alice.to_owned(), other_alice.to_owned()].into()
+        );
     }
 
     fn make_profile_update(field: ProfileFieldName, value: serde_json::Value) -> UserProfileUpdate {

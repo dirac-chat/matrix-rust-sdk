@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,7 +26,7 @@ pub mod timeline;
 #[cfg(feature = "e2e-encryption")]
 pub mod verification;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruma::OwnedRoomId;
 
@@ -38,10 +39,18 @@ type RoomInfoNotableUpdates = BTreeMap<OwnedRoomId, RoomInfoNotableUpdateReasons
 pub(crate) struct Context {
     pub(super) state_changes: StateChanges,
     pub(super) room_info_notable_updates: RoomInfoNotableUpdates,
+    /// Rooms the store held no state for when this response came: their
+    /// state is only what the response brings, so it is not read from the
+    /// store.
+    pub(super) rooms_new_to_store: BTreeSet<OwnedRoomId>,
 }
 
 impl Context {
     pub fn new(state_changes: StateChanges) -> Self {
-        Self { state_changes, room_info_notable_updates: Default::default() }
+        Self {
+            state_changes,
+            room_info_notable_updates: Default::default(),
+            rooms_new_to_store: Default::default(),
+        }
     }
 }

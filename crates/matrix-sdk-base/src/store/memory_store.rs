@@ -761,6 +761,17 @@ impl StateStore for MemoryStore {
         })
     }
 
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool> {
+        let inner = self.inner.read().unwrap();
+        Ok(inner.room_info.contains_key(room_id)
+            || inner.room_state.contains_key(room_id)
+            || inner.stripped_room_state.contains_key(room_id)
+            || inner.members.contains_key(room_id)
+            || inner.stripped_members.contains_key(room_id)
+            || inner.profiles.contains_key(room_id)
+            || inner.display_names.contains_key(room_id))
+    }
+
     async fn get_users_with_display_name(
         &self,
         room_id: &RoomId,

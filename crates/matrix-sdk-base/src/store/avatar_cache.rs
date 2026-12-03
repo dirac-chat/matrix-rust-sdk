@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruma::{
     MxcUri, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId, UserId,
@@ -13,12 +14,21 @@ use crate::{StateChanges, StateStore, StoreError, store::SaveLockedStateStore};
 pub struct AvatarCache {
     store: SaveLockedStateStore,
     changes: BTreeMap<OwnedRoomId, BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
+    /// Rooms the store holds no state for: a member not in the changes has no
+    /// avatar in the store either.
+    rooms_new_to_store: BTreeSet<OwnedRoomId>,
 }
 
 impl AvatarCache {
     /// Creates a new [`AvatarCache`].
     pub fn new(store: SaveLockedStateStore) -> Self {
-        Self { store, changes: BTreeMap::new() }
+        Self { store, changes: BTreeMap::new(), rooms_new_to_store: BTreeSet::new() }
+    }
+
+    /// Mark the given room as one the store holds no state for, so its
+    /// members' avatars are not looked for in the store.
+    pub fn add_room_new_to_store(&mut self, room_id: &RoomId) {
+        self.rooms_new_to_store.insert(room_id.to_owned());
     }
 
     /// Processes the room member event and checks if there was any change in
@@ -70,6 +80,8 @@ impl AvatarCache {
     ) -> bool {
         let current_avatar = if let Some(event) = state_changes.member(room_id, user_id) {
             event.content.avatar_url
+        } else if self.rooms_new_to_store.contains(room_id) {
+            None
         } else {
             match self.store.get_profile(room_id, user_id).await {
                 Ok(Some(profile)) => profile.content.avatar_url,

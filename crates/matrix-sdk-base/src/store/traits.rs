@@ -219,6 +219,19 @@ pub trait StateStore: AsyncTraitDeps {
         room_load_settings: &RoomLoadSettings,
     ) -> Result<Vec<RoomInfo>, Self::Error>;
 
+    /// Whether the store holds anything of the given room that a sync reads
+    /// back about its members: its room info, its state events (stripped or
+    /// not), its members, their profiles or their display names.
+    ///
+    /// A store that can tell in one read should: a sync bringing many rooms
+    /// at once, as after a login, skips several reads per member of a room
+    /// the store holds nothing of. The default answers `true`, which never
+    /// skips anything.
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool, Self::Error> {
+        let _ = room_id;
+        Ok(true)
+    }
+
     /// Get all the users that use the given display name in the given room.
     ///
     /// # Arguments
@@ -677,6 +690,10 @@ impl<T: StateStore> StateStore for &T {
         (*self).get_room_infos(room_load_settings).await
     }
 
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool, Self::Error> {
+        (*self).holds_room_state(room_id).await
+    }
+
     async fn get_users_with_display_name(
         &self,
         room_id: &RoomId,
@@ -1004,6 +1021,10 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         room_load_settings: &RoomLoadSettings,
     ) -> Result<Vec<RoomInfo>, Self::Error> {
         self.deref().get_room_infos(room_load_settings).await
+    }
+
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool, Self::Error> {
+        self.deref().holds_room_state(room_id).await
     }
 
     async fn get_users_with_display_name(
@@ -1347,6 +1368,10 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
         room_load_settings: &RoomLoadSettings,
     ) -> Result<Vec<RoomInfo>, Self::Error> {
         self.0.get_room_infos(room_load_settings).await.map_err(Into::into)
+    }
+
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool, Self::Error> {
+        self.0.holds_room_state(room_id).await.map_err(Into::into)
     }
 
     async fn get_users_with_display_name(
@@ -1758,6 +1783,10 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
         room_load_settings: &RoomLoadSettings,
     ) -> Result<Vec<RoomInfo>, Self::Error> {
         self.store.get_room_infos(room_load_settings).await
+    }
+
+    async fn holds_room_state(&self, room_id: &RoomId) -> Result<bool, Self::Error> {
+        self.store.holds_room_state(room_id).await
     }
 
     async fn get_users_with_display_name(

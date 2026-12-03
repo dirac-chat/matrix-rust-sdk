@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -75,6 +76,9 @@ pub(crate) struct AmbiguityCache {
     pub store: SaveLockedStateStore,
     pub cache: BTreeMap<OwnedRoomId, HashMap<DisplayName, BTreeSet<OwnedUserId>>>,
     pub changes: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, AmbiguityChange>>,
+    /// Rooms the store holds no state for: what is not in the changes is not
+    /// in the store either, so there is no need to read it.
+    rooms_new_to_store: BTreeSet<OwnedRoomId>,
 }
 
 #[instrument(ret(level = "trace"))]
@@ -89,7 +93,18 @@ pub(crate) fn is_display_name_ambiguous(
 impl AmbiguityCache {
     /// Create a new [`AmbiguityCache`] backed by the given state store.
     pub fn new(store: SaveLockedStateStore) -> Self {
-        Self { store, cache: BTreeMap::new(), changes: BTreeMap::new() }
+        Self {
+            store,
+            cache: BTreeMap::new(),
+            changes: BTreeMap::new(),
+            rooms_new_to_store: BTreeSet::new(),
+        }
+    }
+
+    /// Mark the given room as one the store holds no state for, so its
+    /// members are not looked for in the store.
+    pub fn add_room_new_to_store(&mut self, room_id: &RoomId) {
+        self.rooms_new_to_store.insert(room_id.to_owned());
     }
 
     /// Handle a newly received [`SyncRoomMemberEvent`] for the given room.
@@ -180,8 +195,12 @@ impl AmbiguityCache {
     ) -> Result<Option<String>> {
         let user_id = new_event.state_key();
 
+        let new_to_store = self.rooms_new_to_store.contains(room_id);
+
         let old_event = if let Some(member) = changes.member(room_id, user_id) {
             Some(SyncOrStrippedState::Stripped(member))
+        } else if new_to_store {
+            None
         } else {
             self.store.get_member_event(room_id, user_id).await?.and_then(|r| r.deserialize().ok())
         };
@@ -195,8 +214,12 @@ impl AmbiguityCache {
                 .and_then(|p| p.get(user_id)?.content.displayname.as_deref())
             {
                 Some(d.to_owned())
-            } else if let Some(d) =
-                self.store.get_profile(room_id, user_id).await?.and_then(|p| p.content.displayname)
+            } else if !new_to_store
+                && let Some(d) = self
+                    .store
+                    .get_profile(room_id, user_id)
+                    .await?
+                    .and_then(|p| p.content.displayname)
             {
                 Some(d)
             } else {
@@ -221,6 +244,8 @@ impl AmbiguityCache {
     ) -> Result<DisplayNameUsers> {
         Ok(if let Some(u) = self.cache.entry(room_id.to_owned()).or_default().get(display_name) {
             DisplayNameUsers { display_name: display_name.clone(), users: u.clone() }
+        } else if self.rooms_new_to_store.contains(room_id) {
+            DisplayNameUsers { display_name: display_name.clone(), users: BTreeSet::new() }
         } else {
             let users_with_display_name =
                 self.store.get_users_with_display_name(room_id, display_name).await?;

@@ -230,10 +230,11 @@ pub async fn get_push_room_context(
     let user_id = room.own_user_id();
 
     let member_count = room_info.active_members_count();
+    let new_to_store = context.rooms_new_to_store.contains(room_id);
 
     let user_display_name = if let Some(member) = context.state_changes.member(room_id, user_id) {
         member.content.displayname.unwrap_or_else(|| user_id.localpart().to_owned())
-    } else if let Some(member) = Box::pin(room.get_member(user_id)).await? {
+    } else if !new_to_store && let Some(member) = Box::pin(room.get_member(user_id)).await? {
         member.name().to_owned()
     } else {
         // Some homeservers, like Continuwuity, never send our own member event
@@ -247,6 +248,8 @@ pub async fn get_push_room_context(
 
     let power_levels = if let Some(power_levels) = context.state_changes.power_levels(room_id) {
         Some(power_levels)
+    } else if new_to_store {
+        None
     } else {
         room.power_levels().await.ok()
     };
