@@ -626,6 +626,11 @@ impl IdentitiesBeingVerified {
             identity_signature_request
         };
 
+        // Changed for Dirac: the new secret requests replace earlier ones,
+        // which a request marked as sent meanwhile would restore, see
+        // `CryptoStoreWrapper::lock_secret_requests()`.
+        let _secret_requests =
+            if should_request_secrets { Some(self.store.inner.lock_secret_requests().await) } else { None };
         if should_request_secrets {
             let secret_requests = self.request_missing_secrets().await?;
             changes.key_requests = secret_requests;
@@ -772,8 +777,9 @@ impl IdentitiesBeingVerified {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
+    use matrix_sdk_test::async_test;
     use ruma::{
         DeviceId, UserId, device_id,
         events::{AnyToDeviceEventContent, ToDeviceEvent},
@@ -938,5 +944,35 @@ pub(crate) mod tests {
         };
 
         (alice, alice_store, bob, bob_store)
+    }
+
+    /// Changed for Dirac: the secret requests a verification of our own
+    /// identity saves wait while a request is marked as sent, which checks
+    /// first that no newer request replaced it: saved in between, they would
+    /// be overwritten by the old request.
+    #[async_test]
+    async fn test_secret_requests_after_our_identity_was_verified_wait_for_a_mark_as_sent() {
+        let (alice, alice_store, _, _) = setup_stores().await;
+        let own = alice_store.get_user_identity(alice.user_id()).await.unwrap().unwrap();
+        let identities = super::IdentitiesBeingVerified {
+            private_identity: alice_store.private_identity.lock().await.clone(),
+            store: alice_store.clone(),
+            device_being_verified: DeviceData::from_account(&alice),
+            own_identity: own.own().cloned(),
+            identity_being_verified: Some(own.clone()),
+        };
+
+        let marking = alice_store.inner.lock_secret_requests().await;
+        let verified = [own];
+        let mut done = std::pin::pin!(identities.mark_as_done(None, Some(&verified)));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut done).await.is_err(),
+            "the secret requests should wait"
+        );
+        assert!(alice_store.inner.get_unsent_secret_requests().await.unwrap().is_empty());
+
+        drop(marking);
+        done.await.unwrap();
+        assert!(!alice_store.inner.get_unsent_secret_requests().await.unwrap().is_empty());
     }
 }

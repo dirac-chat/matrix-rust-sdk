@@ -4,7 +4,7 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use matrix_sdk_common::cross_process_lock::{CrossProcessLock, CrossProcessLockConfig};
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, trace, warn};
 
@@ -56,6 +56,9 @@ pub(crate) struct CryptoStoreWrapper {
     /// The sender side of a broadcast channel which sends out information about
     /// historic room key bundles we have received.
     historic_room_key_bundles_broadcaster: broadcast::Sender<RoomKeyBundleInfo>,
+
+    /// Changed for Dirac: see [`CryptoStoreWrapper::lock_secret_requests()`].
+    secret_requests: Mutex<()>,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -91,7 +94,17 @@ impl CryptoStoreWrapper {
             secrets_broadcaster,
             identities_broadcaster,
             historic_room_key_bundles_broadcaster,
+            secret_requests: Mutex::new(()),
         }
+    }
+
+    /// Changed for Dirac: held by every writer that saves outgoing secret
+    /// requests, which replace any request for the same secret, as the store
+    /// keeps one per secret, and while a request is marked as sent, which
+    /// checks first that no newer request replaced it: saved in between, a
+    /// newer one would be overwritten by the old one.
+    pub(crate) async fn lock_secret_requests(&self) -> MutexGuard<'_, ()> {
+        self.secret_requests.lock().await
     }
 
     /// Save the set of changes to the store.

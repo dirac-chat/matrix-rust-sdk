@@ -2335,6 +2335,11 @@ impl OlmMachine {
 
         let secret_requests = GossipMachine::request_missing_secrets(self.user_id(), secrets);
 
+        // Changed for Dirac: the requests replace sent ones for the same
+        // secrets, see `CryptoStoreWrapper::lock_secret_requests()`.
+        let crypto_store = self.store().crypto_store();
+        let _secret_requests = crypto_store.lock_secret_requests().await;
+
         // Check if there are already in-flight requests for these secrets?
         let unsent_request = self.store().get_unsent_secret_requests().await?;
         let not_yet_requested = secret_requests

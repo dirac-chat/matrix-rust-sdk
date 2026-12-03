@@ -97,8 +97,8 @@ pub(crate) struct GossipMachineInner {
     identity_manager: IdentityManager,
 
     /// Changed for Dirac: when each secret was last asked for anew, by name;
-    /// held while secrets are asked for anew or a request is marked as sent,
-    /// see [`GossipMachine::request_secrets_anew()`].
+    /// held while secrets are asked for anew, see
+    /// [`GossipMachine::request_secrets_anew()`].
     secrets_anew: Mutex<BTreeMap<String, Instant>>,
 
     /// Changed for Dirac: the requests that requests asked anew replaced, and
@@ -992,6 +992,8 @@ impl GossipMachine {
             return Ok(Vec::new());
         }
 
+        let crypto_store = self.inner.store.crypto_store();
+        let _secret_requests = crypto_store.lock_secret_requests().await;
         let mut replaced = Vec::new();
         for request in &requests {
             if let Some(earlier) = self.inner.store.get_secret_request_by_info(&request.info).await?
@@ -1038,9 +1040,10 @@ impl GossipMachine {
         &self,
         id: &TransactionId,
     ) -> Result<(), CryptoStoreError> {
-        // Changed for Dirac: not while secrets are asked for anew, which
-        // replaces requests, see `mark_sent_unless_superseded()`.
-        let _anew = self.inner.secrets_anew.lock().await;
+        // Changed for Dirac: not while a writer saves secret requests, which
+        // replace earlier ones, see `mark_sent_unless_superseded()`.
+        let crypto_store = self.inner.store.crypto_store();
+        let _secret_requests = crypto_store.lock_secret_requests().await;
         let info = self.inner.store.get_outgoing_secret_requests(id).await?;
 
         if let Some(info) = info {
@@ -2786,7 +2789,7 @@ mod tests {
             ),
         );
         let cache = machine.inner.store.cache().await.unwrap();
-        let mut changes = crate::store::types::Changes::default();
+        let mut changes = Changes::default();
         let name = machine
             .receive_secret_event(&cache, keys.curve25519, &event, &mut changes)
             .await
