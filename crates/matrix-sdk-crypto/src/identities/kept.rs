@@ -101,6 +101,19 @@
 //! the set by age, or by [`settle()`] because two answers served a later
 //! completed identity, and the homeserver serves the dropped one after that.
 //!
+//! Two things are left as they are:
+//!
+//! - **From an answer to its use.** An answer tells what the homeserver
+//!   served when it was read. Another device can set up a new identity right
+//!   after, and until the next answer this device uses the keys of the one
+//!   that answer served: what it signs then, the homeserver refuses or keeps
+//!   as made by the older identity. Only reading again closes that, and the
+//!   next answer does.
+//! - **Growth.** Every upload attempt and every identity replaced adds an
+//!   entry, and nothing but age and [`settle()`] removes one: a device whose
+//!   answers never settle on an identity it completed keeps each entry for
+//!   [`MAX_AGE`]. An entry is three private keys and a time.
+//!
 //! # Locks
 //!
 //! The private identity's lock (`Store::private_identity()`) is taken before
