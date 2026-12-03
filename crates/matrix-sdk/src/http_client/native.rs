@@ -150,7 +150,7 @@ impl HttpClient {
             let send_progress = send_progress.clone();
             async {
                 let response = send_request_inner(
-                    &self.inner,
+                    self.client_for(&request),
                     &request,
                     config.timeout,
                     &retry_count,

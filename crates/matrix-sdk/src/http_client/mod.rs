@@ -80,6 +80,8 @@ impl MaybeSemaphore {
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     pub(crate) inner: reqwest::Client,
+    /// The client for requests that carry a body, when one was given.
+    bodies: Option<reqwest::Client>,
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
@@ -89,6 +91,7 @@ impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
         HttpClient {
             inner,
+            bodies: None,
             request_config,
             concurrent_request_semaphore: MaybeSemaphore::new(
                 request_config.max_concurrent_requests,
@@ -100,6 +103,31 @@ impl HttpClient {
     /// The underlying [`reqwest::Client`].
     pub fn raw(&self) -> &reqwest::Client {
         &self.inner
+    }
+
+    /// The [`reqwest::Client`] for requests that carry a body: the one given
+    /// for them ([`ClientBuilder::http_client_for_bodies`]), else
+    /// [`Self::raw`].
+    ///
+    /// [`ClientBuilder::http_client_for_bodies`]: crate::ClientBuilder::http_client_for_bodies
+    pub fn raw_for_bodies(&self) -> &reqwest::Client {
+        self.bodies.as_ref().unwrap_or(&self.inner)
+    }
+
+    /// Sends the requests that carry a body over `bodies`, when given.
+    pub(crate) fn with_client_for_bodies(mut self, bodies: Option<reqwest::Client>) -> Self {
+        self.bodies = bodies;
+        self
+    }
+
+    /// The client that sends `request`: the one for bodies when it carries
+    /// one and that client was given, else the underlying one.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    pub(crate) fn client_for(&self, request: &http::Request<Bytes>) -> &reqwest::Client {
+        match &self.bodies {
+            Some(bodies) if !request.body().is_empty() => bodies,
+            _ => &self.inner,
+        }
     }
 
     fn get_request_id(&self) -> String {
@@ -465,6 +493,22 @@ mod tests {
         http_client::RequestConfig,
         test_utils::{set_client_session, test_client_builder_with_server},
     };
+
+    #[test]
+    fn a_request_with_a_body_goes_over_the_client_for_bodies() {
+        let plain = reqwest::Client::new();
+        let bodies = reqwest::Client::new();
+        let client = super::HttpClient::new(plain, RequestConfig::default())
+            .with_client_for_bodies(Some(bodies));
+        let with_body = http::Request::new(bytes::Bytes::from_static(b"{\"password\":\"x\"}"));
+        let without = http::Request::new(bytes::Bytes::new());
+        assert!(std::ptr::eq(client.client_for(&with_body), client.bodies.as_ref().unwrap()));
+        assert!(std::ptr::eq(client.client_for(&without), &client.inner));
+        assert!(std::ptr::eq(client.raw_for_bodies(), client.bodies.as_ref().unwrap()));
+        // Without a client for bodies, everything goes over the one client.
+        let one = super::HttpClient::new(reqwest::Client::new(), RequestConfig::default());
+        assert!(std::ptr::eq(one.client_for(&with_body), &one.inner));
+    }
 
     #[test]
     fn test_parse_header_lines() {

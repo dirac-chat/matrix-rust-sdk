@@ -121,6 +121,7 @@ pub struct ClientBuilder {
     homeserver_cfg: Option<HomeserverConfig>,
     sliding_sync_version_builder: SlidingSyncVersionBuilder,
     http_cfg: Option<HttpConfig>,
+    http_client_for_bodies: Option<reqwest::Client>,
     store_config: BuilderStoreConfig,
     request_config: RequestConfig,
     respect_login_well_known: bool,
@@ -158,6 +159,7 @@ impl ClientBuilder {
             homeserver_cfg: None,
             sliding_sync_version_builder: SlidingSyncVersionBuilder::Unstable,
             http_cfg: None,
+            http_client_for_bodies: None,
             store_config: BuilderStoreConfig::Custom(StoreConfig::new(
                 CrossProcessLockConfig::multi_process(
                     Self::DEFAULT_CROSS_PROCESS_STORE_LOCKS_HOLDER_NAME,
@@ -499,6 +501,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Specify a second [`reqwest::Client`] for the requests that carry a
+    /// body (one that is not empty), which the client otherwise sends like
+    /// any other.
+    ///
+    /// A caller can give it a stricter redirect policy: a 307 or 308 answer
+    /// makes the client send the same body again to wherever it points, and a
+    /// body can carry a password or a token.
+    pub fn http_client_for_bodies(mut self, client: reqwest::Client) -> Self {
+        self.http_client_for_bodies = Some(client);
+        self
+    }
+
     /// Specify the Matrix versions supported by the homeserver manually, rather
     /// than `build()` doing it using a `get_supported_versions` request.
     ///
@@ -714,7 +728,8 @@ impl ClientBuilder {
                 HttpConfig::Custom(c) => c,
             },
             self.request_config,
-        );
+        )
+        .with_client_for_bodies(self.http_client_for_bodies);
 
         #[allow(unused_variables)]
         let HomeserverDiscoveryResult { server, homeserver, supported_versions, well_known } =
