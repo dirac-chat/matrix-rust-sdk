@@ -33,7 +33,7 @@ use matrix_sdk::{
     deserialized_responses::TimelineEvent,
     event_cache::{EventCacheDropHandles, EventFocusThreadMode},
     room::{
-        Receipts, Room,
+        IncludeRelations, Receipts, RelationsOptions, Room,
         edit::EditedContent,
         reply::{EnforceThread, Reply},
     },
@@ -43,7 +43,7 @@ use matrix_sdk::{
 use mime::Mime;
 use ruma::{
     EventId, OwnedEventId, OwnedTransactionId, UserId,
-    api::client::receipt::create_receipt::v3::ReceiptType,
+    api::{Direction, client::receipt::create_receipt::v3::ReceiptType},
     events::{
         AnyMessageLikeEventContent, AnySyncTimelineEvent, Mentions,
         location::{AssetType, LocationContent, ZoomLevel},
@@ -897,6 +897,49 @@ impl Timeline {
     #[instrument(skip(self), fields(room_id = ?self.room().room_id()))]
     pub async fn fetch_details_for_event(&self, event_id: &EventId) -> Result<(), Error> {
         self.controller.fetch_in_reply_to_details(event_id).await
+    }
+
+    /// Loads from the homeserver the events that refer to an event
+    /// (`m.reference`), such as a poll's votes and ends, and applies those the
+    /// timeline doesn't have to the event's item: a timeline holds only the
+    /// relations it has loaded.
+    ///
+    /// Reads at most `max_pages` pages of 50 events; returns whether it read
+    /// them all.
+    #[instrument(skip(self), fields(room_id = ?self.room().room_id()))]
+    pub async fn load_references(&self, event_id: &EventId, max_pages: usize) -> Result<bool> {
+        let mut events = Vec::new();
+        let mut from = None;
+        let mut complete = false;
+        for _ in 0..max_pages {
+            let page = self
+                .room()
+                .relations(
+                    event_id.to_owned(),
+                    RelationsOptions {
+                        from: from.take(),
+                        dir: Direction::Backward,
+                        limit: Some(ruma::uint!(50)),
+                        include_relations: IncludeRelations::RelationsOfType(
+                            RelationType::Reference,
+                        ),
+                        recurse: false,
+                    },
+                )
+                .await?;
+            events.extend(page.chunk);
+            match page.next_batch_token {
+                Some(token) => from = Some(token),
+                None => {
+                    complete = true;
+                    break;
+                }
+            }
+        }
+        // Oldest first, as they were sent.
+        events.reverse();
+        self.controller.handle_loaded_relations(events).await;
+        Ok(complete)
     }
 
     /// Fetch all member events for the room this timeline is displaying.

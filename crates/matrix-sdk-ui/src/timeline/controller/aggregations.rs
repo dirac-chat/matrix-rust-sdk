@@ -885,6 +885,11 @@ impl Aggregations {
     /// its transaction id, and reflect it on the item it applies to.
     ///
     /// Returns `false` if no aggregation has this transaction id.
+    /// Whether the aggregation with this ID is known.
+    pub fn knows(&self, id: &TimelineEventItemId) -> bool {
+        self.inverted_map.contains_key(id)
+    }
+
     pub fn update_send_state(
         &mut self,
         txn_id: OwnedTransactionId,

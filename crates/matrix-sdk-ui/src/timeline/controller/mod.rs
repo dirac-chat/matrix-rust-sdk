@@ -1073,6 +1073,32 @@ impl<P: RoomDataProvider> TimelineController<P> {
         txn.commit();
     }
 
+    /// Applies relations loaded from the homeserver, as aggregations only,
+    /// leaving out those the timeline has already.
+    pub(super) async fn handle_loaded_relations(&self, events: Vec<TimelineEvent>) {
+        let events: Vector<TimelineEvent> = {
+            let state = self.state.read().await;
+            events
+                .into_iter()
+                .filter(|event| {
+                    event.event_id().is_none_or(|event_id| {
+                        !state
+                            .meta
+                            .aggregations
+                            .knows(&TimelineEventItemId::EventId(event_id.to_owned()))
+                    })
+                })
+                .collect()
+        };
+        if !events.is_empty() {
+            self.handle_remote_aggregations(
+                vec![VectorDiff::Append { values: events }],
+                RemoteEventOrigin::Pagination,
+            )
+            .await;
+        }
+    }
+
     pub(super) async fn discard_local_echo(&self, txn_id: &TransactionId) -> bool {
         let mut state = self.state.write().await;
 

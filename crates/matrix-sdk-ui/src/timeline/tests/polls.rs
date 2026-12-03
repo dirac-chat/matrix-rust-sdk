@@ -672,6 +672,44 @@ async fn test_our_poll_end_item_is_replaced_by_its_echo() {
 }
 
 #[async_test]
+async fn test_references_loaded_from_the_homeserver_count_once() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let f = &timeline.factory;
+    let known_vote = || {
+        f.poll_response(vec!["id_up"], &*poll_id).sender(User::Bob).event_id(event_id!("$known"))
+    };
+    timeline.handle_live_event(known_vote()).await;
+
+    // The homeserver has the vote the timeline has, another one, and an end.
+    let loaded = || -> Vec<TimelineEvent> {
+        vec![
+            known_vote().into(),
+            f.poll_response(vec!["id_down"], &*poll_id)
+                .sender(User::Carol)
+                .event_id(event_id!("$unknown"))
+                .into(),
+            f.poll_end("ENDED", &*poll_id).sender(User::Alice).event_id(event_id!("$end")).into(),
+        ]
+    };
+    timeline.controller.handle_loaded_relations(loaded()).await;
+    let state = timeline.poll_state().await;
+    assert_eq!(state.response_data.len(), 2);
+    assert_let!(Some(ending) = state.ending_by(|_| true));
+    assert_eq!(ending.event_id.as_deref(), Some(event_id!("$end")));
+    let results = state.results_until(Some(ending.timestamp));
+    assert_eq!(results.votes["id_up"], &[User::Bob]);
+    assert_eq!(results.votes["id_down"], &[User::Carol]);
+    // Only the poll has an item: what was loaded only updates it.
+    assert_eq!(timeline.event_items().await.len(), 1);
+
+    // Loading them again changes nothing.
+    timeline.controller.handle_loaded_relations(loaded()).await;
+    assert_eq!(timeline.poll_state().await.response_data.len(), 2);
+}
+
+#[async_test]
 async fn test_a_poll_end_moved_by_the_event_cache_keeps_its_item() {
     let timeline = TestTimeline::new().await;
     let f = &timeline.factory;
