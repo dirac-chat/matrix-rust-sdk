@@ -1,0 +1,18 @@
+A sliding sync response whose request position was sent before the answer to
+this client's own join, leave or knock, and whose membership of the room
+contradicts it (an invitation over a room just joined, a join over a room just
+left or declined), no longer changes the room's membership: it may have been
+put together before the request. The rest of the room's entry is processed as
+usual. The room keeps the state the answer set, and
+`RoomInfo::membership_doubt()` marks it as in doubt, with the notable update
+reason `MEMBERSHIP_DOUBT`, until the homeserver says what the membership is. A
+response whose position was sent after the answer is applied as it comes, and
+ends a doubt. The answer is saved with the room
+(`RoomInfo::membership_action()`), so this holds across a restart; a forgotten
+room is not brought back by such a response either.
+`BaseClient::process_sliding_sync_sent_at()` takes the time the position was
+first sent; `process_sliding_sync()` takes it as unknown. The answers
+(`BaseClient::room_joined_since()`, `room_left_since()`,
+`room_knocked_since()`) read and write under the sync's lock, and never
+promote a room whose membership the sync changed otherwise after the request
+was sent.

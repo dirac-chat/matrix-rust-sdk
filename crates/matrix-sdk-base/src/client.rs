@@ -48,14 +48,13 @@ use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::{self as api, sync::sync_events::msc4186},
     events::{
-        AnySyncStateEvent, StateEvent, StateEventType,
+        StateEvent, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
         room::member::SyncRoomMemberEvent,
     },
     profile::UserProfileUpdate,
     push::Ruleset,
-    serde::Raw,
 };
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
@@ -65,15 +64,16 @@ use tracing::{Level, debug, info, instrument, warn};
 #[cfg(feature = "e2e-encryption")]
 use crate::RoomMemberships;
 use crate::{
-    RoomStateFilter, SessionMeta, StateStore,
+    MembershipAction, MembershipDoubt, MembershipTicket, RawStateEventWithKeys, RoomStateFilter,
+    ServerMembership, SessionMeta, StateStore,
     deserialized_responses::DisplayName,
     error::{Error, Result},
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
+    own_membership::OwnMemberships,
     response_processors::{self as processors, Context},
     room::{
-        OwnMembership, Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons,
-        RoomMembersUpdate, RoomState,
+        Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
     },
     store::{
         AvatarCache, BaseStateStore, DynStateStore, MemoryStore, Result as StoreResult,
@@ -496,28 +496,17 @@ impl BaseClient {
     ///
     /// Update the internal and cached state accordingly. Return the final Room.
     pub async fn room_knocked(&self, room_id: &RoomId) -> Result<Room> {
-        let room = self.state_store.get_or_create_room(room_id, RoomState::Knocked);
+        self.room_knocked_since(room_id, None).await
+    }
 
-        if room.state() != RoomState::Knocked {
-            let store_guard = self.state_store.lock().lock().await;
-
-            // We are no longer joined to the room, so the invite acceptance
-            // details are no longer relevant.
-            #[cfg(feature = "e2e-encryption")]
-            if let Some(olm_machine) = self.olm_machine().await.as_ref() {
-                olm_machine.store().clear_room_pending_key_bundle(room_id).await?
-            }
-
-            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
-                info.mark_as_knocked();
-                info.mark_state_partially_synced();
-                info.mark_members_missing(); // the own member event changed
-                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
-            })
-            .await?;
-        }
-
-        Ok(room)
+    /// [`Self::room_knocked`], for the answer to a knock sent after `ticket`
+    /// was taken. See [`Self::room_joined_since`].
+    pub async fn room_knocked_since(
+        &self,
+        room_id: &RoomId,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<Room> {
+        self.own_membership_answered(room_id, RoomState::Knocked, None, ticket).await
     }
 
     /// The user has joined a room using this specific client.
@@ -568,51 +557,50 @@ impl BaseClient {
         room_id: &RoomId,
         inviter: Option<OwnedUserId>,
     ) -> Result<Room> {
-        let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
+        self.room_joined_since(room_id, inviter, None).await
+    }
 
-        // If the state isn't `RoomState::Joined` then this means that we knew
-        // about this room before. Let's modify the existing state now.
-        if room.state() != RoomState::Joined {
-            let store_guard = self.state_store_lock().lock().await;
+    /// A ticket to take before a request that changes or asks about the
+    /// account's own membership of a room: an answer is out of date if the
+    /// membership changed after it. See [`Self::room_joined_since`],
+    /// [`Self::room_left_since`] and [`Self::settle_own_membership`].
+    ///
+    /// It is also the time a sliding sync request position is sent at: see
+    /// [`Self::process_sliding_sync_sent_at`].
+    pub fn own_membership_ticket(&self) -> MembershipTicket {
+        self.state_store.own_memberships.lock().ticket()
+    }
 
-            #[cfg(feature = "e2e-encryption")]
-            {
-                // If our previous state was an invite and we're now in the
-                // joined state, this means that the user has explicitly
-                // accepted an invite. Let's remember some details about the
-                // invite.
-                //
-                // This is somewhat of a workaround for our lack of
-                // cryptographic membership. Later on we will decide if historic
-                // room keys should be accepted based on this info. If a user
-                // has accepted an invite and we receive a room key bundle
-                // shortly after, we might accept it. If we don't do this, the
-                // homeserver could trick us into accepting any historic room
-                // key bundle.
-                let previous_state = room.state();
-                if previous_state == RoomState::Invited
-                    && let Some(inviter) = inviter
-                    && let Some(olm_machine) = self.olm_machine().await.as_ref()
-                {
-                    olm_machine.store().store_room_pending_key_bundle(room_id, &inviter).await?
-                }
-            }
-            #[cfg(not(feature = "e2e-encryption"))]
-            {
-                // suppress unused argument warning
-                let _ = inviter;
-            }
+    /// Makes sure tickets taken from now on come after `ticket`, one saved
+    /// before a restart.
+    pub fn observe_own_membership_ticket(&self, ticket: MembershipTicket) {
+        self.state_store.own_memberships.lock().observe(ticket);
+    }
 
-            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
-                info.mark_as_joined();
-                info.mark_state_partially_synced();
-                info.mark_members_missing(); // the own member event changed
-                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
-            })
-            .await?;
-        }
-
-        Ok(room)
+    /// [`Self::room_joined`], for the answer to a join sent after `ticket`
+    /// was taken.
+    ///
+    /// The join is recorded with the room ([`RoomInfo::membership_action`]):
+    /// a sync response whose request position was sent before this answer
+    /// and that says otherwise may be older than the join, and is not taken
+    /// in (see [`Self::process_sliding_sync_sent_at`]).
+    ///
+    /// If the sync brought the join before its answer, nothing is recorded.
+    /// If the sync changed the account's membership of the room otherwise
+    /// while the join was on its way (a kick, a ban, an invitation), that
+    /// change may be newer than the join: the answer then changes nothing
+    /// shown but marks the room's membership as in doubt
+    /// ([`RoomInfo::membership_doubt`]), for the homeserver to be asked.
+    ///
+    /// [`RoomInfo::membership_action`]: crate::RoomInfo::membership_action
+    /// [`RoomInfo::membership_doubt`]: crate::RoomInfo::membership_doubt
+    pub async fn room_joined_since(
+        &self,
+        room_id: &RoomId,
+        inviter: Option<OwnedUserId>,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<Room> {
+        self.own_membership_answered(room_id, RoomState::Joined, inviter, ticket).await
     }
 
     /// Changed for Dirac: the user joined a room accepting an invite from
@@ -636,7 +624,23 @@ impl BaseClient {
         inviter: &UserId,
         accepted_at: MilliSecondsSinceUnixEpoch,
     ) -> Result<Room> {
-        let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
+        self.room_joined_accepting_invite_since(room_id, inviter, accepted_at, None).await
+    }
+
+    /// Changed for Dirac: [`Self::room_joined_accepting_invite`], for the
+    /// answer to a join sent after `ticket` was taken, recorded as
+    /// [`Self::room_joined_since`] records it. The accepted invite is
+    /// remembered also when the sync brought the join first, or holds the
+    /// room's membership in doubt: a doubt that ends in anything but joined
+    /// clears it again ([`Self::settle_own_membership`]).
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn room_joined_accepting_invite_since(
+        &self,
+        room_id: &RoomId,
+        inviter: &UserId,
+        accepted_at: MilliSecondsSinceUnixEpoch,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<Room> {
         let store_guard = self.state_store_lock().lock().await;
         if let Some(olm_machine) = self.olm_machine().await.as_ref() {
             olm_machine
@@ -644,44 +648,132 @@ impl BaseClient {
                 .store_room_pending_key_bundle_accepted_at(room_id, inviter, accepted_at)
                 .await?
         }
-        if room.state() != RoomState::Joined {
-            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
-                info.mark_as_joined();
-                info.mark_state_partially_synced();
-                info.mark_members_missing(); // the own member event changed
-                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
-            })
-            .await?;
-        }
-        Ok(room)
+        self.own_membership_answered_with_guard(
+            &store_guard,
+            room_id,
+            RoomState::Joined,
+            None,
+            ticket,
+        )
+        .await
     }
 
     /// User has left a room.
     ///
     /// Update the internal and cached state accordingly.
     pub async fn room_left(&self, room_id: &RoomId) -> Result<()> {
-        let room = self.state_store.get_or_create_room(room_id, RoomState::Left);
+        self.room_left_since(room_id, None).await
+    }
 
-        if room.state() != RoomState::Left {
-            let store_guard = self.state_store.lock().lock().await;
+    /// [`Self::room_left`], for the answer to a leave sent after `ticket` was
+    /// taken. See [`Self::room_joined_since`].
+    pub async fn room_left_since(
+        &self,
+        room_id: &RoomId,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<()> {
+        self.own_membership_answered(room_id, RoomState::Left, None, ticket).await?;
+        Ok(())
+    }
 
-            // We are no longer joined to the room, so the invite acceptance
-            // details are no longer relevant.
-            #[cfg(feature = "e2e-encryption")]
-            if let Some(olm_machine) = self.olm_machine().await.as_ref() {
+    /// The answer to this client's own join, leave or knock, which set the
+    /// account's membership of the room to `expected`.
+    async fn own_membership_answered(
+        &self,
+        room_id: &RoomId,
+        expected: RoomState,
+        inviter: Option<OwnedUserId>,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<Room> {
+        // The room is read and written under the lock the sync writes under,
+        // so that no sync result comes between.
+        let store_guard = self.state_store_lock().lock().await;
+        self.own_membership_answered_with_guard(&store_guard, room_id, expected, inviter, ticket)
+            .await
+    }
+
+    /// [`Self::own_membership_answered`], under `store_guard`, the lock the
+    /// sync writes under, held by the caller.
+    async fn own_membership_answered_with_guard(
+        &self,
+        store_guard: &MutexGuard<'_, ()>,
+        room_id: &RoomId,
+        expected: RoomState,
+        inviter: Option<OwnedUserId>,
+        ticket: Option<MembershipTicket>,
+    ) -> Result<Room> {
+        let room = self.state_store.get_or_create_room(room_id, expected);
+        let previous = room.state();
+        let (changed, stamp) = {
+            let mut own = self.state_store.own_memberships.lock();
+            let changed = ticket.is_some_and(|ticket| own.changed_since(room_id, ticket));
+            (changed, own.note_change(room_id))
+        };
+
+        if changed && previous == expected {
+            // The sync brought this change before its answer: every response
+            // still to come was put together after it.
+            return Ok(room);
+        }
+        let in_doubt = changed;
+
+        #[cfg(feature = "e2e-encryption")]
+        if let Some(olm_machine) = self.olm_machine().await.as_ref() {
+            if expected == RoomState::Joined {
+                // If the room was an invitation, the user has explicitly
+                // accepted an invite (or, in doubt, may have): remember who
+                // invited them.
+                //
+                // This is somewhat of a workaround for our lack of
+                // cryptographic membership. Later on we will decide if historic
+                // room keys should be accepted based on this info. If a user
+                // has accepted an invite and we receive a room key bundle
+                // shortly after, we might accept it. If we don't do this, the
+                // homeserver could trick us into accepting any historic room
+                // key bundle. A doubt that ends in anything but joined clears
+                // it again.
+                if previous == RoomState::Invited
+                    && let Some(inviter) = inviter
+                {
+                    olm_machine.store().store_room_pending_key_bundle(room_id, &inviter).await?
+                }
+            } else if !in_doubt && previous != expected {
+                // We are no longer joined to the room, so the invite acceptance
+                // details are no longer relevant.
                 olm_machine.store().clear_room_pending_key_bundle(room_id).await?
             }
-
-            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
-                info.mark_as_left();
-                info.mark_state_partially_synced();
-                info.mark_members_missing(); // the own member event changed
-                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
-            })
-            .await?;
+        }
+        #[cfg(not(feature = "e2e-encryption"))]
+        {
+            // suppress unused argument warning
+            let _ = inviter;
         }
 
-        Ok(())
+        let action = MembershipAction { expected, stamp };
+        room.update_and_save_room_info_with_store_guard(store_guard, |mut info| {
+            info.membership_action = Some(action);
+            let mut reasons = RoomInfoNotableUpdateReasons::empty();
+            if in_doubt {
+                debug!(?room_id, ?expected, state = ?previous, "Own membership in doubt");
+                info.membership_doubt.get_or_insert_with(MembershipDoubt::default);
+                reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT;
+            } else {
+                // This answer is newer than anything a doubt was about.
+                if info.membership_doubt.take().is_some() {
+                    reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT;
+                }
+                if previous != expected {
+                    info.set_state(expected);
+                    info.mark_state_partially_synced();
+                    info.mark_members_missing(); // the own member event changed
+                    reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP;
+                }
+            }
+            (info, reasons)
+        })
+        .await?;
+
+        Ok(room)
     }
 
     /// Get a lock to the state store, with an exclusive access.
@@ -1196,39 +1288,193 @@ impl BaseClient {
         self.state_store.room(room_id)
     }
 
-    /// Sets `room`'s state to `state`, and stores `member_event`, the
-    /// account's own member event, if given, both in one write and in memory,
-    /// but only if the room's own membership is still `expected`, `room` is
-    /// still this client's room of that ID (not forgotten since), and
-    /// `still_valid` says yes.
+    /// Applies what the homeserver said of the account's membership of a
+    /// room (`said`), asked outside the sync after `ticket` was taken, as the
+    /// truth, through the paths the sync takes: the room's state, the
+    /// account's own member event (member lists, display names, tracked users
+    /// of an encrypted room) or the invitation's stripped state. Ends the
+    /// room's doubt ([`RoomInfo::membership_doubt`]) and records the answer
+    /// as the room's latest own membership change
+    /// ([`RoomInfo::membership_action`]), so that a sync response sent before
+    /// it cannot undo it. A room kept only to hold a doubt is forgotten again
+    /// if the account is not in it. A pending acceptance of the room's
+    /// history keys is cleared unless the answer is joined.
     ///
-    /// This is for a membership learned from the homeserver outside the sync,
-    /// such as a leave that a server never sent. It holds the lock the sync
-    /// writes under, and calls `still_valid` under it, so a sync result that
-    /// arrived since `expected` was read is never overwritten, and a caller
-    /// can refuse when it changed the room's membership itself meanwhile.
+    /// Changes nothing, and returns `false`, if the account's membership of
+    /// the room changed after `ticket` (by the sync or by this client), the
+    /// room is not this client's room of that ID, or `still_valid`, called
+    /// under the lock the sync writes under, says no: the caller asks again.
+    /// Fails, changing nothing, if a member event is not the account's own.
     /// Nothing is sent to the homeserver.
     ///
-    /// Returns whether it changed anything. Fails, changing nothing, if the
-    /// state is not joined, left or banned, or the event is not the account's
-    /// own member event.
-    pub async fn set_own_membership_if_unchanged(
+    /// [`RoomInfo::membership_action`]: crate::RoomInfo::membership_action
+    /// [`RoomInfo::membership_doubt`]: crate::RoomInfo::membership_doubt
+    pub async fn settle_own_membership(
         &self,
         room: &Room,
-        expected: &OwnMembership,
-        state: RoomState,
-        member_event: Option<Raw<AnySyncStateEvent>>,
+        ticket: MembershipTicket,
+        said: ServerMembership,
         still_valid: impl FnOnce() -> bool,
-    ) -> crate::store::Result<bool> {
-        let event = room.check_own_membership_change(state, member_event)?;
+    ) -> Result<bool> {
+        let room_id = room.room_id();
+        let user_id = room.own_user_id().to_owned();
+        let mut state_events = Vec::new();
+        let mut stripped = None;
+        match &said {
+            ServerMembership::Joined(Some(raw))
+            | ServerMembership::Left(Some(raw))
+            | ServerMembership::Banned(Some(raw)) => {
+                let event = RawStateEventWithKeys::try_from_raw_state_event(raw.clone())
+                    .filter(|event| {
+                        event.event_type == StateEventType::RoomMember
+                            && event.state_key == user_id.as_str()
+                    })
+                    .ok_or(Error::InsufficientData)?;
+                state_events.push(event);
+            }
+            ServerMembership::Invited(events) | ServerMembership::Knocked(events) => {
+                stripped = Some(
+                    events
+                        .iter()
+                        .cloned()
+                        .filter_map(RawStateEventWithKeys::try_from_raw_state_event)
+                        .collect::<Vec<_>>(),
+                );
+            }
+            _ => {}
+        }
+
         let guard = self.state_store_lock().lock().await;
-        let current = self.state_store.room(room.room_id()).is_some_and(|current| {
+        let current = self.state_store.room(room_id).is_some_and(|current| {
             current.room_member_updates_sender.same_channel(&room.room_member_updates_sender)
         });
-        if !current || !still_valid() {
+        if !current
+            || self.state_store.own_memberships.lock().changed_since(room_id, ticket)
+            || !still_valid()
+        {
             return Ok(false);
         }
-        room.set_own_membership_with_guard(&guard, expected, state, event).await
+
+        let state = said.state();
+        let mut info = room.clone_info();
+        let previous = info.state();
+        let forgotten = info.membership_doubt.as_ref().is_some_and(|doubt| doubt.forgotten);
+
+        #[cfg(feature = "e2e-encryption")]
+        let olm_machine = self.olm_machine().await;
+        #[cfg(feature = "e2e-encryption")]
+        if state != RoomState::Joined
+            && let Some(olm_machine) = olm_machine.as_ref()
+        {
+            olm_machine.store().clear_room_pending_key_bundle(room_id).await?
+        }
+
+        if forgotten && matches!(state, RoomState::Left | RoomState::Banned) {
+            // Forgetting records the change, and keeps the tombstone.
+            self.state_store.forget_room_with_guard(&guard, room_id).await?;
+            return Ok(true);
+        }
+
+        let (stamp, tombstones) = {
+            let mut own = self.state_store.own_memberships.lock();
+            (own.note_change(room_id), own.unbury(room_id))
+        };
+        if let Some(tombstones) = tombstones {
+            self.state_store
+                .inner
+                .set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones)
+                .await?;
+        }
+
+        let mut context = Context::default();
+        let mut ambiguity_cache = AmbiguityCache::new(self.state_store.inner.clone());
+        let mut avatar_cache = AvatarCache::new(self.state_store.inner.clone());
+        #[cfg(feature = "e2e-encryption")]
+        let mut new_user_ids = BTreeSet::new();
+        #[cfg(not(feature = "e2e-encryption"))]
+        let mut new_user_ids = ();
+
+        if let Some(stripped) = stripped {
+            if previous != state {
+                info.set_state(state);
+            }
+            let push_rules = self.get_push_rules(&processors::account_data::global(&[])).await?;
+            let mut notifications = Default::default();
+            processors::state_events::stripped::dispatch_invite_or_knock(
+                &mut context,
+                stripped,
+                room,
+                &mut info,
+                &user_id,
+                processors::notification::Notification::new(
+                    &push_rules,
+                    &mut notifications,
+                    &self.state_store,
+                ),
+            )
+            .await?;
+        } else {
+            processors::state_events::sync::own_membership_and_update_room_state(
+                &mut context,
+                &user_id,
+                &mut state_events,
+                &mut info,
+            );
+            if info.state() != state {
+                info.set_state(state);
+            }
+            #[cfg(feature = "experimental-encrypted-state-events")]
+            let e2ee = processors::e2ee::E2EE::new(
+                olm_machine.as_ref(),
+                &self.decryption_settings,
+                self.handle_verification_events,
+            );
+            processors::state_events::sync::dispatch(
+                &mut context,
+                state_events,
+                &mut info,
+                &mut ambiguity_cache,
+                &mut avatar_cache,
+                &mut new_user_ids,
+                &self.state_store,
+                #[cfg(feature = "experimental-encrypted-state-events")]
+                &e2ee,
+            )
+            .await?;
+        }
+
+        #[cfg(feature = "e2e-encryption")]
+        processors::e2ee::tracked_users::update_or_set_if_room_is_newly_encrypted(
+            olm_machine.as_ref(),
+            &new_user_ids,
+            info.encryption_state(),
+            room.encryption_state(),
+            room_id,
+            &self.state_store,
+        )
+        .await?;
+
+        if previous != state {
+            info.mark_state_partially_synced();
+            info.mark_members_missing(); // the own member event changed
+        }
+        info.membership_doubt = None;
+        info.membership_action = Some(MembershipAction { expected: state, stamp });
+        context.state_changes.add_room(info);
+        context.state_changes.ambiguity_maps = ambiguity_cache.cache;
+        context.room_info_notable_updates.entry(room_id.to_owned()).or_default().insert(
+            RoomInfoNotableUpdateReasons::MEMBERSHIP
+                | RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT,
+        );
+        processors::changes::save_and_apply(
+            context,
+            &self.state_store,
+            &guard,
+            &self.ignore_user_list_changes,
+            None,
+        )
+        .await?;
+        Ok(true)
     }
 
     /// Forget the room with the given room ID.
@@ -2414,187 +2660,6 @@ mod tests {
         assert_eq!(left_room.state(), RoomState::Left);
         assert!(
             client.get_pending_key_bundle_details_for_room(known_room_id).await.unwrap().is_none()
-        );
-    }
-}
-
-#[cfg(test)]
-mod own_membership_tests {
-    use matrix_sdk_test::async_test;
-    use ruma::{
-        events::{AnySyncStateEvent, room::member::MembershipState},
-        room_id,
-        serde::Raw,
-        user_id,
-    };
-    use serde_json::json;
-
-    use crate::{
-        BaseClient, Room, RoomState,
-        store::{RoomLoadSettings, StateChanges},
-        test_utils::logged_in_base_client,
-    };
-
-    fn member(id: &str, membership: &str, user: &str) -> Raw<AnySyncStateEvent> {
-        Raw::new(&json!({
-            "type": "m.room.member",
-            "state_key": user,
-            "sender": "@boss:localhost",
-            "event_id": id,
-            "origin_server_ts": 1,
-            "content": { "membership": membership, "reason": "spam" },
-        }))
-        .unwrap()
-        .cast_unchecked()
-    }
-
-    async fn store_member(client: &BaseClient, room: &Room, event: Raw<AnySyncStateEvent>) {
-        let mut changes = StateChanges::default();
-        changes.add_state_event(room.room_id(), event.deserialize().unwrap(), event);
-        client.state_store().save_changes(&changes).await.unwrap();
-    }
-
-    async fn joined() -> (BaseClient, Room) {
-        let client = logged_in_base_client(Some(user_id!("@me:localhost"))).await;
-        let room = client.get_or_create_room(room_id!("!hall:localhost"), RoomState::Joined);
-        store_member(&client, &room, member("$join", "join", "@me:localhost")).await;
-        (client, room)
-    }
-
-    #[async_test]
-    async fn test_records_the_membership_and_its_event_together() {
-        let (client, room) = joined().await;
-        let before = room.own_membership().await.unwrap();
-        assert_eq!(before.state, RoomState::Joined);
-        assert_eq!(before.member_event_id.as_deref().map(|id| id.as_str()), Some("$join"));
-
-        let ban = member("$ban", "ban", "@me:localhost");
-        assert!(
-            client
-                .set_own_membership_if_unchanged(
-                    &room,
-                    &before,
-                    RoomState::Banned,
-                    Some(ban),
-                    || true
-                )
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Banned);
-        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
-        assert_eq!(*me.membership(), MembershipState::Ban);
-        assert_eq!(me.event().reason(), Some("spam"));
-        // Saved, not only in memory.
-        let saved =
-            client.state_store().get_room_infos(&RoomLoadSettings::default()).await.unwrap();
-        assert_eq!(saved[0].state(), RoomState::Banned);
-    }
-
-    #[async_test]
-    async fn test_a_newer_membership_is_never_overwritten() {
-        let (client, room) = joined().await;
-        let before = room.own_membership().await.unwrap();
-        // The sync stores a newer join while the homeserver is being asked.
-        store_member(&client, &room, member("$rejoin", "join", "@me:localhost")).await;
-
-        let leave = member("$leave", "leave", "@me:localhost");
-        assert!(
-            !client
-                .set_own_membership_if_unchanged(
-                    &room,
-                    &before,
-                    RoomState::Left,
-                    Some(leave),
-                    || true
-                )
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Joined);
-        let me = room.get_member(user_id!("@me:localhost")).await.unwrap().unwrap();
-        assert_eq!(me.event().event_id().map(|id| id.as_str()), Some("$rejoin"));
-    }
-
-    #[async_test]
-    async fn test_the_caller_can_refuse_under_the_lock() {
-        let (client, room) = joined().await;
-        let before = room.own_membership().await.unwrap();
-        assert!(
-            !client
-                .set_own_membership_if_unchanged(&room, &before, RoomState::Left, None, || false)
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Joined);
-    }
-
-    #[async_test]
-    async fn test_a_forgotten_room_is_never_brought_back() {
-        let (client, room) = joined().await;
-        client.forget_room(room.room_id()).await.unwrap();
-        // What the old handle reads now would pass the comparison.
-        let stale = room.own_membership().await.unwrap();
-        assert!(
-            !client
-                .set_own_membership_if_unchanged(&room, &stale, RoomState::Left, None, || true)
-                .await
-                .unwrap()
-        );
-        assert!(client.get_room(room.room_id()).is_none());
-        let saved =
-            client.state_store().get_room_infos(&RoomLoadSettings::default()).await.unwrap();
-        assert!(saved.is_empty());
-    }
-
-    #[async_test]
-    async fn test_someone_elses_event_changes_nothing() {
-        let (client, room) = joined().await;
-        let before = room.own_membership().await.unwrap();
-        let other = member("$ban", "ban", "@other:localhost");
-        client
-            .set_own_membership_if_unchanged(&room, &before, RoomState::Banned, Some(other), || {
-                true
-            })
-            .await
-            .unwrap_err();
-        client
-            .set_own_membership_if_unchanged(&room, &before, RoomState::Invited, None, || true)
-            .await
-            .unwrap_err();
-        assert_eq!(room.state(), RoomState::Joined);
-        assert_eq!(room.own_membership().await.unwrap(), before);
-    }
-
-    #[async_test]
-    async fn test_a_recorded_leave_can_be_taken_back() {
-        let (client, room) = joined().await;
-        let before = room.own_membership().await.unwrap();
-        assert!(
-            client
-                .set_own_membership_if_unchanged(&room, &before, RoomState::Left, None, || true)
-                .await
-                .unwrap()
-        );
-        let left = room.own_membership().await.unwrap();
-        assert_eq!(left.state, RoomState::Left);
-        let join = member("$join2", "join", "@me:localhost");
-        assert!(
-            client
-                .set_own_membership_if_unchanged(
-                    &room,
-                    &left,
-                    RoomState::Joined,
-                    Some(join),
-                    || true
-                )
-                .await
-                .unwrap()
-        );
-        assert_eq!(room.state(), RoomState::Joined);
-        assert_eq!(
-            room.own_membership().await.unwrap().member_event_id.as_deref().map(|id| id.as_str()),
-            Some("$join2")
         );
     }
 }

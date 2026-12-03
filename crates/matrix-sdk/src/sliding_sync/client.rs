@@ -6,7 +6,8 @@ use std::{
 
 use futures_util::future::try_join_all;
 use matrix_sdk_base::{
-    RequestedRequiredStates, ThreadSubscriptionCatchupToken, sync::SyncResponse, timer,
+    MembershipTicket, RequestedRequiredStates, ThreadSubscriptionCatchupToken, sync::SyncResponse,
+    timer,
 };
 use matrix_sdk_common::{deserialized_responses::ProcessedToDeviceEvent, timeout::timeout};
 use ruma::{
@@ -392,6 +393,7 @@ impl SlidingSyncResponseProcessor {
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
+        sent_at: Option<MembershipTicket>,
     ) -> Result<()> {
         subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
 
@@ -407,10 +409,11 @@ impl SlidingSyncResponseProcessor {
         let mut sync_response = self
             .client
             .base_client()
-            .process_sliding_sync_noting(
+            .process_sliding_sync_sent_at_noting(
                 response,
                 requested_required_states,
                 state_store_guard,
+                sent_at,
                 &mut |rooms| {
                     if let Some(applying) = applying.as_mut() {
                         applying.stored(rooms);
@@ -1018,6 +1021,7 @@ mod tests {
                     &response,
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
+                    None,
                 )
                 .await
                 .expect("Failed to process sync");
@@ -1063,6 +1067,7 @@ mod tests {
                     &response,
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
+                    None,
                 )
                 .await
                 .expect("Failed to process sync");

@@ -37,6 +37,7 @@ pub use client::RequestedRequiredStates;
 pub mod debug;
 pub mod deserialized_responses;
 mod error;
+mod own_membership;
 pub mod event_cache;
 pub mod latest_event;
 pub mod media;
@@ -65,6 +66,7 @@ pub mod recent_emojis;
 uniffi::setup_scaffolding!();
 
 pub use client::{BaseClient, ThreadingSupport};
+pub use own_membership::{MembershipAction, MembershipDoubt, MembershipTicket, ServerMembership};
 #[cfg(any(test, feature = "testing"))]
 pub use http;
 #[cfg(feature = "e2e-encryption")]

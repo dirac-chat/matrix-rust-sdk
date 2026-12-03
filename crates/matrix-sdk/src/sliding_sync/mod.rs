@@ -33,7 +33,7 @@ use std::{
 use async_stream::stream;
 pub use client::{Version, VersionBuilder};
 use futures_core::stream::Stream;
-use matrix_sdk_base::RequestedRequiredStates;
+use matrix_sdk_base::{MembershipTicket, RequestedRequiredStates};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, timer};
@@ -390,6 +390,7 @@ impl SlidingSync {
                             &sliding_sync_response,
                             &requested_required_states,
                             &state_store_guard,
+                            position.first_sent,
                         )
                         .await?;
                 }
@@ -472,6 +473,7 @@ impl SlidingSync {
         debug!(previous_pos = position.pos, new_pos = pos, "Updating `pos`");
 
         position.pos = pos;
+        position.first_sent = None;
 
         Ok(update_summary)
     }
@@ -534,7 +536,7 @@ impl SlidingSync {
                          pos in database ('{:?}').",
                         position_guard.pos, fields.pos
                     );
-                    position_guard.pos = fields.pos.clone();
+                    *position_guard = SlidingSyncPositionMarkers::restored(fields.pos.clone());
                 }
                 fields.pos.clone()
             } else {
@@ -543,6 +545,14 @@ impl SlidingSync {
         } else {
             position_guard.pos.clone()
         };
+
+        // The time this position is first sent at, kept by every retry at it:
+        // a response to it may have been put together before anything this
+        // client did to its own memberships after that time.
+        if position_guard.first_sent.is_none() {
+            position_guard.first_sent =
+                Some(self.inner.client.base_client().own_membership_ticket());
+        }
 
         // When the client sends a request with no `pos`, MSC4186 returns no
         // device lists updates, as it only returns changes since the provided
@@ -912,6 +922,7 @@ impl SlidingSync {
 
             // Invalidate in memory.
             position.pos = None;
+            position.first_sent = None;
 
             // Propagate to disk. Note: this propagates both the sliding sync
             // state and the cached lists' state to disk.
@@ -1041,6 +1052,7 @@ impl SlidingSync {
     pub async fn set_pos(&self, new_pos: String) {
         let mut position_lock = self.inner.position.lock().await;
         position_lock.pos = Some(new_pos);
+        position_lock.first_sent = None;
     }
 }
 
@@ -1049,6 +1061,18 @@ pub(super) struct SlidingSyncPositionMarkers {
     /// An ephemeral position in the current stream, as received from the
     /// previous `/sync` response, or `None` for the first request.
     pos: Option<String>,
+    /// When a request was first sent at `pos`, on the clock of the client's
+    /// own membership changes, or `None` if none was yet. A position restored
+    /// from a store was sent at an unknown time, before everything.
+    first_sent: Option<MembershipTicket>,
+}
+
+impl SlidingSyncPositionMarkers {
+    /// The markers for a position restored from a store, or none.
+    pub(super) fn restored(pos: Option<String>) -> Self {
+        let first_sent = pos.is_some().then_some(MembershipTicket::EARLIEST);
+        Self { pos, first_sent }
+    }
 }
 
 /// A summary of the updates received after a sync (like in
@@ -2274,6 +2298,80 @@ mod tests {
 
             let (request, _, _) = sliding_sync.generate_sync_request().await?;
             assert!(request.pos.is_none());
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_position_keeps_the_time_it_was_first_sent_at() -> Result<()> {
+        let server = MockServer::start().await;
+
+        let server_pos = Arc::new(Mutex::new(0));
+        let _mock_guard = Mock::given(SlidingSyncMatcher)
+            .respond_with(move |_: &Request| {
+                let pos = {
+                    let mut pos = server_pos.lock().unwrap();
+                    let prev = *pos;
+                    *pos += 1;
+                    prev
+                };
+                ResponseTemplate::new(200).set_body_json(json!({ "pos": pos.to_string() }))
+            })
+            .mount_as_scoped(&server)
+            .await;
+
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client.sliding_sync("stamped-sync")?.share_pos().build().await?;
+
+        // A request, and a retry at its position after a membership change of
+        // this client's, keep the time the position was first sent at.
+        let first = {
+            let (_, _, position_guard) = sliding_sync.generate_sync_request().await?;
+            position_guard.first_sent.expect("the request is stamped")
+        };
+        client.base_client().room_left(room_id!("!stamp:localhost")).await.unwrap();
+        {
+            let (_, _, position_guard) = sliding_sync.generate_sync_request().await?;
+            assert_eq!(position_guard.first_sent, Some(first));
+        }
+
+        // A response moves the stream on: the next position is sent later.
+        let sync = sliding_sync.sync();
+        let mut sync = pin!(sync);
+        assert_matches!(sync.next().await, Some(Ok(_)));
+        assert_eq!(sliding_sync.inner.position.lock().await.first_sent, None);
+        {
+            let (_, _, position_guard) = sliding_sync.generate_sync_request().await?;
+            assert!(position_guard.first_sent.expect("the request is stamped") > first);
+        }
+
+        // A position restored from the store was sent at a time unknown.
+        {
+            let restored = client.sliding_sync("stamped-sync")?.share_pos().build().await?;
+            assert_eq!(restored.inner.position.lock().await.pos.as_deref(), Some("0"));
+            let (_, _, position_guard) = restored.generate_sync_request().await?;
+            assert_eq!(
+                position_guard.first_sent,
+                Some(matrix_sdk_base::MembershipTicket::EARLIEST)
+            );
+        }
+
+        // So is one another process moved the stream to.
+        {
+            let other_sync = client.sliding_sync("stamped-sync")?.build().await?;
+            let mut position_guard = other_sync.inner.position.lock().await;
+            position_guard.pos = Some("42".to_owned());
+            other_sync.cache_to_storage(&position_guard).await?;
+        }
+        {
+            let (request, _, position_guard) = sliding_sync.generate_sync_request().await?;
+            assert_eq!(request.pos.as_deref(), Some("42"));
+            assert_eq!(
+                position_guard.first_sent,
+                Some(matrix_sdk_base::MembershipTicket::EARLIEST)
+            );
         }
 
         Ok(())

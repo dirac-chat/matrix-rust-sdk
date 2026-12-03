@@ -75,6 +75,7 @@ use crate::{
     deserialized_responses::DisplayName,
     event_cache::store as event_cache_store,
     media::store as media_store,
+    own_membership::OwnMemberships,
     room::{RoomInfo, RoomInfoNotableUpdate, RoomState},
 };
 
@@ -205,6 +206,9 @@ pub(crate) struct BaseStateStore {
     exclusive_access: bool,
     /// Dirac: the pending redaction targets, and the rooms they withhold.
     pub(crate) redaction_targets: redaction_targets::RedactionTargets,
+    /// This client's own changes to the account's membership of its rooms,
+    /// and those the sync applied. Written under [`Self::lock`].
+    pub(crate) own_memberships: Arc<SyncMutex<OwnMemberships>>,
 }
 
 impl BaseStateStore {
@@ -232,6 +236,7 @@ impl BaseStateStore {
             rooms: Arc::new(StdRwLock::new(ObservableMap::new())),
             already_logged_missing_room: Default::default(),
             exclusive_access: false,
+            own_memberships: Default::default(),
         }
     }
 
@@ -266,6 +271,21 @@ impl BaseStateStore {
         *self.room_load_settings.write().await = room_load_settings.clone();
 
         let room_infos = self.load_and_migrate_room_infos(room_load_settings).await?;
+
+        // The clock of the account's own memberships runs on from every
+        // point saved with the rooms and the forgotten rooms.
+        let tombstones = self.inner.get_custom_value(OwnMemberships::TOMBSTONES_KEY).await?;
+        {
+            let mut own = self.own_memberships.lock();
+            if let Some(tombstones) = tombstones {
+                own.load_tombstones(&tombstones);
+            }
+            for room_info in &room_infos {
+                if let Some(action) = room_info.membership_action() {
+                    own.observe(action.stamp);
+                }
+            }
+        }
 
         let mut rooms = self.rooms.write().unwrap();
 
@@ -427,8 +447,21 @@ impl BaseStateStore {
         // Under the lock every write of a room takes, so that a write that
         // checked the room is still here does not bring it back.
         let guard = self.inner.lock().lock().await;
-        self.inner.remove_room_with_guard(&guard, room_id).await?;
+        self.forget_room_with_guard(&guard, room_id).await
+    }
+
+    /// [`Self::forget_room`], for a caller that holds the lock.
+    pub(crate) async fn forget_room_with_guard(
+        &self,
+        guard: &tokio::sync::MutexGuard<'_, ()>,
+        room_id: &RoomId,
+    ) -> Result<()> {
+        self.inner.remove_room_with_guard(guard, room_id).await?;
         self.rooms.write().unwrap().remove(room_id);
+        // A sliding sync response put together before the forget must not
+        // bring the room back unasked.
+        let tombstones = self.own_memberships.lock().bury(room_id);
+        self.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
         Ok(())
     }
 }

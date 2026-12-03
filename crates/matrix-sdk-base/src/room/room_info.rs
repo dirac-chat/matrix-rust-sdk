@@ -71,7 +71,7 @@ use super::{
     RoomHero, RoomNotableTags, RoomState, RoomSummary,
 };
 use crate::{
-    MinimalStateEvent, StateChanges, StoreError,
+    MembershipAction, MembershipDoubt, MinimalStateEvent, StateChanges, StoreError,
     deserialized_responses::RawSyncOrStrippedState,
     latest_event::LatestEventValue,
     notification_settings::RoomNotificationMode,
@@ -697,6 +697,18 @@ pub struct RoomInfo {
     /// stamp nicely acts as a default fallback.
     #[serde(default)]
     pub(crate) recency_stamp: Option<RoomRecencyStamp>,
+
+    /// Set while a sync response contradicted the account's own membership
+    /// of the room as this client's own change set it, until the homeserver
+    /// has said what it is. See [`crate::BaseClient::settle_own_membership`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) membership_doubt: Option<MembershipDoubt>,
+
+    /// The answer to this client's last own change of the account's
+    /// membership of the room, which sync responses put together before it
+    /// are not to overturn. See [`crate::own_membership`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) membership_action: Option<MembershipAction>,
 }
 
 impl RoomInfo {
@@ -721,7 +733,21 @@ impl RoomInfo {
             cached_display_name: None,
             cached_user_defined_notification_mode: None,
             recency_stamp: None,
+            membership_doubt: None,
+            membership_action: None,
         }
+    }
+
+    /// The doubt about the account's own membership of the room, while the
+    /// homeserver has not yet said what it is.
+    pub fn membership_doubt(&self) -> Option<&MembershipDoubt> {
+        self.membership_doubt.as_ref()
+    }
+
+    /// The answer to this client's last own change of the account's
+    /// membership of the room.
+    pub fn membership_action(&self) -> Option<&MembershipAction> {
+        self.membership_action.as_ref()
     }
 
     /// Mark this Room as joined.
@@ -1588,6 +1614,11 @@ bitflags! {
 
         /// A room hero's global profile changed (e.g. their status or call).
         const HEROES = 0b0000_0010_0000_0000;
+
+        /// The account's own membership of the room came to be in doubt,
+        /// and the homeserver is to be asked about it (see
+        /// [`RoomInfo::membership_doubt`]).
+        const MEMBERSHIP_DOUBT = 0b0000_0100_0000_0000;
     }
 }
 
@@ -1674,6 +1705,8 @@ mod tests {
             cached_display_name: None,
             cached_user_defined_notification_mode: None,
             recency_stamp: Some(42.into()),
+            membership_doubt: None,
+            membership_action: None,
         };
 
         let info_json = json!({

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,6 +23,14 @@ impl Room {
     /// Get the state of the room.
     pub fn state(&self) -> RoomState {
         self.info.read().room_state
+    }
+
+    /// The doubt about the account's own membership of the room, while the
+    /// homeserver has not yet said what it is: the room keeps the state this
+    /// client's own join or leave set meanwhile. See
+    /// [`crate::BaseClient::settle_own_membership`].
+    pub fn membership_doubt(&self) -> Option<crate::MembershipDoubt> {
+        self.info.read().membership_doubt.clone()
     }
 }
 

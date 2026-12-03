@@ -435,6 +435,9 @@ impl Room {
         // declining the invite.
         let should_forget = matches!(self.state(), RoomState::Invited);
 
+        // A sync result that changes the membership while the leave is on its
+        // way may be newer than the leave.
+        let ticket = self.client.own_membership_ticket();
         let request = leave_room::v3::Request::new(self.inner.room_id().to_owned());
         let response = self.client.send(request).await;
 
@@ -461,7 +464,9 @@ impl Room {
             }
         }
 
-        if let Err(e) = self.client.base_client().room_left(self.room_id()).await {
+        if let Err(e) =
+            self.client.base_client().room_left_since(self.room_id(), Some(ticket)).await
+        {
             return (Err(e.into()), self);
         }
 
@@ -4424,29 +4429,24 @@ impl Room {
         Ok(())
     }
 
-    /// Records the account's own membership of this room as learned from the
-    /// homeserver outside the sync, if nothing changed it since `expected`
-    /// was read and `still_valid` says yes. See
-    /// [`BaseClient::set_own_membership_if_unchanged`].
+    /// Applies what the homeserver said of the account's membership of this
+    /// room, asked after `ticket` was taken, as the truth, unless the
+    /// membership changed since or `still_valid` says no. See
+    /// [`BaseClient::settle_own_membership`] and
+    /// [`Client::ask_own_membership`].
     ///
-    /// [`BaseClient::set_own_membership_if_unchanged`]: matrix_sdk_base::BaseClient::set_own_membership_if_unchanged
-    pub async fn set_own_membership_if_unchanged(
+    /// [`BaseClient::settle_own_membership`]: matrix_sdk_base::BaseClient::settle_own_membership
+    pub async fn settle_own_membership(
         &self,
-        expected: &matrix_sdk_base::OwnMembership,
-        state: RoomState,
-        member_event: Option<Raw<ruma::events::AnySyncStateEvent>>,
+        ticket: matrix_sdk_base::MembershipTicket,
+        said: matrix_sdk_base::ServerMembership,
         still_valid: impl FnOnce() -> bool,
-    ) -> Result<bool, matrix_sdk_base::StoreError> {
-        self.client
+    ) -> Result<bool> {
+        Ok(self
+            .client
             .base_client()
-            .set_own_membership_if_unchanged(
-                &self.inner,
-                expected,
-                state,
-                member_event,
-                still_valid,
-            )
-            .await
+            .settle_own_membership(&self.inner, ticket, said, still_valid)
+            .await?)
     }
 
     fn ensure_room_joined(&self) -> Result<()> {

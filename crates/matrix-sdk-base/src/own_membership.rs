@@ -1,0 +1,785 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The account's own membership of its rooms, when a sync and this client's
+//! own requests disagree about it.
+//!
+//! A sliding sync response can be put together by the homeserver before this
+//! client joined, left or knocked on a room, and arrive after the answer to
+//! that request. It then says something the homeserver no longer holds: an
+//! invitation over a room this client has just joined, or a join over one it
+//! has just left. Nothing in such a membership tells whether it is a late
+//! copy or a new change: two invitations from the same member with the same
+//! content look the same, and clocks cannot order them. Only the homeserver
+//! knows.
+//!
+//! What can be told is which responses may be that old. Each answer to this
+//! client's own change is recorded with the room ([`MembershipAction`]), on a
+//! clock of the store's; each sliding sync response comes with the time its
+//! request position was first sent (a retry at the same position keeps it).
+//! A response whose position was sent before the answer crosses the action:
+//! if its membership contradicts what the action set, it is not applied. The
+//! rest of the room's entry is, the room keeps the state the action set and
+//! is marked as in doubt ([`MembershipDoubt`]), and the homeserver is asked
+//! what the membership is now; its answer ([`ServerMembership`]) is applied
+//! as the truth, whichever way it goes (`BaseClient::settle_own_membership`).
+//! A response sent after the answer is news, and is applied as it comes.
+//!
+//! Every membership the store takes in advances the room's revision; a
+//! question asked before the latest one is out of date
+//! ([`MembershipTicket`]).
+
+use std::collections::BTreeMap;
+
+use ruma::{
+    OwnedRoomId, RoomId,
+    events::{AnyStrippedStateEvent, AnySyncStateEvent},
+    serde::Raw,
+    time::SystemTime,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::RoomState;
+
+/// A point on the store's clock of the account's own memberships.
+///
+/// Taken before a request that changes or asks about a membership, it tells
+/// whether the sync or this client changed that membership since; taken when
+/// a sliding sync request position is first sent, it tells which of this
+/// client's changes that request may have crossed. The clock counts in
+/// microseconds and starts, when the store loads, above every point saved in
+/// it, so that points saved before a restart compare with later ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct MembershipTicket(pub(crate) u64);
+
+impl MembershipTicket {
+    /// Before every other ticket: the time a request was sent at when it is
+    /// not known, such as a request position restored from a store.
+    pub const EARLIEST: Self = Self(0);
+}
+
+/// What the homeserver said of the account's membership of a room, asked
+/// outside the sync.
+#[derive(Clone, Debug)]
+pub enum ServerMembership {
+    /// Joined, with the account's own member event if the answer had it.
+    Joined(Option<Raw<AnySyncStateEvent>>),
+    /// Invited, with the invitation's stripped state.
+    Invited(Vec<Raw<AnyStrippedStateEvent>>),
+    /// Knocking, with the knock's stripped state.
+    Knocked(Vec<Raw<AnyStrippedStateEvent>>),
+    /// Left or kicked, with the account's own member event if the answer had
+    /// it.
+    Left(Option<Raw<AnySyncStateEvent>>),
+    /// Banned, with the account's own member event if the answer had it.
+    Banned(Option<Raw<AnySyncStateEvent>>),
+    /// No membership at all: the account was never in the room, or forgot
+    /// it.
+    None,
+}
+
+impl ServerMembership {
+    /// The room state this answer means.
+    pub fn state(&self) -> RoomState {
+        match self {
+            Self::Joined(_) => RoomState::Joined,
+            Self::Invited(_) => RoomState::Invited,
+            Self::Knocked(_) => RoomState::Knocked,
+            Self::Left(_) | Self::None => RoomState::Left,
+            Self::Banned(_) => RoomState::Banned,
+        }
+    }
+}
+
+/// A room whose membership a sync response contradicted: the room keeps the
+/// state this client's own change set until the homeserver has said what it
+/// is. Stored with the room, so that the question is finished after a
+/// restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipDoubt {
+    /// The room had been forgotten here, and is kept as left only to hold
+    /// the doubt: it is forgotten again if the homeserver says it is neither
+    /// joined, invited nor knocking.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forgotten: bool,
+}
+
+/// The answer to this client's own change of the account's membership of a
+/// room: the membership it set, and when on the store's clock. Stored with
+/// the room. A sliding sync response whose request position was sent before
+/// `stamp` may have been put together before the change, and is not to
+/// overturn it; a later one is news.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MembershipAction {
+    /// The membership the change set, or the homeserver's answer to a
+    /// question since.
+    pub expected: RoomState,
+    /// When the answer to the change was taken in.
+    pub stamp: MembershipTicket,
+}
+
+impl MembershipAction {
+    /// Whether a sliding sync response whose request position was first
+    /// sent at `sent_at` may have been put together before this change. A
+    /// response that does not say when is taken as one that may.
+    pub fn crossed_by(&self, sent_at: Option<MembershipTicket>) -> bool {
+        sent_at.is_none_or(|sent_at| sent_at < self.stamp)
+    }
+}
+
+/// A room this client forgot, kept so that a sliding sync response put
+/// together before the forget does not bring it back unasked.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct Tombstone {
+    /// When the forget was taken in, on the store's clock.
+    pub(crate) stamp: MembershipTicket,
+    /// When, in seconds since the epoch, for dropping old ones.
+    pub(crate) at: u64,
+}
+
+/// How long a tombstone is kept: a response put together before a forget
+/// arrives within moments of it.
+const TOMBSTONE_SECS: u64 = 24 * 60 * 60;
+
+/// The store's clock of the account's own memberships, each room's revision
+/// on it, and the rooms forgotten here. Read and written under the state
+/// store's lock.
+#[derive(Debug, Default)]
+pub(crate) struct OwnMemberships {
+    /// The last point taken.
+    clock: u64,
+    /// The point of the last membership each room took in.
+    revisions: BTreeMap<OwnedRoomId, u64>,
+    /// The rooms forgotten here, saved in the store.
+    tombstones: BTreeMap<OwnedRoomId, Tombstone>,
+}
+
+/// The time since the epoch, from the clock that also runs in a browser.
+fn since_epoch() -> std::time::Duration {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
+}
+
+impl OwnMemberships {
+    /// The key the tombstones are saved under in the state store.
+    pub(crate) const TOMBSTONES_KEY: &'static [u8] = b"chat.dirac.forgotten_rooms";
+
+    /// The current point, without moving the clock: a change taken in after
+    /// it gets a later one.
+    pub(crate) fn ticket(&self) -> MembershipTicket {
+        MembershipTicket(self.clock)
+    }
+
+    /// Moves the clock on, and returns the new point.
+    pub(crate) fn tick(&mut self) -> MembershipTicket {
+        let now = u64::try_from(since_epoch().as_micros()).unwrap_or(u64::MAX);
+        self.clock = (self.clock + 1).max(now);
+        MembershipTicket(self.clock)
+    }
+
+    /// Makes the clock run on from a point saved in the store.
+    pub(crate) fn observe(&mut self, point: MembershipTicket) {
+        self.clock = self.clock.max(point.0);
+    }
+
+    /// Notes that a room took in a membership, and returns its new revision.
+    pub(crate) fn note_change(&mut self, room_id: &RoomId) -> MembershipTicket {
+        let point = self.tick();
+        self.revisions.insert(room_id.to_owned(), point.0);
+        point
+    }
+
+    /// Whether the room took in a membership after `ticket`.
+    pub(crate) fn changed_since(&self, room_id: &RoomId, ticket: MembershipTicket) -> bool {
+        self.revisions.get(room_id).is_some_and(|point| *point > ticket.0)
+    }
+
+    /// The forget of a room, if it was forgotten here.
+    pub(crate) fn tombstone(&self, room_id: &RoomId) -> Option<MembershipAction> {
+        self.tombstones
+            .get(room_id)
+            .map(|tombstone| MembershipAction { expected: RoomState::Left, stamp: tombstone.stamp })
+    }
+
+    /// Notes that a room was forgotten here now, and returns the tombstones
+    /// to save.
+    pub(crate) fn bury(&mut self, room_id: &RoomId) -> Vec<u8> {
+        let stamp = self.note_change(room_id);
+        self.tombstones
+            .insert(room_id.to_owned(), Tombstone { stamp, at: since_epoch().as_secs() });
+        self.tombstones_blob()
+    }
+
+    /// Drops a room's tombstone, when it is back. Returns the tombstones to
+    /// save, if there was one.
+    pub(crate) fn unbury(&mut self, room_id: &RoomId) -> Option<Vec<u8>> {
+        self.tombstones.remove(room_id)?;
+        Some(self.tombstones_blob())
+    }
+
+    fn tombstones_blob(&self) -> Vec<u8> {
+        let now = since_epoch().as_secs();
+        let kept: BTreeMap<_, _> = self
+            .tombstones
+            .iter()
+            .filter(|(_, tombstone)| now.saturating_sub(tombstone.at) < TOMBSTONE_SECS)
+            .collect();
+        serde_json::to_vec(&kept).unwrap_or_default()
+    }
+
+    /// Takes in the tombstones saved in the store, but old ones.
+    pub(crate) fn load_tombstones(&mut self, blob: &[u8]) {
+        let Ok(saved) = serde_json::from_slice::<BTreeMap<OwnedRoomId, Tombstone>>(blob) else {
+            return;
+        };
+        let now = since_epoch().as_secs();
+        for (room_id, tombstone) in saved {
+            self.observe(tombstone.stamp);
+            if now.saturating_sub(tombstone.at) < TOMBSTONE_SECS {
+                self.tombstones.insert(room_id, tombstone);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+    use matrix_sdk_test::async_test;
+    use ruma::{
+        RoomId, UserId,
+        api::client::sync::sync_events::msc4186 as http,
+        events::{
+            AnyStrippedStateEvent, AnySyncStateEvent, AnySyncTimelineEvent, StateEventType,
+            room::member::MembershipState,
+        },
+        owned_user_id, room_id,
+        serde::Raw,
+        user_id,
+    };
+    use serde_json::json;
+
+    use super::{MembershipDoubt, MembershipTicket, ServerMembership};
+    use crate::{
+        BaseClient, DmRoomDefinition, RequestedRequiredStates, RoomInfoNotableUpdateReasons,
+        RoomState, SessionMeta, ThreadingSupport,
+        deserialized_responses::RawAnySyncOrStrippedState,
+        store::{MemoryStore, RoomLoadSettings, StoreConfig},
+        sync::SyncResponse,
+    };
+
+    const ME: &str = "@me:localhost";
+
+    fn me() -> &'static UserId {
+        user_id!("@me:localhost")
+    }
+
+    fn hall() -> &'static RoomId {
+        room_id!("!hall:localhost")
+    }
+
+    async fn client_on(store: Arc<MemoryStore>) -> BaseClient {
+        let client = BaseClient::new(
+            StoreConfig::new(CrossProcessLockConfig::multi_process("own-membership-tests"))
+                .state_store(store),
+            ThreadingSupport::Disabled,
+            DmRoomDefinition::default(),
+        );
+        client
+            .activate(
+                SessionMeta { user_id: owned_user_id!("@me:localhost"), device_id: "D".into() },
+                RoomLoadSettings::default(),
+                #[cfg(feature = "e2e-encryption")]
+                None,
+            )
+            .await
+            .expect("the client starts");
+        client
+    }
+
+    async fn client() -> BaseClient {
+        client_on(Arc::new(MemoryStore::new())).await
+    }
+
+    fn stripped_invite(inviter: &str) -> Raw<AnyStrippedStateEvent> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "sender": inviter,
+            "state_key": ME,
+            "content": { "membership": "invite" },
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    fn member(event_id: &str, membership: &str, sender: &str) -> Raw<AnySyncStateEvent> {
+        Raw::new(&json!({
+            "type": "m.room.member",
+            "sender": sender,
+            "state_key": ME,
+            "event_id": event_id,
+            "origin_server_ts": 1,
+            "content": { "membership": membership, "displayname": "Me" },
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    fn message(event_id: &str) -> Raw<AnySyncTimelineEvent> {
+        Raw::new(&json!({
+            "type": "m.room.message",
+            "sender": "@frank:localhost",
+            "event_id": event_id,
+            "origin_server_ts": 1,
+            "content": { "msgtype": "m.text", "body": "hello" },
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    /// A sliding sync response with the room as an invitation from `inviter`,
+    /// as Synapse and Tuwunel send it: stripped, so that a late copy and a
+    /// new invitation from the same member look the same.
+    fn invitation(inviter: &str) -> http::Response {
+        let mut room = http::response::Room::new();
+        room.invite_state = Some(vec![stripped_invite(inviter)]);
+        response(room)
+    }
+
+    /// A sliding sync response with the account's own member event in the
+    /// room's required state, and a message in its timeline.
+    fn own_member(event_id: &str, membership: &str) -> http::Response {
+        let mut room = http::response::Room::new();
+        room.required_state = vec![member(event_id, membership, ME)];
+        room.timeline = vec![message(&format!("{event_id}-message"))];
+        response(room)
+    }
+
+    fn response(room: http::response::Room) -> http::Response {
+        let mut response = http::Response::new("1".to_owned());
+        response.rooms.insert(hall().to_owned(), room);
+        response
+    }
+
+    /// Processes a response whose request position was first sent at
+    /// `sent_at`.
+    async fn process_sent_at(
+        client: &BaseClient,
+        response: &http::Response,
+        sent_at: MembershipTicket,
+    ) -> SyncResponse {
+        client
+            .process_sliding_sync_sent_at(
+                response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+                Some(sent_at),
+            )
+            .await
+            .expect("the response is processed")
+    }
+
+    /// Processes a response sent now: after every answer so far.
+    async fn process(client: &BaseClient, response: &http::Response) -> SyncResponse {
+        process_sent_at(client, response, client.own_membership_ticket()).await
+    }
+
+    fn state(client: &BaseClient) -> (RoomState, Option<MembershipDoubt>) {
+        let room = client.get_room(hall()).expect("the room is known");
+        (room.state(), room.membership_doubt())
+    }
+
+    async fn settle(client: &BaseClient, ticket: MembershipTicket, said: ServerMembership) -> bool {
+        let room = client.get_room(hall()).unwrap();
+        client.settle_own_membership(&room, ticket, said, || true).await.unwrap()
+    }
+
+    const DOUBT: Option<MembershipDoubt> = Some(MembershipDoubt { forgotten: false });
+    const FORGOTTEN: Option<MembershipDoubt> = Some(MembershipDoubt { forgotten: true });
+
+    /// The invitation, accepted. Returns when the sliding sync request that
+    /// was out during the join was sent.
+    async fn invited_then_joined(client: &BaseClient) -> MembershipTicket {
+        process(client, &invitation("@frank:localhost")).await;
+        assert_eq!(state(client), (RoomState::Invited, None));
+        let sent = client.own_membership_ticket();
+        let ticket = client.own_membership_ticket();
+        client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+        assert_eq!(state(client), (RoomState::Joined, None));
+        sent
+    }
+
+    #[async_test]
+    async fn test_a_crossing_invitation_is_held_in_doubt_until_settled() {
+        let client = client().await;
+        let sent = invited_then_joined(&client).await;
+        let mut updates = client.room_info_notable_update_receiver();
+
+        // The response to the request that was out during the join, and a
+        // retry at its position.
+        for _ in 0..2 {
+            let sync = process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+            assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+            // The invitation was not taken in.
+            assert!(sync.rooms.invited.is_empty());
+            let update = updates.recv().await.unwrap();
+            assert_eq!(update.room_id, hall());
+            assert!(update.reasons.contains(RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT));
+        }
+        let room = client.get_room(hall()).unwrap();
+
+        // The homeserver says joined.
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+        assert_eq!(room.state(), RoomState::Joined);
+    }
+
+    #[async_test]
+    async fn test_a_kick_after_the_stream_passed_the_join_is_news() {
+        let client = client().await;
+        invited_then_joined(&client).await;
+
+        process(&client, &own_member("$kick", "leave")).await;
+        assert_eq!(state(&client), (RoomState::Left, None));
+    }
+
+    #[async_test]
+    async fn test_news_ends_a_doubt() {
+        let client = client().await;
+        let sent = invited_then_joined(&client).await;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        let ticket = client.own_membership_ticket();
+
+        process(&client, &own_member("$join", "join")).await;
+        assert_eq!(state(&client), (RoomState::Joined, None));
+
+        // An answer to the question asked before is out of date.
+        assert!(!settle(&client, ticket, ServerMembership::Left(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+    }
+
+    #[async_test]
+    async fn test_a_crossing_response_that_agrees_is_applied() {
+        let client = client().await;
+        let sent = invited_then_joined(&client).await;
+
+        process_sent_at(&client, &own_member("$join", "join"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, None));
+        let room = client.get_room(hall()).unwrap();
+        assert!(room.get_member(me()).await.unwrap().is_some());
+    }
+
+    #[async_test]
+    async fn test_an_echo_before_the_answer_arms_nothing() {
+        let client = client().await;
+        process(&client, &invitation("@frank:localhost")).await;
+        let ticket = client.own_membership_ticket();
+
+        // The sync brings the join before its answer.
+        process(&client, &own_member("$join", "join")).await;
+        assert_eq!(state(&client), (RoomState::Joined, None));
+        let sent = client.own_membership_ticket();
+        client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+        let room = client.get_room(hall()).unwrap();
+        assert_eq!(room.clone_info().membership_action(), None);
+
+        // Every later response was put together after the join: an
+        // invitation in one is a new one.
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_an_answer_after_a_different_change_marks_the_doubt() {
+        let client = client().await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        assert_eq!(state(&client), (RoomState::Left, None));
+
+        // A join, while a new invitation comes through the sync.
+        let ticket = client.own_membership_ticket();
+        process(&client, &invitation("@grace:localhost")).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+        client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+        assert_eq!(state(&client), (RoomState::Invited, DOUBT));
+        let room = client.get_room(hall()).unwrap();
+        let action = *room.clone_info().membership_action().unwrap();
+        assert_eq!(action.expected, RoomState::Joined);
+
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+    }
+
+    #[async_test]
+    async fn test_an_answer_out_of_date_does_not_clear_a_newer_doubt() {
+        let client = client().await;
+        let sent = invited_then_joined(&client).await;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        let ticket = client.own_membership_ticket();
+
+        // Another crossing response while the homeserver is asked.
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert!(!settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+    }
+
+    #[async_test]
+    async fn test_a_settled_answer_is_not_undone_by_a_crossing_response() {
+        let client = client().await;
+        // Held as invited, though the account is in the room: the question
+        // comes from outside the sync, with no join of this client's.
+        process(&client, &invitation("@frank:localhost")).await;
+        let sent = client.own_membership_ticket();
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+
+        // The response to the request out while asking still has the
+        // invitation.
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+    }
+
+    #[async_test]
+    async fn test_a_restart_keeps_the_doubt_and_the_protection() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        let sent = invited_then_joined(&client).await;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        let stamp =
+            client.get_room(hall()).unwrap().clone_info().membership_action().unwrap().stamp;
+        drop(client);
+
+        let client = client_on(store).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        assert!(client.own_membership_ticket() >= stamp);
+
+        // A retry of the position saved before the restart.
+        process_sent_at(&client, &invitation("@frank:localhost"), MembershipTicket::EARLIEST).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert_eq!(state(&client), (RoomState::Joined, None));
+    }
+
+    #[async_test]
+    async fn test_a_crossing_response_does_not_bring_back_a_forgotten_room() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process(&client, &own_member("$join", "join")).await;
+        let sent = client.own_membership_ticket();
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        client.forget_room(hall()).await.unwrap();
+        assert!(client.get_room(hall()).is_none());
+
+        // The response to the request out before the leave.
+        process_sent_at(&client, &own_member("$join", "join"), sent).await;
+        assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::None).await);
+        assert!(client.get_room(hall()).is_none());
+
+        // The same after a restart.
+        drop(client);
+        let client = client_on(store).await;
+        assert!(client.get_room(hall()).is_none());
+        process_sent_at(&client, &own_member("$join", "join"), MembershipTicket::EARLIEST).await;
+        assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
+
+        // The homeserver has a new invitation: it is shown.
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
+        assert!(settle(&client, ticket, said).await);
+        assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_a_forgotten_room_comes_back_as_news() {
+        let client = client().await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        client.forget_room(hall()).await.unwrap();
+
+        process(&client, &invitation("@frank:localhost")).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_a_disputed_entry_keeps_its_timeline() {
+        let client = client().await;
+        process(&client, &own_member("$join", "join")).await;
+        let sent = client.own_membership_ticket();
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+
+        // A response put together before the leave, with a message.
+        let sync = process_sent_at(&client, &own_member("$old", "join"), sent).await;
+        assert_eq!(state(&client), (RoomState::Left, DOUBT));
+        let update = sync.rooms.left.get(hall()).expect("the room's entry went through");
+        let event_ids: Vec<_> = update
+            .timeline
+            .events
+            .iter()
+            .filter_map(|event| event.raw().get_field::<String>("event_id").ok().flatten())
+            .collect();
+        assert_eq!(event_ids, ["$old-message"]);
+    }
+
+    #[async_test]
+    async fn test_settling_goes_through_the_sync_paths_and_saves() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        let sent = invited_then_joined(&client).await;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+
+        let ticket = client.own_membership_ticket();
+        let join = member("$join", "join", ME);
+        assert!(settle(&client, ticket, ServerMembership::Joined(Some(join))).await);
+        let room = client.get_room(hall()).unwrap();
+        let own = room.get_member(me()).await.unwrap().expect("the own member is recorded");
+        assert_eq!(*own.membership(), MembershipState::Join);
+        assert_eq!(own.display_name(), Some("Me"));
+        assert!(room.joined_user_ids().await.unwrap().iter().any(|user| user == me()));
+
+        let ticket = client.own_membership_ticket();
+        let ban = member("$ban", "ban", "@boss:localhost");
+        assert!(settle(&client, ticket, ServerMembership::Banned(Some(ban))).await);
+        assert_eq!(room.state(), RoomState::Banned);
+        let own = room.get_member(me()).await.unwrap().unwrap();
+        assert_eq!(*own.membership(), MembershipState::Ban);
+
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
+        assert!(settle(&client, ticket, said).await);
+        assert!(matches!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomMember, ME)
+                .await
+                .unwrap(),
+            Some(RawAnySyncOrStrippedState::Stripped(_))
+        ));
+
+        drop(client);
+        let client = client_on(store).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_an_answer_is_not_applied_when_out_of_date_or_refused() {
+        let client = client().await;
+        let sent = invited_then_joined(&client).await;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        let room = client.get_room(hall()).unwrap();
+
+        // The caller can refuse under the lock.
+        let ticket = client.own_membership_ticket();
+        assert!(
+            !client
+                .settle_own_membership(&room, ticket, ServerMembership::Left(None), || false)
+                .await
+                .unwrap()
+        );
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+
+        // Someone else's member event is refused.
+        let ticket = client.own_membership_ticket();
+        let other: Raw<AnySyncStateEvent> = Raw::new(&json!({
+            "type": "m.room.member",
+            "sender": "@frank:localhost",
+            "state_key": "@frank:localhost",
+            "event_id": "$other",
+            "origin_server_ts": 1,
+            "content": { "membership": "ban" },
+        }))
+        .unwrap()
+        .cast_unchecked();
+        client
+            .settle_own_membership(&room, ticket, ServerMembership::Banned(Some(other)), || true)
+            .await
+            .unwrap_err();
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+
+        // A room handle forgotten since is never brought back.
+        client.forget_room(hall()).await.unwrap();
+        let ticket = client.own_membership_ticket();
+        assert!(
+            !client
+                .settle_own_membership(&room, ticket, ServerMembership::Joined(None), || true)
+                .await
+                .unwrap()
+        );
+        assert!(client.get_room(hall()).is_none());
+    }
+
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_history_key_acceptance_follows_the_doubt() {
+        let frank = owned_user_id!("@frank:localhost");
+        let client = client().await;
+        process(&client, &invitation("@frank:localhost")).await;
+
+        // The join's answer finds the invitation brought again meanwhile: the
+        // inviter is kept across the doubt.
+        let ticket = client.own_membership_ticket();
+        process(&client, &invitation("@frank:localhost")).await;
+        client.room_joined_since(hall(), Some(frank.clone()), Some(ticket)).await.unwrap();
+        assert_eq!(state(&client), (RoomState::Invited, DOUBT));
+        let details = client.get_pending_key_bundle_details_for_room(hall()).await.unwrap();
+        assert_eq!(details.map(|details| details.inviter), Some(frank.clone()));
+
+        // Joined: kept.
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert!(client.get_pending_key_bundle_details_for_room(hall()).await.unwrap().is_some());
+
+        // A crossing response that disagrees changes nothing of it.
+        let sent = MembershipTicket::EARLIEST;
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        assert!(client.get_pending_key_bundle_details_for_room(hall()).await.unwrap().is_some());
+
+        // Anything but joined clears it.
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
+        assert!(settle(&client, ticket, said).await);
+        assert!(client.get_pending_key_bundle_details_for_room(hall()).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn test_the_clock_only_goes_forward() {
+        let mut own = super::OwnMemberships::default();
+        own.observe(MembershipTicket(u64::MAX - 10));
+        let first = own.tick();
+        let second = own.tick();
+        assert!(second > first);
+        let ticket = own.ticket();
+        assert!(!own.changed_since(room_id!("!a:b"), ticket));
+        own.note_change(room_id!("!a:b"));
+        assert!(own.changed_since(room_id!("!a:b"), ticket));
+    }
+}

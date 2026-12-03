@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,24 +26,22 @@ use ruma::profile::{Call, CallProfileField, Status, StatusProfileField, UserProf
 use ruma::{
     Int, MxcUri, OwnedEventId, OwnedUserId, UserId,
     events::{
-        AnySyncStateEvent, MessageLikeEventType, StateEventType,
+        MessageLikeEventType, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         room::{
             member::{MembershipState, RoomMemberEventContent},
             power_levels::{PowerLevelAction, RoomPowerLevels, UserPowerLevel},
         },
     },
-    serde::Raw,
 };
-use tokio::sync::MutexGuard;
 use tracing::debug;
 
-use super::{Room, RoomInfoNotableUpdateReasons, RoomState};
+use super::{Room, RoomState};
 use crate::{
     MinimalRoomMemberEvent, StateStore, StoreError,
     deserialized_responses::{DisplayName, MemberEvent, RawSyncOrStrippedState},
     store::{
-        Result as StoreResult, StateChanges, StateStoreExt,
+        Result as StoreResult, StateStoreExt,
         ambiguity_map::is_display_name_ambiguous,
     },
 };
@@ -612,69 +611,6 @@ impl Room {
                 Some(RawSyncOrStrippedState::Stripped(_)) | None => None,
             };
         Ok(OwnMembership { state: self.state(), member_event_id })
-    }
-
-    /// Checks a change of the account's own membership before
-    /// [`BaseClient::set_own_membership_if_unchanged`] makes it: the state
-    /// must be joined, left or banned, and the event the account's own member
-    /// event.
-    ///
-    /// [`BaseClient::set_own_membership_if_unchanged`]: crate::BaseClient::set_own_membership_if_unchanged
-    pub(crate) fn check_own_membership_change(
-        &self,
-        state: RoomState,
-        member_event: Option<Raw<AnySyncStateEvent>>,
-    ) -> StoreResult<Option<(AnySyncStateEvent, Raw<AnySyncStateEvent>)>> {
-        if !matches!(state, RoomState::Joined | RoomState::Left | RoomState::Banned) {
-            return Err(StoreError::Backend(
-                format!("cannot record a room as {state:?} here").into(),
-            ));
-        }
-        let Some(raw) = member_event else {
-            return Ok(None);
-        };
-        let event = raw.deserialize()?;
-        if event.event_type() != StateEventType::RoomMember
-            || event.state_key() != self.own_user_id().as_str()
-        {
-            return Err(StoreError::Backend("not the account's own member event".into()));
-        }
-        Ok(Some((event, raw)))
-    }
-
-    /// Sets the room's state and stores the member event, both in one write
-    /// and in memory, if the room's own membership is still `expected`. The
-    /// caller holds the store's lock (`guard`).
-    pub(crate) async fn set_own_membership_with_guard(
-        &self,
-        guard: &MutexGuard<'_, ()>,
-        expected: &OwnMembership,
-        state: RoomState,
-        event: Option<(AnySyncStateEvent, Raw<AnySyncStateEvent>)>,
-    ) -> StoreResult<bool> {
-        if self.own_membership().await? != *expected {
-            return Ok(false);
-        }
-
-        let mut info = self.clone_info();
-        match state {
-            RoomState::Joined => info.mark_as_joined(),
-            RoomState::Left => info.mark_as_left(),
-            _ => info.mark_as_banned(),
-        }
-        info.mark_state_partially_synced();
-        info.mark_members_missing();
-
-        let mut changes = StateChanges::default();
-        if let Some((event, raw)) = event {
-            changes.add_state_event(self.room_id(), event, raw);
-        }
-        changes.add_room(info.clone());
-        self.store.save_changes_with_guard(guard, &changes).await?;
-        self.update_room_info_with_store_guard(guard, |_| {
-            (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
-        })?;
-        Ok(true)
     }
 }
 

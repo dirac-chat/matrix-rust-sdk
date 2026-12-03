@@ -38,9 +38,9 @@ use matrix_sdk_base::crypto::{
     vodozemac::olm,
 };
 use matrix_sdk_base::{
-    BaseClient, DmRoomDefinition, RoomInfoNotableUpdate, RoomState, RoomStateFilter,
-    SendOutsideWasm, SessionMeta, StateStoreDataKey, StateStoreDataValue, StoreError,
-    SyncOutsideWasm, ThreadingSupport,
+    BaseClient, DmRoomDefinition, MembershipTicket, RoomInfoNotableUpdate, RoomState,
+    RoomStateFilter, SendOutsideWasm, ServerMembership, SessionMeta, StateStoreDataKey,
+    StateStoreDataValue, StoreError, SyncOutsideWasm, ThreadingSupport,
     deserialized_responses::EncryptionInfo,
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
@@ -2177,6 +2177,7 @@ impl Client {
         &self,
         room_id: &RoomId,
         pre_join_room_info: Option<PreJoinRoomInfo>,
+        ticket: MembershipTicket,
     ) -> Result<Room> {
         info!(?room_id, ?pre_join_room_info, "Completing room join");
         // Changed for Dirac: what was learned before the join holds only for
@@ -2216,12 +2217,14 @@ impl Client {
         #[cfg(feature = "e2e-encryption")]
         let base_room = match &accepted {
             Some((inviter, at)) => {
-                self.base_client().room_joined_accepting_invite(room_id, inviter, *at).await?
+                self.base_client()
+                    .room_joined_accepting_invite_since(room_id, inviter, *at, Some(ticket))
+                    .await?
             }
-            None => self.base_client().room_joined(room_id, None).await?,
+            None => self.base_client().room_joined_since(room_id, None, Some(ticket)).await?,
         };
         #[cfg(not(feature = "e2e-encryption"))]
-        let base_room = self.base_client().room_joined(room_id, None).await?;
+        let base_room = self.base_client().room_joined_since(room_id, None, Some(ticket)).await?;
         let room = Room::new(self.clone(), base_room);
 
         if mark_as_dm {
@@ -2263,9 +2266,12 @@ impl Client {
         // the sync.
         let pre_join_info = self.prepare_join_room_by_id(room_id);
 
+        // A sync result that changes the membership while the join is on its
+        // way may be newer than the join.
+        let ticket = self.own_membership_ticket();
         let request = join_room_by_id::v3::Request::new(room_id.to_owned());
         let response = self.send(request).await?;
-        self.finish_join_room(&response.room_id, pre_join_info).await
+        self.finish_join_room(&response.room_id, pre_join_info, ticket).await
     }
 
     /// Join a room by `RoomOrAliasId`.
@@ -2289,11 +2295,60 @@ impl Client {
             Err(room_alias) => &self.resolve_room_alias(room_alias).await?.room_id,
         };
         let pre_join_info = self.prepare_join_room_by_id(room_id);
+        let ticket = self.own_membership_ticket();
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
         });
         let response = self.send(request).await?;
-        self.finish_join_room(&response.room_id, pre_join_info).await
+        self.finish_join_room(&response.room_id, pre_join_info, ticket).await
+    }
+
+    /// A ticket to take before asking about, or changing, the account's own
+    /// membership of a room. See [`Room::settle_own_membership`].
+    pub fn own_membership_ticket(&self) -> MembershipTicket {
+        self.base_client().own_membership_ticket()
+    }
+
+    /// Asks the homeserver what the account's membership of a room is now,
+    /// outside the sliding sync: joined, invited, knocking, left, banned or
+    /// none, with the account's own member event or the invitation's
+    /// stripped state where the answer has them.
+    ///
+    /// Synapse, Tuwunel and Continuwuity all answer this one request, a
+    /// `/sync` of the room alone without `since`, for every membership; their
+    /// room summary and the account's own member event each leave some
+    /// memberships out. The request tells the account's presence as the
+    /// sliding sync does, so that asking changes nothing on homeservers that
+    /// take presence from it, and carries a filter of its own each time, so
+    /// that no cached answer to an earlier question comes back (Synapse keeps
+    /// answers to the same request for a while). It acknowledges nothing:
+    /// without `since`, no to-device message is taken off the homeserver.
+    ///
+    /// It is sent once, without the client's retries: a caller that asks
+    /// again later decides when, and sees a rate limit as it came.
+    pub async fn ask_own_membership(&self, room_id: &RoomId) -> Result<ServerMembership> {
+        let own_user_id = self.user_id().ok_or(Error::AuthenticationRequired)?.to_owned();
+        let question = format!("chat.dirac.membership_question.{}", ruma::TransactionId::new());
+        let filter: FilterDefinition = serde_json::from_value(serde_json::json!({
+            "room": {
+                "rooms": [room_id],
+                "timeline": { "limit": 1, "not_types": [question] },
+                "state": { "types": ["m.room.member"], "lazy_load_members": true },
+                "ephemeral": { "types": [] },
+                "account_data": { "types": [] },
+                "include_leave": true,
+            },
+            "presence": { "types": [] },
+            "account_data": { "types": [] },
+        }))?;
+        let request = assign!(sync_events::v3::Request::new(), {
+            filter: Some(sync_events::v3::Filter::FilterDefinition(filter)),
+            set_presence: self.sync_presence(),
+            timeout: Some(Duration::ZERO),
+        });
+        let response =
+            self.send(request).with_request_config(RequestConfig::new().disable_retry()).await?;
+        Ok(own_membership_in(response.rooms, room_id, &own_user_id))
     }
 
     /// Search the homeserver's directory of public rooms.
@@ -4402,8 +4457,10 @@ impl Client {
     ) -> Result<Room> {
         let request =
             assign!(knock_room::v3::Request::new(room_id_or_alias), { reason, via: server_names });
+        let ticket = self.own_membership_ticket();
         let response = self.send(request).await?;
-        let base_room = self.inner.base_client.room_knocked(&response.room_id).await?;
+        let base_room =
+            self.inner.base_client.room_knocked_since(&response.room_id, Some(ticket)).await?;
         Ok(Room::new(self.clone(), base_room))
     }
 
@@ -4828,6 +4885,67 @@ struct PreJoinRoomInfo {
     /// Changed for Dirac: whether this client was in the room already.
     #[cfg_attr(not(feature = "e2e-encryption"), allow(dead_code))]
     pub joined: bool,
+}
+
+/// The account's own membership of `room_id` in the rooms of a `/sync`
+/// answer.
+fn own_membership_in(
+    mut rooms: sync_events::v3::Rooms,
+    room_id: &RoomId,
+    own_user_id: &UserId,
+) -> ServerMembership {
+    use ruma::events::{AnySyncStateEvent, AnySyncTimelineEvent};
+
+    // The last of the account's own member events: state first, then the
+    // timeline, which comes after it.
+    let own_event = |events: Vec<Raw<AnySyncStateEvent>>| {
+        events.into_iter().rev().find(|raw| {
+            raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
+                && raw.get_field::<String>("state_key").ok().flatten().as_deref()
+                    == Some(own_user_id.as_str())
+        })
+    };
+    let timeline_state = |events: Vec<Raw<AnySyncTimelineEvent>>| {
+        events
+            .into_iter()
+            .filter(|raw| raw.get_field::<String>("state_key").ok().flatten().is_some())
+            .map(Raw::cast_unchecked)
+            .collect::<Vec<Raw<AnySyncStateEvent>>>()
+    };
+    let state_events = |state: sync_events::v3::State| match state {
+        sync_events::v3::State::Before(state) => state.events,
+        sync_events::v3::State::After(state) => state.events,
+        _ => Vec::new(),
+    };
+
+    if let Some(joined) = rooms.join.remove(room_id) {
+        let mut events = state_events(joined.state);
+        events.extend(timeline_state(joined.timeline.events));
+        return ServerMembership::Joined(own_event(events));
+    }
+    if let Some(invited) = rooms.invite.remove(room_id) {
+        return ServerMembership::Invited(invited.invite_state.events);
+    }
+    if let Some(knocked) = rooms.knock.remove(room_id) {
+        return ServerMembership::Knocked(knocked.knock_state.events);
+    }
+    if let Some(left) = rooms.leave.remove(room_id) {
+        let mut events = state_events(left.state);
+        events.extend(timeline_state(left.timeline.events));
+        let event = own_event(events);
+        let banned = event.as_ref().is_some_and(|raw| {
+            raw.get_field::<serde_json::Value>("content")
+                .ok()
+                .flatten()
+                .is_some_and(|content| content["membership"] == "ban")
+        });
+        return if banned {
+            ServerMembership::Banned(event)
+        } else {
+            ServerMembership::Left(event)
+        };
+    }
+    ServerMembership::None
 }
 
 // The http mocking library is not supported for wasm32
@@ -7487,5 +7605,195 @@ impl Drop for ApplyingSync {
                 state.applied += 1;
             }
         });
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod own_membership_tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use matrix_sdk_base::{MembershipDoubt, RequestedRequiredStates, RoomState, ServerMembership};
+    use matrix_sdk_test::async_test;
+    use ruma::{
+        api::client::sync::sync_events::msc4186 as http, owned_room_id, presence::PresenceState,
+        room_id, serde::Raw,
+    };
+    use serde_json::{Value, json};
+    use wiremock::{
+        Mock, Request, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    use crate::test_utils::mocks::MatrixMockServer;
+
+    const ME: &str = "@example:localhost";
+
+    fn member(event_id: &str, membership: &str, sender: &str) -> Value {
+        json!({
+            "type": "m.room.member",
+            "sender": sender,
+            "state_key": ME,
+            "event_id": event_id,
+            "origin_server_ts": 1,
+            "content": { "membership": membership },
+        })
+    }
+
+    /// Answers every `/sync` with `rooms`, and keeps the query of each.
+    async fn answer_syncs(server: &MatrixMockServer, rooms: Value) -> Arc<Mutex<Vec<String>>> {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let seen = queries.clone();
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/sync"))
+            .respond_with(move |request: &Request| {
+                seen.lock().unwrap().push(request.url.query().unwrap_or_default().to_owned());
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "next_batch": "s1", "rooms": rooms.clone() }))
+            })
+            .mount(server.server())
+            .await;
+        queries
+    }
+
+    #[async_test]
+    async fn test_each_answer_is_read() {
+        let room = "!hall:localhost";
+        let cases = [
+            (
+                json!({ "join": { room: {
+                    "state": { "events": [member("$join", "join", ME)] },
+                    "timeline": { "events": [{
+                        "type": "m.room.message", "sender": "@frank:localhost",
+                        "event_id": "$m", "origin_server_ts": 2,
+                        "content": { "msgtype": "m.text", "body": "hi" },
+                    }] },
+                } } }),
+                "joined $join",
+            ),
+            (
+                json!({ "invite": { room: { "invite_state": { "events": [{
+                    "type": "m.room.member", "sender": "@frank:localhost", "state_key": ME,
+                    "content": { "membership": "invite" },
+                }] } } } }),
+                "invited 1",
+            ),
+            (
+                json!({ "leave": { room: {
+                    "state": { "events": [member("$join", "join", ME)] },
+                    "timeline": { "events": [member("$kick", "leave", "@frank:localhost")] },
+                } } }),
+                "left $kick",
+            ),
+            (
+                json!({ "leave": { room: {
+                    "timeline": { "events": [member("$ban", "ban", "@frank:localhost")] },
+                } } }),
+                "banned $ban",
+            ),
+            (json!({ "join": { "!other:localhost": {} } }), "none"),
+        ];
+        for (rooms, expected) in cases {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            answer_syncs(&server, rooms).await;
+            let id = |raw: &Option<Raw<ruma::events::AnySyncStateEvent>>| {
+                raw.as_ref()
+                    .and_then(|raw| raw.get_field::<String>("event_id").ok().flatten())
+                    .unwrap_or_default()
+            };
+            let said = match client.ask_own_membership(room_id!("!hall:localhost")).await.unwrap() {
+                ServerMembership::Joined(event) => format!("joined {}", id(&event)),
+                ServerMembership::Invited(events) => format!("invited {}", events.len()),
+                ServerMembership::Left(event) => format!("left {}", id(&event)),
+                ServerMembership::Banned(event) => format!("banned {}", id(&event)),
+                ServerMembership::Knocked(_) => "knocked".to_owned(),
+                ServerMembership::None => "none".to_owned(),
+            };
+            assert_eq!(said, expected);
+        }
+    }
+
+    #[async_test]
+    async fn test_asking_tells_the_syncs_presence_and_is_never_the_same_request() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        client.set_presence(PresenceState::Unavailable, None, false).await.unwrap();
+        let queries = answer_syncs(&server, json!({})).await;
+
+        let hall = room_id!("!hall:localhost");
+        client.ask_own_membership(hall).await.unwrap();
+        client.ask_own_membership(hall).await.unwrap();
+
+        let queries = queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 2);
+        let params = |query: &str| -> Vec<(String, String)> {
+            url::form_urlencoded::parse(query.as_bytes()).into_owned().collect()
+        };
+        let (first, second) = (params(&queries[0]), params(&queries[1]));
+        for params in [&first, &second] {
+            let get = |key: &str| params.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+            assert_eq!(get("set_presence").as_deref(), Some("unavailable"));
+            assert_eq!(get("timeout").as_deref(), Some("0"));
+            assert_eq!(get("since"), None);
+            let filter: Value = serde_json::from_str(&get("filter").unwrap()).unwrap();
+            assert_eq!(filter["room"]["rooms"], json!([hall]));
+            assert_eq!(filter["room"]["include_leave"], json!(true));
+        }
+        let filter = |params: &[(String, String)]| {
+            params.iter().find(|(k, _)| k == "filter").unwrap().1.clone()
+        };
+        assert_ne!(filter(&first), filter(&second));
+    }
+
+    #[async_test]
+    async fn test_a_join_answer_after_the_sync_brought_an_invitation_again_is_in_doubt() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let hall = owned_room_id!("!hall:localhost");
+
+        let invitation = {
+            let mut room = http::response::Room::new();
+            room.invite_state = Some(vec![
+                Raw::new(&json!({
+                    "type": "m.room.member", "sender": "@frank:localhost", "state_key": ME,
+                    "content": { "membership": "invite" },
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            ]);
+            let mut response = http::Response::new("1".to_owned());
+            response.rooms.insert(hall.clone(), room);
+            response
+        };
+        let process = || async {
+            let base = client.base_client();
+            base.process_sliding_sync(
+                &invitation,
+                &RequestedRequiredStates::default(),
+                &base.state_store_lock().lock().await,
+            )
+            .await
+            .unwrap();
+        };
+        process().await;
+        assert_eq!(client.get_room(&hall).unwrap().state(), RoomState::Invited);
+
+        // The homeserver takes the join; its answer is held while a kick and
+        // a new invitation come through the sync.
+        server.mock_room_join(&hall).with_delay(Duration::from_millis(500)).ok().mount().await;
+        let join = tokio::spawn({
+            let client = client.clone();
+            let hall = hall.clone();
+            async move { client.join_room_by_id(&hall).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        process().await;
+
+        let room = join.await.unwrap().unwrap();
+        assert_eq!(room.state(), RoomState::Invited);
+        assert_eq!(room.membership_doubt(), Some(MembershipDoubt::default()));
     }
 }

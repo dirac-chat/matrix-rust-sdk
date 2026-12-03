@@ -27,7 +27,7 @@ use tracing::{instrument, trace};
 
 use super::BaseClient;
 use crate::{
-    RequestedRequiredStates,
+    MembershipTicket, RequestedRequiredStates,
     error::Result,
     response_processors as processors,
     store::{AvatarCache, ambiguity_map::AmbiguityCache},
@@ -100,10 +100,11 @@ impl BaseClient {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
     ) -> Result<SyncResponse> {
-        self.process_sliding_sync_noting(
+        self.process_sliding_sync_sent_at_noting(
             response,
             requested_required_states,
             state_store_guard,
+            None,
             &mut |_| {},
         )
         .await
@@ -118,6 +119,57 @@ impl BaseClient {
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
+        stored: &mut (dyn FnMut(&RoomUpdates) + Send),
+    ) -> Result<SyncResponse> {
+        self.process_sliding_sync_sent_at_noting(
+            response,
+            requested_required_states,
+            state_store_guard,
+            None,
+            stored,
+        )
+        .await
+    }
+
+    /// Process a response from a sliding sync call, knowing when the position
+    /// it answers was first sent.
+    ///
+    /// `sent_at` is [`BaseClient::membership_ticket`] taken when the request's
+    /// position was first sent, and kept across retries at that position.
+    /// A response whose position was sent before the answer to this client's
+    /// own membership change of a room may have been put together before that
+    /// change: if it contradicts it, its membership of the room is not taken
+    /// in and the room is marked as in doubt (see
+    /// [`RoomInfo::membership_doubt`](crate::RoomInfo::membership_doubt)).
+    /// `None` means unknown, and counts as sent before everything.
+    pub async fn process_sliding_sync_sent_at(
+        &self,
+        response: &http::Response,
+        requested_required_states: &RequestedRequiredStates,
+        state_store_guard: &MutexGuard<'_, ()>,
+        sent_at: Option<MembershipTicket>,
+    ) -> Result<SyncResponse> {
+        self.process_sliding_sync_sent_at_noting(
+            response,
+            requested_required_states,
+            state_store_guard,
+            sent_at,
+            &mut |_| {},
+        )
+        .await
+    }
+
+    /// Changed for Dirac: [`Self::process_sliding_sync_sent_at`] and
+    /// [`Self::process_sliding_sync_noting`] in one: `sent_at` orders the
+    /// response's memberships, and `stored` is called once the stores hold
+    /// the response.
+    #[instrument(skip_all, level = "trace")]
+    pub async fn process_sliding_sync_sent_at_noting(
+        &self,
+        response: &http::Response,
+        requested_required_states: &RequestedRequiredStates,
+        state_store_guard: &MutexGuard<'_, ()>,
+        sent_at: Option<MembershipTicket>,
         stored: &mut (dyn FnMut(&RoomUpdates) + Send),
     ) -> Result<SyncResponse> {
         let http::Response { rooms, lists, extensions, .. } = response;
@@ -179,6 +231,7 @@ impl BaseClient {
                     &mut notifications,
                     &self.state_store,
                 ),
+                sent_at,
             )
             .await?
             else {

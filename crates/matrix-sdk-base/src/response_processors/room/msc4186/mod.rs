@@ -34,6 +34,7 @@ use ruma::{
     },
     serde::Raw,
 };
+use tracing::debug;
 
 #[cfg(feature = "e2e-encryption")]
 use super::super::e2ee;
@@ -42,7 +43,9 @@ use super::{
     RoomCreationData,
 };
 use crate::{
-    Result, Room, RoomHero, RoomInfo, RoomInfoNotableUpdateReasons, RoomState,
+    MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
+    RoomInfoNotableUpdateReasons, RoomState, StateStore as _,
+    own_membership::OwnMemberships,
     store::BaseStateStore,
     sync::{InvitedRoomUpdate, JoinedRoomUpdate, KnockedRoomUpdate, LeftRoomUpdate, State},
     utils::RawStateEventWithKeys,
@@ -56,6 +59,7 @@ pub enum RoomUpdateKind {
     Knocked(KnockedRoomUpdate),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_any_room(
     context: &mut Context,
     user_id: &UserId,
@@ -64,6 +68,7 @@ pub async fn update_any_room(
     rooms_account_data: &BTreeMap<OwnedRoomId, Vec<Raw<AnyRoomAccountDataEvent>>>,
     #[cfg(feature = "e2e-encryption")] e2ee: e2ee::E2EE<'_>,
     notification: notification::Notification<'_>,
+    sent_at: Option<MembershipTicket>,
 ) -> Result<Option<(RoomInfo, RoomUpdateKind)>> {
     let _timer = timer!(tracing::Level::TRACE, "update_any_room");
 
@@ -75,7 +80,7 @@ pub async fn update_any_room(
     // Don't read state events from the `timeline` field, because they might be
     // incomplete or staled already. We must only read state events from
     // `required_state`.
-    let state = State::from_msc4186(room_response.required_state.clone());
+    let mut state = State::from_msc4186(room_response.required_state.clone());
     let mut raw_state_events = state.collect(&[]);
 
     let state_store = notification.state_store;
@@ -95,6 +100,65 @@ pub async fn update_any_room(
     let mut raw_invite_state_events =
         room_response.invite_state.as_ref().map(|events| state_events::stripped::collect(events));
 
+    // The account's own membership of the room, as this response says it,
+    // against this client's last own change of it (or its forget). A response
+    // whose request position was sent before the answer to that change may
+    // have been put together before it: if it says otherwise, its membership
+    // is not taken in (the rest of the room's entry is), and the room is
+    // marked as in doubt for the homeserver to be asked. A later response is
+    // news.
+    let mut disputed = None;
+    let mut news = false;
+    if let Some(synced) = synced_membership(
+        &mut raw_state_events,
+        raw_invite_state_events.as_deref_mut(),
+        user_id,
+        is_new_room,
+    ) {
+        let action = if is_new_room {
+            state_store.own_memberships.lock().tombstone(room_id)
+        } else {
+            state_store.room(room_id).and_then(|room| room.clone_info().membership_action)
+        };
+        match action.filter(|action| action.crossed_by(sent_at)) {
+            Some(action) if action.expected != synced => {
+                debug!(
+                    ?room_id,
+                    ?action,
+                    ?synced,
+                    "A sync response that may be older than this client's own membership \
+                     change contradicts it; the homeserver is to be asked"
+                );
+                disputed = Some(action);
+            }
+            Some(_) => {}
+            None => news = true,
+        }
+        let tombstones = {
+            let mut own = state_store.own_memberships.lock();
+            own.note_change(room_id);
+            if is_new_room && disputed.is_none() { own.unbury(room_id) } else { None }
+        };
+        if let Some(tombstones) = tombstones {
+            state_store.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
+        }
+    }
+    if disputed.is_some() {
+        let kept: Vec<_> = room_response
+            .required_state
+            .iter()
+            .filter(|raw| !is_own_member(raw, user_id))
+            .cloned()
+            .collect();
+        state = State::from_msc4186(kept);
+        raw_state_events = state.collect(&[]);
+        raw_invite_state_events = None;
+        if is_new_room {
+            // Forgotten here: kept as left while the homeserver is asked.
+            state_store.get_or_create_room(room_id, RoomState::Left);
+        }
+    }
+
     #[allow(unused_mut)] // Required for some feature flag combinations
     let (mut room, mut room_info, maybe_room_update_kind) = membership(
         context,
@@ -104,6 +168,26 @@ pub async fn update_any_room(
         user_id,
         room_id,
     );
+
+    if let Some(action) = disputed {
+        let doubt = room_info.membership_doubt.get_or_insert_with(MembershipDoubt::default);
+        doubt.forgotten |= is_new_room;
+        if is_new_room {
+            room_info.membership_action = Some(action);
+        }
+        context
+            .room_info_notable_updates
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT);
+    } else if news && room_info.membership_doubt.take().is_some() {
+        // News settles a doubt: it is newer than any answer still to come.
+        context
+            .room_info_notable_updates
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT);
+    }
 
     // If we are not joined to the room, we cannot be waiting for a key bundle:
     // clear any flag that we are.
@@ -321,6 +405,48 @@ fn membership(
 
         (room, room_info, None)
     }
+}
+
+/// The account's own membership of the room as a response says it: from
+/// `invite_state` if there is one, else from the account's own member event in
+/// `required_state`. A room this client does not know is taken as joined, as
+/// [`membership`] does. `None` when the response says nothing about it.
+fn synced_membership(
+    state_events: &mut [RawStateEventWithKeys<AnySyncStateEvent>],
+    invite_state_events: Option<&mut [RawStateEventWithKeys<AnyStrippedStateEvent>]>,
+    user_id: &UserId,
+    is_new_room: bool,
+) -> Option<RoomState> {
+    if let Some(invite_state_events) = invite_state_events {
+        let knocked = invite_state_events.iter_mut().any(|raw_event| {
+            raw_event.event_type == StateEventType::RoomMember
+                && raw_event.state_key == user_id.as_str()
+                && raw_event
+                    .deserialize_as(|any_event| {
+                        as_variant!(any_event, AnyStrippedStateEvent::RoomMember)
+                    })
+                    .is_some_and(|event| event.content.membership == MembershipState::Knock)
+        });
+        return Some(if knocked { RoomState::Knocked } else { RoomState::Invited });
+    }
+    let own = state_events.iter_mut().rev().find_map(|raw_event| {
+        if raw_event.event_type == StateEventType::RoomMember
+            && raw_event.state_key == user_id.as_str()
+        {
+            raw_event
+                .deserialize_as(|any_event| as_variant!(any_event, AnySyncStateEvent::RoomMember))
+                .map(|event| RoomState::from(event.membership()))
+        } else {
+            None
+        }
+    });
+    own.or(is_new_room.then_some(RoomState::Joined))
+}
+
+/// Whether a state event is the account's own member event.
+fn is_own_member(raw: &Raw<AnySyncStateEvent>, user_id: &UserId) -> bool {
+    raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
+        && raw.get_field::<String>("state_key").ok().flatten().as_deref() == Some(user_id.as_str())
 }
 
 fn properties(
