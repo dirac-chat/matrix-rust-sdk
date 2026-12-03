@@ -1322,6 +1322,11 @@ impl RoomSendQueue {
                         // we'll get the actual underlying error.
                         crate::Error::ConcurrentRequestFailed => true,
 
+                        // Changed for Dirac: whether the room is encrypted
+                        // is not confirmed yet; nothing went out, and asking
+                        // again later can settle it.
+                        crate::Error::EncryptionStateUnconfirmed => true,
+
                         // As of 2024-06-27, all other error types are considered unrecoverable.
                         _ => false,
                     };

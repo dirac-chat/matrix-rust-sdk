@@ -633,6 +633,13 @@ pub struct RoomInfo {
     /// Whether or not the encryption info was been synced.
     pub(crate) encryption_state_synced: bool,
 
+    /// Changed for Dirac: whether the homeserver itself, asked since this
+    /// client started, gave the encryption state that is known. A sync that
+    /// lists the room without its `m.room.encryption` event does not count.
+    /// Never stored, so an answer from an earlier run never counts.
+    #[serde(skip)]
+    pub(crate) encryption_state_confirmed: bool,
+
     /// The latest event value of this room.
     #[serde(default)]
     pub(crate) latest_event_value: LatestEventValue,
@@ -695,6 +702,7 @@ impl RoomInfo {
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
+            encryption_state_confirmed: false,
             latest_event_value: LatestEventValue::default(),
             read_receipts: Default::default(),
             base_info: Box::new(BaseRoomInfo::new()),
@@ -732,6 +740,11 @@ impl RoomInfo {
 
     /// Set the membership RoomState of this Room
     pub fn set_state(&mut self, room_state: RoomState) {
+        // Changed for Dirac: what the homeserver said of the room's
+        // encryption is asked again after a change of membership.
+        if self.room_state != room_state {
+            self.encryption_state_confirmed = false;
+        }
         self.room_state = room_state;
     }
 
@@ -773,6 +786,21 @@ impl RoomInfo {
     /// Mark this Room as still missing encryption state information.
     pub fn mark_encryption_state_missing(&mut self) {
         self.encryption_state_synced = false;
+        // Changed for Dirac: an unknown state is never a confirmed one.
+        self.encryption_state_confirmed = false;
+    }
+
+    /// Changed for Dirac: mark the known encryption state as given by the
+    /// homeserver itself, asked since this client started.
+    pub fn mark_encryption_state_confirmed(&mut self) {
+        self.encryption_state_confirmed = true;
+    }
+
+    /// Changed for Dirac: whether the homeserver itself gave the known
+    /// encryption state since this client started (see
+    /// [`RoomInfo::mark_encryption_state_confirmed`]).
+    pub fn encryption_state_confirmed(&self) -> bool {
+        self.encryption_state_synced && self.encryption_state_confirmed
     }
 
     /// Set the `prev_batch`-token. Returns whether the token has differed and
@@ -1588,6 +1616,7 @@ mod tests {
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,
+            encryption_state_confirmed: false,
             latest_event_value: LatestEventValue::None,
             base_info: Box::new(
                 assign!(BaseRoomInfo::new(), { pinned_events: Some(RoomPinnedEventsEventContent::new(vec![owned_event_id!("$a")]).into()) }),
@@ -2257,6 +2286,36 @@ mod tests {
         assert!(info.encryption_state().is_encrypted());
         info.set_encryption_event(None);
         assert!(info.encryption_state().is_encrypted(), "a room's encryption was turned off");
+    }
+
+    // Changed for Dirac: what the homeserver said of the encryption is asked
+    // again after a change of membership, and an unknown state is never a
+    // confirmed one.
+    #[test]
+    fn test_encryption_state_confirmation_is_dropped() {
+        let mut info = RoomInfo::new(room_id!("!enc:server.tld"), RoomState::Joined);
+        assert!(!info.encryption_state_confirmed());
+        info.mark_encryption_state_synced();
+        assert!(!info.encryption_state_confirmed(), "a sync alone confirms nothing");
+        info.mark_encryption_state_confirmed();
+        assert!(info.encryption_state_confirmed());
+
+        info.mark_as_joined();
+        assert!(info.encryption_state_confirmed(), "no change of membership");
+        info.mark_as_left();
+        assert!(!info.encryption_state_confirmed());
+
+        info.mark_as_joined();
+        info.mark_encryption_state_confirmed();
+        info.mark_encryption_state_missing();
+        assert!(!info.encryption_state_confirmed());
+
+        // Never stored.
+        info.mark_encryption_state_synced();
+        info.mark_encryption_state_confirmed();
+        let stored: RoomInfo =
+            serde_json::from_value(serde_json::to_value(&info).unwrap()).unwrap();
+        assert!(!stored.encryption_state_confirmed());
     }
 
     #[test]

@@ -291,10 +291,9 @@ pub(crate) struct ClientLocks {
     /// time, given a room.
     pub(crate) encryption_state_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
 
-    /// Changed for Dirac: the rooms whose encryption state the homeserver
-    /// itself gave since this client started (see
-    /// [`Room::encryption_state_for_sending`]).
-    pub(crate) encryption_state_asked: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
+    /// Changed for Dirac: the rooms that this client made encrypted, or is
+    /// making encrypted (see [`Client::expect_room_encryption`]).
+    pub(crate) encryption_expected: std::sync::Mutex<BTreeSet<OwnedRoomId>>,
 
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
@@ -4172,6 +4171,35 @@ impl Client {
         self.inner.sync_beat.listen()
     }
 
+    /// Changed for Dirac: says that the room is, or is about to be,
+    /// encrypted because this client made it so (created it with
+    /// encryption, or is turning encryption on). Until the homeserver
+    /// confirms it, nothing is sent to the room in plaintext: a send fails
+    /// with [`Error::EncryptionStateUnconfirmed`], which the send queue
+    /// retries. Held for as long as the client runs.
+    pub fn expect_room_encryption(&self, room_id: &RoomId) {
+        if let Ok(mut expected) = self.locks().encryption_expected.lock() {
+            expected.insert(room_id.to_owned());
+        }
+    }
+
+    /// Changed for Dirac: takes back [`Client::expect_room_encryption`], for
+    /// encryption this client tried and failed to turn on.
+    pub fn stop_expecting_room_encryption(&self, room_id: &RoomId) {
+        if let Ok(mut expected) = self.locks().encryption_expected.lock() {
+            expected.remove(room_id);
+        }
+    }
+
+    /// Changed for Dirac: whether [`Client::expect_room_encryption`] holds
+    /// for the room.
+    pub fn expects_room_encryption(&self, room_id: &RoomId) -> bool {
+        self.locks()
+            .encryption_expected
+            .lock()
+            .is_ok_and(|expected| expected.contains(room_id))
+    }
+
     /// The [`EventCache`] instance for this [`Client`].
     pub fn event_cache(&self) -> Option<&EventCache> {
         self.inner.event_cache.get()
@@ -7038,3 +7066,4 @@ pub(crate) mod tests {
         assert_pending!(stream);
     }
 }
+

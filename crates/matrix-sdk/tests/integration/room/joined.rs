@@ -749,6 +749,59 @@ async fn test_room_message_send_encrypts_in_a_listed_room_the_homeserver_says_is
     assert!(!sent[0].contains("north gate"), "{}", sent[0]);
 }
 
+// Changed for Dirac: a room whose encryption state became unknown after this
+// client turned encryption on (the sync did not tell in time) never gets a
+// message in plaintext, also when the homeserver had said "not encrypted"
+// before: it is asked again, and the send fails while it cannot answer.
+#[async_test]
+async fn test_room_message_send_never_goes_in_plaintext_while_the_state_is_unknown() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    {
+        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+        assert_matches!(
+            room.latest_encryption_state().await.unwrap(),
+            EncryptionState::NotEncrypted
+        );
+    }
+    mock.mock_set_room_state_encryption().ok(event_id!("$1")).mount().await;
+    room.enable_encryption().await.expect("enabling encryption should work");
+    assert_matches!(room.encryption_state(), EncryptionState::Unknown);
+
+    mock.mock_room_state_encryption().error500().mount().await;
+    mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
+    let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
+    assert_matches!(
+        error,
+        matrix_sdk::Error::EncryptionStateUnconfirmed | matrix_sdk::Error::Http(_)
+    );
+}
+
+// Changed for Dirac: a room this client made encrypted is never sent to in
+// plaintext before the homeserver confirms it, even if the homeserver answers
+// "not encrypted" yet; the send fails, to be tried again.
+#[async_test]
+async fn test_room_message_send_waits_for_an_expected_encryption() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    client.expect_room_encryption(room.room_id());
+
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
+    let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
+    assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+
+    // Once it is no longer expected (turning encryption on failed), the
+    // homeserver's answer decides.
+    mock.verify_and_reset().await;
+    client.stop_expecting_room_encryption(room.room_id());
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$plain:example.com")).expect(1).mount().await;
+    room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
+}
+
 #[async_test]
 async fn test_room_redact() {
     let server = MatrixMockServer::new().await;

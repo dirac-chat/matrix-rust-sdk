@@ -316,6 +316,13 @@ pub enum Error {
     #[error("Local cache doesn't contain all necessary data to perform the action.")]
     InsufficientData,
 
+    /// Changed for Dirac: whether the room is encrypted is not known well
+    /// enough to send something that would go in plaintext: the homeserver
+    /// could not be asked, or a room this client made encrypted is not known
+    /// as encrypted yet. Nothing was sent; try again.
+    #[error("the room's encryption is not confirmed yet")]
+    EncryptionStateUnconfirmed,
+
     /// Attempting to restore a session after the olm-machine has already been
     /// set up fails
     #[cfg(feature = "e2e-encryption")]

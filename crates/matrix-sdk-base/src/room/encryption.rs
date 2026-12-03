@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,6 +21,12 @@ impl Room {
     /// Get the encryption state of this room.
     pub fn encryption_state(&self) -> EncryptionState {
         self.info.read().encryption_state()
+    }
+
+    /// Changed for Dirac: whether the homeserver itself gave the known
+    /// encryption state since this client started.
+    pub fn encryption_state_confirmed(&self) -> bool {
+        self.info.read().encryption_state_confirmed()
     }
 
     /// Get the `m.room.encryption` content that enabled end to end encryption

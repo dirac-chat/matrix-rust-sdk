@@ -1153,24 +1153,18 @@ impl Room {
     /// encryption on while this device was away, before sync has told: an
     /// upload that would go unencrypted asks first. A room already known to
     /// be encrypted stays so whatever the answer.
+    ///
+    /// Changed for Dirac: decides as [`Room::encryption_state_for_sending`]
+    /// does, and fails as it does.
     pub async fn confirm_encryption_state(&self) -> Result<EncryptionState> {
-        if !self.encryption_state().is_encrypted() {
-            self.client
-                .locks()
-                .encryption_state_deduplicated_handler
-                // A few quick tries: what waits on it has its own budget.
-                .run(
-                    self.room_id().to_owned(),
-                    self.fetch_encryption_event(Some(RequestConfig::short_retry())),
-                )
-                .await?;
-        }
-        Ok(self.encryption_state())
+        self.decide_encryption_state(true).await
     }
 
     /// The room's encryption state, to decide whether what is about to be
     /// sent is encrypted. A room not known to be encrypted is asked about,
-    /// unless the homeserver itself said so since this client started.
+    /// unless the homeserver itself said it is not, since this client
+    /// started, and nothing expects the room to be encrypted (see
+    /// [`Client::expect_room_encryption`]).
     ///
     /// Changed for Dirac: a sync response that lists a room without its
     /// `m.room.encryption` event counts as "not encrypted", but the event
@@ -1178,22 +1172,61 @@ impl Room {
     /// homeserver lists a new room once its creator has joined, before the
     /// rest of its initial state. A first message sent at once into a room
     /// created encrypted went out in plaintext.
+    ///
+    /// Fails with [`Error::EncryptionStateUnconfirmed`], which the send
+    /// queue retries, while the state is still unknown, or while a room
+    /// expected to be encrypted is not known as encrypted.
     pub async fn encryption_state_for_sending(&self) -> Result<EncryptionState> {
-        let asked = || {
-            self.client
-                .locks()
-                .encryption_state_asked
-                .lock()
-                .is_ok_and(|asked| asked.contains(self.room_id()))
-        };
-        if !self.encryption_state().is_encrypted() && !asked() {
-            self.client
-                .locks()
-                .encryption_state_deduplicated_handler
-                .run(self.room_id().to_owned(), self.fetch_encryption_event(None))
-                .await?;
+        self.decide_encryption_state(false).await
+    }
+
+    /// Changed for Dirac: see [`Room::encryption_state_for_sending`];
+    /// `always_ask` also asks when the homeserver has answered already.
+    async fn decide_encryption_state(&self, always_ask: bool) -> Result<EncryptionState> {
+        if self.encryption_state().is_encrypted() {
+            return Ok(self.encryption_state());
         }
-        Ok(self.encryption_state())
+        let answered = matches!(self.encryption_state(), EncryptionState::NotEncrypted)
+            && self.inner.encryption_state_confirmed();
+        if always_ask || !answered || self.client.expects_room_encryption(self.room_id()) {
+            self.ask_encryption_state().await?;
+        }
+        self.encryption_state_or_unconfirmed()
+    }
+
+    /// Asks the homeserver for the room's encryption state, once at a time
+    /// per room. Bounded: a few quick tries, and a deadline also where the
+    /// transport has none (the browser's).
+    async fn ask_encryption_state(&self) -> Result<()> {
+        const DEADLINE: Duration = Duration::from_secs(20);
+        let config = RequestConfig::short_retry().timeout(Duration::from_secs(10));
+        let ask = async {
+            timeout(self.fetch_encryption_event(Some(config)), DEADLINE)
+                .await
+                .map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
+        };
+        self.client
+            .locks()
+            .encryption_state_deduplicated_handler
+            .run(self.room_id().to_owned(), ask)
+            .await
+    }
+
+    /// The known encryption state if it may decide how something is sent:
+    /// encrypted, or not encrypted as the homeserver itself said and with
+    /// nothing expecting otherwise.
+    fn encryption_state_or_unconfirmed(&self) -> Result<EncryptionState> {
+        let state = self.encryption_state();
+        if state.is_encrypted() {
+            return Ok(state);
+        }
+        if matches!(state, EncryptionState::NotEncrypted)
+            && self.inner.encryption_state_confirmed()
+            && !self.client.expects_room_encryption(self.room_id())
+        {
+            return Ok(state);
+        }
+        Err(Error::EncryptionStateUnconfirmed)
     }
 
     /// Reads the room's `m.room.encryption` state event from the homeserver
@@ -1224,12 +1257,10 @@ impl Room {
         self.update_and_save_room_info(|mut room_info| {
             room_info.mark_encryption_state_synced();
             room_info.set_encryption_event(response);
+            room_info.mark_encryption_state_confirmed();
             (room_info, RoomInfoNotableUpdateReasons::empty())
         })
         .await?;
-        if let Ok(mut asked) = self.client.locks().encryption_state_asked.lock() {
-            asked.insert(self.room_id().to_owned());
-        }
 
         Ok(())
     }
@@ -2426,7 +2457,13 @@ impl Room {
             if encrypted_state_events {
                 content = content.with_encrypted_state();
             }
-            self.send_state_event(content).await?;
+            // Changed for Dirac: nothing goes out in plaintext from here on
+            // until the homeserver confirms the encryption.
+            self.client.expect_room_encryption(self.room_id());
+            if let Err(error) = self.send_state_event(content).await {
+                self.client.stop_expecting_room_encryption(self.room_id());
+                return Err(error);
+            }
 
             // Spin on the sync beat event, since the first sync we receive
             // might not include the encryption event.
