@@ -3270,6 +3270,131 @@ async fn test_backpagination_goes_on_while_someone_waits_for_it() {
     assert_eq!(outcome.events[0].event_id().unwrap(), "$2");
 }
 
+/// Changed for Dirac: a back-pagination whose response came is accepted: it
+/// finishes (the page added, the gap gone, the subscribers told) even when
+/// its only caller goes away before the page could change the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_backpagination_with_its_response_finishes_without_a_caller() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!accepted:test.com");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@a:b.c"));
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("latest").event_id(event_id!("$1")))
+                .set_timeline_prev_batch("prev_batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+
+    let (room_event_cache, _drop_handles) =
+        client.event_cache().unwrap().room(room_id).await.unwrap();
+    let (events, mut room_stream) = room_event_cache.subscribe().await.unwrap();
+    wait_for_initial_events(events, &mut room_stream).await;
+
+    // The response comes a while after the request, so that a reader can
+    // take the room's events in between.
+    server
+        .mock_room_messages()
+        .match_from("prev_batch")
+        .with_delay(Duration::from_millis(500))
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("older").event_id(event_id!("$2"))]))
+        .mock_once()
+        .mount()
+        .await;
+
+    // The pagination asks.
+    let pagination = room_event_cache.pagination();
+    let caller = spawn({
+        let pagination = pagination.clone();
+        async move { pagination.run_backwards_once(10).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let asked = server
+                .server()
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|request| request.url.path().ends_with("/messages"));
+            if asked {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pagination never asked");
+
+    // While its response is on its way, a reader holds the room's events, so
+    // the page cannot change them once it comes.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered, reading) = tokio::sync::oneshot::channel();
+    let reader = spawn({
+        let room_event_cache = room_event_cache.clone();
+        async move {
+            let mut entered = Some(entered);
+            room_event_cache
+                .rfind_map_event_in_memory_by(move |_| {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                        released.recv().unwrap();
+                    }
+                    None::<()>
+                })
+                .await
+                .unwrap();
+        }
+    });
+    reading.await.unwrap();
+
+    // The response comes, and the pagination's only caller goes away while
+    // it waits to add the page.
+    sleep(Duration::from_millis(800)).await;
+    caller.abort();
+    release.send(()).unwrap();
+    reader.await.unwrap();
+
+    // The page is added all the same, and the subscribers are told.
+    let told = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let update = room_stream.recv().await.unwrap();
+            if let RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                diffs, ..
+            }) = update
+            {
+                let added = diffs.iter().any(|diff| match diff {
+                    VectorDiff::Insert { value, .. }
+                    | VectorDiff::PushFront { value }
+                    | VectorDiff::PushBack { value } => {
+                        value.event_id().as_deref() == Some(event_id!("$2"))
+                    }
+                    VectorDiff::Append { values } => values
+                        .iter()
+                        .any(|value| value.event_id().as_deref() == Some(event_id!("$2"))),
+                    _ => false,
+                });
+                if added {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    assert!(told.is_ok(), "the subscribers were never told of the page");
+    let (events, _) = room_event_cache.subscribe().await.unwrap();
+    assert_eq!(events.len(), 2);
+    // The gap is gone: the page had no token before it, so the pagination
+    // reached the room's start.
+    assert_eq!(pagination.status().get(), PaginationStatus::Idle { hit_timeline_start: true });
+}
+
 #[async_test]
 async fn test_sequential_backpagination_after_concurrent() {
     let server = MatrixMockServer::new().await;

@@ -176,9 +176,14 @@ where
         };
 
         let this = self.clone();
+        let wanted = Arc::downgrade(&waiters);
 
         let fut: Pin<Box<dyn SharedPaginationFuture>> = Box::pin(async move {
-            match this.paginate_backwards_impl(batch_size).await? {
+            // Once a page starts changing the cache, the pagination holds its
+            // waiters itself until it is over, so that it is never stopped
+            // half-way.
+            let mut finishing = None;
+            match this.paginate_backwards_impl(batch_size, &wanted, &mut finishing).await? {
                 Some(outcome) => {
                     // Back-pagination's over and successful, don't reset the
                     // status to the previous value; notify subscribers that
@@ -230,16 +235,34 @@ where
     /// Returns `Ok(None)` if the pagination token used during a network
     /// pagination has disappeared from the in-memory linked chunk after
     /// handling the response.
+    ///
+    /// Changed for Dirac: `wanted` are the waiters of this pagination. It can
+    /// be stopped (once none is left) only while it changes nothing: before a
+    /// chunk from the store, or a page from the network, starts changing the
+    /// cache, it takes them into `finishing`, and an accepted page finishes
+    /// whoever still waits. Without a waiter left it stops there.
     async fn paginate_backwards_impl(
         &self,
         batch_size: u16,
+        wanted: &Weak<Waiters>,
+        finishing: &mut Option<Arc<Waiters>>,
     ) -> Result<Option<BackPaginationOutcome>> {
         // A linked chunk might not be entirely loaded (if it's been
         // lazy-loaded). Try to load from disk/storage first, then from network
         // if disk/storage indicated there's no previous events chunk to load.
 
         loop {
-            match self.cache.load_more_events_backwards().await? {
+            let Some(waiters) = wanted.upgrade() else {
+                return Ok(None);
+            };
+            *finishing = Some(waiters);
+            let loaded = self.cache.load_more_events_backwards().await?;
+            if matches!(loaded, LoadMoreEventsBackwardsOutcome::Gap { .. }) {
+                // Only a gap was found: nothing changed, and what follows (the
+                // wait for a token, the request) can be stopped again.
+                *finishing = None;
+            }
+            match loaded {
                 LoadMoreEventsBackwardsOutcome::Gap {
                     prev_token,
                     waited_for_initial_prev_token,
@@ -278,7 +301,9 @@ where
 
                     // We have a gap, so resolve it with a network
                     // back-pagination.
-                    return self.paginate_backwards_with_network(batch_size, prev_token).await;
+                    return self
+                        .paginate_backwards_with_network(batch_size, prev_token, wanted, finishing)
+                        .await;
                 }
 
                 LoadMoreEventsBackwardsOutcome::StartOfTimeline => {
@@ -305,6 +330,8 @@ where
         &self,
         batch_size: u16,
         prev_token: Option<String>,
+        wanted: &Weak<Waiters>,
+        finishing: &mut Option<Arc<Waiters>>,
     ) -> Result<Option<BackPaginationOutcome>> {
         let Some((events, new_token)) =
             self.cache.paginate_backwards_with_network(batch_size, &prev_token).await?
@@ -315,6 +342,14 @@ where
                 events: Default::default(),
             }));
         };
+
+        // Changed for Dirac: the page is accepted from here on, and finishes
+        // (duplicates removed, gap replaced, the store written, the receipts,
+        // the subscribers told) even when its last waiter goes meanwhile.
+        let Some(waiters) = wanted.upgrade() else {
+            return Ok(None);
+        };
+        *finishing = Some(waiters);
 
         self.cache.conclude_backwards_pagination_from_network(events, prev_token, new_token).await
     }
@@ -359,9 +394,11 @@ impl SharedPaginationTask {
 /// What every caller waiting for a pagination holds. When the last of them
 /// goes away (each dropped the future it was given), nobody wants the
 /// pagination any more: the status goes back to what it was, which drops the
-/// task running it, and its request with it. A pagination started for the
-/// counts of a room, say, stops when the room no longer needs it, instead of
-/// running on (and being tried again) in the background.
+/// task running it, and its request with it. Once a page is accepted, the
+/// pagination holds them itself until it is over, so it is never stopped
+/// half-way. A pagination started for the counts of a room, say, stops when
+/// the room no longer needs it, instead of running on (and being tried again)
+/// in the background.
 struct Waiters {
     prev_status: SharedPaginationStatus,
     pagination_status: SharedObservable<SharedPaginationStatus>,
