@@ -249,6 +249,45 @@ async fn test_only_the_ends_the_caller_accepts_count() {
 }
 
 #[async_test]
+async fn test_a_poll_end_decrypted_late_in_a_focused_timeline_shows_its_item() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let end_id = event_id!("$end");
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .encrypted("ciphertext", "sender_key", "DEVICE", "session")
+                .sender(User::Alice)
+                .event_id(end_id)
+                .into_utd_sync_timeline_event(),
+        )
+        .await;
+    assert!(timeline.event_items().await[1].content().is_unable_to_decrypt());
+
+    // The event cache of a focused timeline replaces the event once it is
+    // decrypted: a poll end brings its item besides ending the poll.
+    let decrypted: TimelineEvent =
+        timeline.factory.poll_end("ENDED", &poll_id).sender(User::Alice).event_id(end_id).into();
+    timeline
+        .controller
+        .handle_remote_aggregations(
+            vec![VectorDiff::Set { index: 1, value: decrypted }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    let items = timeline.event_items().await;
+    assert_eq!(items.len(), 2);
+    assert_let!(
+        Some(MsgLikeContent { kind: MsgLikeKind::Other(other), .. }) =
+            items[1].content().as_msglike()
+    );
+    assert_eq!(other.event_type().to_string(), "org.matrix.msc3381.poll.end");
+    assert!(timeline.poll_state().await.ending_by(|_| true).is_some());
+}
+
+#[async_test]
 async fn test_redacting_a_poll_end_redacts_its_item() {
     let timeline = TestTimeline::new().await;
     timeline.send_poll_start(User::Alice, fakes::poll_a()).await;

@@ -280,7 +280,8 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
 
         // FIXME: Continuation of the hackjob to get UTDs for focused timelines
         // working from `handle_remote_aggregations()`.
-        if let [TimelineAction::AddItem { .. }] = timeline_actions.as_slice()
+        // A poll end comes with an aggregation besides its item.
+        if timeline_actions.iter().any(|action| matches!(action, TimelineAction::AddItem { .. }))
             && let TimelineItemPosition::UpdateAt { timeline_item_index } = position
             && let Some(item) = self.items.get(timeline_item_index)
             && item
