@@ -36,6 +36,7 @@ use matrix_sdk_common::cross_process_lock::{
 };
 pub use matrix_sdk_store_encryption::Error as StoreEncryptionError;
 use ruma::{OwnedEventId, events::AnySyncTimelineEvent, serde::Raw};
+use tokio::sync::{OwnedRwLockReadGuard, RwLock};
 use tracing::trace;
 
 #[cfg(any(test, feature = "testing"))]
@@ -63,6 +64,34 @@ pub struct EventCacheStoreLock {
     /// [`EventCacheStoreLock::with_exclusive_access`].
     exclusive_access: bool,
 
+    /// The writes to the store that run on after their caller.
+    pending_writes: PendingWrites,
+}
+
+/// The writes to an event cache store that run detached from their caller, so
+/// that a caller that stops waiting (a cancelled sync) does not stop them
+/// half-way.
+///
+/// Whoever reads the store to learn what it holds after such writes, as a
+/// reload of a room does, first waits for them with [`Self::settled`]:
+/// otherwise it may read before a write that commits right after, and take
+/// the store for holding less than it does.
+#[derive(Clone, Debug, Default)]
+pub struct PendingWrites(Arc<RwLock<()>>);
+
+/// One write counted in [`PendingWrites`], for as long as it lives.
+pub type PendingWrite = OwnedRwLockReadGuard<()>;
+
+impl PendingWrites {
+    /// Count a write as pending until the returned value is dropped.
+    pub async fn start(&self) -> PendingWrite {
+        self.0.clone().read_owned().await
+    }
+
+    /// Wait until every write started before this call has ended.
+    pub async fn settled(&self) {
+        drop(self.0.write().await);
+    }
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -92,6 +121,7 @@ impl EventCacheStoreLock {
             cross_process_lock,
             store,
             exclusive_access: false,
+            pending_writes: Default::default(),
         }
     }
 
@@ -134,6 +164,7 @@ impl EventCacheStoreLock {
                 cross_process_lock_guard,
                 store: self.store.clone(),
                 exclusive_access: self.exclusive_access,
+                pending_writes: self.pending_writes.clone(),
             }
         }))
     }
@@ -158,6 +189,9 @@ pub struct EventCacheStoreLockGuard {
 
     /// Whether this client is the only user of the store.
     exclusive_access: bool,
+
+    /// The writes to the store that run on after their caller.
+    pending_writes: PendingWrites,
 }
 
 impl EventCacheStoreLockGuard {
@@ -168,6 +202,15 @@ impl EventCacheStoreLockGuard {
     /// implementation.
     pub fn has_exclusive_access(this: &Self) -> bool {
         this.exclusive_access
+    }
+
+    /// The writes to the store that run on after their caller, see
+    /// [`PendingWrites`].
+    ///
+    /// This is an associated method to avoid colliding with the [`Deref`]
+    /// implementation.
+    pub fn pending_writes(this: &Self) -> &PendingWrites {
+        &this.pending_writes
     }
 
     /// Forward to [`CrossProcessLockGuard::clear_dirty`].

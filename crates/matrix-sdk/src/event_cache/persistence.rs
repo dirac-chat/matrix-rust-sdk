@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -211,10 +212,18 @@ pub(super) async fn send_updates_to_store(
     let cloned_updates = updates.clone();
     let cloned_linked_chunk_id = linked_chunk_id.clone();
 
+    // Counted as pending until it ends, cancelled caller or not: a reload
+    // waits for it before it reads the store.
+    let pending = EventCacheStoreLockGuard::pending_writes(&store).start().await;
+
     spawn(async move {
         trace!(updates = ?cloned_updates, "sending linked chunk updates to the store");
 
-        store.handle_linked_chunk_updates(cloned_linked_chunk_id.as_ref(), cloned_updates).await?;
+        let result = store
+            .handle_linked_chunk_updates(cloned_linked_chunk_id.as_ref(), cloned_updates)
+            .await;
+        drop(pending);
+        result?;
         trace!("linked chunk updates applied");
 
         Result::Ok(())

@@ -2943,6 +2943,62 @@ mod timed_tests {
     }
 
     #[async_test]
+    async fn test_a_reload_waits_for_the_write_a_cancelled_sync_left() {
+        let room_id = room_id!("!galette:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let ev_a = f.text_msg("a").event_id(event_id!("$a")).into_event();
+
+        let event_cache_store = ControlledMemoryStore::new();
+        let (_client, room_event_cache, _drop_handles) =
+            client_with_room(&event_cache_store, room_id, true).await;
+
+        // The first sync of `$a` is cancelled while its write waits on the
+        // store; the write goes on without it, and will succeed.
+        event_cache_store.block_writes();
+        let cancelled = matrix_sdk_common::executor::spawn({
+            let room_event_cache = room_event_cache.clone();
+            let events = vec![ev_a.clone()];
+            async move { sync(&room_event_cache, events, None).await }
+        });
+        event_cache_store.wait_for_write_to_start().await;
+        cancelled.abort();
+        assert!(cancelled.await.is_err(), "the sync was cancelled");
+
+        // The room shrinks, as when its last subscriber goes, before the write
+        // commits. Read before it, the store would hold nothing, and the room
+        // would be taken for holding nothing too.
+        let shrink = matrix_sdk_common::executor::spawn({
+            let room_event_cache = room_event_cache.clone();
+            async move {
+                let mut state = room_event_cache.inner.state.write().await.unwrap();
+                state.auto_shrink_if_no_subscribers().await.map(|_| ())
+            }
+        });
+        matrix_sdk_common::sleep::sleep(std::time::Duration::from_millis(100)).await;
+        event_cache_store.unblock_writes();
+        shrink.await.unwrap().unwrap();
+
+        // The reload waited for the write: `$a` is in memory as in the store,
+        // and when it comes again it is a duplicate.
+        let (events, stream) = room_event_cache.subscribe().await.unwrap();
+        let ids = events.iter().filter_map(|event| event.event_id()).collect::<Vec<_>>();
+        assert_eq!(ids, [event_id!("$a")]);
+        sync(&room_event_cache, vec![ev_a], None).await.unwrap();
+        assert!(stream.is_empty());
+
+        let chunks = event_cache_store.load_all_chunks(LinkedChunkId::Room(room_id)).await.unwrap();
+        let stored = chunks
+            .iter()
+            .flat_map(|chunk| match &chunk.content {
+                ChunkContent::Items(events) => events.clone(),
+                ChunkContent::Gap(_) => Vec::new(),
+            })
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .collect::<Vec<_>>();
+        assert_eq!(stored, [event_id!("$a").to_owned()]);
+    }
+
+    #[async_test]
     async fn test_forgetting_a_room_keeps_the_others_to_be_reloaded() {
         let room_id_0 = room_id!("!raclette:patate.ch");
         let room_id_1 = room_id!("!morbiflette:patate.ch");

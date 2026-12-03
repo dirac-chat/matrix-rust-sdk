@@ -151,6 +151,10 @@ impl RoomEventCacheState {
     ) -> Result<Self, EventCacheError> {
         let linked_chunk_id = LinkedChunkId::Room(&room_id);
 
+        // What is loaded is taken as in step with the store: a write that an
+        // earlier state of this room left running is waited for first.
+        EventCacheStoreLockGuard::pending_writes(&store_guard).settled().await;
+
         // Load the full linked chunk's metadata, so as to feed the order
         // tracker.
         //
@@ -415,6 +419,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// Otherwise, returns `None`.
     #[instrument(skip(self))]
     async fn shrink_to_last_reloaded_chunk(&mut self) -> Result<(), EventCacheError> {
+        // A write a cancelled caller left running may still commit: what is
+        // read before it would miss what it brings, and yet be taken for what
+        // the store holds.
+        EventCacheStoreLockGuard::pending_writes(&self.store).settled().await;
+
         // Attempt to load the last chunk.
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
 
