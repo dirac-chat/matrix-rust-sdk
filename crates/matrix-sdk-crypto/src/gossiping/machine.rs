@@ -115,6 +115,11 @@ const SECRETS_ANEW_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const SUPERSEDED_KEPT: Duration = Duration::from_secs(10 * 60);
 const MAX_SUPERSEDED: usize = 16;
 
+/// Changed for Dirac: the crypto store's custom value that keeps the
+/// replaced secret requests across a restart, with when they were replaced,
+/// see [`GossipMachine::request_secrets_anew()`].
+const SUPERSEDED_SECRET_REQUESTS: &str = "dirac.superseded_secret_requests";
+
 impl GossipMachine {
     pub fn new(
         store: Store,
@@ -1001,10 +1006,13 @@ impl GossipMachine {
                 replaced.push(earlier);
             }
         }
-        let changes = Changes { key_requests: requests, ..Default::default() };
-        self.inner.store.save_changes(changes).await?;
-
+        // The replaced requests are noted before the new ones replace them,
+        // in memory and in the store: an answer to one that comes in between,
+        // or after a restart, is still taken.
         let now = Instant::now();
+        if !replaced.is_empty() {
+            self.keep_superseded(&replaced).await?;
+        }
         {
             let mut superseded = self.inner.superseded.write();
             superseded.retain(|(_, at)| at.elapsed() < SUPERSEDED_KEPT);
@@ -1012,6 +1020,9 @@ impl GossipMachine {
             let excess = superseded.len().saturating_sub(MAX_SUPERSEDED);
             superseded.drain(..excess);
         }
+        let changes = Changes { key_requests: requests, ..Default::default() };
+        self.inner.store.save_changes(changes).await?;
+
         for secret in &secrets {
             asked.insert(secret.as_str().to_owned(), now);
         }
@@ -1031,15 +1042,55 @@ impl GossipMachine {
             .min()
     }
 
+    /// Changed for Dirac: the replaced requests kept in the store, with when
+    /// they were replaced, in milliseconds since the Unix epoch, those
+    /// replaced too long ago left out.
+    async fn stored_superseded(&self) -> Result<Vec<(GossipRequest, u64)>, CryptoStoreError> {
+        let Some(value) = self.inner.store.get_custom_value(SUPERSEDED_SECRET_REQUESTS).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut kept: Vec<(GossipRequest, u64)> = serde_json::from_slice(&value)?;
+        let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
+        let kept_for = SUPERSEDED_KEPT.as_millis() as u64;
+        kept.retain(|(_, at)| now.saturating_sub(*at) < kept_for);
+        Ok(kept)
+    }
+
+    /// Changed for Dirac: keep the given replaced requests in the store, see
+    /// [`GossipMachine::superseded_request()`].
+    async fn keep_superseded(&self, replaced: &[GossipRequest]) -> Result<(), CryptoStoreError> {
+        let mut kept = self.stored_superseded().await?;
+        let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
+        kept.extend(replaced.iter().map(|request| (request.clone(), now)));
+        let excess = kept.len().saturating_sub(MAX_SUPERSEDED);
+        kept.drain(..excess);
+        let value = serde_json::to_vec(&kept)?;
+        self.inner.store.set_custom_value(SUPERSEDED_SECRET_REQUESTS, value).await
+    }
+
     /// Changed for Dirac: a request that a request asked anew replaced a
-    /// little while ago, by its ID.
-    fn superseded_request(&self, request_id: &TransactionId) -> Option<GossipRequest> {
-        self.inner
+    /// little while ago, by its ID, also before a restart.
+    async fn superseded_request(
+        &self,
+        request_id: &TransactionId,
+    ) -> Result<Option<GossipRequest>, CryptoStoreError> {
+        let in_memory = self
+            .inner
             .superseded
             .read()
             .iter()
             .find(|(request, at)| request.request_id == request_id && at.elapsed() < SUPERSEDED_KEPT)
-            .map(|(request, _)| request.clone())
+            .map(|(request, _)| request.clone());
+        if in_memory.is_some() {
+            return Ok(in_memory);
+        }
+        Ok(self
+            .stored_superseded()
+            .await?
+            .into_iter()
+            .find(|(request, _)| request.request_id == request_id)
+            .map(|(request, _)| request))
     }
 
     /// Delete the given outgoing key info.
@@ -1185,7 +1236,7 @@ impl GossipMachine {
         // Changed for Dirac: also an answer to a request replaced since.
         let request = match self.inner.store.get_outgoing_secret_requests(request_id).await? {
             Some(request) => Some(request),
-            None => self.superseded_request(request_id),
+            None => self.superseded_request(request_id).await?,
         };
         let name = if let Some(request) = request {
             match &request.info {
@@ -2820,6 +2871,51 @@ mod tests {
         let cache = machine.inner.store.cache().await.unwrap();
         let mut changes = Changes::default();
         let name = machine
+            .receive_secret_event(&cache, keys.curve25519, &event, &mut changes)
+            .await
+            .unwrap();
+        assert_eq!(name, Some(SecretName::RecoveryKey));
+        assert_eq!(changes.secrets.len(), 1);
+    }
+
+    /// Changed for Dirac: the app stops after a secret request was asked
+    /// anew, and the answer to the request it replaced comes after the
+    /// restart: it is taken.
+    #[async_test]
+    async fn test_an_answer_to_a_request_asked_anew_is_taken_after_a_restart() {
+        let machine = get_machine_test_helper().await;
+        let second = alice_2_account();
+        let device = DeviceData::from_account(&second);
+        device.set_trust_state(LocalTrust::Verified);
+        machine.inner.store.save_device_data(&[device]).await.unwrap();
+
+        let earlier =
+            GossipMachine::request_missing_secrets(machine.user_id(), vec![SecretName::RecoveryKey])
+                .remove(0);
+        machine.save_outgoing_key_info(earlier.clone()).await.unwrap();
+        machine.request_secrets_anew(vec![SecretName::RecoveryKey]).await.unwrap();
+
+        let store = machine.inner.store.clone();
+        let restarted = GossipMachine::new(
+            store.clone(),
+            IdentityManager::new(store.clone()),
+            GroupSessionCache::new(store.clone()),
+            Default::default(),
+        );
+        let keys = second.identity_keys();
+        let event = crate::types::events::olm_v1::DecryptedSecretSendEvent::new(
+            restarted.user_id(),
+            restarted.user_id(),
+            keys.ed25519,
+            None,
+            crate::types::events::secret_send::SecretSendContent::new(
+                earlier.request_id.clone(),
+                "the key".to_owned(),
+            ),
+        );
+        let cache = store.cache().await.unwrap();
+        let mut changes = Changes::default();
+        let name = restarted
             .receive_secret_event(&cache, keys.curve25519, &event, &mut changes)
             .await
             .unwrap();
