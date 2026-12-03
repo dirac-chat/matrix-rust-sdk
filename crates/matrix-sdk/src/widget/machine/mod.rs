@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -335,6 +336,14 @@ impl WidgetMachine {
                 .unwrap_or_default(),
 
             FromWidgetRequest::GetOpenId {} => {
+                // The widget proves who the user is only once it has been
+                // told what it may do.
+                if !matches!(self.capabilities, CapabilitiesState::Negotiated(_)) {
+                    return vec![Self::send_from_widget_error_string_response(
+                        raw_request,
+                        "An OpenID token is only given after capability negotiation".to_owned(),
+                    )];
+                }
                 let mut actions =
                     vec![Self::send_from_widget_response(raw_request, Ok(OpenIdResponse::Pending))];
 

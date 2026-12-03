@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -21,15 +22,36 @@ use ruma::{
 use serde_json::json;
 use strass::assert_let;
 
-use super::{WIDGET_ID, parse_msg};
+use super::{WIDGET_ID, capabilities::assert_capabilities_dance, parse_msg};
 use crate::widget::machine::{
     Action, IncomingMessage, MatrixDriverRequestData, MatrixDriverResponse, WidgetMachine,
 };
 
 #[test]
-fn test_openid_request_handling_works() {
+fn test_openid_before_capabilities_negotiation_is_refused() {
     let (mut machine, _) =
         WidgetMachine::new(WIDGET_ID.to_owned(), owned_room_id!("!a98sd12bjh:example.org"), true);
+
+    let actions = machine.process(IncomingMessage::WidgetMessage(json_string!({
+        "api": "fromWidget",
+        "widgetId": WIDGET_ID,
+        "requestId": "openid-request-id",
+        "action": "get_openid",
+        "data": {},
+    })));
+
+    let [action]: [Action; 1] = actions.try_into().unwrap();
+    assert_let!(Action::SendToWidget(msg) = action);
+    let (msg, request_id) = parse_msg(&msg);
+    assert_eq!(request_id, "openid-request-id");
+    assert!(msg["response"]["error"]["message"].is_string(), "{msg}");
+}
+
+#[test]
+fn test_openid_request_handling_works() {
+    let (mut machine, actions) =
+        WidgetMachine::new(WIDGET_ID.to_owned(), owned_room_id!("!a98sd12bjh:example.org"), false);
+    assert_capabilities_dance(&mut machine, actions, None);
 
     // Widget requests an open ID token, since we don't have any caching yet, we
     // reply with a pending response right away.
@@ -109,8 +131,9 @@ fn test_openid_request_handling_works() {
 
 #[test]
 fn test_openid_fail_results_in_response_blocked() {
-    let (mut machine, _) =
-        WidgetMachine::new(WIDGET_ID.to_owned(), owned_room_id!("!a98sd12bjh:example.org"), true);
+    let (mut machine, actions) =
+        WidgetMachine::new(WIDGET_ID.to_owned(), owned_room_id!("!a98sd12bjh:example.org"), false);
+    assert_capabilities_dance(&mut machine, actions, None);
 
     // Widget requests an open ID token, since we don't have any caching yet, we
     // reply with a pending response right away.
