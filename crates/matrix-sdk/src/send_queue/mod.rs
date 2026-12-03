@@ -1480,7 +1480,11 @@ impl RoomSendQueue {
                     } else {
                         trace!("upload will be in clear text (room without encryption)");
 
+                        // Tried once: the room may turn encryption on before
+                        // a retry, so a failure goes back through the check
+                        // above before the next attempt.
                         let request_config = RequestConfig::short_retry()
+                            .disable_retry()
                             .timeout(Media::reasonable_upload_timeout(&data));
                         let mut req =
                             room.client().media().upload(&mime, data, Some(request_config));

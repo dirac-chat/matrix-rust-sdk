@@ -3469,6 +3469,74 @@ async fn test_media_upload_asks_whether_the_room_turned_encryption_on() {
     assert!(room.latest_encryption_state().await.unwrap().is_encrypted());
 }
 
+// Changed for Dirac: a failed upload in plain form is not sent again in plain
+// form by the HTTP client: the next attempt first asks again whether the room
+// turned encryption on.
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_failed_plain_upload_asks_again_before_the_next_attempt() {
+    let mock = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+
+    let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    // The room has no encryption when the first attempt asks, and that
+    // attempt fails.
+    let plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+    let recorded = uploaded.clone();
+    let failing = mock
+        .mock_upload()
+        .respond_with(move |req: &Request| {
+            recorded.lock().unwrap().push(req.body.clone());
+            ResponseTemplate::new(500)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "try again" }))
+        })
+        .mount_as_scoped()
+        .await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+
+    q.send_attachment("village.jpg", mime::IMAGE_JPEG, b"hello world".to_vec(), Default::default())
+        .await
+        .expect("queuing the attachment works");
+    let (txn, _send_handle, _content) = assert_update!((global_watch, watch) => local echo event);
+    assert_update!((global_watch, watch) => error { recoverable=true, txn=txn });
+    assert!(q.is_enabled().not());
+    assert_eq!(uploaded.lock().unwrap().as_slice(), [b"hello world".to_vec()], "tried once");
+
+    // Before the next attempt, the room turned encryption on.
+    drop(plain);
+    drop(failing);
+    mock.mock_room_state_encryption().encrypted().mount().await;
+    let recorded = uploaded.clone();
+    mock.mock_upload()
+        .respond_with(move |req: &Request| {
+            recorded.lock().unwrap().push(req.body.clone());
+            ResponseTemplate::new(200).set_body_json(json!({ "content_uri": "mxc://sdk.rs/media" }))
+        })
+        .mock_once()
+        .mount()
+        .await;
+    q.set_enabled(true);
+
+    assert_let!(
+        Ok(Ok(RoomSendQueueUpdate::MediaUpload { related_to, file, .. })) =
+            timeout(Duration::from_secs(1), watch.recv()).await
+    );
+    assert_eq!(related_to, txn);
+    assert_let!(Some(MediaSource::Encrypted(_)) = file);
+    let uploaded = uploaded.lock().unwrap().clone();
+    assert_eq!(uploaded.len(), 2);
+    assert_ne!(uploaded[1], b"hello world".to_vec());
+}
+
 #[async_test]
 async fn test_media_upload_retry() {
     let mock = MatrixMockServer::new().await;
@@ -3488,12 +3556,13 @@ async fn test_media_upload_retry() {
     mock.mock_authenticated_media_config().ok_default().mount().await;
     mock.mock_room_state_encryption().plain().mount().await;
 
-    // Fail for the first three attempts.
+    // Fail the first attempt. Changed for Dirac: an upload in plain form is
+    // tried once per check of the room's encryption.
     mock.mock_upload()
         .expect_mime_type("image/jpeg")
         .error500()
-        .up_to_n_times(3)
-        .expect(3)
+        .up_to_n_times(1)
+        .expect(1)
         .mount()
         .await;
 
@@ -3567,13 +3636,13 @@ async fn test_media_upload_retry_with_520_http_status_code() {
 
     mock.mock_authenticated_media_config().ok_default().mount().await;
 
-    // Fail with a 520 http status code, for the first three (in-request retry)
-    // attempts.
+    // Fail with a 520 http status code, once. Changed for Dirac: an upload in
+    // plain form is tried once per check of the room's encryption.
     mock.mock_upload()
         .expect_mime_type("image/jpeg")
         .respond_with_code_and_json(520, json!({}))
-        .up_to_n_times(3)
-        .expect(3)
+        .up_to_n_times(1)
+        .expect(1)
         .mount()
         .await;
 
