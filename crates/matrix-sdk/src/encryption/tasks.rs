@@ -69,6 +69,8 @@ pub(crate) struct ClientTasks {
     pub(crate) receive_historic_room_key_bundles: Option<BundleReceiverTask>,
     // Changed for Dirac: shared, see `SetupTask`.
     pub(crate) setup_e2ee: Option<SetupTask>,
+    // Changed for Dirac: see `Encryption::spawn_verification_expiry()`.
+    pub(crate) expire_verifications: Option<JoinHandle<()>>,
 }
 
 pub(crate) struct BackupUploadingTask {

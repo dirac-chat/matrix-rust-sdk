@@ -1619,6 +1619,223 @@ mod tests {
         }
     }
 
+    /// Changed for Dirac: whether a cancel or the comparison's result wins is
+    /// decided once, before anything is stored. A cancel from either side,
+    /// or the user's, while the result is being stored ends nothing: the
+    /// request goes on, and the trust is stored. A cancel before that ends
+    /// the comparison and its request, and nothing is stored. A result that
+    /// is refused leaves the comparison open, for the caller to cancel.
+    #[async_test]
+    async fn test_a_cancel_while_the_result_is_stored_ends_nothing() {
+        use ruma::events::key::verification::cancel::{
+            CancelCode, ToDeviceKeyVerificationCancelEventContent,
+        };
+
+        let cancel = ToDeviceKeyVerificationCancelEventContent::new(
+            "FLOW_ID".into(),
+            "Cancelled".to_owned(),
+            CancelCode::User,
+        );
+        let cancel = CancelContent::ToDevice(&cancel);
+
+        for case in ["peer", "user", "request", "refused", "before"] {
+            let (machine, bob_store) = verification_machine().await;
+            let (request, alice_sas, bob_sas) =
+                compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+            for r in alice_sas.confirm().await.unwrap().0 {
+                let content = OutgoingContent::try_from(r).unwrap();
+                bob_sas
+                    .receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+            }
+            for r in bob_sas.confirm().await.unwrap().0 {
+                let content = OutgoingContent::try_from(r).unwrap();
+                if let Ok(mac) = MacContent::try_from(&content) {
+                    alice_sas.receive_any_event(bob_id(), &mac.into());
+                } else if let Ok(done) = DoneContent::try_from(&content) {
+                    alice_sas.receive_any_event(bob_id(), &done.into());
+                }
+            }
+            assert!(alice_sas.reached_done() && !alice_sas.is_done(), "{case}: reached");
+            let trusted = || async {
+                machine
+                    .store
+                    .get_device(bob_id(), bob_device_id())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_locally_trusted()
+            };
+
+            if case == "before" {
+                request.receive_cancel(bob_id(), &cancel);
+                assert!(alice_sas.mark_as_done().await.unwrap().is_none(), "{case}");
+                assert!(alice_sas.is_cancelled() && request.is_cancelled(), "{case}");
+                assert!(!trusted().await, "{case}: nothing stored");
+                continue;
+            }
+
+            // The window in which the result is being stored.
+            assert!(alice_sas.begin_commit(), "{case}");
+            assert!(!alice_sas.begin_commit(), "{case}: decided once");
+            match case {
+                "peer" => request.receive_cancel(bob_id(), &cancel),
+                "user" => assert!(alice_sas.cancel().is_none(), "{case}"),
+                "request" | "refused" => assert!(request.cancel().is_none(), "{case}"),
+                _ => unreachable!(),
+            }
+            assert!(!alice_sas.is_cancelled() && !request.is_cancelled(), "{case}: no end");
+
+            if case == "refused" {
+                alice_sas.end_commit(false);
+                assert!(alice_sas.cancel().is_some(), "{case}: open again");
+                assert!(alice_sas.is_cancelled() && request.is_cancelled(), "{case}");
+                continue;
+            }
+            alice_sas.end_commit(false);
+            assert!(alice_sas.mark_as_done().await.unwrap().is_some(), "{case}");
+            assert!(alice_sas.is_done() && !request.is_cancelled(), "{case}");
+            assert!(trusted().await, "{case}: stored");
+            request.receive_cancel(bob_id(), &cancel);
+            assert!(alice_sas.is_done() && !request.is_cancelled(), "{case}: after");
+        }
+    }
+
+    /// Changed for Dirac: a step of the model test of a comparison's end.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EndStep {
+        /// Storing the result begins, and finishes later.
+        Begin,
+        /// Storing the result finishes, if it began.
+        Finish,
+        /// Bob cancels; the user here cancels the comparison, or the request.
+        PeerCancel,
+        UserCancel,
+        RequestCancel,
+        /// The comparison times out, by the clock alone.
+        Expire,
+        /// Bob's MAC comes again.
+        DuplicateMac,
+    }
+
+    const END_STEPS: [EndStep; 7] = [
+        EndStep::Begin,
+        EndStep::Finish,
+        EndStep::PeerCancel,
+        EndStep::UserCancel,
+        EndStep::RequestCancel,
+        EndStep::Expire,
+        EndStep::DuplicateMac,
+    ];
+
+    /// Changed for Dirac: every sequence of three steps on a comparison that
+    /// reached its end, the storing of its result split in two around the
+    /// others. Whatever the order, once storing ends: the trust is stored
+    /// if and only if the comparison is done; a done comparison's request is
+    /// not cancelled; a cancelled comparison's request is cancelled; and
+    /// nothing is sent for the flow after either end.
+    #[async_test]
+    async fn test_every_order_of_a_comparisons_end_agrees() {
+        use ruma::events::key::verification::cancel::{
+            CancelCode, ToDeviceKeyVerificationCancelEventContent,
+        };
+
+        let cancel = ToDeviceKeyVerificationCancelEventContent::new(
+            "FLOW_ID".into(),
+            "Cancelled".to_owned(),
+            CancelCode::User,
+        );
+        let cancel = CancelContent::ToDevice(&cancel);
+
+        for a in END_STEPS {
+            for b in END_STEPS {
+                for c in END_STEPS {
+                    let case = format!("{a:?} {b:?} {c:?}");
+                    let (machine, bob_store) = verification_machine().await;
+                    let (request, alice_sas, bob_sas) =
+                        compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+                    for r in alice_sas.confirm().await.unwrap().0 {
+                        let content = OutgoingContent::try_from(r).unwrap();
+                        bob_sas.receive_any_event(
+                            alice_id(),
+                            &MacContent::try_from(&content).unwrap().into(),
+                        );
+                    }
+                    let mut bob_mac = None;
+                    for r in bob_sas.confirm().await.unwrap().0 {
+                        let content = OutgoingContent::try_from(r).unwrap();
+                        if let Ok(mac) = MacContent::try_from(&content) {
+                            alice_sas.receive_any_event(bob_id(), &mac.clone().into());
+                            bob_mac = Some(content);
+                        } else if let Ok(done) = DoneContent::try_from(&content) {
+                            alice_sas.receive_any_event(bob_id(), &done.into());
+                        }
+                    }
+                    let bob_mac = bob_mac.unwrap();
+                    assert!(alice_sas.reached_done(), "{case}: reached");
+                    sent_by(&machine);
+
+                    let mut began = false;
+                    let mut ended_at = None;
+                    for (i, step) in [a, b, c].into_iter().enumerate() {
+                        let mut sent: Vec<OutgoingVerificationRequest> = Vec::new();
+                        match step {
+                            EndStep::Begin => began |= alice_sas.begin_commit(),
+                            EndStep::Finish if began => {
+                                alice_sas.store_committing().await.unwrap();
+                                began = false;
+                            }
+                            EndStep::Finish => {}
+                            EndStep::PeerCancel => request.receive_cancel(bob_id(), &cancel),
+                            EndStep::UserCancel => sent.extend(alice_sas.cancel()),
+                            EndStep::RequestCancel => sent.extend(request.cancel()),
+                            EndStep::Expire => {
+                                alice_sas.set_creation_time(
+                                    ruma::time::Instant::now()
+                                        - std::time::Duration::from_secs(60 * 6),
+                                );
+                                machine.garbage_collect();
+                            }
+                            EndStep::DuplicateMac => {
+                                alice_sas.receive_any_event(
+                                    bob_id(),
+                                    &MacContent::try_from(&bob_mac).unwrap().into(),
+                                );
+                            }
+                        }
+                        let mut sent: Vec<OutgoingContent> =
+                            sent.into_iter().map(|r| r.try_into().unwrap()).collect();
+                        sent.extend(sent_by(&machine));
+                        if let Some(at) = ended_at {
+                            assert!(sent.is_empty(), "{case}: step {i} sent {sent:?} after {at}");
+                        }
+                        if ended_at.is_none() && (alice_sas.is_cancelled() || alice_sas.is_done()) {
+                            ended_at = Some(i);
+                        }
+                    }
+                    if began {
+                        alice_sas.store_committing().await.unwrap();
+                    }
+
+                    let trusted = machine
+                        .store
+                        .get_device(bob_id(), bob_device_id())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .is_locally_trusted();
+                    assert_eq!(trusted, alice_sas.is_done(), "{case}: trust and done agree");
+                    assert!(!(alice_sas.is_done() && alice_sas.is_cancelled()), "{case}: both");
+                    if alice_sas.is_done() {
+                        assert!(!request.is_cancelled(), "{case}: a done comparison's request");
+                    }
+                    if alice_sas.is_cancelled() {
+                        assert!(request.is_cancelled(), "{case}: a cancelled one's request");
+                    }
+                }
+            }
+        }
+    }
+
     /// Ensure that if a duplicate request is added (i.e. matching user and
     /// flow_id) the existing request is not cancelled and the new one is
     /// ignored

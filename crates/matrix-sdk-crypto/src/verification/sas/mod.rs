@@ -36,7 +36,7 @@ pub use sas_state::AcceptedProtocols;
 use tracing::{debug, error, trace};
 
 use super::{
-    CancelInfo, FlowId, IdentitiesBeingVerified, VerificationResult,
+    CancelInfo, Commit, FlowId, IdentitiesBeingVerified, VerificationResult,
     cache::RequestInfo,
     event_enums::{AnyVerificationContent, OutgoingContent, OwnedAcceptContent, StartContent},
     requests::RequestHandle,
@@ -58,11 +58,12 @@ pub struct Sas {
     flow_id: Arc<FlowId>,
     we_started: bool,
     request_handle: Option<RequestHandle>,
-    /// Changed for Dirac: whether what the flow verified has been marked and
-    /// stored. Until then a flow that reached its end reports
-    /// [`SasState::Confirmed`], and one whose result is refused is cancelled:
-    /// [`SasState::Done`] is never shown for something that was not verified.
-    committed: SharedObservable<bool>,
+    /// Changed for Dirac: where the flow stands with storing what it
+    /// verified, decided under `inner`'s lock, see [`Commit`]. Until it is
+    /// stored a flow that reached its end reports [`SasState::Confirmed`],
+    /// and one whose result is refused is cancelled: [`SasState::Done`] is
+    /// never shown for something that was not verified.
+    commit: SharedObservable<Commit>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -347,7 +348,7 @@ impl Sas {
                 flow_id: flow_id.into(),
                 we_started,
                 request_handle,
-                committed: SharedObservable::new(false),
+                commit: SharedObservable::new(Commit::Open),
             },
             content,
         )
@@ -429,7 +430,7 @@ impl Sas {
             flow_id: flow_id.into(),
             we_started,
             request_handle,
-            committed: SharedObservable::new(false),
+            commit: SharedObservable::new(Commit::Open),
         })
     }
 
@@ -548,35 +549,60 @@ impl Sas {
         }
     }
 
-    /// Changed for Dirac: returns `None` if the flow was cancelled while its
-    /// result was stored, which takes a while: the cancellation stays, and
-    /// the caller sends and uploads nothing for the flow. What the store
-    /// recorded stays recorded: it is the outcome of a comparison both sides
-    /// confirmed.
+    /// Changed for Dirac: returns `None` if the flow was cancelled before its
+    /// result could be stored: nothing is stored then, and the caller sends
+    /// and uploads nothing for the flow.
+    ///
+    /// Whether the cancellation or the result wins is decided in one step,
+    /// under the flow's lock, before anything is stored, see [`Commit`]: once
+    /// the flow is committing, a cancel from either side ends nothing, and
+    /// the trust it verified and the secret requests that follow are stored.
+    /// A result that is refused, or that cannot be stored, leaves the flow
+    /// open again, for the caller to cancel.
     pub(crate) async fn mark_as_done(
         &self,
     ) -> Result<Option<VerificationResult>, CryptoStoreError> {
+        if !self.begin_commit() {
+            debug!(flow_id = self.flow_id.as_str(), "The flow was cancelled before it was stored");
+            return Ok(None);
+        }
+        self.store_committing().await.map(Some)
+    }
+
+    /// Changed for Dirac: stores what a committing flow verified, and ends
+    /// [`Commit::Committing`]: committed if it was stored, open again if it
+    /// was refused or could not be stored.
+    pub(crate) async fn store_committing(&self) -> Result<VerificationResult, CryptoStoreError> {
         let result = self
             .identities_being_verified
             .mark_as_done(self.verified_devices().as_deref(), self.verified_identities().as_deref())
-            .await?;
+            .await;
 
-        // Under the flow's lock, which a cancellation takes to read whether
-        // the result is stored: the one that comes first holds.
-        let guard = self.inner.read();
-        if guard.is_cancelled() {
-            debug!(flow_id = self.flow_id.as_str(), "The flow was cancelled while it was stored");
-            return Ok(None);
-        }
+        let stored =
+            matches!(&result, Ok(result) if !matches!(result, VerificationResult::Cancel(_)));
+        self.end_commit(stored);
 
-        // Changed for Dirac: the flow is done once its result is stored; a
-        // refused result is cancelled by the caller.
-        if !matches!(result, VerificationResult::Cancel(_)) {
-            self.committed.set(true);
+        result
+    }
+
+    /// Changed for Dirac: moves an open flow that reached its end to
+    /// [`Commit::Committing`], under the flow's lock, unless it was
+    /// cancelled. Says whether it did.
+    pub(crate) fn begin_commit(&self) -> bool {
+        let guard = self.inner.write();
+        if !guard.is_done() || self.commit.get() != Commit::Open {
+            return false;
         }
+        self.commit.set(Commit::Committing);
         drop(guard);
+        true
+    }
 
-        Ok(Some(result))
+    /// Changed for Dirac: ends [`Commit::Committing`], with the result
+    /// stored, or refused and the flow left open to be cancelled.
+    pub(crate) fn end_commit(&self, stored: bool) {
+        let _guard = self.inner.write();
+        self.commit.set(if stored { Commit::Committed } else { Commit::Open });
     }
 
     /// Cancel the verification.
@@ -603,13 +629,22 @@ impl Sas {
     ///
     /// [`cancel()`]: #method.cancel
     pub fn cancel_with_code(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
-        // Changed for Dirac: the request first, then the comparison, one after
-        // the other: a request's lock is never taken under a method's, see
-        // the lock order in `verification::requests`.
-        if let Some(request) = &self.request_handle {
-            request.cancel_with_code(&code);
+        // Changed for Dirac: the comparison under the request's lock, and the
+        // request only if the comparison is cancelled then: one committing ends
+        // neither, see [`Commit`]. A request's lock is never taken under a
+        // method's, see the lock order in `verification::requests`.
+        let mut request = None;
+        let mut cancel = || {
+            request = self.cancel_alone(code.clone());
+            self.is_cancelled()
+        };
+        match &self.request_handle {
+            Some(handle) => handle.cancel_with_method(&code, cancel),
+            None => {
+                cancel();
+            }
         }
-        self.cancel_alone(code)
+        request
     }
 
     /// Changed for Dirac: cancel the comparison alone, leaving its request to
@@ -620,10 +655,18 @@ impl Sas {
     }
 
     /// Changed for Dirac: the other side cancelled the comparison, as its
-    /// request's cancel tells, under the request's lock: one whose result is
-    /// not stored yet ends, and storing it then finds it cancelled.
-    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+    /// request's cancel tells, under the request's lock. Says whether the
+    /// comparison is cancelled now: not if it is committing or committed,
+    /// see [`Commit`], when the cancel ends nothing.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) -> bool {
         let _ = self.cancel_alone_by(false, code);
+        self.is_cancelled()
+    }
+
+    /// Changed for Dirac: whether the comparison is committing or committed,
+    /// see [`Commit`]: no cancel ends it.
+    pub(crate) fn committing(&self) -> bool {
+        self.commit.get() != Commit::Open
     }
 
     fn cancel_alone_by(
@@ -633,11 +676,17 @@ impl Sas {
     ) -> Option<OutgoingVerificationRequest> {
         let mut guard = self.inner.write();
 
+        // Changed for Dirac: one committing or committed is decided, see
+        // [`Commit`].
+        if self.commit.get() != Commit::Open {
+            return None;
+        }
+
         let sas: InnerSas = (*guard).clone();
         let (sas, content) = match sas {
             // Changed for Dirac: a flow that reached its end but whose result
             // was refused is cancelled, not left looking done.
-            InnerSas::Done(s) if !self.committed.get() => {
+            InnerSas::Done(s) => {
                 let cancelled = s.cancel(by_us, code);
                 let content = cancelled.as_content();
                 (InnerSas::Cancelled(cancelled), Some(content))
@@ -679,7 +728,7 @@ impl Sas {
     /// Changed for Dirac: only once what it verified has been marked and
     /// stored.
     pub fn is_done(&self) -> bool {
-        self.inner.read().is_done() && self.committed.get()
+        self.inner.read().is_done() && self.commit.get() == Commit::Committed
     }
 
     /// Changed for Dirac: whether the flow reached its end, whether or not its
@@ -822,7 +871,7 @@ impl Sas {
         let this = self.clone();
         futures_util::stream::select(
             self.inner.subscribe().map(|_| ()),
-            self.committed.subscribe().map(|_| ()),
+            self.commit.subscribe().map(|_| ()),
         )
         .map(move |()| this.state())
     }
@@ -831,7 +880,7 @@ impl Sas {
     pub fn state(&self) -> SasState {
         let inner = self.inner.read();
         // Changed for Dirac: done only once what it verified is stored.
-        if inner.is_done() && !self.committed.get() {
+        if inner.is_done() && self.commit.get() != Commit::Committed {
             SasState::Confirmed
         } else {
             (&*inner).into()
@@ -854,11 +903,15 @@ impl Sas {
             let sas: InnerSas = (*guard).clone();
             let (sas, content) = match (sas, content) {
                 // Changed for Dirac: a flow that reached its end but whose
-                // result is not stored yet is cancelled by the other side's
-                // cancel too, as by ours in `cancel_alone()`: storing it
-                // then finds it cancelled, see `Sas::mark_as_done()`.
-                (InnerSas::Done(s), AnyVerificationContent::Cancel(c)) if !self.committed.get() => {
-                    (InnerSas::Cancelled(s.cancel(false, c.cancel_code().to_owned())), None)
+                // result is not being stored is cancelled by the other side's
+                // cancel too, as by ours in `cancel_alone()`; one committing
+                // or committed is decided, see [`Commit`].
+                (InnerSas::Done(s), AnyVerificationContent::Cancel(c)) => {
+                    if self.commit.get() == Commit::Open {
+                        (InnerSas::Cancelled(s.cancel(false, c.cancel_code().to_owned())), None)
+                    } else {
+                        (InnerSas::Done(s), None)
+                    }
                 }
                 (sas, content) => sas.receive_any_event(sender, content),
             };

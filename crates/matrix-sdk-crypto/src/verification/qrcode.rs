@@ -46,7 +46,7 @@ use tracing::{debug, trace};
 use vodozemac::Ed25519PublicKey;
 
 use super::{
-    CancelInfo, Cancelled, Done, FlowId, IdentitiesBeingVerified, VerificationResult,
+    CancelInfo, Cancelled, Commit, Done, FlowId, IdentitiesBeingVerified, VerificationResult,
     VerificationStore,
     event_enums::{CancelContent, DoneContent, OutgoingContent, OwnedStartContent, StartContent},
     requests::RequestHandle,
@@ -159,6 +159,9 @@ pub struct QrVerification {
     flow_id: FlowId,
     inner: Arc<QrVerificationData>,
     state: SharedObservable<InnerState>,
+    /// Changed for Dirac: where the verification stands with storing what it
+    /// verified, decided under `state`'s lock, see [`Commit`].
+    commit: SharedObservable<Commit>,
     identities: IdentitiesBeingVerified,
     request_handle: Option<RequestHandle>,
     we_started: bool,
@@ -295,13 +298,22 @@ impl QrVerification {
     ///
     /// [`cancel()`]: #method.cancel
     pub fn cancel_with_code(&self, code: CancelCode) -> Option<OutgoingVerificationRequest> {
-        // Changed for Dirac: the request first, then the code, one after the
-        // other: a request's lock is never taken under a method's, see the
-        // lock order in `verification::requests`.
-        if let Some(request) = &self.request_handle {
-            request.cancel_with_code(&code);
+        // Changed for Dirac: the code under the request's lock, and the
+        // request only if the code is cancelled then: one committing ends
+        // neither, see [`Commit`]. A request's lock is never taken under a
+        // method's, see the lock order in `verification::requests`.
+        let mut request = None;
+        let mut cancel = || {
+            request = self.cancel_alone(code.clone());
+            self.is_cancelled()
+        };
+        match &self.request_handle {
+            Some(handle) => handle.cancel_with_method(&code, cancel),
+            None => {
+                cancel();
+            }
         }
-        self.cancel_alone(code)
+        request
     }
 
     /// Changed for Dirac: cancel the verification alone, leaving its request
@@ -312,18 +324,31 @@ impl QrVerification {
     }
 
     /// Changed for Dirac: the other side cancelled the verification, as its
-    /// request's cancel tells, under the request's lock.
-    pub(crate) fn cancelled_by_them(&self, code: CancelCode) {
+    /// request's cancel tells, under the request's lock. Says whether the
+    /// verification is cancelled now: not if it is committing or done, see
+    /// [`Commit`], when the cancel ends nothing.
+    pub(crate) fn cancelled_by_them(&self, code: CancelCode) -> bool {
         let _ = self.cancel_alone_by(false, code);
+        self.is_cancelled()
     }
 
-    /// A verification that is done, its result stored, stays done.
+    /// Changed for Dirac: whether the verification is committing or done,
+    /// see [`Commit`]: no cancel ends it.
+    pub(crate) fn committing(&self) -> bool {
+        self.commit.get() != Commit::Open
+    }
+
+    /// A verification that is committing, or done with its result stored,
+    /// stays so, see [`Commit`].
     fn cancel_alone_by(
         &self,
         by_us: bool,
         code: CancelCode,
     ) -> Option<OutgoingVerificationRequest> {
         let mut state = self.state.write();
+        if self.commit.get() != Commit::Open {
+            return None;
+        }
 
         let new_state = QrState::<Cancelled>::new(by_us, code);
         let content = new_state.as_content(self.flow_id());
@@ -415,10 +440,12 @@ impl QrVerification {
     }
 
     /// Changed for Dirac: returns `None` if the verification was cancelled
-    /// while the verified keys were stored, which takes a while: a
-    /// cancellation that came first stays, and nothing is sent or uploaded
-    /// for it. What the store recorded stays recorded: it is the outcome of
-    /// a comparison both sides finished.
+    /// before what it verified could be stored, or another call is storing
+    /// it: nothing is stored then, and nothing is sent or uploaded for it.
+    ///
+    /// Whether the cancellation or the result wins is decided in one step,
+    /// under the verification's lock, before anything is stored, see
+    /// [`Commit`]: once committing, a cancel from either side ends nothing.
     async fn mark_as_done(
         &self,
         new_state: QrState<Done>,
@@ -426,28 +453,42 @@ impl QrVerification {
         Option<(Option<OutgoingVerificationRequest>, Option<SignatureUploadRequest>)>,
         CryptoStoreError,
     > {
+        {
+            let state = self.state.write();
+            if !matches!(&*state, InnerState::Confirmed(_) | InnerState::Reciprocated(_))
+                || self.commit.get() != Commit::Open
+            {
+                debug!("The QR verification ended before it could be marked as done");
+                return Ok(None);
+            }
+            self.commit.set(Commit::Committing);
+        }
+
         let (devices, identities) = new_state.verified_identities();
-
-        let mut new_state = InnerState::Done(new_state);
-
-        let (content, request) =
-            match self.identities.mark_as_done(Some(&devices), Some(&identities)).await? {
-                VerificationResult::Ok => (None, None),
-                VerificationResult::Cancel(c) => {
-                    let canceled = QrState::<Cancelled>::new(false, c);
-                    let content = canceled.as_content(self.flow_id());
-                    new_state = InnerState::Cancelled(canceled);
-                    (Some(content), None)
-                }
-                VerificationResult::SignatureUpload(s) => (None, Some(s)),
-            };
+        let result = self.identities.mark_as_done(Some(&devices), Some(&identities)).await;
 
         let mut state = self.state.write();
-        if matches!(&*state, InnerState::Cancelled(_) | InnerState::Done(_)) {
-            debug!("The QR verification ended while it was being marked as done");
-            return Ok(None);
-        }
+        let (new_state, content, request, commit) = match result {
+            Err(error) => {
+                self.commit.set(Commit::Open);
+                return Err(error);
+            }
+            Ok(VerificationResult::Ok) => {
+                (InnerState::Done(new_state), None, None, Commit::Committed)
+            }
+            Ok(VerificationResult::SignatureUpload(s)) => {
+                (InnerState::Done(new_state), None, Some(s), Commit::Committed)
+            }
+            // Refused: nothing was stored, and the verification is cancelled.
+            Ok(VerificationResult::Cancel(c)) => {
+                let canceled = QrState::<Cancelled>::new(true, c);
+                let content = canceled.as_content(self.flow_id());
+                (InnerState::Cancelled(canceled), Some(content), None, Commit::Open)
+            }
+        };
         ObservableWriteGuard::set(&mut state, new_state);
+        self.commit.set(commit);
+        drop(state);
         Ok(Some((content.map(|c| self.content_to_request(c)), request)))
     }
 
@@ -538,6 +579,11 @@ impl QrVerification {
     pub(crate) fn receive_cancel(&self, sender: &UserId, content: &CancelContent<'_>) {
         if sender == self.other_user_id() {
             let mut state = self.state.write();
+            // Changed for Dirac: one committing or done is decided, see
+            // [`Commit`].
+            if self.commit.get() != Commit::Open {
+                return;
+            }
 
             let new_state = match &*state {
                 InnerState::Created(s) => s.clone().into_cancelled(content),
@@ -728,6 +774,7 @@ impl QrVerification {
             state: SharedObservable::new(InnerState::Reciprocated(QrState {
                 state: Reciprocated { secret, own_device_id },
             })),
+            commit: SharedObservable::new(Commit::Open),
             identities,
             we_started,
             request_handle,
@@ -749,6 +796,7 @@ impl QrVerification {
             state: SharedObservable::new(InnerState::Created(QrState {
                 state: Created { secret },
             })),
+            commit: SharedObservable::new(Commit::Open),
             identities,
             we_started,
             request_handle,

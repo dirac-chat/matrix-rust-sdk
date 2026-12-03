@@ -343,12 +343,28 @@ pub(crate) struct RequestHandle {
 }
 
 impl RequestHandle {
-    pub fn cancel_with_code(&self, cancel_code: &CancelCode) {
-        if let Some(observable) = self.inner.upgrade() {
-            let mut guard = observable.write();
-
-            if let Some(updated) = guard.cancel(true, cancel_code) {
-                ObservableWriteGuard::set(&mut guard, updated);
+    /// Changed for Dirac: cancels the method with `cancel_method` under the
+    /// request's lock, and the request only if that says the method is
+    /// cancelled: a method that is committing or done ends neither, see
+    /// [`Commit`](super::Commit). A request without its observable any more
+    /// leaves the method alone to cancel.
+    pub fn cancel_with_method(
+        &self,
+        cancel_code: &CancelCode,
+        cancel_method: impl FnOnce() -> bool,
+    ) {
+        match self.inner.upgrade() {
+            Some(observable) => {
+                let mut guard = observable.write();
+                if !cancel_method() {
+                    return;
+                }
+                if let Some(updated) = guard.cancel(true, cancel_code) {
+                    ObservableWriteGuard::set(&mut guard, updated);
+                }
+            }
+            None => {
+                cancel_method();
             }
         }
     }
@@ -879,6 +895,22 @@ impl VerificationRequest {
             "Cancelling verification request",
         );
 
+        // Changed for Dirac: its method first, alone, under the request's
+        // lock, see the lock order above; one committing or done ends neither
+        // the method nor the request, see [`Commit`](super::Commit).
+        if let Some(verification) =
+            self.verification_cache.get(self.other_user(), self.flow_id().as_str())
+        {
+            let _ = verification.cancel_alone(cancel_code.clone());
+            if verification.committing() {
+                debug!(
+                    flow_id = self.flow_id().as_str(),
+                    "The verification is committing or done, not cancelling it"
+                );
+                return None;
+            }
+        }
+
         if let Some(updated) = guard.cancel(true, &cancel_code) {
             ObservableWriteGuard::set(&mut guard, updated);
             ended_here = true;
@@ -888,14 +920,6 @@ impl VerificationRequest {
             c.state.as_content(self.flow_id())
         })
         .filter(|_| ended_here && !was_passive);
-
-        // Changed for Dirac: its method too, alone, under the request's lock,
-        // see the lock order above.
-        if let Some(verification) =
-            self.verification_cache.get(self.other_user(), self.flow_id().as_str())
-        {
-            let _ = verification.cancel_alone(cancel_code);
-        }
 
         let request = content.map(|c| match c {
             OutgoingContent::ToDevice(content) => {
@@ -1336,19 +1360,17 @@ impl VerificationRequest {
         );
         let mut guard = self.inner.write();
         // Changed for Dirac: the method the request went on with ends in the
-        // same step, so that storing its result and this cancel are decided
-        // in one order: a method whose result is stored already is done, and
-        // the cancel, which came after, ends nothing.
-        if let InnerRequest::Transitioned(s) = &*guard {
-            let method = &s.state.verification;
-            if method.finished() {
-                debug!(
-                    flow_id = self.flow_id().as_str(),
-                    "The verification is done, ignoring a cancel that came after"
-                );
-                return;
-            }
-            method.cancelled_by_them(content.cancel_code().to_owned());
+        // same step, under the request's lock, so that its result and this
+        // cancel are decided once: a method committing or done ends neither,
+        // see [`Commit`](super::Commit).
+        if let InnerRequest::Transitioned(s) = &*guard
+            && !s.state.verification.cancelled_by_them(content.cancel_code().to_owned())
+        {
+            debug!(
+                flow_id = self.flow_id().as_str(),
+                "The verification is committing or done, ignoring a cancel that came after"
+            );
+            return;
         }
         let Some(updated) = guard.cancel(false, content.cancel_code()) else {
             // Changed for Dirac: a request that ended already, say by the
@@ -1450,8 +1472,13 @@ impl VerificationRequest {
     ///
     /// The changes are presented as a stream of [`VerificationRequestState`]
     /// values.
+    ///
+    /// Changed for Dirac: a cancelled state carries why it ended, see
+    /// [`CancelInfo::ended_elsewhere()`]; the reason is written under the
+    /// request's lock before the state, so the state carries it.
     pub fn changes(&self) -> impl Stream<Item = VerificationRequestState> + use<> {
-        self.inner.subscribe().map(|s| (&s).into())
+        let elsewhere = self.elsewhere.clone();
+        self.inner.subscribe().map(move |s| Self::with_reason(&elsewhere, (&s).into()))
     }
 
     /// Get the current state the verification request is in.
@@ -1459,7 +1486,22 @@ impl VerificationRequest {
     /// To listen to changes to the [`VerificationRequestState`] use the
     /// [`VerificationRequest::changes`] method.
     pub fn state(&self) -> VerificationRequestState {
-        (&*self.inner.read()).into()
+        let guard = self.inner.read();
+        Self::with_reason(&self.elsewhere, (&*guard).into())
+    }
+
+    /// Changed for Dirac: `state` with why it ended, if another device of
+    /// ours ended it.
+    fn with_reason(
+        elsewhere: &StdMutex<Elsewhere>,
+        state: VerificationRequestState,
+    ) -> VerificationRequestState {
+        match state {
+            VerificationRequestState::Cancelled(info) => VerificationRequestState::Cancelled(
+                info.with_ended_elsewhere(elsewhere.lock().ended.clone()),
+            ),
+            state => state,
+        }
     }
 }
 
