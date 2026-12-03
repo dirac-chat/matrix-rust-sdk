@@ -407,15 +407,35 @@ impl VerificationRequest {
         let ret = if let Some((state, verification)) =
             inner.generate_qr_code(self.we_started, self.inner.clone().into()).await?
         {
-            let mut inner = self.inner.write();
-            ObservableWriteGuard::set(&mut inner, InnerRequest::Transitioned(state));
-
-            Some(verification)
+            self.show_code(state, verification)
         } else {
             None
         };
 
         Ok(ret)
+    }
+
+    /// Changed for Dirac: shows a code made for this request. The request may
+    /// have moved on while the code was made, to an end or to a method the
+    /// other side chose: it is checked again under the lock that shows the
+    /// code, and the code is neither kept nor shown when it did. The code is
+    /// kept once the lock is released: keeping it may cancel the request, see
+    /// [`VerificationCache::insert()`].
+    #[cfg(feature = "qrcode")]
+    fn show_code(
+        &self,
+        state: RequestState<Transitioned>,
+        verification: QrVerification,
+    ) -> Option<QrVerification> {
+        let mut guard = self.inner.write();
+        if !guard.open_to_our_method() {
+            return None;
+        }
+        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(state));
+        drop(guard);
+        self.verification_cache.insert_qr(verification.clone());
+
+        Some(verification)
     }
 
     /// Start a QR code verification by providing a scanned QR code for this
@@ -593,11 +613,21 @@ impl VerificationRequest {
     /// by them. Nothing is sent, now or when it would have timed out, and it
     /// is no longer ongoing: another request from the same user is not
     /// cancelled with it. Returns whether it ended.
+    ///
+    /// The same holds for a request whose method has not begun with the user
+    /// who asked: one showing a QR code of ours that nobody scanned ends with
+    /// its code.
     pub fn answered_elsewhere(&self, device_id: &DeviceId) -> bool {
         let mut guard = self.inner.write();
-        let cancelled = match &*guard {
-            InnerRequest::Requested(s) => s.clone().into_canceled(false, &CancelCode::Accepted),
-            InnerRequest::Ready(s) => s.clone().into_canceled(false, &CancelCode::Accepted),
+        let (cancelled, method) = match &*guard {
+            InnerRequest::Requested(s) => {
+                (s.clone().into_canceled(false, &CancelCode::Accepted), None)
+            }
+            InnerRequest::Ready(s) => (s.clone().into_canceled(false, &CancelCode::Accepted), None),
+            InnerRequest::Transitioned(s) if s.open_to_another_method() => (
+                s.clone().into_canceled(false, &CancelCode::Accepted),
+                Some(s.state.verification.clone()),
+            ),
             _ => return false,
         };
         debug!(
@@ -606,6 +636,14 @@ impl VerificationRequest {
             "Another device of ours took the verification request up, ending it here"
         );
         ObservableWriteGuard::set(&mut guard, InnerRequest::Cancelled(cancelled));
+        drop(guard);
+
+        #[cfg(feature = "qrcode")]
+        if let Some(Verification::QrV1(qr)) = method {
+            qr.end_unscanned(false, &CancelCode::Accepted);
+        }
+        #[cfg(not(feature = "qrcode"))]
+        let _ = method;
         true
     }
 
@@ -814,12 +852,11 @@ impl VerificationRequest {
             InnerRequest::Ready(s) => {
                 let s = s.clone();
 
-                if let Some(new_state) = s
+                if let Some((new_state, keep)) = s
                     .receive_start(sender, content, self.we_started, self.inner.clone().into())
                     .await?
                 {
-                    let mut inner = self.inner.write();
-                    ObservableWriteGuard::set(&mut inner, InnerRequest::Transitioned(new_state));
+                    self.take_start(new_state, keep);
                 }
 
                 Ok(())
@@ -835,16 +872,39 @@ impl VerificationRequest {
                 // into another.
                 let s = s.clone();
 
-                if let Some(new_state) = s
+                if let Some((new_state, keep)) = s
                     .receive_start(sender, content, self.we_started, self.inner.clone().into())
                     .await?
                 {
-                    let mut inner = self.inner.write();
-                    ObservableWriteGuard::set(&mut inner, InnerRequest::Transitioned(new_state));
+                    self.take_start(new_state, keep);
                 }
 
                 Ok(())
             }
+        }
+    }
+
+    /// Changed for Dirac: takes up the comparison a start the other side sent
+    /// began. The request may have ended while the start was looked at: it is
+    /// checked again under the lock that takes the comparison up, and nothing
+    /// is kept when it did. The comparison is kept once the lock is released:
+    /// keeping it may cancel the request, see [`VerificationCache::insert()`].
+    fn take_start(&self, new_state: RequestState<Transitioned>, keep: KeepSas) {
+        let mut guard = self.inner.write();
+        if !matches!(*guard, InnerRequest::Ready(_) | InnerRequest::Transitioned(_)) {
+            debug!(
+                flow_id = self.flow_id().as_str(),
+                "The verification request ended while a start was looked at, ignoring it"
+            );
+            return;
+        }
+        let verification = new_state.state.verification.clone();
+        ObservableWriteGuard::set(&mut guard, InnerRequest::Transitioned(new_state));
+        drop(guard);
+
+        match keep {
+            KeepSas::Insert => self.verification_cache.insert(verification),
+            KeepSas::Replace => self.verification_cache.replace(verification),
         }
     }
 
@@ -1471,12 +1531,22 @@ async fn generate_qr_code<T: Clone>(
             },
         };
 
-        request_state.verification_cache.insert_qr(verification.to_owned());
-
+        // Changed for Dirac: kept by the caller, once it checked that the
+        // request is still open to it.
         Ok(Some((new_state, verification)))
     } else {
         Ok(None)
     }
+}
+
+/// Changed for Dirac: how the caller keeps the comparison a start the other
+/// side sent began, once it checked that the request is still open to it.
+enum KeepSas {
+    /// Alongside the other verifications with the user, see
+    /// [`VerificationCache::insert()`].
+    Insert,
+    /// In place of the verification of the request.
+    Replace,
 }
 
 async fn receive_start<T: Clone>(
@@ -1486,7 +1556,7 @@ async fn receive_start<T: Clone>(
     request_handle: RequestHandle,
     request_state: &RequestState<T>,
     state: &Ready,
-) -> Result<Option<RequestState<Transitioned>>, CryptoStoreError> {
+) -> Result<Option<(RequestState<Transitioned>, KeepSas)>, CryptoStoreError> {
     info!(
         ?sender,
         device = ?content.from_device(),
@@ -1540,8 +1610,10 @@ async fn receive_start<T: Clone>(
                                 info!(
                                     "Started a new SAS verification, replacing an already started one."
                                 );
-                                request_state.verification_cache.replace_sas(new.to_owned());
-                                Ok(Some(state.to_transitioned(request_state, new.into())))
+                                Ok(Some((
+                                    state.to_transitioned(request_state, new.into()),
+                                    KeepSas::Replace,
+                                )))
                             } else {
                                 info!(
                                     "Ignored incoming SAS verification from lexicographically larger user/device ID."
@@ -1558,8 +1630,10 @@ async fn receive_start<T: Clone>(
                                 // it is legit to transition from QR display to
                                 // SAS
                                 info!("Transitioned from QR display to SAS");
-                                request_state.verification_cache.replace_sas(new.to_owned());
-                                Ok(Some(state.to_transitioned(request_state, new.into())))
+                                Ok(Some((
+                                    state.to_transitioned(request_state, new.into()),
+                                    KeepSas::Replace,
+                                )))
                             } else {
                                 // otherwise, we've either scanned their QR
                                 // code, or they have scanned ours -- i.e., an
@@ -1578,8 +1652,10 @@ async fn receive_start<T: Clone>(
                         }
                         None => {
                             info!("Started a new SAS verification.");
-                            request_state.verification_cache.insert_sas(new.to_owned());
-                            Ok(Some(state.to_transitioned(request_state, new.into())))
+                            Ok(Some((
+                                state.to_transitioned(request_state, new.into()),
+                                KeepSas::Insert,
+                            )))
                         }
                     }
                 }
@@ -1721,7 +1797,7 @@ impl RequestState<Ready> {
         content: &StartContent<'_>,
         we_started: bool,
         request_handle: RequestHandle,
-    ) -> Result<Option<RequestState<Transitioned>>, CryptoStoreError> {
+    ) -> Result<Option<(RequestState<Transitioned>, KeepSas)>, CryptoStoreError> {
         receive_start(sender, content, we_started, request_handle, self, &self.state).await
     }
 
@@ -1788,7 +1864,7 @@ impl RequestState<Transitioned> {
         content: &StartContent<'_>,
         we_started: bool,
         request_handle: RequestHandle,
-    ) -> Result<Option<RequestState<Transitioned>>, CryptoStoreError> {
+    ) -> Result<Option<(RequestState<Transitioned>, KeepSas)>, CryptoStoreError> {
         receive_start(sender, content, we_started, request_handle, self, &self.state.ready).await
     }
 
@@ -1960,6 +2036,87 @@ mod tests {
         assert!(alice_request.is_ready());
 
         assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+        ended_quietly(&alice_request);
+    }
+
+    /// Changed for Dirac: Alice accepted, shows a QR code nobody scanned, and
+    /// another device of hers answered first, which Bob took up. Her request
+    /// ends quietly, with its code: nothing is sent, now or when either would
+    /// have timed out.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_request_showing_an_unscanned_code_answered_elsewhere_ends_quietly() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(all_methods()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(all_methods()));
+        let code = alice_request.generate_qr_code().await.unwrap().unwrap();
+        assert_matches!(
+            alice_request.state(),
+            VerificationRequestState::Transitioned { verification: Verification::QrV1(_), .. }
+        );
+
+        assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+        ended_quietly(&alice_request);
+        assert!(code.is_cancelled());
+        assert!(!code.cancel_info().unwrap().cancelled_by_us());
+        assert!(code.cancel().is_none());
+    }
+
+    /// Changed for Dirac: the request ends while a code for it is made. The
+    /// code is neither shown nor kept.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_code_made_while_the_request_ended_is_dropped() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(all_methods()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(all_methods()));
+
+        let handle: super::RequestHandle = alice_request.inner.clone().into();
+        let (state, code) = alice_request
+            .inner
+            .get()
+            .generate_qr_code(alice_request.we_started, handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+
+        assert!(alice_request.show_code(state, code).is_none());
+        assert!(alice_request.verification_cache.get_qr(bob_id(), "TEST_FLOW_ID").is_none());
+        ended_quietly(&alice_request);
+    }
+
+    /// Changed for Dirac: the request ends while a start Bob sent is looked
+    /// at. The comparison is neither taken up nor kept.
+    #[async_test]
+    async fn test_start_looked_at_while_the_request_ended_is_dropped() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+        let methods = vec![VerificationMethod::SasV1];
+        let bob_request = build_test_request(&bob_store, alice_id(), Some(methods.clone()));
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, Some(methods));
+        let (_, start) = bob_request.start_sas().await.unwrap().unwrap();
+        let start: OutgoingContent = start.try_into().unwrap();
+        let start = StartContent::try_from(&start).unwrap();
+
+        let InnerRequest::Ready(ready) = alice_request.inner.get() else {
+            panic!("the request should be ready");
+        };
+        let handle: super::RequestHandle = alice_request.inner.clone().into();
+        let (state, keep) = ready
+            .receive_start(bob_id(), &start, alice_request.we_started, handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(alice_request.answered_elsewhere(device_id!("ALICEOTHER")));
+
+        alice_request.take_start(state, keep);
+        assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
         ended_quietly(&alice_request);
     }
 

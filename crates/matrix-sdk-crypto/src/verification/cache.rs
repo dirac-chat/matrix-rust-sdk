@@ -119,11 +119,6 @@ impl VerificationCache {
         self.insert(sas);
     }
 
-    pub fn replace_sas(&self, sas: Sas) {
-        let verification: Verification = sas.into();
-        self.replace(verification);
-    }
-
     #[cfg(feature = "qrcode")]
     pub fn insert_qr(&self, qr: QrVerification) {
         debug!(

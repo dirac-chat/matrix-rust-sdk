@@ -317,6 +317,20 @@ impl QrVerification {
         }
     }
 
+    /// Changed for Dirac: end a code we show that nobody scanned, as its
+    /// request ended without telling the other side, see
+    /// `VerificationRequest::answered_elsewhere()`: nothing is sent, now or
+    /// when it would have timed out. Says whether it ended.
+    pub(crate) fn end_unscanned(&self, cancelled_by_us: bool, code: &CancelCode) -> bool {
+        let mut state = self.state.write();
+        if !matches!(*state, InnerState::Created(_)) {
+            return false;
+        }
+        let ended = QrState::<Cancelled>::new(cancelled_by_us, code.clone());
+        ObservableWriteGuard::set(&mut state, InnerState::Cancelled(ended));
+        true
+    }
+
     /// Notify the other side that we have successfully scanned the QR code and
     /// that the QR verification flow can start.
     ///
