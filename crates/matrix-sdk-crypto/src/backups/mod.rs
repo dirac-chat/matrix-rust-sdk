@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021, 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -414,6 +415,12 @@ impl BackupMachine {
         debug!("Done disabling backup");
 
         Ok(())
+    }
+
+    /// Changed for Dirac: the public key of the backup this machine backs up
+    /// room keys to, `None` when it backs up to none.
+    pub async fn enabled_backup_key(&self) -> Option<MegolmV1BackupKey> {
+        self.backup_key.read().await.clone().filter(|key| key.backup_version().is_some())
     }
 
     /// Provide the `backup_version` of the current `backup_key`, or None if

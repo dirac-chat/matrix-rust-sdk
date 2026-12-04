@@ -577,6 +577,21 @@ impl Backups {
         Ok(olm_machine.store().load_backup_keys().await?.decryption_key)
     }
 
+    /// Changed for Dirac: the backup key this device holds, when it is the
+    /// key of the backup this device backs up to now, `None` otherwise. The
+    /// key [`Backups::decryption_key()`] gives stays in the store after the
+    /// backup was turned off or replaced: data encrypted for the devices that
+    /// open the backup now is encrypted with this one.
+    pub async fn current_decryption_key(&self) -> Result<Option<BackupDecryptionKey>, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let Some(enabled) = olm_machine.backup_machine().enabled_backup_key().await else {
+            return Ok(None);
+        };
+        let key = olm_machine.store().load_backup_keys().await?.decryption_key;
+        Ok(key.filter(|key| key.megolm_v1_public_key().to_base64() == enabled.to_base64()))
+    }
+
     /// Changed for Dirac: what this device can tell about the homeserver's
     /// current key backup, `None` when it has none.
     pub async fn current_backup(&self) -> Result<Option<CurrentBackup>, Error> {
@@ -1742,6 +1757,46 @@ mod test {
 
         let held = backups.decryption_key().await.unwrap().expect("the key is held now");
         assert_eq!(held.to_base64(), backup_decryption_key.to_base64());
+    }
+
+    #[async_test]
+    async fn test_current_decryption_key_is_none_once_the_backup_is_off_or_replaced() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+        assert!(backups.current_decryption_key().await.unwrap().is_none());
+
+        let backup_decryption_key = BackupDecryptionKey::new();
+        let matching_public_key = derive_public_key_from(&backup_decryption_key);
+        server
+            .mock_room_keys_version()
+            .exists_with_key(&matching_public_key.to_base64())
+            .expect(1)
+            .mount()
+            .await;
+        queue_backup_decryption_key_secret(client.clone(), &backup_decryption_key.to_base64())
+            .await;
+        backups.maybe_resume_backups().await.unwrap();
+        let current = backups.current_decryption_key().await.unwrap().expect("the backup's key");
+        assert_eq!(current.to_base64(), backup_decryption_key.to_base64());
+
+        // Another device made a new backup, which this one now backs up to
+        // with its public key: the old private key is still in the store.
+        let olm_machine = client.olm_machine().await;
+        let backup_machine = olm_machine.as_ref().unwrap().backup_machine();
+        let other = BackupDecryptionKey::new().megolm_v1_public_key();
+        other.set_version("2".to_owned());
+        backup_machine.enable_backup_v1(other).await.unwrap();
+        drop(olm_machine);
+        assert!(backups.decryption_key().await.unwrap().is_some());
+        assert!(backups.current_decryption_key().await.unwrap().is_none());
+
+        // Turned off: the old private key is still in the store.
+        let olm_machine = client.olm_machine().await;
+        olm_machine.as_ref().unwrap().backup_machine().disable_backup().await.unwrap();
+        drop(olm_machine);
+        assert!(backups.decryption_key().await.unwrap().is_some());
+        assert!(backups.current_decryption_key().await.unwrap().is_none());
     }
 
     #[async_test]
