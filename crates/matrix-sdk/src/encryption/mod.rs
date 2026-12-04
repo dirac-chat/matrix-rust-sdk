@@ -1016,6 +1016,13 @@ impl Client {
         self.base_client().olm_machine().await
     }
 
+    /// Changed for Dirac: see `OlmMachine::signs_for_served_identity()`.
+    pub(crate) async fn signs_for_served_identity(&self) -> Result<bool> {
+        let olm = self.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm.signs_for_served_identity().await?)
+    }
+
     pub(crate) async fn mark_request_as_sent(
         &self,
         request_id: &TransactionId,
@@ -1336,6 +1343,17 @@ impl Client {
                 self.mark_request_as_sent(r.request_id(), &response).await?;
             }
             AnyOutgoingRequest::SignatureUpload(request) => {
+                // Changed for Dirac: signatures a verification made are not
+                // sent once our keys stopped being the identity served, see
+                // `OlmMachine::signs_for_served_identity()`; the request is
+                // dropped.
+                if !self.signs_for_served_identity().await? {
+                    warn!("Dropping signatures made by keys that no longer sign for us");
+                    let response =
+                        ruma::api::client::keys::upload_signatures::v3::Response::new();
+                    self.mark_request_as_sent(r.request_id(), &response).await?;
+                    return Ok(());
+                }
                 let response = self.send(request.clone()).await?;
                 self.mark_request_as_sent(r.request_id(), &response).await?;
             }

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -85,8 +86,14 @@ impl SasVerification {
             self.client.send_verification_request(request).await?;
         }
 
+        // Changed for Dirac: not once our keys stopped being the identity
+        // served, see `OlmMachine::signs_for_served_identity()`.
         if let Some(s) = signature {
-            self.client.send(s).await?;
+            if self.client.signs_for_served_identity().await? {
+                self.client.send(s).await?;
+            } else {
+                tracing::warn!("Not sending signatures made by keys that no longer sign for us");
+            }
         }
 
         Ok(())

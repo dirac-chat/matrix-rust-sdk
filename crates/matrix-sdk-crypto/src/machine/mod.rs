@@ -1010,6 +1010,15 @@ impl OlmMachine {
             .map(|key| key.to_base64())
     }
 
+    /// Changed for Dirac: whether this device signs for the identity the
+    /// homeserver serves: the installed private identity is that identity,
+    /// or none is served. Not while an answer retired or set aside our keys,
+    /// or served an identity this device has no keys of: signatures made
+    /// and queued before then are not to be sent, see `identities::kept`.
+    pub async fn signs_for_served_identity(&self) -> Result<bool, CryptoStoreError> {
+        signs_for_served_identity(&self.inner.store).await
+    }
+
     /// Changed for Dirac: the request that uploads the signatures of the
     /// identity a reset committed, if the homeserver may not have them yet.
     ///
@@ -3649,6 +3658,26 @@ pub struct CrossSigningBootstrapRequests {
     ///
     /// Should be sent last.
     pub upload_signatures_req: UploadSignaturesRequest,
+}
+
+/// Changed for Dirac: see [`OlmMachine::signs_for_served_identity()`].
+pub(crate) async fn signs_for_served_identity(store: &Store) -> Result<bool, CryptoStoreError> {
+    let served = store
+        .get_identity(store.user_id())
+        .await?
+        .and_then(|identity| identity.own())
+        .and_then(|identity| identity.master_key().get_first_key())
+        .map(|key| key.to_base64());
+    let Some(served) = served else { return Ok(true) };
+    let installed = store
+        .private_identity()
+        .lock()
+        .await
+        .master_public_key()
+        .await
+        .and_then(|key| key.get_first_key())
+        .map(|key| key.to_base64());
+    Ok(installed.as_deref() == Some(served.as_str()))
 }
 
 /// A handle to a cross-signing reset that has not yet been committed.

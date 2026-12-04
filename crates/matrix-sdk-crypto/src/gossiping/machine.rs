@@ -430,6 +430,16 @@ impl GossipMachine {
             }
         };
 
+        // Changed for Dirac: no secret is shared while this device does not
+        // sign for the identity the homeserver serves, as when an answer
+        // retired our keys or served an identity another device made: the
+        // backup key goes to no device until then, however it is trusted,
+        // see `identities::kept`.
+        if !crate::machine::signs_for_served_identity(&self.inner.store).await? {
+            info!(?secret_name, "Not sharing a secret while our identity is not the one served");
+            return Ok(None);
+        }
+
         let content = if let Some(secret) = self.inner.store.export_secret(secret_name).await? {
             SecretSendContent::new(event.content.request_id.to_owned(), secret)
         } else {
@@ -2263,6 +2273,72 @@ mod tests {
         let devices = std::slice::from_ref(&alice_device);
         alice_machine.inner.store.save_device_data(devices).await.unwrap();
 
+        alice_machine.receive_incoming_secret_request(&event);
+        {
+            let alice_cache = alice_machine.inner.store.cache().await.unwrap();
+            alice_machine.collect_incoming_key_requests(&alice_cache).await.unwrap();
+        }
+        assert!(!alice_machine.inner.outgoing_requests.read().is_empty());
+    }
+
+    /// Changed for Dirac: while the homeserver serves an identity this device
+    /// does not sign for, no secret is shared, the backup key included, also
+    /// with a device that is verified here.
+    #[async_test]
+    async fn test_no_secret_is_shared_while_our_identity_is_not_served() {
+        use crate::store::types::{BackupDecryptionKey, Changes, IdentityChanges};
+
+        let alice_machine = get_machine_test_helper().await;
+        let mut second_account = alice_2_account();
+        let alice_device = DeviceData::from_account(&second_account);
+        alice_device.set_trust_state(LocalTrust::Verified);
+        let devices = std::slice::from_ref(&alice_device);
+        alice_machine.inner.store.save_device_data(devices).await.unwrap();
+        let alice_session = alice_machine
+            .inner
+            .store
+            .with_transaction(async |tr| {
+                let alice_account = tr.account().await?;
+                let (alice_session, _) =
+                    alice_account.create_session_for_test_helper(&mut second_account).await;
+                Ok(alice_session)
+            })
+            .await
+            .unwrap();
+        alice_machine.inner.store.save_sessions(&[alice_session]).await.unwrap();
+
+        alice_machine.inner.store.reset_cross_signing_identity().await;
+        let ours = alice_machine.inner.store.private_identity().lock().await.clone();
+        let ours = ours.to_public_identity().await.unwrap();
+        let theirs = PrivateCrossSigningIdentity::new(alice_machine.user_id().to_owned());
+        let theirs = theirs.to_public_identity().await.unwrap();
+        let serve = |identity: crate::OwnUserIdentityData| Changes {
+            identities: IdentityChanges { new: vec![identity.into()], ..Default::default() },
+            ..Default::default()
+        };
+        let changes = Changes {
+            backup_decryption_key: Some(BackupDecryptionKey::new()),
+            ..serve(theirs)
+        };
+        alice_machine.inner.store.save_changes(changes).await.unwrap();
+
+        let event = RumaToDeviceEvent::new(
+            alice_machine.user_id().to_owned(),
+            ToDeviceSecretRequestEventContent::new(
+                RequestAction::Request(SecretRequestAction::new(SecretName::RecoveryKey)),
+                second_account.device_id().into(),
+                "request_id".into(),
+            ),
+        );
+        alice_machine.receive_incoming_secret_request(&event);
+        {
+            let alice_cache = alice_machine.inner.store.cache().await.unwrap();
+            alice_machine.collect_incoming_key_requests(&alice_cache).await.unwrap();
+        }
+        assert!(alice_machine.inner.outgoing_requests.read().is_empty());
+
+        // Ours is served: the backup key is shared.
+        alice_machine.inner.store.save_changes(serve(ours)).await.unwrap();
         alice_machine.receive_incoming_secret_request(&event);
         {
             let alice_cache = alice_machine.inner.store.cache().await.unwrap();
