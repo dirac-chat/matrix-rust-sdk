@@ -495,6 +495,10 @@ impl IdentityManager {
                 }
                 return Some((*private_identity).clone());
             }
+            Ok(kept::Decision::Uninstall) => {
+                private_identity.clear().await;
+                return Some((*private_identity).clone());
+            }
             Ok(kept::Decision::Keep | kept::Decision::Clear) => {}
         }
 

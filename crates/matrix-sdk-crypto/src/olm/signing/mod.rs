@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -367,6 +368,14 @@ impl PrivateCrossSigningIdentity {
         }
 
         result
+    }
+
+    /// Changed for Dirac: remove all of our private cross-signing keys, here
+    /// and in every clone, see `identities::kept`.
+    pub(crate) async fn clear(&self) {
+        *self.master_key.lock().await = None;
+        *self.user_signing_key.lock().await = None;
+        *self.self_signing_key.lock().await = None;
     }
 
     pub(crate) async fn get_public_identity_diff(

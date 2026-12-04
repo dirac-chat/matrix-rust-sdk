@@ -66,8 +66,11 @@
 //!      aside by an outdated answer, and is put back;
 //!    - anything else, another entry or an identity unknown here: A is
 //!      retired as replaced by another identity (unless it is the open
-//!      attempt's) and cleared, which closes the attempt. The device needs
+//!      attempt's) and cleared, which closes the attempt, and so is an
+//!      active identity an outdated answer set aside. The device needs
 //!      verification;
+//!    - A serves S, but the archive retired A, as when the app stopped
+//!      between retiring and clearing it: A is cleared;
 //!    - no identity, an invalid one, or an archive that cannot be read:
 //!      nothing changes.
 //!
@@ -317,6 +320,10 @@ pub(crate) enum Decision {
     /// The installed keys that differ from the served ones are cleared; they
     /// are archived already.
     Clear,
+    /// The installed keys are cleared, all of them, although they serve the
+    /// served identity: the archive retired them, and only a verification
+    /// puts them back in use. They are archived already.
+    Uninstall,
 }
 
 /// What the archive says of the identity the homeserver serves, for the
@@ -736,6 +743,22 @@ pub(crate) async fn decide(
         return Ok(decision);
     }
 
+    // The installed keys serve it, but the archive retired them, as when the
+    // app stopped after an answer retired them and before they were cleared:
+    // they are cleared now, and only a verification puts them back in use.
+    let retired = |status: Status| matches!(status, Status::Retired { .. });
+    let of_a: Vec<Status> = archive
+        .entries
+        .iter()
+        .zip(&all)
+        .filter(|(_, parts)| a.count() > 0 && parts.master() == a.master())
+        .map(|(entry, _)| entry.status)
+        .collect();
+    if a_serves && !of_a.is_empty() && of_a.iter().all(|status| retired(*status)) {
+        info!("The installed keys were retired, clearing them");
+        return Ok(Decision::Uninstall);
+    }
+
     // The installed keys serve it: they stay, unless an active entry holds
     // more of its keys.
     if a_serves {
@@ -784,13 +807,21 @@ pub(crate) async fn decide(
     }
 
     // Another identity: what is installed is retired, unless it is the open
-    // attempt's, and the attempt is closed.
+    // attempt's, and the attempt is closed. So is every active identity an
+    // outdated answer set aside: it was in use until this identity replaced
+    // it, and only a verification puts it back. An active identity that is
+    // the one served stays active: age only ended its automatic use.
     if a.count() > 0 {
         let of_attempt = archive.attempt.as_ref().is_some_and(|attempt| {
             attempt.state == AttemptState::Dispatched && attempt.expected == a
         });
         let status = (!of_attempt).then_some(Status::Retired { by: RetiredBy::OtherIdentity });
         upsert(&wrapper, &mut archive, &mut all, installed, Origin::Installed, status).await;
+    }
+    for (entry, parts) in archive.entries.iter_mut().zip(&all) {
+        if entry.status == Status::Active && parts.master() != served.master() {
+            entry.status = Status::Retired { by: RetiredBy::OtherIdentity };
+        }
     }
     close(&mut archive, Ended::Conflict);
     save(&wrapper, &archive).await?;
@@ -1025,6 +1056,30 @@ mod tests {
         let served_other = other.to_public_identity().await.unwrap();
         assert!(matches!(decide(store, &served_other, &new).await.unwrap(), Decision::Clear));
         assert!(matches!(decide(store, &served_new, &empty).await.unwrap(), Decision::Clear));
+    }
+
+    /// Keys the archive retired but that are still installed, as after an app
+    /// that stopped between retiring and clearing them, are cleared by the
+    /// next answer, also one that serves them: only a verification puts
+    /// them back in use.
+    #[async_test]
+    async fn test_retired_keys_still_installed_are_cleared() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let ours = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        let other = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        imported(store, &ours).await.unwrap();
+        let served_ours = ours.to_public_identity().await.unwrap();
+        let served_other = other.to_public_identity().await.unwrap();
+
+        assert!(matches!(decide(store, &served_other, &ours).await.unwrap(), Decision::Clear));
+        assert!(matches!(decide(store, &served_ours, &ours).await.unwrap(), Decision::Uninstall));
+        let statuses = statuses(store).await.unwrap();
+        assert!(
+            statuses
+                .contains(&(master(&ours).await, Status::Retired { by: RetiredBy::OtherIdentity })),
+            "{statuses:?}"
+        );
     }
 
     /// Copies of one identity with different keys are entries of their own:

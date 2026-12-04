@@ -1819,3 +1819,39 @@ async fn test_every_caller_waits_for_the_initialization_tasks() {
     encryption.bootstrap_cross_signing_if_needed(None).await.unwrap();
     assert_eq!(own_master_key(&client).await, master_key);
 }
+
+/// This device resets the identity, and an outdated answer serving the old
+/// one sets the new one aside. Another device resets the identity next: its
+/// answer retires the set-aside identity too, which was in use here until
+/// then, so that an answer serving it again later does not put it back in
+/// use. Only a verification does.
+#[async_test]
+async fn test_another_reset_retires_a_set_aside_identity() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let old_answer = served_keys(&server).await;
+    assert!(client.encryption().reset_cross_signing().await.unwrap().is_none());
+    let our_key = own_master_key(&client).await;
+    assert_ne!(our_key, old_key);
+    let our_answer = served_keys(&server).await;
+
+    {
+        let _outdated = serve_keys(&server, old_answer).await;
+        ask(&client).await;
+        assert_eq!(in_use(&client).await, None, "an outdated answer sets ours aside");
+        assert_eq!(status(&client, &our_key).await, Some(Status::Active));
+    }
+
+    let their_key = reset_on_another_device(&server).await;
+    ask(&client).await;
+    assert_eq!(own_master_key(&client).await, their_key);
+    let retired = Some(Status::Retired { by: RetiredBy::OtherIdentity });
+    assert_eq!(status(&client, &our_key).await, retired);
+
+    let _ours_again = serve_keys(&server, our_answer).await;
+    ask(&client).await;
+    assert_eq!(in_use(&client).await, None);
+    assert_eq!(status(&client, &our_key).await, retired);
+}
