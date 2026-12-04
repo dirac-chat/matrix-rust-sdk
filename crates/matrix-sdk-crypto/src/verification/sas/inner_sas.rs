@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,7 +16,7 @@
 use std::sync::Arc;
 
 use as_variant::as_variant;
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 use ruma::time::Instant;
 use ruma::{
     TransactionId, UserId,
@@ -250,7 +251,8 @@ impl InnerSas {
         Some((InnerSas::WeAccepted(sas), content))
     }
 
-    #[cfg(test)]
+    // Changed for Dirac: also for the tests of other crates.
+    #[cfg(any(test, feature = "testing"))]
     #[allow(dead_code)]
     pub fn set_creation_time(&mut self, time: Instant) {
         match self {

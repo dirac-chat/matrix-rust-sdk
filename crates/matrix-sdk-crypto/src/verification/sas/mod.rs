@@ -317,9 +317,11 @@ impl Sas {
         self.we_started
     }
 
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn set_creation_time(&self, time: ruma::time::Instant) {
+    /// Changed for Dirac: makes the comparison as old as if it began at
+    /// `time`, for the tests of its timeout, also in other crates.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_creation_time(&self, time: ruma::time::Instant) {
         self.inner.update(|inner| {
             inner.set_creation_time(time);
         });

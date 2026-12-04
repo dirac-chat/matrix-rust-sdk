@@ -503,6 +503,138 @@ async fn test_request_read_from_the_history_is_taken_in() {
     assert!(!asked.is_cancelled(), "a plaintext answer in an encrypted room names no device");
 }
 
+/// Changed for Dirac: the cancels for `flow_id` queued to be sent.
+async fn queued_cancels(client: &Client, flow_id: &str) -> usize {
+    use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
+
+    let olm = client.olm_machine_for_testing().await;
+    let requests = olm.as_ref().unwrap().outgoing_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|request| match request.request() {
+            AnyOutgoingRequest::ToDeviceRequest(r) => {
+                r.event_type.to_string() == "m.key.verification.cancel"
+                    && serde_json::to_string(&r.messages).unwrap().contains(flow_id)
+            }
+            _ => false,
+        })
+        .count()
+}
+
+/// Changed for Dirac: waits, by the real clock, until `ended()` says so;
+/// the client's own task ends a verification that timed out every five
+/// seconds.
+async fn wait_until(what: &str, ended: impl Fn() -> bool) {
+    for _ in 0..150 {
+        if ended() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("{what} did not end");
+}
+
+/// Changed for Dirac: the client ends the verifications that time out by
+/// its own clock, while no sync comes, as when offline. A request, a
+/// comparison of emoji and a verification by QR code each end once,
+/// cancelled for the timeout with their request, and the cancel is queued
+/// to be sent. The comparison ends at its own deadline, the QR code
+/// verification at its request's.
+#[async_test]
+#[cfg(feature = "qrcode")]
+async fn test_verifications_time_out_without_a_sync() {
+    use ruma::{events::key::verification::cancel::CancelCode, time::Instant};
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    let device = first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap();
+    let older = |minutes: u64| Instant::now() - std::time::Duration::from_secs(60 * minutes);
+    let ready = async |flow_id: &str| {
+        let ready = json!({
+            "sender": user_id,
+            "type": "m.key.verification.ready",
+            "content": {
+                "from_device": "SEC0ND",
+                "methods": [
+                    "m.sas.v1",
+                    "m.qr_code.show.v1",
+                    "m.qr_code.scan.v1",
+                    "m.reciprocate.v1",
+                ],
+                "transaction_id": flow_id,
+            },
+        });
+        server
+            .mock_sync()
+            .ok_and_run(&first, |builder| {
+                builder.add_to_device_event(ready);
+            })
+            .await;
+    };
+    let timed_out = |info: Option<matrix_sdk::encryption::verification::CancelInfo>| {
+        info.is_some_and(|info| {
+            info.cancel_code() == &CancelCode::Timeout && info.cancelled_by_us()
+        })
+    };
+
+    // A request nobody answered, past its ten minutes.
+    let request = device.request_verification().await.unwrap();
+    let crypto = |flow_id: &str| {
+        let flow_id = flow_id.to_owned();
+        let user_id = user_id.clone();
+        let first = first.clone();
+        async move {
+            let olm = first.olm_machine_for_testing().await;
+            olm.as_ref().unwrap().get_verification_request(&user_id, &flow_id).unwrap()
+        }
+    };
+    crypto(request.flow_id()).await.set_creation_time(older(11));
+    wait_until("the request", || request.is_cancelled()).await;
+    assert!(timed_out(request.cancel_info()), "{:?}", request.cancel_info());
+    assert_eq!(queued_cancels(&first, request.flow_id()).await, 1);
+
+    // A comparison of emoji, past its five minutes.
+    let request = device.request_verification().await.unwrap();
+    ready(request.flow_id()).await;
+    let sas = request.start_sas().await.unwrap().expect("a comparison");
+    let olm_sas = {
+        let olm = first.olm_machine_for_testing().await;
+        olm.as_ref().unwrap().get_verification(&user_id, request.flow_id()).unwrap()
+    };
+    olm_sas.sas_v1().expect("the comparison").set_creation_time(older(6));
+    wait_until("the comparison", || sas.is_cancelled()).await;
+    assert!(timed_out(sas.cancel_info()), "{:?}", sas.cancel_info());
+    assert!(request.is_cancelled(), "with its request");
+    assert_eq!(queued_cancels(&first, request.flow_id()).await, 1);
+
+    // A verification by QR code, whose request passes its ten minutes.
+    let request = device.request_verification().await.unwrap();
+    ready(request.flow_id()).await;
+    let qr = request.generate_qr_code().await.unwrap().expect("a code");
+    crypto(request.flow_id()).await.set_creation_time(older(11));
+    wait_until("the verification by QR code", || qr.is_cancelled()).await;
+    assert!(timed_out(qr.cancel_info()) || timed_out(request.cancel_info()));
+    assert!(request.is_cancelled(), "with its request");
+    assert_eq!(queued_cancels(&first, request.flow_id()).await, 1);
+}
+
 // Changed for Dirac: a device asks again for the secrets it misses once
 // another device has signed it, since a request sent before that is refused.
 #[async_test]

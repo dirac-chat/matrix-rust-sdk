@@ -182,8 +182,9 @@ pub struct QrVerification {
     /// Changed for Dirac: the cancel this side sent, see
     /// [`QrVerification::cancel_again()`].
     sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
-    /// Changed for Dirac: when the verification times out, see [`MAX_AGE`].
-    deadline: Instant,
+    /// Changed for Dirac: when the verification times out, see [`MAX_AGE`];
+    /// shared by its copies, so that the tests of the timeout can move it.
+    deadline: Arc<StdMutex<Instant>>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -259,7 +260,7 @@ impl QrVerification {
     /// the code was made or scanned, or at its request's timeout if that
     /// comes first. A verification that timed out is not completed.
     pub fn timed_out(&self) -> bool {
-        Instant::now() > self.deadline
+        Instant::now() > *self.deadline.lock()
     }
 
     /// Changed for Dirac: cancels the verification, and its request, if it
@@ -273,16 +274,17 @@ impl QrVerification {
     }
 
     /// Changed for Dirac: moves the deadline to `deadline`, for the tests of
-    /// the timeout.
-    #[cfg(test)]
-    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
-        self.deadline = deadline;
+    /// the timeout, also in other crates.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_deadline(&self, deadline: Instant) {
+        *self.deadline.lock() = deadline;
     }
 
     /// Changed for Dirac: when the verification times out.
     #[cfg(test)]
     pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
+        *self.deadline.lock()
     }
 
     /// Is this a verification that is verifying one of our own devices
@@ -853,7 +855,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
-            deadline: deadline(request_handle.as_ref()),
+            deadline: Arc::new(StdMutex::new(deadline(request_handle.as_ref()))),
             identities,
             we_started,
             request_handle,
@@ -877,7 +879,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
-            deadline: deadline(request_handle.as_ref()),
+            deadline: Arc::new(StdMutex::new(deadline(request_handle.as_ref()))),
             identities,
             we_started,
             request_handle,
@@ -1217,7 +1219,7 @@ mod tests {
             changes.devices.new.push(bob_device.clone());
             store.save_changes(changes).await.unwrap();
             let identities = store.get_identities(bob_device.clone()).await.unwrap();
-            let mut alice = QrVerification::new_self_no_master(
+            let alice = QrVerification::new_self_no_master(
                 store.clone(),
                 flow_id.clone(),
                 master_key,

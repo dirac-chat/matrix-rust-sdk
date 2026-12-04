@@ -320,7 +320,9 @@ pub struct VerificationRequest {
     flow_id: Arc<FlowId>,
     other_user_id: OwnedUserId,
     inner: SharedObservable<InnerRequest>,
-    creation_time: Arc<Instant>,
+    // Changed for Dirac: shared by the request's copies, so that the tests
+    // of its timeout can make it older.
+    creation_time: Arc<StdMutex<Instant>>,
     /// Changed for Dirac: when the request was sent, as its event says.
     sent_at: Option<MilliSecondsSinceUnixEpoch>,
     /// Changed for Dirac: what our other devices did with it.
@@ -421,7 +423,7 @@ impl VerificationRequest {
             flow_id: flow_id.into(),
             inner,
             other_user_id: other_user.into(),
-            creation_time: Instant::now().into(),
+            creation_time: Arc::new(StdMutex::new(Instant::now())),
             sent_at: Some(MilliSecondsSinceUnixEpoch::now()),
             elsewhere: Default::default(),
             sent_cancel: Default::default(),
@@ -540,7 +542,7 @@ impl VerificationRequest {
 
     /// Has the verification flow timed out.
     pub fn timed_out(&self) -> bool {
-        self.creation_time.elapsed() > VERIFICATION_TIMEOUT
+        self.creation_time.lock().elapsed() > VERIFICATION_TIMEOUT
     }
 
     /// Changed for Dirac: a handle on this request that knows when it times
@@ -549,21 +551,23 @@ impl VerificationRequest {
     fn timed_handle(&self) -> RequestHandle {
         RequestHandle {
             inner: self.inner.downgrade(),
-            deadline: Some(*self.creation_time + VERIFICATION_TIMEOUT),
+            deadline: Some(*self.creation_time.lock() + VERIFICATION_TIMEOUT),
         }
     }
 
     /// Changed for Dirac: makes the request as old as if it was made at
-    /// `time`, for the tests of its timeout.
-    #[cfg(test)]
-    pub(crate) fn set_creation_time(&mut self, time: Instant) {
-        self.creation_time = Arc::new(time);
+    /// `time`, for the tests of its timeout, also in other crates.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn set_creation_time(&self, time: Instant) {
+        *self.creation_time.lock() = time;
     }
 
     /// Get the time left before the verification flow will time out, without
     /// further action.
     pub fn time_remaining(&self) -> Duration {
         self.creation_time
+            .lock()
             .add(VERIFICATION_TIMEOUT)
             .checked_duration_since(Instant::now())
             .unwrap_or(Duration::from_secs(0))
@@ -746,7 +750,7 @@ impl VerificationRequest {
             other_user_id: sender.into(),
             flow_id: flow_id.into(),
             we_started: false,
-            creation_time: Instant::now().into(),
+            creation_time: Arc::new(StdMutex::new(Instant::now())),
             sent_at: None,
             elsewhere: Default::default(),
             sent_cancel: Default::default(),
@@ -2414,7 +2418,7 @@ mod tests {
             let (alice, alice_store, _bob, bob_store) = setup_stores().await;
             let alice_device_data = DeviceData::from_account(&alice);
             let bob_request = build_test_request(&bob_store, alice_id(), Some(all_methods()));
-            let mut alice_request =
+            let alice_request =
                 build_incoming_verification_request(&alice_store, &bob_request).await;
             alice_request.set_creation_time(Instant::now() - minutes(request_age));
             do_accept_request(&alice_request, alice_device_data, &bob_request, Some(all_methods()));

@@ -1827,7 +1827,7 @@ async fn test_every_caller_waits_for_the_initialization_tasks() {
 /// The uploads of signatures the homeserver received.
 async fn signature_uploads(server: &MatrixMockServer) -> usize {
     let requests = server.server().received_requests().await.unwrap();
-    let signatures = |request: &&wiremock::Request| {
+    let signatures = |request: &&Request| {
         request.url.path().ends_with("/keys/signatures/upload")
     };
     requests.iter().filter(signatures).count()

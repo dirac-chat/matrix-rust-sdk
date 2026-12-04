@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -521,7 +522,8 @@ impl<S: Clone> SasState<S> {
         matches!(&*self.verification_flow_id, FlowId::InRoom(_, _))
     }
 
-    #[cfg(test)]
+    // Changed for Dirac: also for the tests of other crates.
+    #[cfg(any(test, feature = "testing"))]
     #[allow(dead_code)]
     pub fn set_creation_time(&mut self, time: Instant) {
         self.creation_time = Arc::new(time);
