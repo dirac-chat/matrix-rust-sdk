@@ -1,4 +1,3 @@
-// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -204,36 +203,6 @@ impl From<RumaUnreadNotificationsCount> for UnreadNotificationsCount {
         Self {
             highlight_count: notifications.highlight_count.map(|c| c.into()).unwrap_or(0),
             notification_count: notifications.notification_count.map(|c| c.into()).unwrap_or(0),
-        }
-    }
-}
-
-/// Changed for Dirac: the counts of unread notifications as the homeserver
-/// last gave them, field by field; `None` for a field it never gave. A
-/// response that leaves a field out (sliding sync sends what changed) changes
-/// nothing of it, and a given zero is a zero: unlike
-/// [`UnreadNotificationsCount`], which takes a field left out as a zero.
-#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct GivenNotificationCounts {
-    /// The number of unread notifications with the highlight flag set.
-    pub highlight_count: Option<u64>,
-    /// The number of unread notifications.
-    pub notification_count: Option<u64>,
-}
-
-impl GivenNotificationCounts {
-    /// Whether the homeserver never gave either count.
-    pub fn is_unknown(&self) -> bool {
-        self.highlight_count.is_none() && self.notification_count.is_none()
-    }
-
-    /// Takes in the fields a response gives, and keeps the others.
-    pub(crate) fn take_given(&mut self, given: &RumaUnreadNotificationsCount) {
-        if let Some(count) = given.highlight_count {
-            self.highlight_count = Some(count.into());
-        }
-        if let Some(count) = given.notification_count {
-            self.notification_count = Some(count.into());
         }
     }
 }

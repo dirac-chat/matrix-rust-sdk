@@ -1,4 +1,3 @@
-// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -127,7 +126,6 @@ pub async fn update_joined_room(
 
     updated_members_in_room.insert(room_id.to_owned(), new_user_ids);
 
-    room_info.update_given_notification_counts(&joined_room.unread_notifications);
     let notification_count = joined_room.unread_notifications.into();
     room_info.update_notification_count(notification_count);
 

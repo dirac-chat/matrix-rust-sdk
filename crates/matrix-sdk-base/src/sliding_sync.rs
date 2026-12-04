@@ -564,61 +564,6 @@ mod tests {
         assert_eq!(room.unread_notification_counts(), count.into());
     }
 
-    /// Changed for Dirac: a count a response leaves out changes nothing of
-    /// what the server gave before, and a given zero is a zero; a count the
-    /// server never gave is unknown.
-    #[async_test]
-    async fn test_given_notification_counts_keep_what_a_response_leaves_out() {
-        let client = logged_in_base_client(None).await;
-        let room_id = room_id!("!room:example.org");
-        let respond = |highlight: Option<u32>, notification: Option<u32>| {
-            let client = &client;
-            async move {
-                let mut response = http::Response::new("42".to_owned());
-                let count = assign!(UnreadNotificationsCount::default(), {
-                    highlight_count: highlight.map(Into::into),
-                    notification_count: notification.map(Into::into),
-                });
-                response.rooms.insert(
-                    room_id.to_owned(),
-                    assign!(http::response::Room::new(), { unread_notifications: count }),
-                );
-                client
-                    .process_sliding_sync(
-                        &response,
-                        &RequestedRequiredStates::default(),
-                        &client.state_store_lock().lock().await,
-                    )
-                    .await
-                    .expect("Failed to process sync");
-                client.get_room(room_id).expect("found room").given_notification_counts()
-            }
-        };
-
-        // Never given: unknown.
-        let given = respond(None, None).await;
-        assert!(given.is_unknown());
-
-        let given = respond(Some(1), Some(4)).await;
-        assert_eq!((given.highlight_count, given.notification_count), (Some(1), Some(4)));
-
-        // One field left out: it keeps its value; the other is taken.
-        let given = respond(None, Some(5)).await;
-        assert_eq!((given.highlight_count, given.notification_count), (Some(1), Some(5)));
-
-        // Both left out: nothing changes.
-        let given = respond(None, None).await;
-        assert_eq!((given.highlight_count, given.notification_count), (Some(1), Some(5)));
-
-        // Given zeros clear.
-        let given = respond(Some(0), Some(0)).await;
-        assert_eq!((given.highlight_count, given.notification_count), (Some(0), Some(0)));
-
-        // The counts that take a field left out as zero are unchanged.
-        let room = client.get_room(room_id).expect("found room");
-        assert_eq!(room.unread_notification_counts().notification_count, 0);
-    }
-
     #[async_test]
     async fn test_mention_without_own_member_event_is_highlighted() {
         // Some homeservers never send our own member event with sliding sync.
