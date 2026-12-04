@@ -24,10 +24,11 @@ use matrix_sdk_base::{
     media::{MediaFormat, MediaRequestParameters},
 };
 use ruma::{
-    RoomId, UserId,
+    OwnedEventId, OwnedUserId, RoomId, UserId,
     api::{
         client::{
             membership::get_member_events,
+            room::get_room_event,
             state::get_state_event_for_key::{self, v3::StateEventFormat},
         },
         error::ErrorKind,
@@ -40,14 +41,16 @@ use ruma::{
 use serde_json::Value;
 use tracing::{debug, info, instrument, warn};
 
-use crate::{Client, Error, HistoryNotShared, Result, Room};
+use crate::{Client, Error, HistoryNotShared, Result, Room, config::RequestConfig};
 
 /// Changed for Dirac: a user's member event in a room as the homeserver
-/// has it now, or `None` when the user has none.
+/// has it now, or `None` when the user has none. `config` bounds the
+/// requests' retries, when given.
 async fn current_member_event(
     client: &Client,
     room_id: &RoomId,
     user_id: &UserId,
+    config: Option<RequestConfig>,
 ) -> Result<Option<Value>> {
     let mut request = get_state_event_for_key::v3::Request::new(
         room_id.to_owned(),
@@ -55,7 +58,7 @@ async fn current_member_event(
         user_id.to_string(),
     );
     request.format = StateEventFormat::Event;
-    let event: Value = match client.send(request).await {
+    let event: Value = match client.send(request).with_request_config(config).await {
         Ok(response) => serde_json::from_str(response.event_or_content.get())?,
         Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
@@ -65,7 +68,10 @@ async fn current_member_event(
     }
     // A homeserver that does not know the format answers with the content
     // alone; the member list has the whole event.
-    let response = client.send(get_member_events::v3::Request::new(room_id.to_owned())).await?;
+    let response = client
+        .send(get_member_events::v3::Request::new(room_id.to_owned()))
+        .with_request_config(config)
+        .await?;
     let listed = response
         .chunk
         .iter()
@@ -77,7 +83,7 @@ async fn current_member_event(
 /// Changed for Dirac: a user's membership in the room as the homeserver has
 /// it now.
 async fn current_membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>> {
-    Ok(current_member_event(&room.client, room.room_id(), user_id).await?.and_then(|event| {
+    Ok(current_member_event(&room.client, room.room_id(), user_id, None).await?.and_then(|event| {
         event.pointer("/content/membership").and_then(Value::as_str).map(MembershipState::from)
     }))
 }
@@ -94,6 +100,45 @@ async fn may_share(room: &Room, user_id: &UserId) -> Result<()> {
         Some(MembershipState::Invite | MembershipState::Join) => Ok(()),
         _ => Err(Error::HistoryRecipientNotInRoom),
     }
+}
+
+/// Changed for Dirac: who sent the invite that this account's join in the
+/// room accepted, as the homeserver says after the join: the event the own
+/// join replaced, when that was an invite. `None` when the homeserver does
+/// not say, or the join followed no invite; nothing known before the join
+/// stands in for it. The join waits for the answer, so a homeserver that
+/// keeps failing is asked a few times only.
+pub(crate) async fn inviter_after_join(client: &Client, room_id: &RoomId) -> Option<OwnedUserId> {
+    let own = client.user_id()?;
+    let config = Some(RequestConfig::short_retry());
+    let event = match current_member_event(client, room_id, own, config).await {
+        Ok(Some(event)) => event,
+        Ok(None) => return None,
+        Err(error) => {
+            warn!(%error, "Could not read the own member event after the join");
+            return None;
+        }
+    };
+    if event.pointer("/content/membership") != Some(&Value::from("join")) {
+        return None;
+    }
+    let replaced = event.pointer("/unsigned/replaces_state").and_then(Value::as_str)?;
+    let replaced = OwnedEventId::try_from(replaced).ok()?;
+    let request = get_room_event::v3::Request::new(room_id.to_owned(), replaced.clone());
+    let replaced: Value = match client.send(request).with_request_config(config).await {
+        Ok(response) => serde_json::from_str(response.event.json().get()).ok()?,
+        Err(error) => {
+            warn!(%error, %replaced, "Could not read the event the own join replaced");
+            return None;
+        }
+    };
+    let is_own_invite = replaced["type"] == "m.room.member"
+        && replaced["state_key"] == own.as_str()
+        && replaced.pointer("/content/membership") == Some(&Value::from("invite"));
+    if !is_own_invite {
+        return None;
+    }
+    replaced["sender"].as_str().and_then(|sender| OwnedUserId::try_from(sender).ok())
 }
 
 /// Changed for Dirac: a key bundle that is built and uploaded, and not yet

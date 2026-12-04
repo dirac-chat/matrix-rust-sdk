@@ -12,7 +12,7 @@ use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, async_test, event_factory::EventFactory,
 };
 use ruma::{
-    OwnedEventId, RoomVersionId, device_id, event_id,
+    OwnedEventId, RoomId, RoomVersionId, UserId, device_id, event_id,
     events::{
         AnySyncTimelineEvent, StateEventType,
         room::{
@@ -56,6 +56,15 @@ struct Test {
 /// - Bundle details are verified
 async fn setup_shared_history(
     bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
+) -> Test {
+    setup_shared_history_accepting(bob_builder_fn, user_id!("@alice:localhost")).await
+}
+
+/// Changed for Dirac: as `setup_shared_history`, with the homeserver saying
+/// after Bob's join that the invite it replaced was sent by `inviter`.
+async fn setup_shared_history_accepting(
+    bob_builder_fn: impl FnOnce(matrix_sdk::ClientBuilder) -> matrix_sdk::ClientBuilder,
+    inviter: &UserId,
 ) -> Test {
     let room_id = room_id!("!test:localhost");
     let mxid = mxc_uri!("mxc://localhost/12345");
@@ -173,6 +182,9 @@ async fn setup_shared_history(
     let bob_room = bob.get_room(room_id).expect("Bob should have access to the invited room");
 
     matrix_mock_server.mock_room_join(room_id).ok().mock_once().named("join").mount().await;
+    // Changed for Dirac: after the join, Bob's client asks the homeserver
+    // which invite the join replaced, and who sent it.
+    join_replacing_invite(&matrix_mock_server, room_id, bob_user_id, "$bob-invite", inviter).await;
     bob_room.join().await.expect("Bob should be able to join the room");
 
     let details = bob
@@ -181,11 +193,7 @@ async fn setup_shared_history(
         .expect("Bob should be able to get the pending key bundle details for the room")
         .expect("We should have stored invite acceptance details");
 
-    assert_eq!(
-        details.inviter,
-        alice.user_id().unwrap(),
-        "We should have recorded that Alice has invited us"
-    );
+    assert_eq!(details.inviter, inviter, "We should have recorded who invited us");
 
     let bundle_info = bundle_info.await;
 
@@ -553,8 +561,9 @@ fn megolm_session_id(raw: &Raw<AnySyncTimelineEvent>) -> String {
         .to_owned()
 }
 
-// Changed for Dirac: who invited us is taken from our own invite event, so
-// it is known also when the inviter's member event is not in the invite.
+// Changed for Dirac: who invited us is asked from the homeserver after the
+// join, so it is known also when the inviter's member event is not in the
+// invite.
 #[async_test]
 async fn test_join_remembers_an_inviter_whose_member_event_is_missing() {
     let room_id = room_id!("!quiet:localhost");
@@ -582,6 +591,7 @@ async fn test_join_remembers_an_inviter_whose_member_event_is_missing() {
         .await;
 
     server.mock_room_join(room_id).ok().mock_once().mount().await;
+    join_replacing_invite(&server, room_id, bob_user_id, "$bob-invite", alice_user_id).await;
     bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
 
     let details = bob
@@ -590,6 +600,151 @@ async fn test_join_remembers_an_inviter_whose_member_event_is_missing() {
         .unwrap()
         .expect("the accepted invite should be remembered");
     assert_eq!(details.inviter, alice_user_id);
+}
+
+// Changed for Dirac: the invite a join accepts is the one the homeserver
+// says it replaced. Alice's invite seen before the join was replaced by
+// Oskar's: Oskar is recorded, and Alice's bundle is not imported.
+#[async_test]
+async fn test_join_accepting_a_replacement_invite_takes_only_the_replacer_bundle() {
+    let room_id = room_id!("!test:localhost");
+    let oskar_user_id = user_id!("@oskar:localhost");
+
+    let Test { matrix_mock_server, bob, bundle, bundle_info, .. } =
+        setup_shared_history_accepting(|builder| builder, oskar_user_id).await;
+
+    matrix_mock_server
+        .mock_authed_media_download()
+        .expect_any_access_token()
+        .ok_bytes(bundle)
+        .mount()
+        .await;
+    let mut room_key_stream = bob
+        .encryption()
+        .room_keys_received_stream()
+        .await
+        .expect("We should be able to listen to received room keys");
+
+    // Alice's bundle arrives: it is not from whoever sent the accepted invite.
+    matrix_mock_server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_to_device_event(
+                bundle_info
+                    .deserialize_as()
+                    .expect("We should be able to deserialize the bundle info"),
+            );
+        })
+        .await;
+
+    assert!(
+        timeout(Duration::from_millis(500), room_key_stream.next()).await.is_err(),
+        "no key of Alice's bundle should have been imported"
+    );
+    let details = bob
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .unwrap()
+        .expect("the accepted invite should still wait for its bundle");
+    assert_eq!(details.inviter, oskar_user_id);
+}
+
+// Changed for Dirac: a homeserver that does not say which invite the join
+// replaced leaves nothing to import from: no inviter is guessed.
+#[async_test]
+async fn test_join_without_the_homeserver_naming_the_invite_records_no_inviter() {
+    let room_id = room_id!("!quiet:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id))
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            member_event("@bob:localhost", "@bob:localhost", "join", "$bob-join"),
+        )
+        .mount()
+        .await;
+    bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
+
+    let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
+    assert!(details.is_none(), "no inviter should be recorded: {details:?}");
+}
+
+// Changed for Dirac: the join waits for the homeserver's word on the invite
+// it accepted, but not for long: a homeserver that keeps failing to answer
+// is asked a few times, and the join completes without an inviter.
+#[async_test]
+async fn test_join_does_not_wait_long_on_a_failing_answer_about_the_invite() {
+    let room_id = room_id!("!failing:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    // A client that tries a failing request again without end, as the
+    // default configuration does.
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| {
+            builder
+                .with_enable_share_history_on_invite(true)
+                .request_config(matrix_sdk::config::RequestConfig::new())
+        })
+        .build()
+        .await;
+
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id))
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            500,
+            serde_json::json!({ "errcode": "M_UNKNOWN", "error": "try again later" }),
+        )
+        .mount()
+        .await;
+    timeout(Duration::from_secs(60), bob.get_room(room_id).unwrap().join())
+        .await
+        .expect("the join should not wait for an answer that never comes")
+        .expect("Bob should be able to join");
+
+    let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
+    assert!(details.is_none(), "no inviter should be recorded: {details:?}");
 }
 
 // Changed for Dirac: a join by alias that lands in another room than the one
@@ -786,6 +941,41 @@ async fn alice_in_the_room(server: &MatrixMockServer) -> wiremock::MockGuard {
         )
         .mount_as_scoped()
         .await
+}
+
+/// Changed for Dirac: the homeserver's answers after `user` joined: their
+/// member event, which replaced the invite `invite`, and that invite, sent
+/// by `inviter`.
+async fn join_replacing_invite(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+    user: &UserId,
+    invite: &str,
+    inviter: &UserId,
+) {
+    let mut join = member_event(user.as_str(), user.as_str(), "join", "$the-join");
+    join["unsigned"] = serde_json::json!({ "replaces_state": invite });
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, format!(".*{}.*", user.localpart()))
+        .expect_any_access_token()
+        .respond_with_code_and_json(200, join)
+        .mount()
+        .await;
+    let invite = EventFactory::new()
+        .room(room_id)
+        .sender(inviter)
+        .member(inviter)
+        .invited(user)
+        .event_id(OwnedEventId::try_from(invite).unwrap())
+        .into_event();
+    server
+        .mock_room_event()
+        .expect_any_access_token()
+        .room(room_id)
+        .match_event_id()
+        .ok(invite)
+        .mount()
+        .await;
 }
 
 // Changed for Dirac: an invite whose history could not be delivered stands,

@@ -2154,21 +2154,8 @@ impl Client {
     }
 
     /// Prepare to join a room by ID, by getting the current details about it
-    async fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
-        let room = self.get_room(room_id)?;
-
-        // Changed for Dirac: the inviter's ID from our own invite event,
-        // whether or not the inviter's member event is known here.
-        let inviter_id = match room.invite_details().await {
-            Ok(details) => Some(details.inviter_id),
-            Err(Error::WrongRoomState(_)) => None,
-            Err(e) => {
-                warn!("Error fetching invite details for room: {e:?}");
-                None
-            }
-        };
-
-        Some(PreJoinRoomInfo { room_id: room_id.to_owned(), inviter_id })
+    fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
+        Some(PreJoinRoomInfo { room_id: room_id.to_owned() })
     }
 
     /// Finish joining a room.
@@ -2209,13 +2196,21 @@ impl Client {
             false
         };
 
-        let base_room = self
-            .base_client()
-            .room_joined(
-                room_id,
-                pre_join_room_info.as_ref().and_then(|info| info.inviter_id.clone()),
-            )
-            .await?;
+        // Changed for Dirac: who sent the invite this join accepted is one
+        // fact with one source, the homeserver after the join (the invite the
+        // own join replaced); both the record below and the import use it,
+        // and nothing seen before the join stands in for it. Two invites from
+        // the same person cannot be told apart this way.
+        #[cfg(feature = "e2e-encryption")]
+        let inviter = if pre_join_room_info.is_some() && self.inner.enable_share_history_on_invite {
+            crate::room::shared_room_history::inviter_after_join(self, room_id).await
+        } else {
+            None
+        };
+        #[cfg(not(feature = "e2e-encryption"))]
+        let inviter = pre_join_room_info.as_ref().and_then(|_| None);
+
+        let base_room = self.base_client().room_joined(room_id, inviter.clone()).await?;
         let room = Room::new(self.clone(), base_room);
 
         if mark_as_dm {
@@ -2230,15 +2225,10 @@ impl Client {
         // on avoiding a race.
         #[cfg(feature = "e2e-encryption")]
         if self.inner.enable_share_history_on_invite
-            && let Some(inviter) =
-                pre_join_room_info.as_ref().and_then(|info| info.inviter_id.as_ref())
+            && let Some(inviter) = &inviter
         {
             crate::room::shared_room_history::maybe_accept_key_bundle(&room, inviter).await?;
         }
-
-        // Suppress "unused variable" and "unused field" lints
-        #[cfg(not(feature = "e2e-encryption"))]
-        let _ = pre_join_room_info.map(|i| i.inviter_id);
 
         Ok(room)
     }
@@ -2255,7 +2245,7 @@ impl Client {
         // See who invited us to this room, if anyone. Note we have to do this
         // before making the `/join` request, otherwise we could race against
         // the sync.
-        let pre_join_info = self.prepare_join_room_by_id(room_id).await;
+        let pre_join_info = self.prepare_join_room_by_id(room_id);
 
         let request = join_room_by_id::v3::Request::new(room_id.to_owned());
         let response = self.send(request).await?;
@@ -2282,7 +2272,7 @@ impl Client {
             Ok(room_id) => room_id,
             Err(room_alias) => &self.resolve_room_alias(room_alias).await?.room_id,
         };
-        let pre_join_info = self.prepare_join_room_by_id(room_id).await;
+        let pre_join_info = self.prepare_join_room_by_id(room_id);
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
         });
@@ -4819,10 +4809,6 @@ impl WeakClient {
 struct PreJoinRoomInfo {
     /// Changed for Dirac: the room these details are about.
     pub room_id: OwnedRoomId,
-    /// The user who invited us to the room, if any. Changed for Dirac: their
-    /// ID, from our own invite event, also when their member event is not
-    /// known here.
-    pub inviter_id: Option<OwnedUserId>,
 }
 
 // The http mocking library is not supported for wasm32

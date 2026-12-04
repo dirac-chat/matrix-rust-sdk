@@ -575,27 +575,15 @@ impl BaseClient {
 
         // Changed for Dirac: an invite accepted here is remembered whatever
         // state the room is in by now, for a sync can mark it joined at any
-        // point of this: the inviter of the invite as the store has it, so
-        // that one that replaced the invite looked at before the join
-        // counts, else the inviter read before the join. Without this, a key
-        // bundle from the inviter that arrives later is refused.
+        // point of this. `inviter` is who sent the invite the join accepted,
+        // as the homeserver said after the join. Without this, a key bundle
+        // from the inviter that arrives later is refused.
         #[cfg(feature = "e2e-encryption")]
         if known
-            && let Some(prepared) = &inviter
+            && let Some(inviter) = &inviter
             && let Some(olm_machine) = self.olm_machine().await.as_ref()
         {
             let _store_guard = self.state_store_lock().lock().await;
-            let invited_by = match self.session_meta() {
-                Some(meta) => self
-                    .state_store
-                    .get_member_event(room_id, &meta.user_id)
-                    .await?
-                    .and_then(|event| event.deserialize().ok())
-                    .filter(|event| *event.membership() == MembershipState::Invite)
-                    .map(|event| event.sender().to_owned()),
-                None => None,
-            };
-            let inviter = invited_by.as_ref().unwrap_or(prepared);
             olm_machine.store().store_room_pending_key_bundle(room_id, inviter).await?
         }
         #[cfg(not(feature = "e2e-encryption"))]
@@ -2306,36 +2294,6 @@ mod tests {
             Ok(Some(details)) = client.get_pending_key_bundle_details_for_room(room_id).await
         );
         assert_eq!(details.inviter, inviter);
-    }
-
-    // Changed for Dirac: an invite replaced while the join was on its way
-    // names its own inviter, not the one read before the join.
-    #[cfg(feature = "e2e-encryption")]
-    #[async_test]
-    async fn test_a_join_remembers_who_sent_the_invite_that_replaced_another() {
-        let user_id = user_id!("@alice:localhost");
-        let first = user_id!("@ingrid:localhost");
-        let second = user_id!("@oskar:localhost");
-        let room_id = room_id!("!reinvited:localhost");
-        let client = logged_in_base_client(Some(user_id)).await;
-        let f = EventFactory::new().room(room_id);
-
-        let mut sync_builder = SyncResponseBuilder::new();
-        for inviter in [first, second] {
-            sync_builder.clear();
-            let response = sync_builder
-                .add_invited_room(InvitedRoomBuilder::new(room_id).add_state_event(
-                    f.member(user_id).sender(inviter).membership(MembershipState::Invite),
-                ))
-                .build_sync_response();
-            client.receive_sync_response(response).await.unwrap();
-        }
-
-        client.room_joined(room_id, Some(first.to_owned())).await.unwrap();
-        assert_let!(
-            Ok(Some(details)) = client.get_pending_key_bundle_details_for_room(room_id).await
-        );
-        assert_eq!(details.inviter, second);
     }
 
     #[cfg(feature = "e2e-encryption")]
