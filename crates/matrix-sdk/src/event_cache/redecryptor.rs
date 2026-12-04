@@ -157,7 +157,7 @@ use tokio::sync::{
 use tokio_stream::wrappers::{
     BroadcastStream, UnboundedReceiverStream, errors::BroadcastStreamRecvError,
 };
-use tracing::{info, instrument, trace, warn};
+use tracing::{error, info, instrument, trace, warn};
 
 #[cfg(doc)]
 use super::RoomEventCache;
@@ -471,6 +471,31 @@ impl EventCacheInner {
         }
 
         timer!("Resolving UTDs");
+
+        // Dirac: what the decrypted events say was redacted is kept before
+        // any cache is changed or told of them.
+        if let Some(room) = self.client().ok().and_then(|client| client.get_room(room_id)) {
+            let rules = room.redaction_rules();
+            let mut targets = BTreeSet::new();
+            for resolved_utd in &resolved_utds {
+                matrix_sdk_base::store::redaction_targets::targets_of_json(
+                    resolved_utd.decrypted_event.event.json(),
+                    &rules,
+                    &mut targets,
+                );
+            }
+            if !targets.is_empty() {
+                let mut write =
+                    matrix_sdk_base::store::redaction_targets::RedactionTargetsWrite::default();
+                write.events.insert(room_id.to_owned(), targets);
+                room.client()
+                    .base_client()
+                    .redaction_targets()
+                    .record(write)
+                    .await
+                    .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?;
+            }
+        }
 
         let event_ids: BTreeSet<_> =
             resolved_utds.iter().map(|resolved_utd| resolved_utd.event_id.clone()).collect();
@@ -1436,7 +1461,24 @@ pub(super) async fn try_decrypt_in_place(event: &mut TimelineEvent, room: Option
             .decrypt_event(event.raw().cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None)
             .await
         {
-            Ok(decrypted) => *event = decrypted,
+            Ok(decrypted) => {
+                *event = decrypted;
+                // Dirac: what it says was redacted is kept before it is
+                // stored; one not kept leaves its room withheld for the run.
+                if let Err(error) = room
+                    .client()
+                    .base_client()
+                    .redaction_targets()
+                    .record_events(
+                        room.room_id(),
+                        &room.redaction_rules(),
+                        std::slice::from_ref(event),
+                    )
+                    .await
+                {
+                    error!(%error, "could not keep the redaction targets of a decrypted event");
+                }
+            }
             Err(e) => warn!(
                 "Failed to decrypt a bundled thread event we haven't tried to decrypt yet {e:?}"
             ),

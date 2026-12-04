@@ -545,6 +545,22 @@ impl SqliteStateStore {
             return Ok(());
         }
 
+        if from < 19 {
+            debug!("Upgrading database to version 19");
+            conn.with_immediate_transaction(move |txn| {
+                // Dirac: the table of pending redaction targets.
+                txn.execute_batch(include_str!(
+                    "../migrations/state_store/017_redaction_targets.sql"
+                ))?;
+                txn.set_db_version(19)
+            })
+            .await?;
+        }
+
+        if to == Some(19) {
+            return Ok(());
+        }
+
         Ok(())
     }
 
@@ -622,7 +638,7 @@ impl SqliteStateStore {
     /// Acquire a connection for executing write operations. Returns
     /// `StoreClosed` if closed.
     #[instrument(skip_all)]
-    async fn write(&self) -> Result<OwnedMutexGuard<SqliteAsyncConn>> {
+    pub(crate) async fn write(&self) -> Result<OwnedMutexGuard<SqliteAsyncConn>> {
         let write_conn = {
             let guard = self.connections.lock().await;
             let conns = guard.as_ref().ok_or(Error::StoreClosed)?;
@@ -1381,7 +1397,18 @@ impl StateStore for SqliteStateStore {
                     ambiguity_maps,
                     global_profiles,
                     unavailable_global_profiles,
+                    redaction_targets,
                 } = changes;
+
+                if !redaction_targets.is_empty() {
+                    this.write_redaction_targets(
+                        txn,
+                        &matrix_sdk_base::store::redaction_targets::RedactionTargetsWrite {
+                            events: redaction_targets,
+                            ..Default::default()
+                        },
+                    )?;
+                }
 
                 if let Some(sync_token) = sync_token {
                     let key = this.encode_state_store_data_key(StateStoreDataKey::SyncToken);
@@ -2706,6 +2733,14 @@ impl StateStore for SqliteStateStore {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         self.get_db_size().await
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: matrix_sdk_base::store::redaction_targets::RedactionTargetsRequest,
+    ) -> Result<matrix_sdk_base::store::redaction_targets::RedactionTargetsAnswer, Self::Error>
+    {
+        self.redaction_targets_request(request).await
     }
 
     async fn close(&self) -> Result<(), Self::Error> {

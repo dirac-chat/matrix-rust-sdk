@@ -82,6 +82,7 @@ pub(crate) mod ambiguity_map;
 mod avatar_cache;
 mod memory_store;
 pub mod migration_helpers;
+pub mod redaction_targets;
 mod send_queue;
 
 pub use avatar_cache::AvatarCache;
@@ -202,6 +203,8 @@ pub(crate) struct BaseStateStore {
     /// Whether this client is the only user of the store, see
     /// [`StoreConfig::exclusive_store_access`].
     exclusive_access: bool,
+    /// Dirac: the pending redaction targets, and the rooms they withhold.
+    pub(crate) redaction_targets: redaction_targets::RedactionTargets,
 }
 
 impl BaseStateStore {
@@ -220,6 +223,7 @@ impl BaseStateStore {
             broadcast::channel(500);
 
         Self {
+            redaction_targets: redaction_targets::RedactionTargets::new(inner.clone()),
             inner: SaveLockedStateStore::new(inner),
             session_meta: Default::default(),
             room_load_settings: Default::default(),
@@ -628,6 +632,12 @@ pub struct StateChanges {
     /// Saving a global profile for one of these users from
     /// [`StateChanges::global_profiles`] removes this mark.
     pub unavailable_global_profiles: BTreeMap<OwnedUserId, MilliSecondsSinceUnixEpoch>,
+
+    /// Dirac: the events this update learned were redacted, by room: what a
+    /// redaction redacts and the IDs of copies that arrive already redacted
+    /// ([`redaction_targets`]). Kept as pending targets in the same
+    /// transaction.
+    pub redaction_targets: BTreeMap<OwnedRoomId, BTreeSet<OwnedEventId>>,
 }
 
 impl StateChanges {

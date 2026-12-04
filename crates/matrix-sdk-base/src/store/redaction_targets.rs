@@ -1,0 +1,657 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+// Copyright 2026 Marduk Institute, LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pending redaction targets: the IDs of events this client learned were
+//! redacted, kept in the state store until a consumer (a local search
+//! index) acknowledges that it applied them.
+//!
+//! A target is written where the client learns of it, in the same state
+//! store transaction as what told it when there is one (a sync's
+//! [`StateChanges`](super::StateChanges)). A one-shot fetch has no such
+//! transaction: an intent naming its room is written before the request is
+//! sent and replaced by the targets of its response in one transaction. An
+//! intent left by an earlier run, whose response may have been lost, becomes
+//! an invalidation of its room.
+//!
+//! Only IDs are kept, never content. At most [`REDACTION_TARGETS_CAP`]
+//! targets are kept: past it, the room with the most has them replaced by
+//! one invalidation of the room, and when every room has one, everything is
+//! replaced by one invalidation of everything. A replacement always takes a
+//! fresh sequence number, so an acknowledgement of older targets never
+//! consumes it.
+//!
+//! [`RedactionTargets`] mirrors which rooms hold targets, in memory, for a
+//! reader that must withhold them: a room is published there before the
+//! write that records its targets can suspend, and released only once the
+//! store holds nothing for it.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+use matrix_sdk_common::deserialized_responses::TimelineEvent;
+use ruma::{
+    OwnedEventId, OwnedRoomId, RoomId, events::room::redaction::SyncRoomRedactionEvent,
+    room_version_rules::RedactionRules, serde::Raw,
+};
+use serde::{Deserialize, Serialize, de::IgnoredAny};
+use serde_json::value::RawValue;
+use tokio::sync::watch;
+
+use super::{DynStateStore, Result};
+
+/// The most targets kept, over all rooms.
+pub const REDACTION_TARGETS_CAP: usize = 100_000;
+
+/// What a pending target names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RedactionTargetKind {
+    /// One event of the room, redacted.
+    Event(OwnedEventId),
+    /// Everything of the room: its targets are not known one by one.
+    Room,
+    /// Everything of every room.
+    Everything,
+}
+
+/// A pending target, in the order it was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactionTarget {
+    /// Its place: acknowledged by it.
+    pub seq: u64,
+    /// The room, but for [`RedactionTargetKind::Everything`].
+    pub room_id: Option<OwnedRoomId>,
+    /// What it names.
+    pub kind: RedactionTargetKind,
+}
+
+/// What one transaction records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedactionTargetsWrite {
+    /// Redacted events, by room.
+    pub events: BTreeMap<OwnedRoomId, BTreeSet<OwnedEventId>>,
+    /// Rooms invalidated whole.
+    pub rooms: BTreeSet<OwnedRoomId>,
+    /// Everything invalidated.
+    pub everything: bool,
+    /// The intent these targets answer, deleted in the same transaction.
+    pub retire: Option<u64>,
+}
+
+impl RedactionTargetsWrite {
+    /// Whether it records nothing and retires nothing.
+    pub fn is_empty(&self) -> bool {
+        self.events.values().all(BTreeSet::is_empty)
+            && self.rooms.is_empty()
+            && !self.everything
+            && self.retire.is_none()
+    }
+
+    fn held(&self) -> impl Iterator<Item = &OwnedRoomId> {
+        self.events
+            .iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(room, _)| room)
+            .chain(&self.rooms)
+    }
+}
+
+/// A request to a store's table of pending targets.
+#[derive(Clone, Debug)]
+pub enum RedactionTargetsRequest {
+    /// Records in one transaction (answers [`RedactionTargetsAnswer::Done`]).
+    Record(RedactionTargetsWrite),
+    /// Writes an intent for a fetch from `room_id` about to be sent
+    /// (answers [`RedactionTargetsAnswer::Intent`]).
+    Begin {
+        /// The room fetched from.
+        room_id: OwnedRoomId,
+        /// What is fetched, for the logs.
+        operation: String,
+        /// The run writing it.
+        incarnation: String,
+    },
+    /// Turns every intent of another run into an invalidation of its room,
+    /// and answers the rooms held ([`RedactionTargetsAnswer::Held`]).
+    Load {
+        /// This run.
+        incarnation: String,
+    },
+    /// The first `limit` targets, in order, intents left out
+    /// ([`RedactionTargetsAnswer::Targets`]). A record that cannot be read
+    /// is replaced, in the same transaction, by an invalidation of its room
+    /// when the room can be read, else of everything.
+    Read {
+        /// How many at most.
+        limit: usize,
+    },
+    /// Deletes these targets, and answers the rooms still held
+    /// ([`RedactionTargetsAnswer::Held`]).
+    Acknowledge {
+        /// Their places.
+        seqs: Vec<u64>,
+    },
+}
+
+/// What a store answers to a [`RedactionTargetsRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedactionTargetsAnswer {
+    /// Recorded.
+    Done,
+    /// The intent's place.
+    Intent(u64),
+    /// The rooms that hold targets.
+    Held(HeldRooms),
+    /// Targets, in order.
+    Targets(Vec<RedactionTarget>),
+}
+
+/// The rooms a store holds targets for.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldRooms {
+    /// Rooms with a target or an invalidation.
+    pub rooms: BTreeSet<OwnedRoomId>,
+    /// Whether everything is invalidated.
+    pub everything: bool,
+}
+
+/// One kept record, as a store serializes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoredRedactionTarget {
+    /// A target.
+    Target(RedactionTargetKind),
+    /// A fetch from the room was sent by `incarnation`.
+    Intent {
+        /// What was fetched.
+        operation: String,
+        /// The run that sent it.
+        incarnation: String,
+    },
+}
+
+/// Which rooms a store holding these counts per room must invalidate whole
+/// to keep at most [`REDACTION_TARGETS_CAP`] targets: `Some(rooms)` takes
+/// the rooms with the most first; `None` means everything.
+pub fn redaction_targets_compaction<K>(
+    mut counts: Vec<(K, usize)>,
+    total: usize,
+) -> Option<Vec<K>> {
+    let mut total = total;
+    let mut rooms = Vec::new();
+    counts.sort_by(|a, b| b.1.cmp(&a.1));
+    for (room_id, count) in counts {
+        if total <= REDACTION_TARGETS_CAP {
+            break;
+        }
+        if count <= 1 {
+            return None;
+        }
+        total -= count - 1;
+        rooms.push(room_id);
+    }
+    if total > REDACTION_TARGETS_CAP { None } else { Some(rooms) }
+}
+
+/// Which rooms are withheld from a reader.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingRooms {
+    /// Rooms with targets not acknowledged.
+    pub rooms: HashSet<OwnedRoomId>,
+    /// Everything is.
+    pub everything: bool,
+}
+
+impl PendingRooms {
+    /// Whether `room_id` is withheld.
+    pub fn holds(&self, room_id: &RoomId) -> bool {
+        self.everything || self.rooms.contains(room_id)
+    }
+}
+
+#[derive(Default)]
+struct Mirror {
+    /// Counts publications.
+    generation: u64,
+    /// Each room published, with its last publication.
+    held: HashMap<OwnedRoomId, u64>,
+    everything: Option<u64>,
+    /// Rooms whose write failed: held for this run.
+    failed: HashSet<OwnedRoomId>,
+    failed_everything: bool,
+    loaded: bool,
+}
+
+impl Mirror {
+    /// Keeps what the store holds, and what was published after `since`
+    /// (its write may not be done).
+    fn reconcile(&mut self, since: u64, held: &HeldRooms) -> bool {
+        let before = self.held.len() + usize::from(self.everything.is_some());
+        self.held.retain(|room_id, at| held.rooms.contains(room_id) || *at > since);
+        for room_id in &held.rooms {
+            self.held.entry(room_id.clone()).or_insert(since);
+        }
+        if held.everything {
+            self.everything.get_or_insert(since);
+        } else if self.everything.is_some_and(|at| at <= since) {
+            self.everything = None;
+        }
+        before != self.held.len() + usize::from(self.everything.is_some())
+    }
+}
+
+/// The pending targets of a state store, and which rooms they withhold.
+#[derive(Clone)]
+pub struct RedactionTargets {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: Arc<DynStateStore>,
+    incarnation: String,
+    mirror: Mutex<Mirror>,
+    narrowed: AtomicU64,
+    changed: watch::Sender<u64>,
+}
+
+impl std::fmt::Debug for RedactionTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionTargets").field("incarnation", &self.inner.incarnation).finish()
+    }
+}
+
+impl RedactionTargets {
+    pub(crate) fn new(store: Arc<DynStateStore>) -> Self {
+        let incarnation = {
+            use std::hash::{BuildHasher, Hasher};
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
+            hasher.write_u64(now);
+            format!("{:016x}{now:016x}", hasher.finish())
+        };
+        Self {
+            inner: Arc::new(Inner {
+                store,
+                incarnation,
+                mirror: Mutex::default(),
+                narrowed: AtomicU64::new(0),
+                changed: watch::channel(0).0,
+            }),
+        }
+    }
+
+    /// Names this run: intents of another run are invalidations.
+    pub fn incarnation(&self) -> &str {
+        &self.inner.incarnation
+    }
+
+    /// Moves when what a reader may show narrows: a room newly withheld.
+    pub fn narrowings(&self) -> u64 {
+        self.inner.narrowed.load(Ordering::SeqCst)
+    }
+
+    /// Moves on every change of what is withheld.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.inner.changed.subscribe()
+    }
+
+    /// The rooms withheld, `None` until the store was read ([`Self::load`]).
+    pub fn pending(&self) -> Option<PendingRooms> {
+        let mirror = self.inner.mirror.lock().unwrap();
+        if !mirror.loaded {
+            return None;
+        }
+        let mut rooms: HashSet<OwnedRoomId> = mirror.held.keys().cloned().collect();
+        rooms.extend(mirror.failed.iter().cloned());
+        Some(PendingRooms {
+            rooms,
+            everything: mirror.everything.is_some() || mirror.failed_everything,
+        })
+    }
+
+    /// Withholds these rooms before what records them is written: the
+    /// publication's generation.
+    pub(crate) fn publish<'a>(
+        &self,
+        rooms: impl IntoIterator<Item = &'a OwnedRoomId>,
+        everything: bool,
+    ) -> u64 {
+        let mut mirror = self.inner.mirror.lock().unwrap();
+        mirror.generation += 1;
+        let generation = mirror.generation;
+        let mut narrowed = false;
+        for room_id in rooms {
+            narrowed |= mirror.held.insert(room_id.clone(), generation).is_none();
+        }
+        if everything {
+            narrowed |= mirror.everything.replace(generation).is_none();
+        }
+        if narrowed {
+            self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
+            self.inner.changed.send_modify(|n| *n += 1);
+        }
+        generation
+    }
+
+    /// Publishes what `changes` records, before the write.
+    pub(crate) fn publish_changes(&self, events: &BTreeMap<OwnedRoomId, BTreeSet<OwnedEventId>>) {
+        if events.values().any(|ids| !ids.is_empty()) {
+            self.publish(events.iter().filter(|(_, ids)| !ids.is_empty()).map(|(r, _)| r), false);
+        }
+    }
+
+    /// A write of these rooms' targets failed: they stay withheld for this
+    /// run.
+    pub(crate) fn failed<'a>(
+        &self,
+        rooms: impl IntoIterator<Item = &'a OwnedRoomId>,
+        everything: bool,
+    ) {
+        let mut mirror = self.inner.mirror.lock().unwrap();
+        mirror.failed.extend(rooms.into_iter().cloned());
+        mirror.failed_everything |= everything;
+        self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
+        self.inner.changed.send_modify(|n| *n += 1);
+    }
+
+    async fn ask(&self, request: RedactionTargetsRequest) -> Result<RedactionTargetsAnswer> {
+        self.inner.store.redaction_targets(request).await
+    }
+
+    /// Records in one transaction, withholding its rooms first. On a
+    /// failure they stay withheld.
+    pub async fn record(&self, write: RedactionTargetsWrite) -> Result<()> {
+        if write.is_empty() {
+            return Ok(());
+        }
+        self.publish(write.held(), write.everything);
+        match self.ask(RedactionTargetsRequest::Record(write.clone())).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.failed(write.held(), write.everything);
+                Err(error)
+            }
+        }
+    }
+
+    /// Records the targets these events of `room_id` carry.
+    pub async fn record_events(
+        &self,
+        room_id: &RoomId,
+        rules: &RedactionRules,
+        events: &[TimelineEvent],
+    ) -> Result<()> {
+        let ids = targets_of_events(events, rules);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut write = RedactionTargetsWrite::default();
+        write.events.insert(room_id.to_owned(), ids);
+        self.record(write).await
+    }
+
+    /// Writes an intent before a fetch from `room_id` is sent.
+    pub async fn begin(&self, room_id: &RoomId, operation: &str) -> Result<u64> {
+        match self
+            .ask(RedactionTargetsRequest::Begin {
+                room_id: room_id.to_owned(),
+                operation: operation.to_owned(),
+                incarnation: self.inner.incarnation.clone(),
+            })
+            .await?
+        {
+            RedactionTargetsAnswer::Intent(seq) => Ok(seq),
+            other => Err(super::StoreError::Backend(
+                format!("unexpected answer to an intent: {other:?}").into(),
+            )),
+        }
+    }
+
+    /// Replaces the intent by these targets its response carried, in one
+    /// transaction.
+    pub async fn finish(
+        &self,
+        intent: u64,
+        room_id: &RoomId,
+        targets: BTreeSet<OwnedEventId>,
+    ) -> Result<()> {
+        let mut write = RedactionTargetsWrite { retire: Some(intent), ..Default::default() };
+        if !targets.is_empty() {
+            write.events.insert(room_id.to_owned(), targets);
+        }
+        let recorded = self.record(write).await;
+        if recorded.is_err() {
+            // What the response carried is not written down: the room
+            // stays withheld for the run, and the intent left in the store
+            // invalidates it at the next start.
+            self.failed([&room_id.to_owned()], false);
+        }
+        recorded
+    }
+
+    /// Reads which rooms the store holds, turning another run's intents
+    /// into invalidations first. Nothing is readable before.
+    pub async fn load(&self) -> Result<()> {
+        let since = self.inner.mirror.lock().unwrap().generation;
+        let answer = self
+            .ask(RedactionTargetsRequest::Load { incarnation: self.inner.incarnation.clone() })
+            .await?;
+        let RedactionTargetsAnswer::Held(held) = answer else {
+            return Err(super::StoreError::Backend("unexpected answer to a load".into()));
+        };
+        {
+            let mut mirror = self.inner.mirror.lock().unwrap();
+            mirror.reconcile(since, &held);
+            mirror.loaded = true;
+        }
+        self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
+        self.inner.changed.send_modify(|n| *n += 1);
+        Ok(())
+    }
+
+    /// The first `limit` targets, in order.
+    pub async fn read(&self, limit: usize) -> Result<Vec<RedactionTarget>> {
+        match self.ask(RedactionTargetsRequest::Read { limit }).await? {
+            RedactionTargetsAnswer::Targets(targets) => Ok(targets),
+            other => Err(super::StoreError::Backend(
+                format!("unexpected answer to a read: {other:?}").into(),
+            )),
+        }
+    }
+
+    /// The consumer applied these targets: rooms with nothing left are
+    /// released.
+    pub async fn acknowledge(&self, seqs: Vec<u64>) -> Result<()> {
+        if seqs.is_empty() {
+            return Ok(());
+        }
+        let since = self.inner.mirror.lock().unwrap().generation;
+        let answer = self.ask(RedactionTargetsRequest::Acknowledge { seqs }).await?;
+        let RedactionTargetsAnswer::Held(held) = answer else {
+            return Err(super::StoreError::Backend(
+                "unexpected answer to an acknowledgement".into(),
+            ));
+        };
+        let changed = self.inner.mirror.lock().unwrap().reconcile(since, &held);
+        if changed {
+            self.inner.changed.send_modify(|n| *n += 1);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Peek {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    event_id: Option<OwnedEventId>,
+    unsigned: Option<PeekUnsigned>,
+}
+
+#[derive(Deserialize)]
+struct PeekUnsigned {
+    redacted_because: Option<IgnoredAny>,
+    #[serde(rename = "m.relations")]
+    relations: Option<PeekRelations>,
+}
+
+#[derive(Deserialize)]
+struct PeekRelations {
+    #[serde(rename = "m.replace")]
+    replace: Option<Box<RawValue>>,
+    #[serde(rename = "m.thread")]
+    thread: Option<PeekThread>,
+}
+
+#[derive(Deserialize)]
+struct PeekThread {
+    latest_event: Option<Box<RawValue>>,
+}
+
+/// The targets one event carries, its bundled events' included: what a
+/// redaction redacts, by the room's rules, and the ID of a copy that is
+/// already redacted.
+pub fn targets_of_json(json: &RawValue, rules: &RedactionRules, out: &mut BTreeSet<OwnedEventId>) {
+    targets_of_json_at(json, rules, out, 0);
+}
+
+fn targets_of_json_at(
+    json: &RawValue,
+    rules: &RedactionRules,
+    out: &mut BTreeSet<OwnedEventId>,
+    depth: usize,
+) {
+    let Ok(peek) = serde_json::from_str::<Peek>(json.get()) else {
+        return;
+    };
+    if peek.kind.as_deref() == Some("m.room.redaction")
+        && let Ok(redaction) =
+            Raw::<SyncRoomRedactionEvent>::from_json(json.to_owned()).deserialize()
+        && let Some(redacts) = redaction.redacts(rules)
+    {
+        out.insert(redacts.to_owned());
+    }
+    let Some(unsigned) = peek.unsigned else {
+        return;
+    };
+    if unsigned.redacted_because.is_some()
+        && let Some(event_id) = peek.event_id
+    {
+        out.insert(event_id);
+    }
+    // Bundles nest one level in practice; the bound keeps a hostile one
+    // from recursing far.
+    if depth >= 4 {
+        return;
+    }
+    if let Some(relations) = unsigned.relations {
+        if let Some(replace) = relations.replace {
+            targets_of_json_at(&replace, rules, out, depth + 1);
+        }
+        if let Some(latest) = relations.thread.and_then(|thread| thread.latest_event) {
+            targets_of_json_at(&latest, rules, out, depth + 1);
+        }
+    }
+}
+
+/// The targets of these events, in their delivered form (decrypted where
+/// they were).
+pub fn targets_of_events(
+    events: &[TimelineEvent],
+    rules: &RedactionRules,
+) -> BTreeSet<OwnedEventId> {
+    let mut out = BTreeSet::new();
+    for event in events {
+        targets_of_json(event.raw().json(), rules, &mut out);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use ruma::{owned_room_id, room_version_rules::RoomVersionRules};
+    use serde_json::json;
+
+    use super::*;
+
+    fn targets(value: serde_json::Value) -> BTreeSet<OwnedEventId> {
+        let raw = serde_json::value::to_raw_value(&value).unwrap();
+        let mut out = BTreeSet::new();
+        targets_of_json(&raw, &RoomVersionRules::V11.redaction, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_redaction_a_redacted_copy_and_a_bundled_redacted_edit_are_targets() {
+        let redaction = json!({
+            "type": "m.room.redaction", "event_id": "$r", "sender": "@a:x",
+            "origin_server_ts": 1, "content": { "redacts": "$gone" },
+        });
+        assert_eq!(targets(redaction), BTreeSet::from(["$gone".try_into().unwrap()]));
+
+        let copy = json!({
+            "type": "m.room.message", "event_id": "$copy", "sender": "@a:x",
+            "origin_server_ts": 1, "content": {},
+            "unsigned": { "redacted_because": { "type": "m.room.redaction" } },
+        });
+        assert_eq!(targets(copy), BTreeSet::from(["$copy".try_into().unwrap()]));
+
+        let bundled = json!({
+            "type": "m.room.message", "event_id": "$orig", "sender": "@a:x",
+            "origin_server_ts": 1, "content": { "body": "hi" },
+            "unsigned": { "m.relations": {
+                "m.replace": {
+                    "type": "m.room.message", "event_id": "$edit", "sender": "@a:x",
+                    "origin_server_ts": 2, "content": {},
+                    "unsigned": { "redacted_because": {} },
+                },
+                "m.thread": { "latest_event": {
+                    "type": "m.room.redaction", "event_id": "$r2", "sender": "@a:x",
+                    "origin_server_ts": 3, "content": { "redacts": "$reply" },
+                } },
+            } },
+        });
+        assert_eq!(
+            targets(bundled),
+            BTreeSet::from(["$edit".try_into().unwrap(), "$reply".try_into().unwrap()])
+        );
+
+        let plain = json!({
+            "type": "m.room.message", "event_id": "$p", "sender": "@a:x",
+            "origin_server_ts": 1, "content": { "body": "hi" },
+        });
+        assert!(targets(plain).is_empty());
+    }
+
+    #[test]
+    fn the_cap_takes_the_biggest_rooms_then_everything() {
+        let big = owned_room_id!("!big:x");
+        let small = owned_room_id!("!small:x");
+        let plan = redaction_targets_compaction(
+            vec![(small.clone(), 2), (big.clone(), REDACTION_TARGETS_CAP)],
+            REDACTION_TARGETS_CAP + 2,
+        );
+        assert_eq!(plan, Some(vec![big]));
+        // Every room has one: only everything at once is under the cap.
+        let ones: Vec<_> = (0..=REDACTION_TARGETS_CAP)
+            .map(|n| (OwnedRoomId::try_from(format!("!r{n}:x")).unwrap(), 1))
+            .collect();
+        assert_eq!(redaction_targets_compaction(ones, REDACTION_TARGETS_CAP + 1), None);
+        assert_eq!(redaction_targets_compaction(vec![(small, 3)], 3), Some(vec![]));
+    }
+}

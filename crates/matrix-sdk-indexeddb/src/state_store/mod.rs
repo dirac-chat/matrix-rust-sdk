@@ -63,6 +63,7 @@ use tracing::{debug, warn};
 use wasm_bindgen::JsValue;
 
 mod migrations;
+mod redaction_targets;
 
 pub use self::migrations::MigrationConflictStrategy;
 use self::migrations::{upgrade_inner_db, upgrade_meta_db};
@@ -187,6 +188,11 @@ mod keys {
     pub const GLOBAL_PROFILES: &str = "global_profiles";
     pub const UNAVAILABLE_GLOBAL_PROFILES: &str = "unavailable_global_profiles";
 
+    /// Dirac: pending redaction targets, by place.
+    pub const REDACTION_TARGETS: &str = "redaction_targets";
+    /// Dirac: the places of pending redaction targets, by room and event.
+    pub const REDACTION_TARGET_KEYS: &str = "redaction_target_keys";
+
     pub const CUSTOM: &str = "custom";
     pub const KV: &str = "kv";
 
@@ -209,6 +215,8 @@ mod keys {
         DEPENDENT_SEND_QUEUE,
         GLOBAL_PROFILES,
         UNAVAILABLE_GLOBAL_PROFILES,
+        REDACTION_TARGETS,
+        REDACTION_TARGET_KEYS,
         CUSTOM,
         KV,
     ];
@@ -893,6 +901,10 @@ impl_state_store!({
             stores.extend([keys::ROOM_STATE, keys::ROOM_INFOS]);
         }
 
+        if !changes.redaction_targets.is_empty() {
+            stores.extend([keys::REDACTION_TARGETS, keys::REDACTION_TARGET_KEYS, keys::KV]);
+        }
+
         if !changes.room_infos.is_empty() {
             stores.insert(keys::ROOM_INFOS);
         }
@@ -1229,6 +1241,17 @@ impl_state_store!({
                     }
                 }
             }
+        }
+
+        if !changes.redaction_targets.is_empty() {
+            self.write_redaction_targets(
+                &tx,
+                &matrix_sdk_base::store::redaction_targets::RedactionTargetsWrite {
+                    events: changes.redaction_targets.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
         }
 
         if !changes.unavailable_global_profiles.is_empty() {
@@ -2320,6 +2343,13 @@ impl_state_store!({
     #[allow(clippy::unused_async)]
     async fn get_size(&self) -> Result<Option<usize>> {
         Ok(None)
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: matrix_sdk_base::store::redaction_targets::RedactionTargetsRequest,
+    ) -> Result<matrix_sdk_base::store::redaction_targets::RedactionTargetsAnswer> {
+        self.redaction_targets_request(request).await
     }
 
     #[allow(clippy::unused_async)]

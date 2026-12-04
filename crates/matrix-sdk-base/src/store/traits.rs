@@ -63,6 +63,7 @@ use tokio::sync::{Mutex, MutexGuard};
 use super::{
     ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, QueueWedgeError,
     QueuedRequest, QueuedRequestKind, RoomLoadSettings, StateChanges, StoreError,
+    redaction_targets::{RedactionTargetsAnswer, RedactionTargetsRequest},
     send_queue::SentRequestKey,
 };
 use crate::{
@@ -589,6 +590,13 @@ pub trait StateStore: AsyncTraitDeps {
 
     /// Returns the size of the store in bytes, if known.
     async fn get_size(&self) -> Result<Option<usize>, Self::Error>;
+
+    /// Dirac: the table of pending redaction targets
+    /// (`super::redaction_targets`).
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error>;
 }
 
 #[cfg_attr(target_family = "wasm", async_trait(?Send))]
@@ -921,6 +929,13 @@ impl<T: StateStore> StateStore for &T {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         (*self).get_size().await
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error> {
+        (*self).redaction_targets(request).await
     }
 }
 
@@ -1258,6 +1273,13 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         self.deref().get_size().await
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error> {
+        self.deref().redaction_targets(request).await
     }
 }
 
@@ -1616,6 +1638,13 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         self.0.get_size().await.map_err(Into::into)
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error> {
+        self.0.redaction_targets(request).await.map_err(Into::into)
     }
 }
 
@@ -2019,6 +2048,13 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         self.store.get_size().await
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error> {
+        self.store.redaction_targets(request).await
     }
 }
 

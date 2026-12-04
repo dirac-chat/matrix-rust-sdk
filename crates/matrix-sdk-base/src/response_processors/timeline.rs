@@ -54,7 +54,18 @@ pub async fn build<'notification, 'e2ee>(
     let mut push_condition_room_ctx = get_push_room_context(context, room, room_info).await?;
     let room_id = room.room_id();
 
+    // Dirac: the redaction targets of the batch, from each event as it came
+    // and as it was decrypted, kept with the batch's other changes.
+    let target_rules = room_info.room_version_rules_or_default().redaction;
+    let mut targets = std::collections::BTreeSet::new();
+
     for raw_event in timeline_inputs.raw_events {
+        crate::store::redaction_targets::targets_of_json(
+            raw_event.json(),
+            &target_rules,
+            &mut targets,
+        );
+
         // Start by assuming we have a plaintext event. We'll replace it with a
         // decrypted or UTD event below if necessary.
         let mut timeline_event = TimelineEvent::from_plaintext_with_max_timestamp(raw_event, now);
@@ -162,8 +173,23 @@ pub async fn build<'notification, 'e2ee>(
             }
         }
 
+        crate::store::redaction_targets::targets_of_json(
+            timeline_event.raw().json(),
+            &target_rules,
+            &mut targets,
+        );
+
         // Finally, we have process the timeline event. We can collect it.
         timeline.events.push(timeline_event);
+    }
+
+    if !targets.is_empty() {
+        context
+            .state_changes
+            .redaction_targets
+            .entry(room_id.to_owned())
+            .or_default()
+            .extend(targets);
     }
 
     Ok(timeline)

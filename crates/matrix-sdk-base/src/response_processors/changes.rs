@@ -100,7 +100,18 @@ async fn save_changes(
     state_store_guard: &MutexGuard<'_, ()>,
     sync_token: Option<String>,
 ) -> Result<()> {
-    state_store.save_changes_with_guard(state_store_guard, &context.state_changes).await?;
+    // Dirac: the rooms whose redaction targets this writes are withheld
+    // before the write can suspend, and stay withheld if it fails.
+    let targets = &context.state_changes.redaction_targets;
+    state_store.redaction_targets.publish_changes(targets);
+    if let Err(error) =
+        state_store.save_changes_with_guard(state_store_guard, &context.state_changes).await
+    {
+        if targets.values().any(|ids| !ids.is_empty()) {
+            state_store.redaction_targets.failed(targets.keys(), false);
+        }
+        return Err(error.into());
+    }
 
     if let Some(sync_token) = sync_token {
         *state_store.sync_token.write().await = Some(sync_token);

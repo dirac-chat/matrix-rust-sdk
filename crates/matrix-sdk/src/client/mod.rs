@@ -4695,6 +4695,13 @@ impl Client {
     pub(crate) fn redaction_observer(&self) -> Option<Arc<dyn crate::room::RedactionObserver>> {
         self.inner.redaction_observer.read().unwrap().clone()
     }
+
+    /// The redaction targets this client keeps for a consumer such as a
+    /// local search index, and the rooms they withhold
+    /// (`matrix_sdk_base::store::redaction_targets`).
+    pub fn redaction_targets(&self) -> matrix_sdk_base::store::redaction_targets::RedactionTargets {
+        self.base_client().redaction_targets().clone()
+    }
 }
 
 /// Contains the disk size of the different stores, if known. It won't be

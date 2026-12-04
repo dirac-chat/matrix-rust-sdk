@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 mod attachment;
 mod beacon;
 mod beacon_info;
@@ -8,6 +9,7 @@ mod joined;
 mod left;
 mod notification_mode;
 mod pinned_events;
+mod redaction_targets;
 mod spaces;
 mod state_events;
 mod tags;

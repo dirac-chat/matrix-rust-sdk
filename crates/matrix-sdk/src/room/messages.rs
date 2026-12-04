@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -283,6 +284,22 @@ impl RelationsOptions {
     /// Converts this options object into a request, according to the filled
     /// parameters, and returns a canonicalized response.
     pub(super) async fn send(self, room: &Room, event: OwnedEventId) -> Result<Relations> {
+        // Dirac: the relations' redaction targets are kept before they are
+        // returned, so before a caller filters them (pinned events keep
+        // only some).
+        let intent = room.begin_redaction_capture("relations").await?;
+        let mut targets = std::collections::BTreeSet::new();
+        let fetched = self.fetch(room, event, &mut targets).await;
+        room.finish_redaction_capture(intent, targets).await?;
+        fetched
+    }
+
+    async fn fetch(
+        self,
+        room: &Room,
+        event: OwnedEventId,
+        targets: &mut std::collections::BTreeSet<OwnedEventId>,
+    ) -> Result<Relations> {
         macro_rules! fill_params {
             ($request:expr) => {
                 assign! { $request, {
@@ -333,6 +350,15 @@ impl RelationsOptions {
             }
         };
 
+        let rules = room.redaction_rules();
+        for event in &chunk {
+            matrix_sdk_base::store::redaction_targets::targets_of_json(
+                event.json(),
+                &rules,
+                targets,
+            );
+        }
+
         let push_ctx = room.push_context().await?;
         let chunk = join_all(chunk.into_iter().map(|ev| {
             // Cast safety: an `AnyMessageLikeEvent` is a subset of an
@@ -340,6 +366,8 @@ impl RelationsOptions {
             room.try_decrypt_event(ev.cast(), push_ctx.as_ref())
         }))
         .await;
+        targets
+            .extend(matrix_sdk_base::store::redaction_targets::targets_of_events(&chunk, &rules));
 
         Ok(Relations {
             chunk,

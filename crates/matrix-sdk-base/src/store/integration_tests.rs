@@ -39,7 +39,7 @@ use ruma::{
         },
         tag::{TagInfo, TagName, Tags, UserTagName},
     },
-    mxc_uri, owned_event_id, owned_mxc_uri,
+    mxc_uri, owned_event_id, owned_mxc_uri, owned_room_id,
     presence::PresenceState,
     profile::{ProfileFieldName, UserProfileChanges, UserProfileUpdate},
     push::Ruleset,
@@ -153,6 +153,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_global_profiles_bulk_loading(&self) -> TestResult;
     /// Test missing global profiles inc tracking unavailable ones.
     async fn test_missing_global_profiles(&self) -> TestResult;
+    /// Dirac: test the table of pending redaction targets.
+    async fn test_redaction_targets(&self) -> TestResult;
 }
 
 impl StateStoreIntegrationTests for DynStateStore {
@@ -2741,6 +2743,111 @@ impl StateStoreIntegrationTests for DynStateStore {
         Ok(())
     }
 
+    async fn test_redaction_targets(&self) -> TestResult {
+        use crate::store::redaction_targets::{
+            HeldRooms, RedactionTargetKind as Kind, RedactionTargetsAnswer as Answer,
+            RedactionTargetsRequest as Request, RedactionTargetsWrite,
+        };
+
+        let room_a = owned_room_id!("!a:localhost");
+        let room_b = owned_room_id!("!b:localhost");
+        let held = |answer: Answer| match answer {
+            Answer::Held(held) => held,
+            other => panic!("not held: {other:?}"),
+        };
+        let read = |answer: Answer| match answer {
+            Answer::Targets(targets) => targets,
+            other => panic!("not targets: {other:?}"),
+        };
+
+        // Given nothing, nothing is held.
+        let first =
+            held(self.redaction_targets(Request::Load { incarnation: "one".into() }).await?);
+        assert_eq!(first, HeldRooms::default());
+
+        // A sync's targets are written with its changes, once each.
+        let mut changes = StateChanges::default();
+        changes
+            .redaction_targets
+            .entry(room_a.clone())
+            .or_default()
+            .extend([owned_event_id!("$1"), owned_event_id!("$2")]);
+        self.save_changes(&changes).await?;
+        self.save_changes(&changes).await?;
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].room_id.as_ref(), Some(&room_a));
+        assert_eq!(targets[0].kind, Kind::Event(owned_event_id!("$1")));
+        assert!(targets[0].seq < targets[1].seq);
+
+        // An intent is no target, and is retired with its fetch's targets.
+        let Answer::Intent(intent) = self
+            .redaction_targets(Request::Begin {
+                room_id: room_b.clone(),
+                operation: "messages".into(),
+                incarnation: "one".into(),
+            })
+            .await?
+        else {
+            panic!("no intent");
+        };
+        assert_eq!(read(self.redaction_targets(Request::Read { limit: 10 }).await?).len(), 2);
+        let mut write = RedactionTargetsWrite { retire: Some(intent), ..Default::default() };
+        write.events.entry(room_b.clone()).or_default().insert(owned_event_id!("$3"));
+        self.redaction_targets(Request::Record(write)).await?;
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
+        assert_eq!(targets.len(), 3);
+
+        // An intent of an earlier run becomes an invalidation of its room,
+        // placed after everything; one of this run stays an intent.
+        let Answer::Intent(_lost) = self
+            .redaction_targets(Request::Begin {
+                room_id: room_b.clone(),
+                operation: "context".into(),
+                incarnation: "one".into(),
+            })
+            .await?
+        else {
+            panic!("no intent");
+        };
+        let Answer::Intent(_own) = self
+            .redaction_targets(Request::Begin {
+                room_id: room_a.clone(),
+                operation: "event".into(),
+                incarnation: "two".into(),
+            })
+            .await?
+        else {
+            panic!("no intent");
+        };
+        let after =
+            held(self.redaction_targets(Request::Load { incarnation: "two".into() }).await?);
+        assert_eq!(after.rooms, [room_a.clone(), room_b.clone()].into_iter().collect());
+        assert!(!after.everything);
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
+        assert_eq!(targets.len(), 3, "the room's targets were replaced: {targets:?}");
+        let last = targets.last().unwrap();
+        assert_eq!((last.room_id.as_ref(), &last.kind), (Some(&room_b), &Kind::Room));
+
+        // Acknowledged, a room is held no more.
+        let seqs = vec![targets[0].seq, targets[1].seq];
+        let left = held(self.redaction_targets(Request::Acknowledge { seqs }).await?);
+        assert_eq!(left.rooms, [room_b.clone()].into_iter().collect());
+
+        // An invalidation of everything is held as such, after the rest.
+        self.redaction_targets(Request::Record(RedactionTargetsWrite {
+            everything: true,
+            ..Default::default()
+        }))
+        .await?;
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
+        assert_eq!(targets.last().unwrap().kind, Kind::Everything);
+        let seqs = targets.iter().map(|t| t.seq).collect();
+        let left = held(self.redaction_targets(Request::Acknowledge { seqs }).await?);
+        assert_eq!(left, HeldRooms::default());
+        Ok(())
+    }
+
     async fn test_missing_global_profiles(&self) -> TestResult {
         // Given four users without any stored global profiles.
         let alice = user_id!("@alice:localhost");
@@ -3046,6 +3153,12 @@ macro_rules! statestore_integration_tests {
             async fn test_global_profiles_bulk_loading() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_global_profiles_bulk_loading().await
+            }
+
+            #[async_test]
+            async fn test_redaction_targets() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_redaction_targets().await
             }
 
             #[async_test]

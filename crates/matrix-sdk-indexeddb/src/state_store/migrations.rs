@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -52,7 +53,7 @@ use super::{
 };
 use crate::IndexeddbStateStoreError;
 
-const CURRENT_DB_VERSION: u32 = 16;
+const CURRENT_DB_VERSION: u32 = 17;
 const CURRENT_META_DB_VERSION: u32 = 2;
 
 /// Sometimes Migrations can't proceed without having to drop existing data.
@@ -257,6 +258,9 @@ pub async fn upgrade_inner_db(
             }
             if old_version < 16 {
                 db = migrate_to_v16(db).await?;
+            }
+            if old_version < 17 {
+                db = migrate_to_v17(db).await?;
             }
         }
 
@@ -864,6 +868,16 @@ async fn migrate_to_v16(db: Database) -> Result<Database> {
         data: Default::default(),
     };
     apply_migration(db, 16, migration).await
+}
+
+/// Dirac: create the object stores of pending redaction targets.
+async fn migrate_to_v17(db: Database) -> Result<Database> {
+    let migration = OngoingMigration {
+        drop_stores: Default::default(),
+        create_stores: [keys::REDACTION_TARGETS, keys::REDACTION_TARGET_KEYS].into_iter().collect(),
+        data: Default::default(),
+    };
+    apply_migration(db, 17, migration).await
 }
 
 #[cfg(all(test, target_family = "wasm"))]

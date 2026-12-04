@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -30,6 +31,8 @@ mod error;
 mod event_cache_store;
 #[cfg(feature = "media-store")]
 mod media_store;
+#[cfg(feature = "state-store")]
+mod redaction_targets;
 #[cfg(feature = "state-store")]
 mod state_store;
 mod utils;

@@ -569,6 +569,40 @@ impl SendQueue {
         self.data().global_update_sender.subscribe()
     }
 
+    /// Dirac, for tests: the next `count` reads of the rooms with unsent
+    /// requests fail as the store failing would ([`Self::local_echoes`],
+    /// [`Self::waiting_redactions`]).
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_reads(&self, count: usize) {
+        self.data().failing_reads.store(count, Ordering::SeqCst);
+    }
+
+    /// Dirac: the rooms with unsent requests, as the store has them.
+    async fn rooms_with_unsent_requests(&self) -> Result<Vec<OwnedRoomId>, RoomSendQueueError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let failing = &self.data().failing_reads;
+            let mut left = failing.load(Ordering::SeqCst);
+            while left > 0 {
+                match failing.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {
+                        return Err(RoomSendQueueStorageError::StateStoreError(
+                            StoreError::Backend("failed on purpose by a test".into()),
+                        )
+                        .into());
+                    }
+                    Err(now) => left = now,
+                }
+            }
+        }
+        Ok(self
+            .client
+            .state_store()
+            .load_rooms_with_unsent_requests()
+            .await
+            .map_err(RoomSendQueueStorageError::StateStoreError)?)
+    }
+
     /// Get local echoes from all room send queues.
     ///
     /// Changed for Dirac: a failure to read which rooms have requests is an
@@ -577,12 +611,7 @@ impl SendQueue {
     pub async fn local_echoes(
         &self,
     ) -> Result<BTreeMap<OwnedRoomId, Vec<LocalEcho>>, RoomSendQueueError> {
-        let room_ids = self
-            .client
-            .state_store()
-            .load_rooms_with_unsent_requests()
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+        let room_ids = self.rooms_with_unsent_requests().await?;
 
         let mut local_echoes: BTreeMap<OwnedRoomId, Vec<LocalEcho>> = BTreeMap::new();
 
@@ -597,11 +626,66 @@ impl SendQueue {
         Ok(local_echoes)
     }
 
+    /// Dirac: every redaction the queue holds, queued itself or waiting for
+    /// the event it redacts to be sent (a dependent request). What it
+    /// redacts is named once known: a dependent one names its parent's event
+    /// once the parent was sent, and nothing before. A failure to read is an
+    /// error, never an empty list.
+    pub async fn waiting_redactions(&self) -> Result<Vec<WaitingRedaction>, RoomSendQueueError> {
+        let store = self.client.state_store();
+        let room_ids = self.rooms_with_unsent_requests().await?;
+        let mut waiting = Vec::new();
+        for room_id in room_ids {
+            for queued in store
+                .load_send_queue_requests(&room_id)
+                .await
+                .map_err(RoomSendQueueStorageError::StateStoreError)?
+            {
+                if let QueuedRequestKind::Redaction { redacts, .. } = queued.kind {
+                    waiting.push(WaitingRedaction {
+                        room_id: room_id.clone(),
+                        transaction_id: queued.transaction_id,
+                        redacts: Some(redacts),
+                    });
+                }
+            }
+            for dependent in store
+                .load_dependent_queued_requests(&room_id)
+                .await
+                .map_err(RoomSendQueueStorageError::StateStoreError)?
+            {
+                if let DependentQueuedRequestKind::RedactEventWithReason { .. } = dependent.kind {
+                    let redacts = match dependent.parent_key {
+                        Some(SentRequestKey::Event { event_id, .. }) => Some(event_id),
+                        _ => None,
+                    };
+                    waiting.push(WaitingRedaction {
+                        room_id: room_id.clone(),
+                        transaction_id: dependent.own_transaction_id.into(),
+                        redacts,
+                    });
+                }
+            }
+        }
+        Ok(waiting)
+    }
+
     /// A subscriber to the enablement status (enabled or disabled) of the send
     /// queue, along with useful errors.
     pub fn subscribe_errors(&self) -> broadcast::Receiver<SendQueueRoomError> {
         self.data().error_sender.subscribe()
     }
+}
+
+/// Dirac: a redaction the send queue holds ([`SendQueue::waiting_redactions`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitingRedaction {
+    /// Its room.
+    pub room_id: OwnedRoomId,
+    /// Its transaction ID, under which it is sent.
+    pub transaction_id: OwnedTransactionId,
+    /// What it redacts, once known.
+    pub redacts: Option<OwnedEventId>,
 }
 
 /// Metadata about a thumbnail needed when pushing media uploads to the send
@@ -671,6 +755,11 @@ pub(super) struct SendQueueData {
 
     /// Task watching for the session getting a working access token again.
     session_change_task: OnceLock<BackgroundTaskHandle>,
+
+    /// Dirac, for tests: how many of the next reads of the rooms with
+    /// unsent requests fail ([`SendQueue::fail_next_reads`]).
+    #[cfg(any(test, feature = "testing"))]
+    failing_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl SendQueueData {
@@ -687,6 +776,8 @@ impl SendQueueData {
             is_dropping: Arc::new(false.into()),
             report_media_upload_progress: Arc::new(false.into()),
             session_change_task: OnceLock::new(),
+            #[cfg(any(test, feature = "testing"))]
+            failing_reads: Default::default(),
         }
     }
 }
@@ -4329,6 +4420,84 @@ mod tests {
         SessionChange,
         test_utils::{logged_in_client, mocks::MatrixMockServer},
     };
+
+    /// Dirac: a redaction depending on an event being sent is listed, and
+    /// names the event once the event was sent.
+    #[async_test]
+    async fn test_waiting_redactions_include_dependent_ones() {
+        let client = logged_in_client(None).await;
+        let room_id = room_id!("!waiting:localhost");
+        let store = client.state_store();
+        let parent = TransactionId::new();
+        store
+            .save_send_queue_request(
+                room_id,
+                parent.clone(),
+                MilliSecondsSinceUnixEpoch::now(),
+                SerializableEventContent::new(&RoomMessageEventContent::text_plain("hi").into())
+                    .unwrap()
+                    .into(),
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .save_send_queue_request(
+                room_id,
+                TransactionId::new(),
+                MilliSecondsSinceUnixEpoch::now(),
+                matrix_sdk_base::store::QueuedRequestKind::Redaction {
+                    redacts: event_id!("$sent").to_owned(),
+                    reason: None,
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        let child = ChildTransactionId::new();
+        store
+            .save_dependent_queued_request(
+                room_id,
+                &parent,
+                child.clone(),
+                MilliSecondsSinceUnixEpoch::now(),
+                DependentQueuedRequestKind::RedactEventWithReason { reason: None },
+            )
+            .await
+            .unwrap();
+
+        let waiting = client.send_queue().waiting_redactions().await.unwrap();
+        assert_eq!(waiting.len(), 2);
+        assert!(waiting.iter().any(|w| w.redacts.as_deref() == Some(event_id!("$sent"))));
+        let dependent = waiting.iter().find(|w| *w.transaction_id == *child).unwrap();
+        assert_eq!(dependent.redacts, None);
+
+        store
+            .mark_dependent_queued_requests_as_ready(
+                room_id,
+                &parent,
+                matrix_sdk_base::store::SentRequestKey::Event {
+                    event_id: event_id!("$parent").to_owned(),
+                    event: ruma::serde::Raw::new(&AnyMessageLikeEventContent::RoomMessage(
+                        RoomMessageEventContent::text_plain("hi"),
+                    ))
+                    .unwrap(),
+                    event_type: "m.room.message".to_owned(),
+                },
+            )
+            .await
+            .unwrap();
+        let waiting = client.send_queue().waiting_redactions().await.unwrap();
+        let dependent = waiting.iter().find(|w| *w.transaction_id == *child).unwrap();
+        assert_eq!(dependent.redacts.as_deref(), Some(event_id!("$parent")));
+
+        // A store that cannot be read is an error, never an empty list; read
+        // again, it lists them.
+        client.send_queue().fail_next_reads(2);
+        assert!(client.send_queue().waiting_redactions().await.is_err());
+        assert!(client.send_queue().local_echoes().await.is_err());
+        assert_eq!(client.send_queue().waiting_redactions().await.unwrap().len(), 2);
+    }
 
     #[test]
     fn test_canonicalize_dependent_events_created_at() {

@@ -44,6 +44,11 @@ use super::{
     DependentQueuedRequest, DependentQueuedRequestKind, QueuedRequestKind, Result,
     RetentionConfigurationResponse, RoomInfo, RoomLoadSettings, StateChanges, StateStore,
     StoreError, SupportedVersionsResponse, WellKnownResponse,
+    redaction_targets::{
+        HeldRooms, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind,
+        RedactionTargetsAnswer, RedactionTargetsRequest, RedactionTargetsWrite,
+        StoredRedactionTarget, redaction_targets_compaction,
+    },
     send_queue::{ChildTransactionId, QueuedRequest, SentRequestKey},
     traits::ComposerDraft,
 };
@@ -99,6 +104,181 @@ struct MemoryStoreInner {
     unavailable_global_profiles: HashMap<OwnedUserId, MilliSecondsSinceUnixEpoch>,
     homeserver_capabilities: Option<TtlValue<Capabilities>>,
     retention_configuration: Option<TtlValue<RetentionConfigurationResponse>>,
+    redaction_targets: MemoryRedactionTargets,
+}
+
+/// Dirac: the pending redaction targets (`super::redaction_targets`).
+#[derive(Debug, Default)]
+struct MemoryRedactionTargets {
+    next: u64,
+    rows: BTreeMap<u64, (Option<OwnedRoomId>, StoredRedactionTarget)>,
+    events: HashMap<(OwnedRoomId, OwnedEventId), u64>,
+}
+
+impl MemoryRedactionTargets {
+    fn push(&mut self, room_id: Option<OwnedRoomId>, row: StoredRedactionTarget) -> u64 {
+        self.next += 1;
+        self.rows.insert(self.next, (room_id, row));
+        self.next
+    }
+
+    fn remove(&mut self, seq: u64) {
+        if let Some((
+            Some(room_id),
+            StoredRedactionTarget::Target(RedactionTargetKind::Event(id)),
+        )) = self.rows.remove(&seq)
+        {
+            self.events.remove(&(room_id, id));
+        }
+    }
+
+    fn targets(&self) -> impl Iterator<Item = (&u64, &Option<OwnedRoomId>, &RedactionTargetKind)> {
+        self.rows.iter().filter_map(|(seq, (room_id, row))| match row {
+            StoredRedactionTarget::Target(kind) => Some((seq, room_id, kind)),
+            StoredRedactionTarget::Intent { .. } => None,
+        })
+    }
+
+    /// Replaces the room's targets by one invalidation of it, with a fresh
+    /// place.
+    fn invalidate(&mut self, room_id: &OwnedRoomId) {
+        let seqs: Vec<u64> = self
+            .targets()
+            .filter(|(_, room, _)| room.as_ref() == Some(room_id))
+            .map(|(seq, _, _)| *seq)
+            .collect();
+        for seq in seqs {
+            self.remove(seq);
+        }
+        self.push(Some(room_id.clone()), StoredRedactionTarget::Target(RedactionTargetKind::Room));
+    }
+
+    fn invalidate_everything(&mut self) {
+        let seqs: Vec<u64> = self.targets().map(|(seq, _, _)| *seq).collect();
+        for seq in seqs {
+            self.remove(seq);
+        }
+        self.push(None, StoredRedactionTarget::Target(RedactionTargetKind::Everything));
+    }
+
+    fn write(&mut self, write: &RedactionTargetsWrite) {
+        for (room_id, ids) in &write.events {
+            for id in ids {
+                let key = (room_id.clone(), id.clone());
+                if !self.events.contains_key(&key) {
+                    let seq = self.push(
+                        Some(room_id.clone()),
+                        StoredRedactionTarget::Target(RedactionTargetKind::Event(id.clone())),
+                    );
+                    self.events.insert(key, seq);
+                }
+            }
+        }
+        for room_id in &write.rooms {
+            self.invalidate(room_id);
+        }
+        if write.everything {
+            self.invalidate_everything();
+        }
+        if let Some(intent) = write.retire
+            && matches!(self.rows.get(&intent), Some((_, StoredRedactionTarget::Intent { .. })))
+        {
+            self.rows.remove(&intent);
+        }
+        self.compact();
+    }
+
+    fn compact(&mut self) {
+        let total = self.targets().count();
+        if total <= REDACTION_TARGETS_CAP {
+            return;
+        }
+        let mut counts: HashMap<OwnedRoomId, usize> = HashMap::new();
+        for (_, room_id, _) in self.targets() {
+            if let Some(room_id) = room_id {
+                *counts.entry(room_id.clone()).or_default() += 1;
+            }
+        }
+        match redaction_targets_compaction(counts.into_iter().collect(), total) {
+            Some(rooms) => {
+                for room_id in rooms {
+                    self.invalidate(&room_id);
+                }
+            }
+            None => self.invalidate_everything(),
+        }
+    }
+
+    fn held(&self) -> HeldRooms {
+        let mut held = HeldRooms::default();
+        for (_, room_id, kind) in self.targets() {
+            match (room_id, kind) {
+                (_, RedactionTargetKind::Everything) | (None, _) => held.everything = true,
+                (Some(room_id), _) => {
+                    held.rooms.insert(room_id.clone());
+                }
+            }
+        }
+        held
+    }
+
+    fn answer(&mut self, request: RedactionTargetsRequest) -> RedactionTargetsAnswer {
+        match request {
+            RedactionTargetsRequest::Record(write) => {
+                self.write(&write);
+                RedactionTargetsAnswer::Done
+            }
+            RedactionTargetsRequest::Begin { room_id, operation, incarnation } => {
+                RedactionTargetsAnswer::Intent(
+                    self.push(
+                        Some(room_id),
+                        StoredRedactionTarget::Intent { operation, incarnation },
+                    ),
+                )
+            }
+            RedactionTargetsRequest::Load { incarnation } => {
+                let stale: Vec<(u64, Option<OwnedRoomId>)> = self
+                    .rows
+                    .iter()
+                    .filter_map(|(seq, (room_id, row))| match row {
+                        StoredRedactionTarget::Intent { incarnation: of, .. }
+                            if *of != incarnation =>
+                        {
+                            Some((*seq, room_id.clone()))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                for (seq, room_id) in stale {
+                    self.rows.remove(&seq);
+                    match room_id {
+                        Some(room_id) => self.invalidate(&room_id),
+                        None => self.invalidate_everything(),
+                    }
+                }
+                self.compact();
+                RedactionTargetsAnswer::Held(self.held())
+            }
+            RedactionTargetsRequest::Read { limit } => RedactionTargetsAnswer::Targets(
+                self.targets()
+                    .take(limit)
+                    .map(|(seq, room_id, kind)| RedactionTarget {
+                        seq: *seq,
+                        room_id: room_id.clone(),
+                        kind: kind.clone(),
+                    })
+                    .collect(),
+            ),
+            RedactionTargetsRequest::Acknowledge { seqs } => {
+                for seq in seqs {
+                    if matches!(self.rows.get(&seq), Some((_, StoredRedactionTarget::Target(_)))) {
+                        self.remove(seq);
+                    }
+                }
+                RedactionTargetsAnswer::Held(self.held())
+            }
+        }
+    }
 }
 
 /// In-memory, non-persistent implementation of the `StateStore`.
@@ -603,6 +783,13 @@ impl StateStore for MemoryStore {
                 .iter()
                 .map(|(user_id, created_at)| (user_id.clone(), *created_at)),
         );
+
+        if !changes.redaction_targets.is_empty() {
+            inner.redaction_targets.write(&RedactionTargetsWrite {
+                events: changes.redaction_targets.clone(),
+                ..Default::default()
+            });
+        }
 
         debug!("Saved changes in {:?}", now.elapsed());
 
@@ -1221,6 +1408,13 @@ impl StateStore for MemoryStore {
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
         Ok(None)
+    }
+
+    async fn redaction_targets(
+        &self,
+        request: RedactionTargetsRequest,
+    ) -> Result<RedactionTargetsAnswer, Self::Error> {
+        Ok(self.inner.write().unwrap().redaction_targets.answer(request))
     }
 }
 

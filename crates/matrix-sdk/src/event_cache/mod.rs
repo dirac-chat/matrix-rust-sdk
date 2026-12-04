@@ -188,6 +188,10 @@ pub enum EventCacheError {
     /// could not be saved with the room's info.
     #[error("the unread counts of the read receipts could not be saved: {0}")]
     ReadReceiptsNotSaved(Arc<matrix_sdk_base::StoreError>),
+
+    /// Dirac: the redaction targets of decrypted events could not be kept.
+    #[error("the redaction targets could not be kept: {0}")]
+    RedactionTargets(Arc<matrix_sdk_base::StoreError>),
 }
 
 /// A result using the [`EventCacheError`].

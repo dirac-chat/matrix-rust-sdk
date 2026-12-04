@@ -17,7 +17,7 @@
 
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     ops::Deref,
     sync::Arc,
@@ -49,7 +49,10 @@ use matrix_sdk_base::{
     },
     media::{MediaThumbnailSettings, store::IgnoreMediaRetentionPolicy},
     serde_helpers::extract_relation,
-    store::{StateStoreExt, ThreadSubscriptionStatus},
+    store::{
+        StateStoreExt, ThreadSubscriptionStatus,
+        redaction_targets::{targets_of_events, targets_of_json},
+    },
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::{crypto::RoomEventDecryptionResult, deserialized_responses::EncryptionInfo};
@@ -622,20 +625,86 @@ impl Room {
     pub async fn messages(&self, options: MessagesOptions) -> Result<Messages> {
         let room_id = self.inner.room_id();
         let request = options.into_request(room_id);
-        let http_response = self.client.send(request).await?;
+        // Dirac: the page's redaction targets are kept before it is
+        // returned, so before anything filters it or advances a token.
+        let intent = self.begin_redaction_capture("messages").await?;
+        let mut targets = BTreeSet::new();
+        let fetched = async {
+            let http_response = self.client.send(request).await?;
+            let rules = self.redaction_rules();
+            for event in &http_response.chunk {
+                targets_of_json(event.json(), &rules, &mut targets);
+            }
 
-        let push_ctx = self.push_context().await?;
-        let chunk = join_all(
-            http_response.chunk.into_iter().map(|ev| self.try_decrypt_event(ev, push_ctx.as_ref())),
-        )
+            let push_ctx = self.push_context().await?;
+            let chunk = join_all(
+                http_response
+                    .chunk
+                    .into_iter()
+                    .map(|ev| self.try_decrypt_event(ev, push_ctx.as_ref())),
+            )
+            .await;
+            targets.extend(targets_of_events(&chunk, &rules));
+
+            Ok(Messages {
+                start: http_response.start,
+                end: http_response.end,
+                chunk,
+                state: http_response.state,
+            })
+        }
         .await;
+        self.finish_redaction_capture(intent, targets).await?;
+        fetched
+    }
 
-        Ok(Messages {
-            start: http_response.start,
-            end: http_response.end,
-            chunk,
-            state: http_response.state,
-        })
+    /// Dirac: a fetch from this room that the SDK does not make itself,
+    /// written down as the SDK's own fetches are: an intent before it is
+    /// sent, then, in its place and before the response is returned, the
+    /// redaction targets `extract` finds in the response. A store error
+    /// is an error, and the fetch is not sent when the intent cannot be
+    /// written.
+    pub async fn capture_redaction_targets<T, E>(
+        &self,
+        operation: &str,
+        fetch: impl Future<Output = std::result::Result<T, E>>,
+        extract: impl FnOnce(&T, &ruma::room_version_rules::RedactionRules, &mut BTreeSet<OwnedEventId>),
+    ) -> Result<std::result::Result<T, E>> {
+        let intent = self.begin_redaction_capture(operation).await?;
+        let fetched = fetch.await;
+        let mut targets = BTreeSet::new();
+        if let Ok(value) = &fetched {
+            extract(value, &self.redaction_rules(), &mut targets);
+        }
+        self.finish_redaction_capture(intent, targets).await?;
+        Ok(fetched)
+    }
+
+    /// Dirac: the room's rules for what a redaction redacts.
+    pub(crate) fn redaction_rules(&self) -> ruma::room_version_rules::RedactionRules {
+        self.clone_info().room_version_rules_or_default().redaction
+    }
+
+    /// Dirac: writes, before a fetch from this room is sent, that it was:
+    /// a run that stops before its answer was kept leaves the room
+    /// invalidated (`matrix_sdk_base::store::redaction_targets`).
+    async fn begin_redaction_capture(&self, operation: &str) -> Result<u64> {
+        Ok(self.client.base_client().redaction_targets().begin(self.room_id(), operation).await?)
+    }
+
+    /// Dirac: replaces the intent by the redaction targets the fetch
+    /// returned, in one transaction, before it is returned.
+    async fn finish_redaction_capture(
+        &self,
+        intent: u64,
+        targets: BTreeSet<OwnedEventId>,
+    ) -> Result<()> {
+        Ok(self
+            .client
+            .base_client()
+            .redaction_targets()
+            .finish(intent, self.room_id(), targets)
+            .await?)
     }
 
     /// Register a handler for events of a specific type, within this room.
@@ -865,11 +934,23 @@ impl Room {
         let request =
             get_room_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned());
 
-        let raw_event = self.client.send(request).with_request_config(request_config).await?.event;
-        let push_ctx = self.push_context().await?;
-        let event = self.try_decrypt_event(raw_event, push_ctx.as_ref()).await;
-
-        Ok(event)
+        // Dirac: what the event says was redacted is kept before it is
+        // returned.
+        let intent = self.begin_redaction_capture("event").await?;
+        let mut targets = BTreeSet::new();
+        let fetched = async {
+            let raw_event =
+                self.client.send(request).with_request_config(request_config).await?.event;
+            let rules = self.redaction_rules();
+            targets_of_json(raw_event.json(), &rules, &mut targets);
+            let push_ctx = self.push_context().await?;
+            let event = self.try_decrypt_event(raw_event, push_ctx.as_ref()).await;
+            targets.extend(targets_of_events(std::slice::from_ref(&event), &rules));
+            Ok(event)
+        }
+        .await;
+        self.finish_redaction_capture(intent, targets).await?;
+        fetched
     }
 
     /// Try to load the event from the [`EventCache`][crate::event_cache], if
@@ -1069,36 +1150,60 @@ impl Room {
                 LazyLoadOptions::Enabled { include_redundant_members: false };
         }
 
-        let response = self.client.send(request).with_request_config(request_config).await?;
+        // Dirac: what the center and both sides say was redacted is kept
+        // before anything is returned.
+        let intent = self.begin_redaction_capture("context").await?;
+        let mut targets = BTreeSet::new();
+        let fetched = async {
+            let response = self.client.send(request).with_request_config(request_config).await?;
+            let rules = self.redaction_rules();
+            for event in
+                response.event.iter().chain(&response.events_before).chain(&response.events_after)
+            {
+                targets_of_json(event.json(), &rules, &mut targets);
+            }
 
-        let push_ctx = self.push_context().await?;
-        let push_ctx = push_ctx.as_ref();
-        let target_event = if let Some(event) = response.event {
-            Some(self.try_decrypt_event(event, push_ctx).await)
-        } else {
-            None
-        };
+            let push_ctx = self.push_context().await?;
+            let push_ctx = push_ctx.as_ref();
+            let target_event = if let Some(event) = response.event {
+                Some(self.try_decrypt_event(event, push_ctx).await)
+            } else {
+                None
+            };
 
-        // Note: the joined future will fail if any future failed, but
-        // [`Self::try_decrypt_event`] doesn't hard-fail when there's a
-        // decryption error, so we should prevent against most bad cases here.
-        let (events_before, events_after) = join!(
-            join_all(
-                response.events_before.into_iter().map(|ev| self.try_decrypt_event(ev, push_ctx)),
-            ),
-            join_all(
-                response.events_after.into_iter().map(|ev| self.try_decrypt_event(ev, push_ctx)),
-            ),
-        );
+            // Note: the joined future will fail if any future failed, but
+            // [`Self::try_decrypt_event`] doesn't hard-fail when there's a
+            // decryption error, so we should prevent against most bad cases here.
+            let (events_before, events_after) = join!(
+                join_all(
+                    response
+                        .events_before
+                        .into_iter()
+                        .map(|ev| self.try_decrypt_event(ev, push_ctx)),
+                ),
+                join_all(
+                    response
+                        .events_after
+                        .into_iter()
+                        .map(|ev| self.try_decrypt_event(ev, push_ctx)),
+                ),
+            );
+            targets.extend(targets_of_events(target_event.as_slice(), &rules));
+            targets.extend(targets_of_events(&events_before, &rules));
+            targets.extend(targets_of_events(&events_after, &rules));
 
-        Ok(EventWithContextResponse {
-            event: target_event,
-            events_before,
-            events_after,
-            state: response.state,
-            prev_batch_token: response.start,
-            next_batch_token: response.end,
-        })
+            Ok(EventWithContextResponse {
+                event: target_event,
+                events_before,
+                events_after,
+                state: response.state,
+                prev_batch_token: response.start,
+                next_batch_token: response.end,
+            })
+        }
+        .await;
+        self.finish_redaction_capture(intent, targets).await?;
+        fetched
     }
 
     pub(crate) async fn request_members(&self) -> Result<()> {
@@ -3809,8 +3914,13 @@ impl Room {
     ) -> HttpResult<redact_event::v3::Response> {
         let txn_id = txn_id.unwrap_or_else(TransactionId::new);
         let observer = self.client.redaction_observer();
-        if let Some(observer) = &observer {
-            observer.sending(self.room_id(), event_id, &txn_id).await;
+        if let Some(observer) = &observer
+            && let Err(why) = observer.sending(self.room_id(), event_id, &txn_id).await
+        {
+            // Not sent: what must know of it could not be told.
+            return Err(crate::HttpError::Transport(format!(
+                "the redaction was not sent, as it could not be recorded: {why}"
+            )));
         }
         let request = assign!(
             redact_event::v3::Request::new(self.room_id().to_owned(), event_id.to_owned(), txn_id.clone()),
@@ -4916,15 +5026,29 @@ impl Room {
     pub async fn list_threads(&self, opts: ListThreadsOptions) -> Result<ThreadRoots> {
         let request = opts.into_request(self.room_id());
 
-        let response = self.client.send(request).await?;
+        // Dirac: the roots' redaction targets, their bundled latest events'
+        // included, are kept before they are returned.
+        let intent = self.begin_redaction_capture("threads").await?;
+        let mut targets = BTreeSet::new();
+        let fetched = async {
+            let response = self.client.send(request).await?;
+            let rules = self.redaction_rules();
+            for event in &response.chunk {
+                targets_of_json(event.json(), &rules, &mut targets);
+            }
 
-        let push_ctx = self.push_context().await?;
-        let chunk = join_all(
-            response.chunk.into_iter().map(|ev| self.try_decrypt_event(ev, push_ctx.as_ref())),
-        )
+            let push_ctx = self.push_context().await?;
+            let chunk = join_all(
+                response.chunk.into_iter().map(|ev| self.try_decrypt_event(ev, push_ctx.as_ref())),
+            )
+            .await;
+            targets.extend(targets_of_events(&chunk, &rules));
+
+            Ok(ThreadRoots { chunk, prev_batch_token: response.next_batch })
+        }
         .await;
-
-        Ok(ThreadRoots { chunk, prev_batch_token: response.next_batch })
+        self.finish_redaction_capture(intent, targets).await?;
+        fetched
     }
 
     /// Retrieve a list of relations for the given event, according to the given
@@ -6856,10 +6980,11 @@ mod tests {
                 _room_id: &'a RoomId,
                 event_id: &'a EventId,
                 _txn_id: &'a TransactionId,
-            ) -> matrix_sdk_common::BoxFuture<'a, ()> {
+            ) -> matrix_sdk_common::BoxFuture<'a, Result<(), String>> {
                 Box::pin(async move {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     self.0.lock().unwrap().push(format!("sending {event_id}"));
+                    Ok(())
                 })
             }
 
@@ -6919,13 +7044,15 @@ mod tests {
 /// `Room::redact` returns, and the send queue retires its request, only once
 /// `answered` is, so that the observer can write each down first.
 pub trait RedactionObserver: SendOutsideWasm + SyncOutsideWasm {
-    /// `event_id` of `room_id` is about to be redacted, as `txn_id`.
+    /// `event_id` of `room_id` is about to be redacted, as `txn_id`. An
+    /// error keeps it from being sent: [`Room::redact`] fails without
+    /// sending it.
     fn sending<'a>(
         &'a self,
         room_id: &'a RoomId,
         event_id: &'a EventId,
         txn_id: &'a TransactionId,
-    ) -> BoxFuture<'a, ()>;
+    ) -> BoxFuture<'a, Result<(), String>>;
 
     /// The redaction sent as `txn_id` was answered.
     fn answered<'a>(

@@ -361,6 +361,12 @@ impl BaseClient {
         self.state_store.deref()
     }
 
+    /// Dirac: the pending redaction targets of the state store, and the
+    /// rooms they withhold.
+    pub fn redaction_targets(&self) -> &crate::store::redaction_targets::RedactionTargets {
+        &self.state_store.redaction_targets
+    }
+
     /// Get a reference to the event cache store.
     pub fn event_cache_store(&self) -> &EventCacheStoreLock {
         &self.event_cache_store
