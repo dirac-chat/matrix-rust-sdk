@@ -43,11 +43,12 @@ use super::{
     RoomCreationData,
 };
 use crate::{
-    MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
-    RoomInfoNotableUpdateReasons, RoomState, StateStore as _,
-    own_membership::OwnMemberships,
+    MembershipAction, MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
+    RoomInfoNotableUpdateReasons, RoomState,
     store::BaseStateStore,
-    sync::{InvitedRoomUpdate, JoinedRoomUpdate, KnockedRoomUpdate, LeftRoomUpdate, State},
+    sync::{
+        InvitedRoomUpdate, JoinedRoomUpdate, KnockedRoomUpdate, LeftRoomUpdate, State, Timeline,
+    },
     utils::RawStateEventWithKeys,
 };
 
@@ -69,7 +70,8 @@ pub async fn update_any_room(
     #[cfg(feature = "e2e-encryption")] e2ee: e2ee::E2EE<'_>,
     notification: notification::Notification<'_>,
     sent_at: Option<MembershipTicket>,
-) -> Result<Option<(RoomInfo, RoomUpdateKind)>> {
+    stream: Option<u64>,
+) -> Result<Option<(RoomInfo, RoomUpdateKind, Option<Timeline>)>> {
     let _timer = timer!(tracing::Level::TRACE, "update_any_room");
 
     let RoomCreationData { room_id, requested_required_states, ambiguity_cache, avatar_cache } =
@@ -109,18 +111,23 @@ pub async fn update_any_room(
     // news.
     let mut disputed = None;
     let mut news = false;
-    if let Some(synced) = synced_membership(
+    let mut changed_at = None;
+    let mut came_back = false;
+    let previous =
+        (!is_new_room).then(|| state_store.room(room_id).map(|room| room.state())).flatten();
+    let synced = synced_membership(
         &mut raw_state_events,
         raw_invite_state_events.as_deref_mut(),
         user_id,
         is_new_room,
-    ) {
+    );
+    if let Some(synced) = synced {
         let action = if is_new_room {
             state_store.own_memberships.lock().tombstone(room_id)
         } else {
             state_store.room(room_id).and_then(|room| room.clone_info().membership_action)
         };
-        match action.filter(|action| action.crossed_by(sent_at)) {
+        match action.filter(|action| action.crossed_by(sent_at, stream)) {
             Some(action) if action.expected != synced => {
                 debug!(
                     ?room_id,
@@ -140,14 +147,9 @@ pub async fn update_any_room(
             Some(_) => {}
             None => news = true,
         }
-        let tombstones = {
-            let mut own = state_store.own_memberships.lock();
-            own.note_change(room_id);
-            if is_new_room && disputed.is_none() { own.unbury(room_id) } else { None }
-        };
-        if let Some(tombstones) = tombstones {
-            state_store.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
-        }
+        let mut own = state_store.own_memberships.lock();
+        changed_at = Some(own.note_change(room_id));
+        came_back = is_new_room && disputed.is_none() && own.unbury(room_id);
     }
     if disputed.is_some() {
         let kept: Vec<_> = room_response
@@ -175,6 +177,11 @@ pub async fn update_any_room(
         room_id,
     );
 
+    if came_back && let (Some(expected), Some(stamp)) = (synced, changed_at) {
+        // Back after a forget here: newer than the forget, which is saved
+        // until this room is (`OwnMemberships::take_unsaved`).
+        room_info.membership_action = Some(MembershipAction { expected, stamp, echo: None });
+    }
     if let Some(action) = disputed {
         let doubt = room_info.membership_doubt.get_or_insert_with(MembershipDoubt::default);
         doubt.forgotten |= is_new_room;
@@ -186,7 +193,15 @@ pub async fn update_any_room(
             .entry(room_id.to_owned())
             .or_default()
             .insert(RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT);
-    } else if news && room_info.membership_doubt.take().is_some() {
+    } else if let (Some(synced), Some(point), Some(stream)) = (synced, changed_at, stream)
+        && previous != Some(synced)
+        && room_info.state() == synced
+    {
+        // A change the sync brought itself, on this stream: if it is the
+        // echo of this client's own change, the stream is past that change.
+        state_store.own_memberships.lock().note_transition(room_id, stream, point, synced);
+    }
+    if disputed.is_none() && news && room_info.membership_doubt.take().is_some() {
         // News settles a doubt: it is newer than any answer still to come.
         context
             .room_info_notable_updates
@@ -274,6 +289,13 @@ pub async fn update_any_room(
     let avatar_changes = avatar_cache.remove_changes(room_id);
     let room_account_data = rooms_account_data.get(room_id);
 
+    // A room kept as invited or knocking while its membership is in doubt
+    // has no timeline in its update: the response's timeline goes to the
+    // event cache on its own.
+    let held = |timeline: Timeline| {
+        (disputed.is_some() && !timeline.events.is_empty()).then_some(timeline)
+    };
+
     match (room_info.state(), maybe_room_update_kind) {
         (RoomState::Joined, None) => {
             // Ephemeral events are added separately, because we might not have
@@ -292,6 +314,7 @@ pub async fn update_any_room(
                     ambiguity_changes,
                     avatar_changes,
                 )),
+                None,
             )))
         }
 
@@ -303,18 +326,19 @@ pub async fn update_any_room(
                 room_account_data.cloned().unwrap_or_default(),
                 ambiguity_changes,
             )),
+            None,
         ))),
 
         (RoomState::Invited, Some(update @ RoomUpdateKind::Invited(_)))
         | (RoomState::Knocked, Some(update @ RoomUpdateKind::Knocked(_))) => {
-            Ok(Some((room_info, update)))
+            Ok(Some((room_info, update, None)))
         }
 
         (RoomState::Invited, None) => {
-            Ok(Some((room_info, RoomUpdateKind::Invited(InvitedRoom::default()))))
+            Ok(Some((room_info, RoomUpdateKind::Invited(InvitedRoom::default()), held(timeline))))
         }
         (RoomState::Knocked, None) => {
-            Ok(Some((room_info, RoomUpdateKind::Knocked(KnockedRoom::default()))))
+            Ok(Some((room_info, RoomUpdateKind::Knocked(KnockedRoom::default()), held(timeline))))
         }
 
         _ => Ok(None),

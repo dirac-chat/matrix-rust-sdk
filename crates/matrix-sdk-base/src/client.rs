@@ -70,7 +70,6 @@ use crate::{
     error::{Error, Result},
     event_cache::store::EventCacheStoreLock,
     media::store::MediaStoreLock,
-    own_membership::OwnMemberships,
     response_processors::{self as processors, Context},
     room::{
         Room, RoomInfoNotableUpdate, RoomInfoNotableUpdateReasons, RoomMembersUpdate, RoomState,
@@ -585,12 +584,14 @@ impl BaseClient {
     /// and that says otherwise may be older than the join, and is not taken
     /// in (see [`Self::process_sliding_sync_sent_at`]).
     ///
-    /// If the sync brought the join before its answer, nothing is recorded.
-    /// If the sync changed the account's membership of the room otherwise
-    /// while the join was on its way (a kick, a ban, an invitation), that
-    /// change may be newer than the join: the answer then changes nothing
-    /// shown but marks the room's membership as in doubt
-    /// ([`RoomInfo::membership_doubt`]), for the homeserver to be asked.
+    /// If the sync brought the join itself before its answer, the stream it
+    /// came on is past the join: a later request on that stream is news
+    /// ([`MembershipAction::crossed_by`]). If the sync changed the account's
+    /// membership of the room otherwise while the join was on its way (a
+    /// kick, a ban, an invitation), that change may be newer than the join:
+    /// the room shows the join, which the homeserver took, and is marked as
+    /// in doubt ([`RoomInfo::membership_doubt`]), for the homeserver to be
+    /// asked.
     ///
     /// [`RoomInfo::membership_action`]: crate::RoomInfo::membership_action
     /// [`RoomInfo::membership_doubt`]: crate::RoomInfo::membership_doubt
@@ -702,13 +703,15 @@ impl BaseClient {
         inviter: Option<OwnedUserId>,
         ticket: Option<MembershipTicket>,
     ) -> Result<Room> {
+        #[cfg(feature = "e2e-encryption")]
         let known = self.state_store.room_exists(room_id);
         let room = self.state_store.get_or_create_room(room_id, expected);
         let previous = room.state();
-        let (changed, stamp) = {
+        let (changed, echo, stamp) = {
             let mut own = self.state_store.own_memberships.lock();
             let changed = ticket.is_some_and(|ticket| own.changed_since(room_id, ticket));
-            (changed, own.note_change(room_id))
+            let echo = ticket.and_then(|ticket| own.echo_since(room_id, ticket, expected));
+            (changed, echo, own.note_change(room_id))
         };
 
         // The sync changed the membership to something else while the request
@@ -751,7 +754,10 @@ impl BaseClient {
             let _ = inviter;
         }
 
-        let action = MembershipAction { expected, stamp };
+        // The stream that brought the change itself before this answer is
+        // past it: what it sends after is news.
+        let echo = echo.filter(|_| previous == expected);
+        let action = MembershipAction { expected, stamp, echo };
         room.update_and_save_room_info_with_store_guard(store_guard, |mut info| {
             info.membership_action = Some(action);
             let mut reasons = RoomInfoNotableUpdateReasons::empty();
@@ -1074,6 +1080,32 @@ impl BaseClient {
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<()> {
+        self.receive_members(room_id, None, request, response).await?;
+        Ok(())
+    }
+
+    /// Changed for Dirac: [`Self::receive_all_members`], for a request sent
+    /// for `room` after `ticket` was taken. A member list the homeserver put
+    /// together before a later change of the account's own membership, or
+    /// for a room forgotten and known again since, would bring back what
+    /// that change replaced: it is not taken in, and `false` is returned.
+    pub async fn receive_all_members_since(
+        &self,
+        room: &Room,
+        ticket: MembershipTicket,
+        request: &api::membership::get_member_events::v3::Request,
+        response: &api::membership::get_member_events::v3::Response,
+    ) -> Result<bool> {
+        self.receive_members(room.room_id(), Some((room, ticket)), request, response).await
+    }
+
+    async fn receive_members(
+        &self,
+        room_id: &RoomId,
+        asked: Option<(&Room, MembershipTicket)>,
+        request: &api::membership::get_member_events::v3::Request,
+        response: &api::membership::get_member_events::v3::Response,
+    ) -> Result<bool> {
         if request.membership.is_some() || request.not_membership.is_some() || request.at.is_some()
         {
             // This function assumes all members are loaded at once to optimise
@@ -1085,7 +1117,7 @@ impl BaseClient {
 
         let Some(room) = self.state_store.room(room_id) else {
             // The room is unknown to us: leave early.
-            return Ok(());
+            return Ok(false);
         };
 
         let mut context = Context::default();
@@ -1147,18 +1179,35 @@ impl BaseClient {
                 .insert(state_key, raw_event.clone().cast());
         }
 
-        #[cfg(feature = "e2e-encryption")]
-        processors::e2ee::tracked_users::update(
-            self.olm_machine().await.as_ref(),
-            room.encryption_state(),
-            &user_ids,
-        )
-        .await?;
-
         context.state_changes.ambiguity_maps.insert(room_id.to_owned(), ambiguity_map);
 
         {
             let state_store_guard = self.state_store_lock().lock().await;
+
+            // Changed for Dirac: nothing of a list put together before the
+            // account's own membership changed, or asked for another room of
+            // this ID, is taken in.
+            if let Some((asked, ticket)) = asked {
+                let current = self.state_store.room(room_id).is_some_and(|current| {
+                    current
+                        .room_member_updates_sender
+                        .same_channel(&asked.room_member_updates_sender)
+                });
+                if !current
+                    || self.state_store.own_memberships.lock().changed_since(room_id, ticket)
+                {
+                    debug!(?room_id, "The membership changed while the member list was asked for");
+                    return Ok(false);
+                }
+            }
+
+            #[cfg(feature = "e2e-encryption")]
+            processors::e2ee::tracked_users::update(
+                self.olm_machine().await.as_ref(),
+                room.encryption_state(),
+                &user_ids,
+            )
+            .await?;
 
             let mut room_info = room.clone_info();
             room_info.mark_members_synced();
@@ -1189,7 +1238,7 @@ impl BaseClient {
             }
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Receive a successful filter upload response, the filter id will be
@@ -1381,16 +1430,11 @@ impl BaseClient {
             return Ok(true);
         }
 
-        let (stamp, tombstones) = {
+        let stamp = {
             let mut own = self.state_store.own_memberships.lock();
-            (own.note_change(room_id), own.unbury(room_id))
+            own.unbury(room_id);
+            own.note_change(room_id)
         };
-        if let Some(tombstones) = tombstones {
-            self.state_store
-                .inner
-                .set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones)
-                .await?;
-        }
 
         let mut context = Context::default();
         let mut ambiguity_cache = AmbiguityCache::new(self.state_store.inner.clone());
@@ -1460,12 +1504,44 @@ impl BaseClient {
         )
         .await?;
 
-        if previous != state {
+        // An answer that came without the account's own member event leaves
+        // none in place of a stored one that says otherwise: that one goes,
+        // with its place in the member lists, and the member list is to be
+        // fetched again. Nor is a room the account is not invited to or
+        // knocking on left with the stripped state of an invitation.
+        let contradicted = if matches!(
+            said,
+            ServerMembership::Joined(None)
+                | ServerMembership::Left(None)
+                | ServerMembership::Banned(None)
+        ) {
+            match self.state_store.get_member_event(room_id, &user_id).await? {
+                Some(crate::deserialized_responses::RawMemberEvent::Sync(raw)) => raw
+                    .deserialize()
+                    .map_or(true, |event| RoomState::from(event.membership()) != state),
+                Some(crate::deserialized_responses::RawMemberEvent::Stripped(_)) => true,
+                None => false,
+            }
+        } else {
+            false
+        };
+        if contradicted {
+            context
+                .state_changes
+                .members_to_remove
+                .entry(room_id.to_owned())
+                .or_default()
+                .push(user_id.clone());
+        }
+        if !matches!(state, RoomState::Invited | RoomState::Knocked) {
+            context.state_changes.stripped_state_to_remove.insert(room_id.to_owned());
+        }
+        if previous != state || contradicted {
             info.mark_state_partially_synced();
             info.mark_members_missing(); // the own member event changed
         }
         info.membership_doubt = None;
-        info.membership_action = Some(MembershipAction { expected: state, stamp });
+        info.membership_action = Some(MembershipAction { expected: state, stamp, echo: None });
         context.state_changes.add_room(info);
         context.state_changes.ambiguity_maps = ambiguity_cache.cache;
         context.room_info_notable_updates.entry(room_id.to_owned()).or_default().insert(
@@ -1480,6 +1556,7 @@ impl BaseClient {
             None,
         )
         .await?;
+        self.state_store.save_unsaved_tombstones().await?;
         Ok(true)
     }
 

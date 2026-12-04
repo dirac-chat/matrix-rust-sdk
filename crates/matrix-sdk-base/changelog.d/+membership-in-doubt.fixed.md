@@ -20,3 +20,10 @@ otherwise after the request was sent, the room is also marked in doubt.
 not change after the ticket was taken: a new invitation that came meanwhile
 keeps the room, in doubt. A forget is saved before the room is removed, and
 one cut short is finished when the store loads.
+A response from the sliding sync connection that brought this client's own
+change before the answer, with a position sent after it, is applied as it comes
+too, so that a kick or new invitation right after a join shows at once. The
+timeline of a disputed response for a room that stays invited or knocked is
+handed on in `RoomUpdates::held_timelines`. A room brought back by the sync
+after it was forgotten keeps its forget from being finished when the store
+loads, and forgets cut short are finished whatever their age or doubt.

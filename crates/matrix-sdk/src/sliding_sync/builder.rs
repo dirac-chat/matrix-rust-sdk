@@ -324,6 +324,10 @@ impl SlidingSyncBuilder {
             lists,
 
             position: Arc::new(AsyncMutex::new(SlidingSyncPositionMarkers::restored(pos))),
+            stream: {
+                static STREAMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                STREAMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
 
             room_subscriptions: StdRwLock::new(self.room_subscriptions),
             extensions: self.extensions.unwrap_or_default(),

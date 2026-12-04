@@ -105,6 +105,7 @@ impl BaseClient {
             requested_required_states,
             state_store_guard,
             None,
+            None,
             &mut |_| {},
         )
         .await
@@ -125,6 +126,7 @@ impl BaseClient {
             response,
             requested_required_states,
             state_store_guard,
+            None,
             None,
             stored,
         )
@@ -154,6 +156,7 @@ impl BaseClient {
             requested_required_states,
             state_store_guard,
             sent_at,
+            None,
             &mut |_| {},
         )
         .await
@@ -161,8 +164,9 @@ impl BaseClient {
 
     /// Changed for Dirac: [`Self::process_sliding_sync_sent_at`] and
     /// [`Self::process_sliding_sync_noting`] in one: `sent_at` orders the
-    /// response's memberships, and `stored` is called once the stores hold
-    /// the response.
+    /// response's memberships, `stream` names the sliding sync it came on
+    /// (see [`MembershipAction::crossed_by`](crate::MembershipAction::crossed_by)),
+    /// and `stored` is called once the stores hold the response.
     #[instrument(skip_all, level = "trace")]
     pub async fn process_sliding_sync_sent_at_noting(
         &self,
@@ -170,6 +174,7 @@ impl BaseClient {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
         sent_at: Option<MembershipTicket>,
+        stream: Option<u64>,
         stored: &mut (dyn FnMut(&RoomUpdates) + Send),
     ) -> Result<SyncResponse> {
         let http::Response { rooms, lists, extensions, .. } = response;
@@ -209,31 +214,33 @@ impl BaseClient {
             .to_owned();
 
         for (room_id, room_response) in rooms {
-            let Some((room_info, room_update)) = processors::room::msc4186::update_any_room(
-                &mut context,
-                &user_id,
-                processors::room::RoomCreationData::new(
-                    room_id,
-                    requested_required_states,
-                    &mut ambiguity_cache,
-                    &mut avatar_cache,
-                ),
-                room_response,
-                &extensions.account_data.rooms,
-                #[cfg(feature = "e2e-encryption")]
-                processors::e2ee::E2EE::new(
-                    self.olm_machine().await.as_ref(),
-                    &self.decryption_settings,
-                    self.handle_verification_events,
-                ),
-                processors::notification::Notification::new(
-                    &push_rules,
-                    &mut notifications,
-                    &self.state_store,
-                ),
-                sent_at,
-            )
-            .await?
+            let Some((room_info, room_update, held_timeline)) =
+                processors::room::msc4186::update_any_room(
+                    &mut context,
+                    &user_id,
+                    processors::room::RoomCreationData::new(
+                        room_id,
+                        requested_required_states,
+                        &mut ambiguity_cache,
+                        &mut avatar_cache,
+                    ),
+                    room_response,
+                    &extensions.account_data.rooms,
+                    #[cfg(feature = "e2e-encryption")]
+                    processors::e2ee::E2EE::new(
+                        self.olm_machine().await.as_ref(),
+                        &self.decryption_settings,
+                        self.handle_verification_events,
+                    ),
+                    processors::notification::Notification::new(
+                        &push_rules,
+                        &mut notifications,
+                        &self.state_store,
+                    ),
+                    sent_at,
+                    stream,
+                )
+                .await?
             else {
                 continue;
             };
@@ -241,6 +248,9 @@ impl BaseClient {
             context.state_changes.add_room(room_info);
 
             let room_id = room_id.to_owned();
+            if let Some(timeline) = held_timeline {
+                room_updates.held_timelines.insert(room_id.clone(), timeline);
+            }
 
             use processors::room::msc4186::RoomUpdateKind;
 
@@ -295,6 +305,9 @@ impl BaseClient {
             || stored(&room_updates),
         )
         .await?;
+        // Changed for Dirac: a room back after a forget is saved; its
+        // tombstone may go.
+        self.state_store.save_unsaved_tombstones().await?;
 
         // Profile-only updates don't modify any rooms, so nothing else
         // broadcasts them. Surface the change so subscribers can react

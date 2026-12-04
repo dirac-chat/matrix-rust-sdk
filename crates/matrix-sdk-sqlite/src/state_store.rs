@@ -748,6 +748,16 @@ trait SqliteConnectionStateStoreExt {
         data: &[u8],
     ) -> rusqlite::Result<()>;
     fn remove_room_members(&self, room_id: &[u8], stripped: Option<bool>) -> rusqlite::Result<()>;
+    /// Changed for Dirac: one member's event and member list entry, stripped
+    /// or not.
+    fn remove_member(
+        &self,
+        state_room_id: &[u8],
+        event_type: &[u8],
+        state_key: &[u8],
+        member_room_id: &[u8],
+        user_id: &[u8],
+    ) -> rusqlite::Result<()>;
 
     fn set_profile(&self, room_id: &[u8], user_id: &[u8], data: &[u8]) -> rusqlite::Result<()>;
     fn remove_room_profiles(&self, room_id: &[u8]) -> rusqlite::Result<()>;
@@ -894,6 +904,23 @@ impl SqliteConnectionStateStoreExt for rusqlite::Connection {
              VALUES (?, ?, ?, ?, ?)",
         )?
         .execute((room_id, user_id, membership, stripped, data))?;
+        Ok(())
+    }
+
+    fn remove_member(
+        &self,
+        state_room_id: &[u8],
+        event_type: &[u8],
+        state_key: &[u8],
+        member_room_id: &[u8],
+        user_id: &[u8],
+    ) -> rusqlite::Result<()> {
+        self.prepare_cached(
+            "DELETE FROM state_event WHERE room_id = ? AND event_type = ? AND state_key = ?",
+        )?
+        .execute((state_room_id, event_type, state_key))?;
+        self.prepare_cached("DELETE FROM member WHERE room_id = ? AND user_id = ?")?
+            .execute((member_room_id, user_id))?;
         Ok(())
     }
 
@@ -1388,6 +1415,8 @@ impl StateStore for SqliteStateStore {
                     presence,
                     profiles,
                     profiles_to_delete,
+                    members_to_remove,
+                    stripped_state_to_remove,
                     state,
                     room_account_data,
                     room_infos,
@@ -1459,6 +1488,32 @@ impl StateStore for SqliteStateStore {
                         .encode_key(keys::ROOM_INFO, serde_json::to_string(&room_info.state())?);
                     let data = this.serialize_json(&room_info)?;
                     txn.set_room_info(&room_id, &state, &data)?;
+                }
+
+                // Changed for Dirac: what an answer about the account's own
+                // membership contradicts.
+                for room_id in stripped_state_to_remove {
+                    this.remove_maybe_stripped_room_data(txn, &room_id, true)?;
+                }
+                for (room_id, user_ids) in members_to_remove {
+                    let state_room_id = this.encode_key(keys::STATE_EVENT, &room_id);
+                    let event_type =
+                        this.encode_key(keys::STATE_EVENT, StateEventType::RoomMember.to_string());
+                    let member_room_id = this.encode_key(keys::MEMBER, &room_id);
+                    let profile_room_id = this.encode_key(keys::PROFILE, &room_id);
+                    for user_id in user_ids {
+                        txn.remove_member(
+                            &state_room_id,
+                            &event_type,
+                            &this.encode_key(keys::STATE_EVENT, &user_id),
+                            &member_room_id,
+                            &this.encode_key(keys::MEMBER, &user_id),
+                        )?;
+                        txn.remove_room_profile(
+                            &profile_room_id,
+                            &this.encode_key(keys::PROFILE, &user_id),
+                        )?;
+                    }
                 }
 
                 for (room_id, user_ids) in profiles_to_delete {

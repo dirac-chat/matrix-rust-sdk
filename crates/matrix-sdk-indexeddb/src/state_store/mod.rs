@@ -905,6 +905,21 @@ impl_state_store!({
             stores.extend([keys::REDACTION_TARGETS, keys::REDACTION_TARGET_KEYS, keys::KV]);
         }
 
+        // Changed for Dirac: what an answer about the account's own
+        // membership contradicts.
+        if !changes.members_to_remove.is_empty() {
+            stores.extend([
+                keys::ROOM_STATE,
+                keys::USER_IDS,
+                keys::STRIPPED_ROOM_STATE,
+                keys::STRIPPED_USER_IDS,
+                keys::PROFILES,
+            ]);
+        }
+        if !changes.stripped_state_to_remove.is_empty() {
+            stores.extend([keys::STRIPPED_ROOM_STATE, keys::STRIPPED_USER_IDS]);
+        }
+
         if !changes.room_infos.is_empty() {
             stores.insert(keys::ROOM_INFOS);
         }
@@ -967,6 +982,35 @@ impl_state_store!({
                 for (event_type, event) in events {
                     let key = self.encode_key(keys::ROOM_ACCOUNT_DATA, (room, event_type));
                     store.put(&self.serialize_value(&event)?).with_key(key).build()?;
+                }
+            }
+        }
+
+        for room in &changes.stripped_state_to_remove {
+            for name in [keys::STRIPPED_ROOM_STATE, keys::STRIPPED_USER_IDS] {
+                let store = tx.object_store(name)?;
+                let range = self.encode_to_range(name, room);
+                for key in store.get_all_keys::<JsValue>().with_query(&range).await? {
+                    store.delete(&key?).build()?;
+                }
+            }
+        }
+
+        for (room, user_ids) in &changes.members_to_remove {
+            for user_id in user_ids {
+                let event_type = StateEventType::RoomMember;
+                tx.object_store(keys::ROOM_STATE)?
+                    .delete(&self.encode_key(keys::ROOM_STATE, (room, &event_type, user_id)))
+                    .build()?;
+                tx.object_store(keys::STRIPPED_ROOM_STATE)?
+                    .delete(
+                        &self.encode_key(keys::STRIPPED_ROOM_STATE, (room, &event_type, user_id)),
+                    )
+                    .build()?;
+                for name in [keys::USER_IDS, keys::STRIPPED_USER_IDS, keys::PROFILES] {
+                    tx.object_store(name)?
+                        .delete(&self.encode_key(name, (room, user_id)))
+                        .build()?;
                 }
             }
         }

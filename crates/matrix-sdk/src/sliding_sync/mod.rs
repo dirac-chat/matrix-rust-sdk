@@ -105,6 +105,11 @@ pub(super) struct SlidingSyncInner {
     /// `position` being updated, before sending a new request.
     position: Arc<AsyncMutex<SlidingSyncPositionMarkers>>,
 
+    /// Changed for Dirac: this sliding sync's own number among the client's
+    /// streams, for ordering the account's own membership changes (see
+    /// [`matrix_sdk_base::MembershipAction::crossed_by`]).
+    stream: u64,
+
     /// The lists of this Sliding Sync instance.
     lists: AsyncRwLock<BTreeMap<String, SlidingSyncList>>,
 
@@ -391,6 +396,7 @@ impl SlidingSync {
                             &requested_required_states,
                             &state_store_guard,
                             position.first_sent,
+                            self.inner.stream,
                         )
                         .await?;
                 }
@@ -740,8 +746,7 @@ impl SlidingSync {
                 if let Err(error) = this.inner.client.send_outgoing_requests().await {
                     error!(?error, "Error while sending outgoing E2EE requests");
                 }
-            } else if let Err(error) =
-                this.inner.client.send_outgoing_verification_requests().await
+            } else if let Err(error) = this.inner.client.send_outgoing_verification_requests().await
             {
                 // Changed for Dirac: what a verification in a room sends by
                 // itself on the events this connection carries would otherwise
@@ -3174,10 +3179,7 @@ mod tests {
         assert!(sliding_sync.sync_once().await.is_err());
         drop(failing);
         let mut next = Box::pin(next);
-        assert!(
-            futures_util::poll!(next.as_mut()).is_pending(),
-            "a failed request is no response"
-        );
+        assert!(futures_util::poll!(next.as_mut()).is_pending(), "a failed request is no response");
 
         let _answering = Mock::given(SlidingSyncMatcher)
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({

@@ -397,17 +397,17 @@ async fn test_leave_invited_room_with_no_permissions() -> Result<(), anyhow::Err
     let room_id = TestRoom::Default;
 
     server.mock_room_leave().forbidden().mock_once().mount().await;
-    server.mock_room_forget().ok().mock_once().mount().await;
+    server.mock_room_forget().ok().expect(0).mount().await;
 
     let invited_room_builder = InvitedRoomBuilder::new(room_id);
     let room = server.sync_room(&client, invited_room_builder).await;
 
-    room.leave().await?;
+    // Changed for Dirac: a decline the homeserver refuses keeps the
+    // invitation, which the homeserver still has.
+    room.leave().await.unwrap_err();
 
-    assert_eq!(room.state(), RoomState::Left);
-
-    let forgotten_room = client.get_room(room_id.into());
-    assert!(forgotten_room.is_none());
+    assert_eq!(room.state(), RoomState::Invited);
+    assert!(client.get_room(room_id.into()).is_some());
 
     Ok(())
 }

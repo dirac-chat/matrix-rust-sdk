@@ -465,16 +465,93 @@ impl BackupDownloadTaskListenerState {
 pub(crate) struct BundleReceiverTask {
     _startup_handle: JoinHandle<()>,
     _listen_handle: JoinHandle<()>,
+    /// Changed for Dirac: takes a bundle held back while the account's
+    /// membership of its room was in doubt, once the doubt ends in joined.
+    _settled_handle: JoinHandle<()>,
 }
 
 impl BundleReceiverTask {
     pub async fn new(client: &Client) -> Self {
         let stream = client.encryption().historic_room_key_stream().await.expect("E2EE tasks should only be initialized once we have logged in and have access to an OlmMachine");
+        let updates = client.room_info_notable_update_receiver();
         let weak_client = client.downgrade();
         Self {
             _listen_handle: spawn(Self::listen_task(weak_client.clone(), stream)),
+            _settled_handle: spawn(Self::settled_task(weak_client.clone(), updates)),
             _startup_handle: spawn(Self::startup_task(weak_client)),
         }
+    }
+
+    /// Changed for Dirac: a bundle is not taken while the homeserver is asked
+    /// whether the account is in its room
+    /// ([`Room::membership_doubt`](crate::Room::membership_doubt)). Once the
+    /// answer, or news from the sync, says joined, the bundle received for
+    /// the room is checked as at startup.
+    async fn settled_task(
+        client: WeakClient,
+        mut updates: tokio::sync::broadcast::Receiver<matrix_sdk_base::RoomInfoNotableUpdate>,
+    ) {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let room_id = match updates.recv().await {
+                Ok(update)
+                    if update.reasons.contains(
+                        matrix_sdk_base::RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT,
+                    ) =>
+                {
+                    Some(update.room_id)
+                }
+                Ok(_) => continue,
+                Err(RecvError::Lagged(_)) => None,
+                Err(RecvError::Closed) => break,
+            };
+            let Some(client) = client.get() else {
+                break;
+            };
+            match room_id {
+                Some(room_id) => {
+                    if let Some(room) = client.get_room(&room_id)
+                        && room.state() == matrix_sdk_base::RoomState::Joined
+                        && room.membership_doubt().is_none()
+                    {
+                        Self::check_received_bundle(&client, &room).await;
+                    }
+                }
+                // Fell behind: every room is checked.
+                None => Self::check_received_bundles(&client).await,
+            }
+        }
+    }
+
+    /// Changed for Dirac: [`Self::startup_task`] for one room.
+    async fn check_received_bundle(client: &Client, room: &Room) {
+        let Ok(Some(details)) =
+            client.base_client().get_pending_key_bundle_details_for_room(room.room_id()).await
+        else {
+            return;
+        };
+        if !shared_room_history::should_process_room_pending_key_bundle_details(&details) {
+            return;
+        }
+        let bundle = {
+            let olm_machine = client.olm_machine().await;
+            let Some(olm_machine) = olm_machine.as_ref() else {
+                return;
+            };
+            match olm_machine
+                .store()
+                .get_received_room_key_bundle_data(room.room_id(), &details.inviter)
+                .await
+            {
+                Ok(Some(bundle)) => bundle,
+                Ok(None) => return,
+                Err(err) => {
+                    warn!(room_id = %room.room_id(), "Failed to fetch received room key bundle data: {err:?}");
+                    return;
+                }
+            }
+        };
+        Self::handle_bundle(room, &(&bundle).into()).await;
     }
 
     async fn listen_task(client: WeakClient, stream: impl Stream<Item = RoomKeyBundleInfo>) {
@@ -515,6 +592,12 @@ impl BundleReceiverTask {
             return;
         };
 
+        Self::check_received_bundles(&client).await;
+    }
+
+    /// Changed for Dirac: the body of [`Self::startup_task`], also run when
+    /// the room updates fell behind ([`Self::settled_task`]).
+    async fn check_received_bundles(client: &Client) {
         let olm_machine = client.olm_machine().await;
         let Some(olm_machine) = olm_machine.as_ref() else {
             // The Olm machine was not initialized by the time this task is
@@ -622,6 +705,7 @@ impl BundleReceiverTask {
     pub(crate) fn abort(&self) {
         self._startup_handle.abort();
         self._listen_handle.abort();
+        self._settled_handle.abort();
     }
 }
 

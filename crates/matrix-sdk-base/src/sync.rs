@@ -84,6 +84,13 @@ pub struct RoomUpdates {
     pub invited: BTreeMap<OwnedRoomId, InvitedRoomUpdate>,
     /// The rooms that the user has knocked on.
     pub knocked: BTreeMap<OwnedRoomId, KnockedRoomUpdate>,
+    /// Changed for Dirac: the timelines of rooms kept as invited or knocking
+    /// while the homeserver is asked about the account's membership, which a
+    /// response that contradicts it brought (see
+    /// [`MembershipAction`](crate::MembershipAction)): for the event cache,
+    /// which takes them as it takes a left room's. The rooms are in
+    /// [`Self::invited`] or [`Self::knocked`] too.
+    pub held_timelines: BTreeMap<OwnedRoomId, Timeline>,
 }
 
 impl RoomUpdates {
@@ -382,6 +389,7 @@ mod tests {
         let room_id_6 = room_id!("!r6");
         let room_id_7 = room_id!("!r7");
         let room_updates = RoomUpdates {
+            held_timelines: BTreeMap::new(),
             left: {
                 let mut left = BTreeMap::new();
                 left.insert(room_id_0.to_owned(), LeftRoomUpdate::default());

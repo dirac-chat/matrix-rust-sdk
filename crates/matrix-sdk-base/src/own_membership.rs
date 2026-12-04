@@ -128,14 +128,34 @@ pub struct MembershipAction {
     pub expected: RoomState,
     /// When the answer to the change was taken in.
     pub stamp: MembershipTicket,
+    /// The sync brought the change itself before its answer: on that
+    /// stream, a request sent after it came is news. Kept in memory only,
+    /// as the stream ends with the client.
+    #[serde(skip)]
+    pub echo: Option<SyncEcho>,
+}
+
+/// Where the sync brought this client's own membership change before its
+/// answer: the stream, and when the change was taken in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SyncEcho {
+    /// The sliding sync stream (see [`MembershipAction::crossed_by`]).
+    pub stream: u64,
+    /// When the stream's change was taken in.
+    pub at: MembershipTicket,
 }
 
 impl MembershipAction {
     /// Whether a sliding sync response whose request position was first
-    /// sent at `sent_at` may have been put together before this change. A
-    /// response that does not say when is taken as one that may.
-    pub fn crossed_by(&self, sent_at: Option<MembershipTicket>) -> bool {
-        sent_at.is_none_or(|sent_at| sent_at < self.stamp)
+    /// sent at `sent_at`, on `stream`, may have been put together before
+    /// this change. A response that does not say when is taken as one that
+    /// may. One whose stream had brought the change itself before the
+    /// answer, and that was sent after, may not: the stream was past it.
+    pub fn crossed_by(&self, sent_at: Option<MembershipTicket>, stream: Option<u64>) -> bool {
+        sent_at.is_none_or(|sent_at| {
+            sent_at < self.stamp
+                && !self.echo.is_some_and(|echo| Some(echo.stream) == stream && sent_at >= echo.at)
+        })
     }
 }
 
@@ -162,8 +182,14 @@ pub(crate) struct OwnMemberships {
     clock: u64,
     /// The point of the last membership each room took in.
     revisions: BTreeMap<OwnedRoomId, u64>,
+    /// The last change of each room's membership a sync stream brought:
+    /// the stream, when, and the membership it set.
+    transitions: BTreeMap<OwnedRoomId, (u64, MembershipTicket, RoomState)>,
     /// The rooms forgotten here, saved in the store.
     tombstones: BTreeMap<OwnedRoomId, Tombstone>,
+    /// A room came back since the tombstones were last saved: they are
+    /// saved again once the room is ([`Self::take_unsaved`]).
+    unsaved: bool,
 }
 
 /// The time since the epoch, from the clock that also runs in a browser.
@@ -209,6 +235,32 @@ impl OwnMemberships {
         point
     }
 
+    /// Notes that a sync stream changed the room's membership to `state`,
+    /// at `point` (from [`Self::note_change`]).
+    pub(crate) fn note_transition(
+        &mut self,
+        room_id: &RoomId,
+        stream: u64,
+        point: MembershipTicket,
+        state: RoomState,
+    ) {
+        self.transitions.insert(room_id.to_owned(), (stream, point, state));
+    }
+
+    /// Where the sync brought the room's membership to `expected` after
+    /// `ticket`, if it is the last change it brought.
+    pub(crate) fn echo_since(
+        &self,
+        room_id: &RoomId,
+        ticket: MembershipTicket,
+        expected: RoomState,
+    ) -> Option<SyncEcho> {
+        self.transitions
+            .get(room_id)
+            .filter(|(_, at, state)| *at > ticket && *state == expected)
+            .map(|(stream, at, _)| SyncEcho { stream: *stream, at: *at })
+    }
+
     /// Whether the room took in a membership after `ticket`.
     pub(crate) fn changed_since(&self, room_id: &RoomId, ticket: MembershipTicket) -> bool {
         self.revisions.get(room_id).is_some_and(|point| *point > ticket.0)
@@ -216,18 +268,22 @@ impl OwnMemberships {
 
     /// The forget of a room, if it was forgotten here.
     pub(crate) fn tombstone(&self, room_id: &RoomId) -> Option<MembershipAction> {
-        self.tombstones
-            .get(room_id)
-            .map(|tombstone| MembershipAction { expected: RoomState::Left, stamp: tombstone.stamp })
+        self.tombstones.get(room_id).map(|tombstone| MembershipAction {
+            expected: RoomState::Left,
+            stamp: tombstone.stamp,
+            echo: None,
+        })
     }
 
     /// The forget of a room now: its tombstone, and the tombstones to save
     /// with it. Taken in by [`Self::buried`] once saved.
     pub(crate) fn bury(&mut self, room_id: &RoomId) -> (Tombstone, Vec<u8>) {
         let stamp = self.note_change(room_id);
+        self.transitions.remove(room_id);
         let tombstone = Tombstone { stamp, at: since_epoch().as_secs() };
         let mut tombstones = self.tombstones.clone();
         tombstones.insert(room_id.to_owned(), tombstone);
+        self.unsaved = false;
         (tombstone, tombstones_blob(&tombstones))
     }
 
@@ -236,35 +292,48 @@ impl OwnMemberships {
         self.tombstones.insert(room_id.to_owned(), tombstone);
     }
 
-    /// Drops a room's tombstone, when it is back. Returns the tombstones to
-    /// save, if there was one.
-    pub(crate) fn unbury(&mut self, room_id: &RoomId) -> Option<Vec<u8>> {
-        self.tombstones.remove(room_id)?;
-        Some(tombstones_blob(&self.tombstones))
+    /// Drops a room's tombstone, when it is back. Says whether there was
+    /// one. The tombstones are saved again once the room is saved
+    /// ([`Self::take_unsaved`]): until then, the saved tombstone still
+    /// protects the room, and the room that came back is newer than it.
+    pub(crate) fn unbury(&mut self, room_id: &RoomId) -> bool {
+        let unburied = self.tombstones.remove(room_id).is_some();
+        self.unsaved |= unburied;
+        unburied
     }
 
-    /// Takes in the tombstones saved in the store, but old ones.
+    /// The tombstones to save, once the rooms that came back are saved.
+    pub(crate) fn take_unsaved(&mut self) -> Option<Vec<u8>> {
+        std::mem::take(&mut self.unsaved).then(|| tombstones_blob(&self.tombstones))
+    }
+
+    /// Takes in the tombstones saved in the store, old ones too until
+    /// [`Self::drop_old_tombstones`]: a forget cut short is finished however
+    /// long ago it was.
     pub(crate) fn load_tombstones(&mut self, blob: &[u8]) {
         let Ok(saved) = serde_json::from_slice::<BTreeMap<OwnedRoomId, Tombstone>>(blob) else {
             return;
         };
-        let now = since_epoch().as_secs();
         for (room_id, tombstone) in saved {
             self.observe(tombstone.stamp);
-            if now.saturating_sub(tombstone.at) < TOMBSTONE_SECS {
-                self.tombstones.insert(room_id, tombstone);
-            }
+            self.tombstones.insert(room_id, tombstone);
         }
     }
 
+    /// Drops the tombstones too old to be kept.
+    pub(crate) fn drop_old_tombstones(&mut self) {
+        let now = since_epoch().as_secs();
+        self.tombstones.retain(|_, tombstone| now.saturating_sub(tombstone.at) < TOMBSTONE_SECS);
+    }
+
     /// Whether a room the store still holds was being forgotten when the
-    /// client stopped: its tombstone is saved, and nothing happened to the
-    /// room after it (no doubt held for it, no own change of it since).
-    /// The forget is finished then.
+    /// client stopped: its tombstone is saved, and is newer than the room's
+    /// last own change (a room that came back after a forget has a newer
+    /// one). The forget is finished then, whether or not the room was in
+    /// doubt.
     pub(crate) fn forget_unfinished(&self, room_info: &crate::RoomInfo) -> bool {
         self.tombstones.get(room_info.room_id()).is_some_and(|tombstone| {
-            room_info.membership_doubt.is_none()
-                && room_info.membership_action.is_none_or(|action| action.stamp < tombstone.stamp)
+            room_info.membership_action.is_none_or(|action| action.stamp < tombstone.stamp)
         })
     }
 }
@@ -408,6 +477,27 @@ mod tests {
             .expect("the response is processed")
     }
 
+    /// Processes a response whose request position was first sent at
+    /// `sent_at` on the sliding sync stream `stream`.
+    async fn process_on(
+        client: &BaseClient,
+        response: &http::Response,
+        sent_at: MembershipTicket,
+        stream: u64,
+    ) -> SyncResponse {
+        client
+            .process_sliding_sync_sent_at_noting(
+                response,
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+                Some(sent_at),
+                Some(stream),
+                &mut |_| {},
+            )
+            .await
+            .expect("the response is processed")
+    }
+
     /// Processes a response sent now: after every answer so far.
     async fn process(client: &BaseClient, response: &http::Response) -> SyncResponse {
         process_sent_at(client, response, client.own_membership_ticket()).await
@@ -507,8 +597,9 @@ mod tests {
         process(&client, &invitation("@frank:localhost")).await;
         let ticket = client.own_membership_ticket();
 
-        // The sync brings the join before its answer.
-        process(&client, &own_member("$join", "join")).await;
+        // The sync brings the join before its answer, on another stream than
+        // the one a response is still out on.
+        process_on(&client, &own_member("$join", "join"), ticket, 1).await;
         assert_eq!(state(&client), (RoomState::Joined, None));
         let sent = client.own_membership_ticket();
         client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
@@ -517,9 +608,12 @@ mod tests {
         let action = room.clone_info().membership_action().copied();
         assert_eq!(action.map(|action| action.expected), Some(RoomState::Joined));
 
-        // A response whose request was out before the answer still cannot
-        // undo the join unasked.
-        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        // A response of another stream whose request was out before the
+        // answer still cannot undo the join unasked, nor one of the stream
+        // that brought the join whose request was out before it.
+        process_on(&client, &invitation("@frank:localhost"), sent, 2).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        process_on(&client, &invitation("@frank:localhost"), ticket, 1).await;
         assert_eq!(state(&client), (RoomState::Joined, DOUBT));
         // A later one is news.
         process(&client, &invitation("@grace:localhost")).await;
@@ -527,22 +621,51 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_a_stream_past_the_join_brings_a_kick_or_invitation_at_once() {
+        for (membership, expected) in
+            [("leave", RoomState::Left), ("ban", RoomState::Banned), ("invite", RoomState::Invited)]
+        {
+            let client = client().await;
+            process_on(&client, &invitation("@frank:localhost"), MembershipTicket::EARLIEST, 1)
+                .await;
+            let ticket = client.own_membership_ticket();
+
+            // The stream brings the join itself, then its next request goes
+            // out before the join's answer comes.
+            process_on(&client, &own_member("$join", "join"), ticket, 1).await;
+            let next = client.own_membership_ticket();
+            client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+            assert_eq!(state(&client), (RoomState::Joined, None));
+
+            // What that request brings is newer than the join: a kick, a ban
+            // or a new invitation shows at once, with nothing to ask.
+            let response = if membership == "invite" {
+                invitation("@grace:localhost")
+            } else {
+                own_member("$kick", membership)
+            };
+            process_on(&client, &response, next, 1).await;
+            assert_eq!(state(&client), (expected, None), "{membership}");
+        }
+    }
+
+    #[async_test]
     async fn test_the_same_membership_brought_again_while_joining_is_no_echo() {
         let client = client().await;
         // Shown as joined, though the homeserver kicked the account and
         // invited it again; the user joins again.
-        process(&client, &own_member("$join", "join")).await;
+        process_on(&client, &own_member("$join", "join"), MembershipTicket::EARLIEST, 1).await;
         let ticket = client.own_membership_ticket();
         // An older response brings the old join again while the join is on
         // its way.
-        process(&client, &own_member("$join", "join")).await;
+        process_on(&client, &own_member("$join", "join"), ticket, 1).await;
         let sent = client.own_membership_ticket();
         client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
         assert_eq!(state(&client), (RoomState::Joined, None));
 
         // The response to the request out during the join has the invitation
         // the homeserver held before it took the join.
-        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        process_on(&client, &invitation("@frank:localhost"), sent, 1).await;
         assert_eq!(state(&client), (RoomState::Joined, DOUBT));
     }
 
@@ -749,6 +872,71 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_a_forget_of_a_room_in_doubt_cut_short_is_finished() {
+        for old in [false, true] {
+            let store = Arc::new(MemoryStore::new());
+            let client = client_on(store.clone()).await;
+            let sent = invited_then_joined(&client).await;
+            process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+            assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+            let info = client.get_room(hall()).unwrap().clone_info();
+            let ticket = client.own_membership_ticket();
+            assert!(client.forget_room_since(hall(), ticket).await.unwrap());
+            // The client stopped once the forget was saved, before the room
+            // went from the store; perhaps not started again for days.
+            let mut changes = StateChanges::default();
+            changes.add_room(info);
+            store.save_changes(&changes).await.unwrap();
+            if old {
+                let blob = store
+                    .get_custom_value(super::OwnMemberships::TOMBSTONES_KEY)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut saved: serde_json::Value = serde_json::from_slice(&blob).unwrap();
+                saved[hall().as_str()]["at"] = json!(1);
+                store
+                    .set_custom_value(
+                        super::OwnMemberships::TOMBSTONES_KEY,
+                        serde_json::to_vec(&saved).unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(client);
+
+            let client = client_on(store.clone()).await;
+            assert!(client.get_room(hall()).is_none(), "old: {old}");
+            assert!(store.get_room_infos(&RoomLoadSettings::default()).await.unwrap().is_empty());
+        }
+    }
+
+    #[async_test]
+    async fn test_a_room_back_after_a_forget_survives_a_stop_before_the_forget_goes() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        client.forget_room(hall()).await.unwrap();
+        let forgotten =
+            store.get_custom_value(super::OwnMemberships::TOMBSTONES_KEY).await.unwrap();
+
+        // A new invitation brings the room back. The client stops after the
+        // room is saved, before its tombstone goes.
+        process(&client, &invitation("@grace:localhost")).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+        store
+            .set_custom_value(super::OwnMemberships::TOMBSTONES_KEY, forgotten.unwrap())
+            .await
+            .unwrap();
+        drop(client);
+
+        let client = client_on(store).await;
+        assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
     async fn test_no_membership_on_the_homeserver_forgets_the_room() {
         let store = Arc::new(MemoryStore::new());
         let client = client_on(store.clone()).await;
@@ -841,6 +1029,115 @@ mod tests {
         drop(client);
         let client = client_on(store).await;
         assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_an_answer_without_the_own_member_event_removes_what_it_contradicts() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process(&client, &own_member("$join", "join")).await;
+        let room = client.get_room(hall()).unwrap();
+        assert!(room.joined_user_ids().await.unwrap().iter().any(|user| user == me()));
+
+        // Kicked, by an answer that came without the member event: the stored
+        // join does not stay to say otherwise, and the member list is fetched
+        // again.
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Left(None)).await);
+        assert!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomMember, ME)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!room.joined_user_ids().await.unwrap().iter().any(|user| user == me()));
+        assert!(!room.are_members_synced());
+
+        // Invited, then joined by an answer without the member event: the
+        // invitation's stripped state goes.
+        let ticket = client.own_membership_ticket();
+        let name = Raw::new(&json!({
+            "type": "m.room.name",
+            "sender": "@frank:localhost",
+            "state_key": "",
+            "content": { "name": "Invitation" },
+        }))
+        .unwrap()
+        .cast_unchecked();
+        let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost"), name]);
+        assert!(settle(&client, ticket, said).await);
+        assert!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomName, "")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        assert!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomName, "")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomMember, ME)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store.get_user_ids(hall(), crate::RoomMemberships::all()).await.unwrap().is_empty()
+        );
+
+        // A stored member event that agrees stays.
+        process(&client, &own_member("$join2", "join")).await;
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+        let own = room.get_member(me()).await.unwrap().expect("the join stays");
+        assert_eq!(own.event().event_id().map(|id| id.as_str()), Some("$join2"));
+    }
+
+    #[async_test]
+    async fn test_a_disputed_invitation_or_knock_hands_its_timeline_on() {
+        for expected in [RoomState::Invited, RoomState::Knocked] {
+            let client = client().await;
+            // Held as invited or knocking by the homeserver's answer.
+            process(&client, &own_member("$join", "join")).await;
+            let sent = client.own_membership_ticket();
+            if expected == RoomState::Invited {
+                let ticket = client.own_membership_ticket();
+                let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
+                assert!(settle(&client, ticket, said).await);
+            } else {
+                let ticket = client.own_membership_ticket();
+                client.room_knocked_since(hall(), Some(ticket)).await.unwrap();
+            }
+            assert_eq!(state(&client), (expected, None));
+
+            // A response put together before, with a message.
+            let sync = process_sent_at(&client, &own_member("$old", "join"), sent).await;
+            assert_eq!(state(&client), (expected, DOUBT));
+            let timeline = sync.rooms.held_timelines.get(hall()).expect("the timeline is kept");
+            let event_ids: Vec<_> = timeline
+                .events
+                .iter()
+                .filter_map(|event| event.raw().get_field::<String>("event_id").ok().flatten())
+                .collect();
+            assert_eq!(event_ids, ["$old-message"], "{expected:?}");
+            match expected {
+                RoomState::Invited => assert!(sync.rooms.invited.contains_key(hall())),
+                _ => assert!(sync.rooms.knocked.contains_key(hall())),
+            }
+        }
     }
 
     #[async_test]

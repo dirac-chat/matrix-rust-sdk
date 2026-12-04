@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::time::Duration;
 
 use futures_util::{FutureExt, StreamExt};
@@ -292,6 +293,82 @@ async fn test_shared_history_out_of_order() {
         "It's a secret to everybody",
         "The decrypted event should match the message Alice has sent"
     );
+}
+
+/// Changed for Dirac: a bundle that arrives while the homeserver is asked
+/// whether Bob's join stands waits for the answer: taken if it says joined,
+/// never if it says Bob is not in the room.
+#[async_test]
+async fn test_shared_history_waits_while_the_join_is_in_doubt() {
+    use matrix_sdk::RoomState;
+    use matrix_sdk_base::{RequestedRequiredStates, ServerMembership};
+    use ruma::api::client::sync::sync_events::msc4186 as http;
+
+    for joined in [true, false] {
+        let Test { matrix_mock_server, bob, bob_room, bundle, bundle_info, .. } =
+            setup_shared_history(|builder| builder).await;
+
+        // A sliding sync response put together before the join brings the
+        // invitation again: the join is in doubt.
+        let mut room = http::response::Room::new();
+        room.invite_state = Some(vec![
+            Raw::new(&serde_json::json!({
+                "type": "m.room.member", "sender": "@alice:localhost",
+                "state_key": "@bob:localhost", "content": { "membership": "invite" },
+            }))
+            .unwrap()
+            .cast_unchecked(),
+        ]);
+        let mut response = http::Response::new("1".to_owned());
+        response.rooms.insert(bob_room.room_id().to_owned(), room);
+        bob.process_sliding_sync_test_helper(&response, &RequestedRequiredStates::default())
+            .await
+            .unwrap();
+        assert_eq!(bob_room.state(), RoomState::Joined);
+        assert!(bob_room.membership_doubt().is_some());
+
+        matrix_mock_server
+            .mock_authed_media_download()
+            .expect_any_access_token()
+            .ok_bytes(bundle)
+            .named("media_download")
+            .mount()
+            .await;
+        let mut room_key_stream = bob
+            .encryption()
+            .room_keys_received_stream()
+            .await
+            .expect("We should be able to listen to received room keys");
+
+        // The bundle comes while the homeserver is asked: it waits.
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_to_device_event(
+                    bundle_info
+                        .deserialize_as()
+                        .expect("We should be able to deserialize the bundle info"),
+                );
+            })
+            .await;
+        assert!(
+            timeout(Duration::from_millis(500), room_key_stream.next()).await.is_err(),
+            "no key is taken while the join is in doubt"
+        );
+
+        let ticket = bob.own_membership_ticket();
+        let said =
+            if joined { ServerMembership::Joined(None) } else { ServerMembership::Left(None) };
+        assert!(bob_room.settle_own_membership(ticket, said, || true).await.unwrap());
+        if joined {
+            assert_next_matches_with_timeout!(room_key_stream, 2000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
+        } else {
+            assert!(
+                timeout(Duration::from_millis(500), room_key_stream.next()).await.is_err(),
+                "no key is taken once the homeserver says Bob is not in the room"
+            );
+        }
+    }
 }
 
 #[cfg(feature = "sqlite")]

@@ -385,7 +385,9 @@ pub(crate) async fn should_accept_key_bundle(room: &Room, bundle_info: &RoomKeyB
     let bundle_sender = &bundle_info.sender;
 
     match state {
-        RoomState::Joined => bundle_sender == &details.inviter,
+        // Changed for Dirac: not while the homeserver is asked whether the
+        // account is in the room.
+        RoomState::Joined => bundle_sender == &details.inviter && room.membership_doubt().is_none(),
         RoomState::Left | RoomState::Invited | RoomState::Knocked | RoomState::Banned => false,
     }
 }
@@ -439,6 +441,14 @@ pub(crate) fn should_process_room_pending_key_bundle_details(
 pub(crate) async fn maybe_accept_key_bundle(room: &Room, inviter: &UserId) -> Result<()> {
     // TODO: retry this if it gets interrupted or it fails. TODO: do this in the
     // background.
+
+    // Changed for Dirac: the acceptance stays pending while the homeserver is
+    // asked whether the account is in the room, and the bundle is taken once
+    // it says joined (`BundleReceiverTask::settled_task`).
+    if room.membership_doubt().is_some() {
+        info!("Not taking the room key bundle while the room's membership is in doubt");
+        return Ok(());
+    }
 
     let client = &room.client;
     let olm_machine = client.olm_machine().await;

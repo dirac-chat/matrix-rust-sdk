@@ -394,6 +394,7 @@ impl SlidingSyncResponseProcessor {
         requested_required_states: &RequestedRequiredStates,
         state_store_guard: &MutexGuard<'_, ()>,
         sent_at: Option<MembershipTicket>,
+        stream: u64,
     ) -> Result<()> {
         subscribe_to_room_latest_events(&self.client, response.rooms.keys()).await;
 
@@ -414,6 +415,7 @@ impl SlidingSyncResponseProcessor {
                 requested_required_states,
                 state_store_guard,
                 sent_at,
+                Some(stream),
                 &mut |rooms| {
                     if let Some(applying) = applying.as_mut() {
                         applying.stored(rooms);
@@ -1022,6 +1024,7 @@ mod tests {
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
                     None,
+                    0,
                 )
                 .await
                 .expect("Failed to process sync");
@@ -1068,6 +1071,7 @@ mod tests {
                     &RequestedRequiredStates::default(),
                     &state_store_guard,
                     None,
+                    0,
                 )
                 .await
                 .expect("Failed to process sync");

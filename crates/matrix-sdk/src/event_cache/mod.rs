@@ -815,6 +815,21 @@ impl EventCacheInner {
                 .await?;
         }
 
+        // Changed for Dirac: the timeline of a room kept as invited or
+        // knocking while the homeserver is asked about the account's
+        // membership.
+        for (room_id, timeline) in updates.held_timelines {
+            trace!(?room_id, "Handling the timeline of a room in doubt");
+
+            self.all_caches_for_room(&room_id)
+                .await?
+                .handle_left_room_update(matrix_sdk_base::sync::LeftRoomUpdate {
+                    timeline,
+                    ..Default::default()
+                })
+                .await?;
+        }
+
         // Joined rooms.
         for (room_id, joined_room_update) in updates.joined {
             trace!(?room_id, "Handling a `JoinedRoomUpdate`");

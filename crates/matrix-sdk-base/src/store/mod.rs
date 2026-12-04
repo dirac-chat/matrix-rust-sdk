@@ -300,6 +300,7 @@ impl BaseStateStore {
             self.inner.remove_room(room_id).await?;
         }
         room_infos.retain(|room_info| !unfinished.iter().any(|id| id == room_info.room_id()));
+        self.own_memberships.lock().drop_old_tombstones();
 
         let mut rooms = self.rooms.write().unwrap();
 
@@ -462,6 +463,16 @@ impl BaseStateStore {
         // checked the room is still here does not bring it back.
         let guard = self.inner.lock().lock().await;
         self.forget_room_with_guard(&guard, room_id).await
+    }
+
+    /// Saves the tombstones again once the rooms that came back after a
+    /// forget are saved (`OwnMemberships::unbury`).
+    pub(crate) async fn save_unsaved_tombstones(&self) -> Result<()> {
+        let unsaved = self.own_memberships.lock().take_unsaved();
+        if let Some(tombstones) = unsaved {
+            self.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
+        }
+        Ok(())
     }
 
     /// [`Self::forget_room`], for a caller that holds the lock.
@@ -639,6 +650,18 @@ pub struct StateChanges {
     ///
     /// These are deleted *before* other room profiles are inserted.
     pub profiles_to_delete: BTreeMap<OwnedRoomId, Vec<OwnedUserId>>,
+
+    /// Changed for Dirac: member events to remove, stripped or not, with
+    /// their entries in the member lists and their profiles: an answer of the
+    /// homeserver's about the account's own membership contradicts them and
+    /// gives nothing in their place. Removed *before* the events in
+    /// [`Self::state`] are saved.
+    pub members_to_remove: BTreeMap<OwnedRoomId, Vec<OwnedUserId>>,
+
+    /// Changed for Dirac: rooms whose stripped state goes, as the account is
+    /// no longer invited to them or knocking on them. Removed *before* the
+    /// events in [`Self::stripped_state`] are saved.
+    pub stripped_state_to_remove: BTreeSet<OwnedRoomId>,
 
     /// A mapping of `RoomId` to a map of event type string to a state key and
     /// `AnySyncStateEvent`.

@@ -7,3 +7,6 @@ is read on its own. `Room::settle_own_membership()` records the answer with the
 knocking take such a ticket before their request, and every sliding sync
 request position keeps the time it was first sent, so that a response that
 may predate this client's own membership change is recognized.
+A room's history keys are not accepted while the account's join of the room is
+in doubt; they are once the join is settled. A decline of an invitation that
+the homeserver refuses with `M_FORBIDDEN` keeps the invitation.

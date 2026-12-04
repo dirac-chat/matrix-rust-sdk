@@ -8009,7 +8009,7 @@ mod own_membership_tests {
 
     #[cfg(feature = "e2e-encryption")]
     #[async_test]
-    async fn test_a_key_bundle_is_taken_while_the_join_is_asked_about() {
+    async fn test_a_key_bundle_waits_while_the_join_is_asked_about() {
         use matrix_sdk_base::crypto::{
             store::types::RoomKeyBundleInfo, vodozemac::Curve25519PublicKey,
         };
@@ -8032,14 +8032,14 @@ mod own_membership_tests {
         assert!(room.membership_doubt().is_some());
 
         // A bundle from the inviter that arrives while the homeserver is asked
-        // is taken, and one after it says joined too.
+        // waits, and is taken once it says joined.
         let bundle = RoomKeyBundleInfo {
             sender: frank.clone(),
             sender_key: Curve25519PublicKey::from_bytes([0u8; 32]),
             room_id: hall.clone(),
         };
         let accepts = || crate::room::shared_room_history::should_accept_key_bundle(&room, &bundle);
-        assert!(accepts().await, "taken while asked");
+        assert!(!accepts().await, "not taken while asked");
         let ticket = client.own_membership_ticket();
         assert!(
             room.settle_own_membership(ticket, ServerMembership::Joined(None), || true)
@@ -8056,5 +8056,204 @@ mod own_membership_tests {
                 .unwrap()
         );
         assert!(!accepts().await, "refused once the homeserver said left");
+    }
+
+    #[async_test]
+    async fn test_a_refused_decline_keeps_the_invitation() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let hall = owned_room_id!("!hall:localhost");
+        process(&client, &invitation(&hall, "@frank:localhost")).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/leave$"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "no" })),
+            )
+            .mount(server.server())
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/forget$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(0)
+            .mount(server.server())
+            .await;
+
+        // The homeserver refuses the decline: the invitation stays, and the
+        // refusal is the answer.
+        let room = client.get_room(&hall).unwrap();
+        room.leave().await.unwrap_err();
+        let room = client.get_room(&hall).expect("the invitation stays");
+        assert_eq!(room.state(), RoomState::Invited);
+        assert_eq!(room.membership_doubt(), None);
+    }
+
+    fn members_answer(event_id: &str) -> Value {
+        let mut event = member(event_id, "join", ME);
+        event["room_id"] = json!("!hall:localhost");
+        json!({ "chunk": [event] })
+    }
+
+    #[async_test]
+    async fn test_a_member_list_asked_before_a_membership_change_is_not_taken() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let hall = owned_room_id!("!hall:localhost");
+        process(&client, &own_member_response(&hall, "join")).await;
+        let reached = Arc::new(Notify::new());
+        let tell = reached.clone();
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/members$"))
+            .respond_with(move |_: &Request| {
+                tell.notify_one();
+                ResponseTemplate::new(200).set_body_json(members_answer("$join")).set_delay(HELD)
+            })
+            .mount(server.server())
+            .await;
+
+        // Kicked, as the homeserver says, while the member list it put
+        // together before is on its way: the list does not bring the join
+        // back.
+        let room = client.get_room(&hall).unwrap();
+        let members = tokio::spawn({
+            let room = room.clone();
+            async move { room.request_members().await }
+        });
+        reached.notified().await;
+        let kick: Raw<ruma::events::AnySyncStateEvent> =
+            Raw::new(&member("$kick", "leave", "@frank:localhost")).unwrap().cast_unchecked();
+        let ticket = client.own_membership_ticket();
+        assert!(
+            room.settle_own_membership(ticket, ServerMembership::Left(Some(kick)), || true)
+                .await
+                .unwrap()
+        );
+        members.await.unwrap().unwrap();
+        let own = room.get_member_no_sync(ruma::user_id!("@example:localhost")).await.unwrap();
+        assert_eq!(own.unwrap().event().event_id().map(|id| id.as_str()), Some("$kick"));
+        assert!(!room.are_members_synced());
+
+        // Forgotten and known again while the list is on its way: the list
+        // is not taken for the new room.
+        let members = tokio::spawn({
+            let room = room.clone();
+            async move { room.request_members().await }
+        });
+        reached.notified().await;
+        client.base_client().forget_room(&hall).await.unwrap();
+        process(&client, &own_member_response(&hall, "join")).await;
+        members.await.unwrap().unwrap();
+        let room = client.get_room(&hall).unwrap();
+        assert!(!room.are_members_synced());
+
+        // With nothing in between, the list is taken.
+        room.request_members().await.unwrap();
+        assert!(room.are_members_synced());
+    }
+
+    #[async_test]
+    async fn test_a_disputed_timeline_reaches_the_event_cache_of_a_room_held_as_invited() {
+        for expected in [RoomState::Invited, RoomState::Knocked] {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            let event_cache = client.event_cache().unwrap();
+            let hall = owned_room_id!("!hall:localhost");
+            process(&client, &own_member_response(&hall, "join")).await;
+            let sent = client.own_membership_ticket();
+            let room = client.get_room(&hall).unwrap();
+            let ticket = client.own_membership_ticket();
+            if expected == RoomState::Invited {
+                let said = ServerMembership::Invited(
+                    invitation(&hall, "@frank:localhost").rooms[&hall]
+                        .invite_state
+                        .clone()
+                        .unwrap(),
+                );
+                assert!(room.settle_own_membership(ticket, said, || true).await.unwrap());
+            } else {
+                client.base_client().room_knocked_since(&hall, Some(ticket)).await.unwrap();
+            }
+            assert_eq!(room.state(), expected);
+
+            // A response put together before, with a message: the room stays
+            // as it is while asked, and the message is kept, with nothing
+            // fetched from the homeserver.
+            let mut response = own_member_response(&hall, "join");
+            response.rooms.get_mut(&hall).unwrap().timeline = vec![
+                Raw::new(&json!({
+                    "type": "m.room.message", "sender": "@frank:localhost",
+                    "event_id": "$held", "origin_server_ts": 2,
+                    "content": { "msgtype": "m.text", "body": "hi" },
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            ];
+            let base = client.base_client();
+            let sync = base
+                .process_sliding_sync_sent_at(
+                    &response,
+                    &RequestedRequiredStates::default(),
+                    &base.state_store_lock().lock().await,
+                    Some(sent),
+                )
+                .await
+                .unwrap();
+            assert_eq!(room.state(), expected);
+            assert!(room.membership_doubt().is_some());
+            event_cache.handle_room_updates(sync.rooms).await.unwrap();
+            let (cache, _drop) = event_cache.room(&hall).await.unwrap();
+            assert!(
+                cache.find_event(ruma::event_id!("$held")).await.unwrap().is_some(),
+                "{expected:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_a_kick_answered_without_the_member_event_stays_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let hall = owned_room_id!("!hall:localhost");
+        let rooms = json!({ "leave": { "!hall:localhost": {} } });
+        {
+            let server = MatrixMockServer::new().await;
+            let client = server
+                .client_builder()
+                .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+                .build()
+                .await;
+            process(&client, &own_member_response(&hall, "join")).await;
+            let room = client.get_room(&hall).unwrap();
+            assert!(room.joined_user_ids().await.unwrap().iter().any(|user| user.as_str() == ME));
+
+            // Kicked, by an answer without the member event, and the
+            // homeserver does not give it on its own.
+            answer_syncs(&server, rooms).await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/.+$"))
+                .respond_with(
+                    ResponseTemplate::new(500)
+                        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "down" })),
+                )
+                .mount(server.server())
+                .await;
+            let ticket = client.own_membership_ticket();
+            let said = client.ask_own_membership(&hall).await.unwrap();
+            assert!(matches!(said, ServerMembership::Left(None)));
+            assert!(room.settle_own_membership(ticket, said, || true).await.unwrap());
+        }
+
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+            .build()
+            .await;
+        let room = client.get_room(&hall).expect("the room is stored");
+        assert_eq!(room.state(), RoomState::Left);
+        assert!(!room.joined_user_ids().await.unwrap().iter().any(|user| user.as_str() == ME));
+        assert!(
+            room.get_member_no_sync(ruma::user_id!("@example:localhost")).await.unwrap().is_none()
+        );
     }
 }

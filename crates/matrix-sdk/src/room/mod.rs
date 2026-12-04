@@ -449,8 +449,9 @@ impl Room {
                 match error {
                     // The user is trying to leave a room but doesn't have
                     // permissions to do so. Let's consider the user has left
-                    // the room.
-                    ErrorKind::Forbidden => true,
+                    // the room. Changed for Dirac: not an invitation, which
+                    // stays when the homeserver refuses its decline.
+                    ErrorKind::Forbidden => !should_forget,
                     _ => false,
                 }
             } else {
@@ -1216,6 +1217,9 @@ impl Room {
             .locks()
             .members_request_deduplicated_handler
             .run(self.room_id().to_owned(), async move {
+                // Changed for Dirac: a list put together before a later change
+                // of the account's own membership is not taken in.
+                let ticket = self.client.own_membership_ticket();
                 let request = get_member_events::v3::Request::new(self.inner.room_id().to_owned());
                 let response = self
                     .client
@@ -1229,8 +1233,9 @@ impl Room {
 
                 // That's a large `Future`. Let's `Box::pin` to reduce its size
                 // on the stack.
-                Box::pin(self.client.base_client().receive_all_members(
-                    self.room_id(),
+                Box::pin(self.client.base_client().receive_all_members_since(
+                    &self.inner,
+                    ticket,
                     &request,
                     &response,
                 ))

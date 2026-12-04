@@ -557,6 +557,40 @@ impl StateStore for MemoryStore {
             inner.sync_token = Some(s.to_owned());
         }
 
+        // Changed for Dirac: what an answer about the account's own
+        // membership contradicts.
+        for room in &changes.stripped_state_to_remove {
+            inner.stripped_room_state.remove(room);
+            inner.stripped_members.remove(room);
+        }
+        for (room, users) in &changes.members_to_remove {
+            for user in users {
+                if let Some(events) = inner
+                    .room_state
+                    .get_mut(room)
+                    .and_then(|state| state.get_mut(&StateEventType::RoomMember))
+                {
+                    events.remove(user.as_str());
+                }
+                if let Some(events) = inner
+                    .stripped_room_state
+                    .get_mut(room)
+                    .and_then(|state| state.get_mut(&StateEventType::RoomMember))
+                {
+                    events.remove(user.as_str());
+                }
+                if let Some(members) = inner.members.get_mut(room) {
+                    members.remove(user);
+                }
+                if let Some(members) = inner.stripped_members.get_mut(room) {
+                    members.remove(user);
+                }
+                if let Some(profiles) = inner.profiles.get_mut(room) {
+                    profiles.remove(user);
+                }
+            }
+        }
+
         for (room, users) in &changes.profiles_to_delete {
             let Some(room_profiles) = inner.profiles.get_mut(room) else {
                 continue;

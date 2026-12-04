@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{assert_matches, collections::BTreeMap, ops::Not as _, pin::pin, time::Duration};
 
 use eyeball_im::VectorDiff;
@@ -363,7 +364,7 @@ async fn test_subscribe_all_room_updates() {
         .await;
 
     let room_updates = rx.recv().now_or_never().unwrap().unwrap();
-    assert_let!(RoomUpdates { left, joined, invited, knocked } = room_updates);
+    assert_let!(RoomUpdates { left, joined, invited, knocked, held_timelines: _ } = room_updates);
 
     // Check the left room updates.
     {

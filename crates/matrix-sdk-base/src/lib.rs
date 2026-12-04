@@ -37,11 +37,11 @@ pub use client::RequestedRequiredStates;
 pub mod debug;
 pub mod deserialized_responses;
 mod error;
-mod own_membership;
 pub mod event_cache;
 pub mod latest_event;
 pub mod media;
 pub mod notification_settings;
+mod own_membership;
 pub mod read_receipts;
 mod response_processors;
 mod room;
@@ -66,11 +66,13 @@ pub mod recent_emojis;
 uniffi::setup_scaffolding!();
 
 pub use client::{BaseClient, ThreadingSupport};
-pub use own_membership::{MembershipAction, MembershipDoubt, MembershipTicket, ServerMembership};
 #[cfg(any(test, feature = "testing"))]
 pub use http;
 #[cfg(feature = "e2e-encryption")]
 pub use matrix_sdk_crypto as crypto;
+pub use own_membership::{
+    MembershipAction, MembershipDoubt, MembershipTicket, ServerMembership, SyncEcho,
+};
 pub use room::{
     CallIntentConsensus, EncryptionSnapshot, EncryptionState, OwnMembership, PredecessorRoom, Room,
     RoomCreateWithCreatorEventContent, RoomDisplayName, RoomHero, RoomHeroWithProfile, RoomInfo,
