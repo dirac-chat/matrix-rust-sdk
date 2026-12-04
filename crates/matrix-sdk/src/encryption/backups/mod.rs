@@ -592,6 +592,23 @@ impl Backups {
         Ok(key.filter(|key| key.megolm_v1_public_key().to_base64() == enabled.to_base64()))
     }
 
+    /// Changed for Dirac: [`Backups::current_decryption_key()`], once the
+    /// homeserver confirmed that its current backup is still the one this
+    /// key opens. `None` when it has no backup or another one: another device
+    /// may have turned the backup off or replaced it, which this device only
+    /// learns later. An error when the homeserver could not be asked. For
+    /// the moment data is about to be uploaded under the key; a backup
+    /// replaced while the upload is on its way is not seen.
+    pub async fn confirmed_decryption_key(&self) -> Result<Option<BackupDecryptionKey>, Error> {
+        let Some(key) = self.current_decryption_key().await? else { return Ok(None) };
+        let Some(current) = self.get_current_version().await? else { return Ok(None) };
+        let matches = current
+            .algorithm
+            .deserialize_as::<RoomKeyBackupInfo>()
+            .is_ok_and(|info| key.backup_key_matches(&info));
+        Ok(matches.then_some(key))
+    }
+
     /// Changed for Dirac: what this device can tell about the homeserver's
     /// current key backup, `None` when it has none.
     pub async fn current_backup(&self) -> Result<Option<CurrentBackup>, Error> {
@@ -1797,6 +1814,44 @@ mod test {
         drop(olm_machine);
         assert!(backups.decryption_key().await.unwrap().is_some());
         assert!(backups.current_decryption_key().await.unwrap().is_none());
+    }
+
+    #[async_test]
+    async fn test_confirmed_decryption_key_is_none_once_the_server_has_another_backup() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+
+        let backup_decryption_key = BackupDecryptionKey::new();
+        let matching_public_key = derive_public_key_from(&backup_decryption_key).to_base64();
+        // Resuming, then the first confirmation.
+        server
+            .mock_room_keys_version()
+            .exists_with_key(&matching_public_key)
+            .up_to_n_times(2)
+            .mount()
+            .await;
+        queue_backup_decryption_key_secret(client.clone(), &backup_decryption_key.to_base64())
+            .await;
+        backups.maybe_resume_backups().await.unwrap();
+        let confirmed = backups.confirmed_decryption_key().await.unwrap().expect("confirmed");
+        assert_eq!(confirmed.to_base64(), backup_decryption_key.to_base64());
+
+        // Another device replaced the backup on the homeserver; this device
+        // has not learned it, and still backs up to the old one.
+        let other = derive_public_key_from(&BackupDecryptionKey::new()).to_base64();
+        server.mock_room_keys_version().exists_with_key(&other).up_to_n_times(1).mount().await;
+        assert!(backups.current_decryption_key().await.unwrap().is_some());
+        assert!(backups.confirmed_decryption_key().await.unwrap().is_none());
+
+        // Another device turned the backup off.
+        server.mock_room_keys_version().none().up_to_n_times(1).mount().await;
+        assert!(backups.current_decryption_key().await.unwrap().is_some());
+        assert!(backups.confirmed_decryption_key().await.unwrap().is_none());
+
+        // The homeserver could not be asked.
+        server.mock_room_keys_version().error500().up_to_n_times(1).mount().await;
+        assert!(backups.confirmed_decryption_key().await.is_err());
     }
 
     #[async_test]
