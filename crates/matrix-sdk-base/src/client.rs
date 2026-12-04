@@ -625,6 +625,10 @@ impl BaseClient {
     /// the invite of yet. A key bundle from `inviter` is accepted until a day
     /// after `accepted_at`, so a join repeated later finds the same join event
     /// and opens no new window.
+    ///
+    /// The record and the room's joined state are written under one hold of
+    /// the state store's lock: a sync handled between the two would find the
+    /// room still invited, and a room not joined clears its record.
     #[cfg(feature = "e2e-encryption")]
     pub async fn room_joined_accepting_invite(
         &self,
@@ -632,14 +636,24 @@ impl BaseClient {
         inviter: &UserId,
         accepted_at: MilliSecondsSinceUnixEpoch,
     ) -> Result<Room> {
+        let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
+        let store_guard = self.state_store_lock().lock().await;
         if let Some(olm_machine) = self.olm_machine().await.as_ref() {
-            let _store_guard = self.state_store_lock().lock().await;
             olm_machine
                 .store()
                 .store_room_pending_key_bundle_accepted_at(room_id, inviter, accepted_at)
                 .await?
         }
-        self.room_joined(room_id, None).await
+        if room.state() != RoomState::Joined {
+            room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
+                info.mark_as_joined();
+                info.mark_state_partially_synced();
+                info.mark_members_missing(); // the own member event changed
+                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP)
+            })
+            .await?;
+        }
+        Ok(room)
     }
 
     /// User has left a room.

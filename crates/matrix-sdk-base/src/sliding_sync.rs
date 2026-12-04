@@ -454,6 +454,86 @@ mod tests {
         assert!(sync_resp.rooms.invited.contains_key(room_id));
     }
 
+    // Changed for Dirac: a sync handled while a join records the invite it
+    // accepted waits for the room to be marked joined, so it does not find
+    // the room still invited and clear the record.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_sync_during_a_join_keeps_the_invite_it_accepted() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!raced:e.uk");
+        let inviter = user_id!("@ingrid:e.uk");
+        let user_id = client.session_meta().unwrap().user_id.to_owned();
+
+        let mut room = http::response::Room::new();
+        room.invite_state = Some(vec![
+            Raw::from_json_string(
+                json!({
+                    "type": "m.room.member",
+                    "state_key": user_id,
+                    "sender": inviter,
+                    "content": { "membership": "invite" },
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        ]);
+        client
+            .process_sliding_sync(
+                &response_with_room(room_id, room),
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Invited);
+
+        // The join queues for the state store's lock behind this test, and a
+        // sync of the room that says nothing of its membership behind the
+        // join: the lock is fair.
+        let held = client.state_store_lock().lock().await;
+        let join = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .room_joined_accepting_invite(
+                        room_id,
+                        inviter,
+                        ruma::MilliSecondsSinceUnixEpoch::now(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        let sync = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let guard = client.state_store_lock().lock().await;
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, http::response::Room::new()),
+                        &RequestedRequiredStates::default(),
+                        &guard,
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        join.await.unwrap();
+        sync.await.unwrap();
+
+        assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Joined);
+        let details = client.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
+        assert_eq!(details.map(|details| details.inviter), Some(inviter.to_owned()));
+    }
+
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
     use ruma::events::AnyStrippedStateEvent;
 
