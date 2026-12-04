@@ -1077,8 +1077,12 @@ async fn test_reset_after_an_unfinished_one_keeps_its_keys_until_the_new_key_is_
     assert_eq!(status(&client, &first).await, Some(Status::Pending), "answers erase nothing");
     assert_eq!(status(&client, &old_key).await, Some(Status::Retired { by: RetiredBy::OwnReset }));
 
+    // A reset whose identity is not the one in use erases nothing.
+    client.encryption().retire_replaced_identities(&first).await.unwrap();
+    assert_eq!(status(&client, &old_key).await, Some(Status::Retired { by: RetiredBy::OwnReset }));
+
     // The user keeps the new recovery key: the replaced identities go.
-    client.encryption().retire_replaced_identities().await.unwrap();
+    client.encryption().retire_replaced_identities(&new_key).await.unwrap();
     assert_eq!(status(&client, &first).await, None);
     assert_eq!(status(&client, &old_key).await, None);
     assert_eq!(status(&client, &new_key).await, Some(Status::Active));
@@ -1408,7 +1412,7 @@ async fn test_answers_erase_no_archived_identity() {
     ask(&client).await;
     assert_eq!(in_use(&client).await, Some(new_key.clone()));
 
-    client.encryption().retire_replaced_identities().await.unwrap();
+    client.encryption().retire_replaced_identities(&new_key).await.unwrap();
     assert_eq!(status(&client, &old_key).await, None);
     assert_eq!(status(&client, &new_key).await, Some(Status::Active));
 }

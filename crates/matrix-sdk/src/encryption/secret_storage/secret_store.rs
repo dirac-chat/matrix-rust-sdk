@@ -477,9 +477,23 @@ impl SecretStore {
         let (request_id, request) = olm_machine.query_keys_for_users([olm_machine.user_id()]);
         self.client.keys_query(&request_id, request.device_keys).await?;
 
+        // Changed for Dirac: the keys read back, whose archived copies have a
+        // recoverable copy once they are imported, see
+        // `matrix_sdk_base::crypto::identity_archive`.
+        let read_back = CrossSigningKeyExport {
+            master_key: export.master_key.clone(),
+            self_signing_key: export.self_signing_key.clone(),
+            user_signing_key: export.user_signing_key.clone(),
+        };
+
         // Let's now try to import our private cross-signing keys.
         let status = match olm_machine.import_cross_signing_keys(export).await {
-            Ok(status) => status,
+            Ok(status) => {
+                if let Err(error) = olm_machine.forget_recoverable_identity(&read_back).await {
+                    warn!("Couldn't forget the archived copies of a recovered identity: {error:?}");
+                }
+                status
+            }
             Err(error) => {
                 // Changed for Dirac: the backup key is read all the same. The
                 // cross-signing keys the store holds can be stale while its

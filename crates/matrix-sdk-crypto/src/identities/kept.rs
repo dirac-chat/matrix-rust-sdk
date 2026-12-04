@@ -85,7 +85,7 @@
 //!    use ([`reactivate()`]).
 //! 5. **Erasure.** An entry is erased only when the user keeps the new
 //!    recovery key of a reset ([`retire_others()`]: all but the active
-//!    identity), when its master key was read back from secret storage
+//!    identity), when each of its keys was read back from secret storage
 //!    ([`forget_recoverable()`]), or with the store at sign-out. Age only
 //!    ends automatic use: an entry past [`MAX_AGE`] stays, and only a
 //!    verification puts it back in use.
@@ -918,13 +918,18 @@ pub(crate) async fn retire_others(store: &Store, active: &str) -> Result<(), Cry
     save(&wrapper, &archive).await
 }
 
-/// Erases the entries of the identity with the master key `master` other
-/// than active ones: its private keys were read back from secret storage, so
-/// a recoverable copy exists.
+/// Erases the entries, other than active ones, whose every private key is
+/// one of `read_back`, the keys read back from secret storage: a recoverable
+/// copy of them exists. An entry with a key that was not read back, as a copy
+/// with another subkey of the same identity, stays.
 pub(crate) async fn forget_recoverable(
     store: &Store,
-    master: &str,
+    read_back: &PrivateCrossSigningIdentity,
 ) -> Result<(), CryptoStoreError> {
+    let read_back = Parts::of(read_back).await;
+    if read_back.master().is_none() {
+        return Ok(());
+    }
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let mut archive = load(&wrapper).await?;
@@ -932,7 +937,7 @@ pub(crate) async fn forget_recoverable(
     let before = archive.entries.len();
     let mut index = 0;
     archive.entries.retain(|entry| {
-        let keep = all[index].master() != Some(master) || entry.status == Status::Active;
+        let keep = !all[index].serve(&read_back) || entry.status == Status::Active;
         index += 1;
         keep
     });
@@ -1034,7 +1039,10 @@ mod tests {
     use matrix_sdk_test::async_test;
     use ruma::{device_id, events::secret::request::SecretName, user_id};
 
-    use super::{Decision, Parts, RetiredBy, Status, begin_attempt, decide, imported, statuses};
+    use super::{
+        Decision, Parts, RetiredBy, Status, begin_attempt, decide, forget_recoverable, imported,
+        statuses,
+    };
     use crate::{OlmMachine, olm::PrivateCrossSigningIdentity};
 
     fn parts(master: Option<&str>, ssk: Option<&str>, usk: Option<&str>) -> Parts {
@@ -1150,6 +1158,32 @@ mod tests {
                 .contains(&(master(&ours).await, Status::Retired { by: RetiredBy::OtherIdentity })),
             "{statuses:?}"
         );
+    }
+
+    /// Only entries whose every key was read back from secret storage are
+    /// erased: a copy of the same identity with another subkey stays.
+    #[async_test]
+    async fn test_only_entries_read_back_whole_are_forgotten() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let full = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        let other = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        let resigned = with_keys(&full, &[SecretName::CrossSigningMasterKey]).await;
+        let other_ssk = other.export_secret(&SecretName::CrossSigningSelfSigningKey).await;
+        resigned.import_secrets_unchecked(None, other_ssk.as_deref(), None).await.unwrap();
+        imported(store, &resigned).await.unwrap();
+        imported(store, &full).await.unwrap();
+        imported(store, &other).await.unwrap();
+        let of_full = |statuses: &[(String, Status)], master: &str| {
+            statuses.iter().filter(|(m, _)| m == master).count()
+        };
+        let full_master = master(&full).await;
+        assert_eq!(of_full(&statuses(store).await.unwrap(), &full_master), 2);
+
+        forget_recoverable(store, &full).await.unwrap();
+        let statuses = statuses(store).await.unwrap();
+        assert_eq!(of_full(&statuses, &full_master), 1, "the copy not read back stays");
+        assert_eq!(statuses.len(), 2, "{statuses:?}");
     }
 
     /// Copies of one identity with different keys are entries of their own:

@@ -831,17 +831,6 @@ impl Recovery {
             self.client.encryption().secret_storage().open_secret_store(recovery_key).await?;
 
         store.import_secrets().await?;
-        // Changed for Dirac: the identity read back from secret storage has a
-        // recoverable copy: its archived copies go, see
-        // `matrix_sdk_base::crypto::identity_archive`.
-        let olm = self.client.olm_machine().await;
-        if let Some(olm) = olm.as_ref()
-            && let Some(master_key) = olm.installed_master_key().await
-            && let Err(error) = olm.forget_recoverable_identity(&master_key).await
-        {
-            warn!("Couldn't forget the archived copies of a recovered identity: {error:?}");
-        }
-        drop(olm);
         self.update_recovery_state().await?;
 
         Ok(())

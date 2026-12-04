@@ -2605,14 +2605,14 @@ impl Encryption {
         Ok(olm.cancel_identity_attempt().await?)
     }
 
-    /// Changed for Dirac: erase every archived identity but the one in use:
-    /// the user kept the new recovery key of a reset, which reads the
-    /// identity back, see [`identity_archive`].
-    pub async fn retire_replaced_identities(&self) -> Result<()> {
+    /// Changed for Dirac: erase every archived identity but the one with the
+    /// given master key, unpadded base64, which a reset put in use: the user
+    /// kept the new recovery key of that reset. Nothing is erased once
+    /// another identity is in use, see [`identity_archive`].
+    pub async fn retire_replaced_identities(&self, master_key: &str) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-        let Some(master_key) = olm.installed_master_key().await else { return Ok(()) };
-        Ok(olm.retire_replaced_identities(&master_key).await?)
+        Ok(olm.retire_replaced_identities(master_key).await?)
     }
 
     /// Changed for Dirac: commit a reset whose keys the homeserver accepted,

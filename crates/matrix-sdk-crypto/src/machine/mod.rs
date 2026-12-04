@@ -1013,24 +1013,48 @@ impl OlmMachine {
         kept::cancel_attempt(&self.inner.store).await
     }
 
-    /// Changed for Dirac: erase every archived identity but the active one,
-    /// with the given master key, unpadded base64: the user kept the new
-    /// recovery key of a reset, see `identities::kept`.
+    /// Changed for Dirac: erase every archived identity but the one with the
+    /// given master key, unpadded base64, which a reset put in use: the user
+    /// kept the new recovery key of that reset, see `identities::kept`.
+    /// Nothing is erased unless that identity is the one installed: another
+    /// identity replaced it since.
     pub async fn retire_replaced_identities(
         &self,
         master_key: &str,
     ) -> Result<(), CryptoStoreError> {
+        let identity = self.inner.user_identity.lock().await;
+        let installed = identity
+            .master_public_key()
+            .await
+            .and_then(|key| key.get_first_key())
+            .map(|key| key.to_base64());
+        if installed.as_deref() != Some(master_key) {
+            info!("The reset's identity is not the one in use, erasing nothing");
+            return Ok(());
+        }
         kept::retire_others(&self.inner.store, master_key).await
     }
 
-    /// Changed for Dirac: erase the archived copies of the identity with the
-    /// given master key, unpadded base64, other than active ones: its private
-    /// keys were read back from secret storage, see `identities::kept`.
+    /// Changed for Dirac: erase the archived copies, other than active ones,
+    /// whose every private key is one of the given keys read back from secret
+    /// storage, see `identities::kept`.
     pub async fn forget_recoverable_identity(
         &self,
-        master_key: &str,
+        read_back: &CrossSigningKeyExport,
     ) -> Result<(), CryptoStoreError> {
-        kept::forget_recoverable(&self.inner.store, master_key).await
+        let identity = PrivateCrossSigningIdentity::empty(self.user_id());
+        if let Err(error) = identity
+            .import_secrets_unchecked(
+                read_back.master_key.as_deref(),
+                read_back.self_signing_key.as_deref(),
+                read_back.user_signing_key.as_deref(),
+            )
+            .await
+        {
+            warn!(?error, "Keys read back from secret storage are invalid, forgetting nothing");
+            return Ok(());
+        }
+        kept::forget_recoverable(&self.inner.store, &identity).await
     }
 
     /// Changed for Dirac: whether a `/keys/query` answer may put archived
