@@ -208,6 +208,10 @@ pub fn redaction_targets_compaction<K>(
     if total > REDACTION_TARGETS_CAP { None } else { Some(rooms) }
 }
 
+/// How many times a write that landed asks the store which rooms it holds,
+/// while what it is told may predate another write that landed.
+const SETTLE_ROUNDS: usize = 3;
+
 /// Which rooms are withheld from a reader.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingRooms {
@@ -234,24 +238,42 @@ struct Mirror {
     /// Rooms whose write failed: held for this run.
     failed: HashSet<OwnedRoomId>,
     failed_everything: bool,
+    /// How many writes published each room and have not landed yet.
+    writing: HashMap<OwnedRoomId, usize>,
+    writing_everything: usize,
     loaded: bool,
 }
 
 impl Mirror {
-    /// Keeps what the store holds, and what was published after `since`
-    /// (its write may not be done).
-    fn reconcile(&mut self, since: u64, held: &HeldRooms) -> bool {
+    /// Keeps what the store holds, what was published after `since`, and
+    /// what a write not landed yet publishes: its write may not be done.
+    /// Whether anything changed, and whether something is kept only for
+    /// being published after `since` by a write that landed: the store's
+    /// answer may predate that write, so it is to be asked again.
+    fn reconcile(&mut self, since: u64, held: &HeldRooms) -> (bool, bool) {
         let before = self.held.len() + usize::from(self.everything.is_some());
-        self.held.retain(|room_id, at| held.rooms.contains(room_id) || *at > since);
+        let writing = &self.writing;
+        let mut unsure = false;
+        self.held.retain(|room_id, at| {
+            if held.rooms.contains(room_id) || writing.contains_key(room_id) {
+                return true;
+            }
+            unsure |= *at > since;
+            *at > since
+        });
         for room_id in &held.rooms {
             self.held.entry(room_id.clone()).or_insert(since);
         }
         if held.everything {
             self.everything.get_or_insert(since);
-        } else if self.everything.is_some_and(|at| at <= since) {
-            self.everything = None;
+        } else if self.writing_everything == 0 {
+            match self.everything {
+                Some(at) if at <= since => self.everything = None,
+                Some(_) => unsure = true,
+                None => {}
+            }
         }
-        before != self.held.len() + usize::from(self.everything.is_some())
+        (before != self.held.len() + usize::from(self.everything.is_some()), unsure)
     }
 }
 
@@ -337,9 +359,11 @@ impl RedactionTargets {
         let mut narrowed = false;
         for room_id in rooms {
             narrowed |= mirror.held.insert(room_id.clone(), generation).is_none();
+            *mirror.writing.entry(room_id.clone()).or_default() += 1;
         }
         if everything {
             narrowed |= mirror.everything.replace(generation).is_none();
+            mirror.writing_everything += 1;
         }
         if narrowed {
             self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
@@ -352,6 +376,69 @@ impl RedactionTargets {
     pub(crate) fn publish_changes(&self, events: &BTreeMap<OwnedRoomId, BTreeSet<OwnedEventId>>) {
         if events.values().any(|ids| !ids.is_empty()) {
             self.publish(events.iter().filter(|(_, ids)| !ids.is_empty()).map(|(r, _)| r), false);
+        }
+    }
+
+    /// The write of what `changes` records landed (`saved`) or failed.
+    pub(crate) async fn changes_landed(
+        &self,
+        events: &BTreeMap<OwnedRoomId, BTreeSet<OwnedEventId>>,
+        saved: bool,
+    ) {
+        if !events.values().any(|ids| !ids.is_empty()) {
+            return;
+        }
+        let rooms = || events.iter().filter(|(_, ids)| !ids.is_empty()).map(|(r, _)| r);
+        if !saved {
+            self.failed(rooms(), false);
+        }
+        self.landed(rooms(), false);
+        if saved {
+            self.settle().await;
+        }
+    }
+
+    /// A write that published these rooms is done, written or not.
+    fn landed<'a>(&self, rooms: impl IntoIterator<Item = &'a OwnedRoomId>, everything: bool) {
+        let mut mirror = self.inner.mirror.lock().unwrap();
+        for room_id in rooms {
+            if let Some(count) = mirror.writing.get_mut(room_id) {
+                *count -= 1;
+                if *count == 0 {
+                    mirror.writing.remove(room_id);
+                }
+            }
+        }
+        if everything {
+            mirror.writing_everything = mirror.writing_everything.saturating_sub(1);
+        }
+    }
+
+    /// Releases what the store no longer holds, once a write landed: one
+    /// that added nothing, as its targets were kept already, may have been
+    /// published after the acknowledgement that took them.
+    async fn settle(&self) {
+        // Each round asks after every write it could miss landed, but for
+        // those still landing, whose own settling follows.
+        for _ in 0..SETTLE_ROUNDS {
+            let since = self.inner.mirror.lock().unwrap().generation;
+            match self.ask(RedactionTargetsRequest::Acknowledge { seqs: Vec::new() }).await {
+                Ok(RedactionTargetsAnswer::Held(held)) => {
+                    let (changed, unsure) =
+                        self.inner.mirror.lock().unwrap().reconcile(since, &held);
+                    if changed {
+                        self.inner.changed.send_modify(|n| *n += 1);
+                    }
+                    if !unsure {
+                        return;
+                    }
+                }
+                Ok(_) => return,
+                Err(error) => {
+                    tracing::warn!(%error, "could not read which rooms hold redaction targets");
+                    return;
+                }
+            }
         }
     }
 
@@ -380,12 +467,17 @@ impl RedactionTargets {
             return Ok(());
         }
         self.publish(write.held(), write.everything);
-        match self.ask(RedactionTargetsRequest::Record(write.clone())).await {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                self.failed(write.held(), write.everything);
-                Err(error)
+        let recorded = self.ask(RedactionTargetsRequest::Record(write.clone())).await;
+        if recorded.is_err() {
+            self.failed(write.held(), write.everything);
+        }
+        self.landed(write.held(), write.everything);
+        match recorded {
+            Ok(_) => {
+                self.settle().await;
+                Ok(())
             }
+            Err(error) => Err(error),
         }
     }
 
@@ -456,7 +548,7 @@ impl RedactionTargets {
         };
         {
             let mut mirror = self.inner.mirror.lock().unwrap();
-            mirror.reconcile(since, &held);
+            let _ = mirror.reconcile(since, &held);
             mirror.loaded = true;
         }
         self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
@@ -487,9 +579,12 @@ impl RedactionTargets {
                 "unexpected answer to an acknowledgement".into(),
             ));
         };
-        let changed = self.inner.mirror.lock().unwrap().reconcile(since, &held);
+        let (changed, unsure) = self.inner.mirror.lock().unwrap().reconcile(since, &held);
         if changed {
             self.inner.changed.send_modify(|n| *n += 1);
+        }
+        if unsure {
+            self.settle().await;
         }
         Ok(())
     }
@@ -636,6 +731,52 @@ mod tests {
             "origin_server_ts": 1, "content": { "body": "hi" },
         });
         assert!(targets(plain).is_empty());
+    }
+
+    /// An acknowledgement asked before a write of the target it takes was
+    /// published, and answered after that write found the target kept
+    /// already: once both are done, nothing holds the room.
+    #[matrix_sdk_test::async_test]
+    async fn test_a_room_is_released_once_a_write_that_added_nothing_and_its_ack_are_done() {
+        use crate::store::{IntoStateStore, MemoryStore};
+
+        let targets = RedactionTargets::new(MemoryStore::new().into_state_store());
+        targets.load().await.unwrap();
+        let room = owned_room_id!("!r:x");
+        let write = || {
+            let mut write = RedactionTargetsWrite::default();
+            write.events.entry(room.clone()).or_default().insert(ruma::owned_event_id!("$gone"));
+            write
+        };
+        targets.record(write()).await.unwrap();
+        assert!(targets.pending().unwrap().holds(&room));
+        let seqs: Vec<u64> =
+            targets.read(10).await.unwrap().into_iter().map(|target| target.seq).collect();
+
+        // The acknowledgement starts; the same target is written again, and
+        // found kept; then the acknowledgement takes it.
+        let since = targets.inner.mirror.lock().unwrap().generation;
+        targets.record(write()).await.unwrap();
+        assert!(targets.pending().unwrap().holds(&room));
+        let RedactionTargetsAnswer::Held(held) =
+            targets.ask(RedactionTargetsRequest::Acknowledge { seqs }).await.unwrap()
+        else {
+            panic!("an acknowledgement answers what is held");
+        };
+        let (_, unsure) = targets.inner.mirror.lock().unwrap().reconcile(since, &held);
+        assert!(unsure, "a room kept for a newer publication is to be asked about again");
+        targets.settle().await;
+        assert!(!targets.pending().unwrap().holds(&room));
+
+        // A write in flight keeps its room whatever the store says.
+        let since = targets.inner.mirror.lock().unwrap().generation;
+        targets.publish([&room], false);
+        let (_, unsure) = targets.inner.mirror.lock().unwrap().reconcile(since + 1, &held);
+        assert!(!unsure);
+        assert!(targets.pending().unwrap().holds(&room));
+        targets.landed([&room], false);
+        targets.settle().await;
+        assert!(!targets.pending().unwrap().holds(&room));
     }
 
     #[test]

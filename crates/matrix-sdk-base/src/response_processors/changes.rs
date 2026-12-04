@@ -104,14 +104,10 @@ async fn save_changes(
     // before the write can suspend, and stay withheld if it fails.
     let targets = &context.state_changes.redaction_targets;
     state_store.redaction_targets.publish_changes(targets);
-    if let Err(error) =
-        state_store.save_changes_with_guard(state_store_guard, &context.state_changes).await
-    {
-        if targets.values().any(|ids| !ids.is_empty()) {
-            state_store.redaction_targets.failed(targets.keys(), false);
-        }
-        return Err(error.into());
-    }
+    let saved =
+        state_store.save_changes_with_guard(state_store_guard, &context.state_changes).await;
+    state_store.redaction_targets.changes_landed(targets, saved.is_ok()).await;
+    saved?;
 
     if let Some(sync_token) = sync_token {
         *state_store.sync_token.write().await = Some(sync_token);
