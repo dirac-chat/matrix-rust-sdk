@@ -97,6 +97,10 @@ impl From<Option<SignatureUploadRequest>> for X509SignatureUploadRequest {
     }
 }
 
+/// Changed for Dirac: the requests in flight that ask for our own keys, with
+/// the reset epoch each went out in, see `IdentityManager::own_queries`.
+type OwnQueries = Vec<(OwnedTransactionId, (u64, bool))>;
+
 #[derive(Debug, Clone)]
 pub(crate) struct IdentityManager {
     /// Servers that have previously appeared in the `failures` section of a
@@ -113,8 +117,9 @@ pub(crate) struct IdentityManager {
 
     /// Changed for Dirac: the requests in flight that ask for our own keys,
     /// with the reset epoch they went out in, see
-    /// `CryptoStoreWrapper::reset_epoch()`. The newest few are kept.
-    own_queries: Arc<std::sync::Mutex<Vec<(OwnedTransactionId, (u64, bool))>>>,
+    /// `CryptoStoreWrapper::reset_epoch()`, until their answer comes, see
+    /// `IdentityManager::note_own_query()`.
+    own_queries: Arc<std::sync::Mutex<OwnQueries>>,
 
     /// The current X.509 signature re-upload request, if any.
     ///
@@ -169,16 +174,19 @@ impl IdentityManager {
     }
 
     /// Changed for Dirac: notes the reset epoch a request that asks for our
-    /// own keys goes out in.
+    /// own keys goes out in, until its answer comes. Only so many requests
+    /// are noted: the answer to one no longer noted is taken as stale, see
+    /// `IdentityManager::asked_before_reset()`, and our keys are asked for
+    /// again.
     fn note_own_query(&self, request_id: &TransactionId, request: &KeysQueryRequest) {
-        const KEPT: usize = 16;
+        const NOTED: usize = 1024;
         if !request.device_keys.contains_key(self.user_id()) {
             return;
         }
         let epoch = self.store.crypto_store().reset_epoch();
         let mut own_queries = self.own_queries.lock().unwrap();
         own_queries.push((request_id.to_owned(), epoch));
-        let excess = own_queries.len().saturating_sub(KEPT);
+        let excess = own_queries.len().saturating_sub(NOTED);
         own_queries.drain(..excess);
     }
 
@@ -187,14 +195,26 @@ impl IdentityManager {
     /// before or while an upload of its keys awaited its answer, see
     /// `CryptoStoreWrapper::reset_epoch()`. What it serves as our identity
     /// is then no evidence for or against the attempt: it neither ends nor
-    /// establishes it, and our keys are asked for again.
-    fn asked_before_reset(&self, request_id: &TransactionId) -> bool {
+    /// establishes it, and our keys are asked for again. An answer serving
+    /// our identity to a request not noted, or no longer, is taken as such
+    /// too once an attempt began or an upload went out: when it was asked
+    /// for is not known.
+    ///
+    /// Read under `CryptoStoreWrapper::lock_identity_writes()`, which the
+    /// start of an attempt takes too, until what the answer serves is saved.
+    fn asked_before_reset(
+        &self,
+        request_id: &TransactionId,
+        response: &KeysQueryResponse,
+    ) -> bool {
+        let (now, uploading_now) = self.store.crypto_store().reset_epoch();
         let mut own_queries = self.own_queries.lock().unwrap();
         let Some(index) = own_queries.iter().position(|(id, _)| id == request_id) else {
-            return false;
+            let serves_ours = response.master_keys.contains_key(self.user_id());
+            return serves_ours && (now != 0 || uploading_now);
         };
         let (_, (epoch, uploading)) = own_queries.remove(index);
-        uploading || epoch != self.store.crypto_store().reset_epoch().0
+        uploading || epoch != now
     }
 
     /// Receive a successful `/keys/query` response.
@@ -237,9 +257,14 @@ impl IdentityManager {
         self.failures.extend(failed_servers);
         self.failures.remove(successful_servers);
 
+        // Changed for Dirac: from the reading of the devices and identities,
+        // and of the reset epoch, until what this answer serves is saved, see
+        // `CryptoStoreWrapper::lock_identity_writes()`.
+        let wrapper = self.store.crypto_store();
+        let writes = wrapper.lock_identity_writes().await;
         let devices = self.handle_devices_from_key_query(response.device_keys.clone()).await?;
         // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
-        let stale = self.asked_before_reset(request_id);
+        let stale = self.asked_before_reset(request_id, response);
         if stale {
             info!(?request_id, "Our keys were asked for before our own reset, asking again");
         }
@@ -254,6 +279,7 @@ impl IdentityManager {
         };
 
         self.store.save_changes(changes).await?;
+        drop(writes);
 
         // Update the sender data on any existing inbound group sessions based
         // on the changes in this response.
@@ -1880,6 +1906,59 @@ pub(crate) mod tests {
         let device = manager.store.get_device_data(our_user, device_id()).await.unwrap();
 
         assert!(device.is_some());
+    }
+
+    /// Changed for Dirac: an answer waits while a verification or a reset
+    /// decides on what it read of the devices and identities, see
+    /// `CryptoStoreWrapper::lock_identity_writes()`, and is saved after it.
+    #[async_test]
+    async fn test_an_answer_waits_for_a_decision_on_what_it_changes() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let wrapper = manager.store.crypto_store();
+        let deciding = wrapper.lock_identity_writes().await;
+
+        let response = other_key_query();
+        let request_id = TransactionId::new();
+        let mut answer = pin!(manager.receive_keys_query_response(&request_id, &response));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(200), &mut answer)
+                .await
+                .is_err(),
+            "the answer waits"
+        );
+        assert!(manager.store.get_user_identity(other_user_id()).await.unwrap().is_none());
+
+        drop(deciding);
+        answer.await.unwrap();
+        assert!(manager.store.get_user_identity(other_user_id()).await.unwrap().is_some());
+    }
+
+    /// Changed for Dirac: however many requests for our own keys go out
+    /// before an answer comes, the answer to the first, sent before our own
+    /// reset began, is known as such: it does not take our identity.
+    #[async_test]
+    async fn test_an_answer_asked_before_a_reset_is_stale_after_many_requests() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let private_identity = manager.store.private_identity();
+        let identity_request = private_identity.lock().await.as_upload_request().await;
+        let device_keys =
+            manager.store.cache().await.unwrap().account().await.unwrap().device_keys();
+        let users = [user_id().to_owned()];
+
+        let (first, _) = manager.build_key_query_for_users(users.iter().map(Deref::deref));
+        manager.store.crypto_store().begin_reset_epoch();
+        for _ in 0..32 {
+            manager.build_key_query_for_users(users.iter().map(Deref::deref));
+        }
+
+        manager
+            .receive_keys_query_response(&first, &key_query(identity_request, device_keys))
+            .await
+            .unwrap();
+        assert!(
+            manager.store.get_user_identity(user_id()).await.unwrap().is_none(),
+            "the answer from before the reset takes no identity"
+        );
     }
 
     #[async_test]

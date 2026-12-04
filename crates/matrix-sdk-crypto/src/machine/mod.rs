@@ -3849,6 +3849,11 @@ impl UncommittedCrossSigningReset {
     /// are not to be uploaded again.
     pub async fn keep(&self) -> Result<Option<u64>, CryptoStoreError> {
         let store = self.olm_machine.store();
+        // Changed for Dirac: no `/keys/query` answer is decided on between the
+        // start of the attempt and its reading of the reset epoch, see
+        // `CryptoStoreWrapper::lock_identity_writes()`.
+        let wrapper = store.crypto_store();
+        let _writes = wrapper.lock_identity_writes().await;
         let served = store
             .get_identity(store.user_id())
             .await?
@@ -3892,6 +3897,9 @@ impl UncommittedCrossSigningReset {
     /// sync, while a failed signatures upload wouldn't be.
     pub async fn commit(self) -> Result<UploadSignaturesRequest, CryptoStoreError> {
         let Self { olm_machine, identity, public, upload_signatures_req, .. } = self;
+        // Changed for Dirac: see `CryptoStoreWrapper::lock_identity_writes()`.
+        let wrapper = olm_machine.store().crypto_store();
+        let _writes = wrapper.lock_identity_writes().await;
 
         // Changed for Dirac: the identity in use until now is archived before
         // the new one replaces it; the new one is, as the reset's attempt,
@@ -3936,6 +3944,9 @@ impl UncommittedCrossSigningReset {
         else {
             return Ok(None);
         };
+        // Changed for Dirac: see `CryptoStoreWrapper::lock_identity_writes()`.
+        let wrapper = olm_machine.store().crypto_store();
+        let _writes = wrapper.lock_identity_writes().await;
 
         {
             let mut installed = olm_machine.inner.user_identity.lock().await;

@@ -63,6 +63,8 @@ pub(crate) struct CryptoStoreWrapper {
 
     /// Changed for Dirac: see [`CryptoStoreWrapper::lock_kept_identities()`].
     kept_identities: Mutex<()>,
+    /// Changed for Dirac: see [`CryptoStoreWrapper::lock_identity_writes()`].
+    identity_writes: Mutex<()>,
     /// Changed for Dirac: how far the identity archive's clock is ahead of
     /// the system's, in milliseconds, see `identities::kept`. Tests move it.
     archive_clock_offset: std::sync::atomic::AtomicU64,
@@ -108,6 +110,7 @@ impl CryptoStoreWrapper {
             historic_room_key_bundles_broadcaster,
             secret_requests: Mutex::new(()),
             kept_identities: Mutex::new(()),
+            identity_writes: Mutex::new(()),
             archive_clock_offset: Default::default(),
             reset_epoch: Default::default(),
             identity_uploads: Default::default(),
@@ -128,6 +131,20 @@ impl CryptoStoreWrapper {
     /// identity's lock where both are held, and never across a network call.
     pub(crate) async fn lock_kept_identities(&self) -> MutexGuard<'_, ()> {
         self.kept_identities.lock().await
+    }
+
+    /// Changed for Dirac: held by every writer that decides on devices and
+    /// user identities from what it read of them, and by what replaces our
+    /// own identity, from the read to the write: a `/keys/query` answer,
+    /// from the reading of the reset epoch to the saving of what it serves,
+    /// the start of a reset attempt, the installation of a reset's keys, and
+    /// a verification, from the check of the keys it compared to the saving
+    /// of its trust and the putting back in use of archived keys. None of
+    /// them then decides on what another changed meanwhile. Taken before the
+    /// private identity's lock, the secret requests' and the archive's, and
+    /// never across a network call.
+    pub(crate) async fn lock_identity_writes(&self) -> MutexGuard<'_, ()> {
+        self.identity_writes.lock().await
     }
 
     /// Changed for Dirac: the account's user ID.
