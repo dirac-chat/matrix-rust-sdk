@@ -111,6 +111,11 @@ pub(crate) struct IdentityManager {
     /// Details of the current "in-flight" key query request, if any
     keys_query_request_details: Arc<Mutex<Option<KeysQueryRequestDetails>>>,
 
+    /// Changed for Dirac: the requests in flight that ask for our own keys,
+    /// with the reset epoch they went out in, see
+    /// `CryptoStoreWrapper::reset_epoch()`. The newest few are kept.
+    own_queries: Arc<std::sync::Mutex<Vec<(OwnedTransactionId, (u64, bool))>>>,
+
     /// The current X.509 signature re-upload request, if any.
     ///
     /// We check whether we need to re-sign when
@@ -151,6 +156,7 @@ impl IdentityManager {
             key_query_manager: Default::default(),
             failures: Default::default(),
             keys_query_request_details: keys_query_request_details.into(),
+            own_queries: Default::default(),
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signature_upload_request: Arc::new(Mutex::new(
                 X509SignatureUploadRequest::Unknown,
@@ -160,6 +166,35 @@ impl IdentityManager {
 
     fn user_id(&self) -> &UserId {
         &self.store.static_account().user_id
+    }
+
+    /// Changed for Dirac: notes the reset epoch a request that asks for our
+    /// own keys goes out in.
+    fn note_own_query(&self, request_id: &TransactionId, request: &KeysQueryRequest) {
+        const KEPT: usize = 16;
+        if !request.device_keys.contains_key(self.user_id()) {
+            return;
+        }
+        let epoch = self.store.crypto_store().reset_epoch();
+        let mut own_queries = self.own_queries.lock().unwrap();
+        own_queries.push((request_id.to_owned(), epoch));
+        let excess = own_queries.len().saturating_sub(KEPT);
+        own_queries.drain(..excess);
+    }
+
+    /// Changed for Dirac: whether the answer to the given request was asked
+    /// for before a reset or setup attempt of our own identity began, or
+    /// before or while an upload of its keys awaited its answer, see
+    /// `CryptoStoreWrapper::reset_epoch()`. What it serves as our identity
+    /// is then no evidence for or against the attempt: it neither ends nor
+    /// establishes it, and our keys are asked for again.
+    fn asked_before_reset(&self, request_id: &TransactionId) -> bool {
+        let mut own_queries = self.own_queries.lock().unwrap();
+        let Some(index) = own_queries.iter().position(|(id, _)| id == request_id) else {
+            return false;
+        };
+        let (_, (epoch, uploading)) = own_queries.remove(index);
+        uploading || epoch != self.store.crypto_store().reset_epoch().0
     }
 
     /// Receive a successful `/keys/query` response.
@@ -203,7 +238,13 @@ impl IdentityManager {
         self.failures.remove(successful_servers);
 
         let devices = self.handle_devices_from_key_query(response.device_keys.clone()).await?;
-        let (identities, cross_signing_identity) = self.handle_cross_signing_keys(response).await?;
+        // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
+        let stale = self.asked_before_reset(request_id);
+        if stale {
+            info!(?request_id, "Our keys were asked for before our own reset, asking again");
+        }
+        let (identities, cross_signing_identity) =
+            self.handle_cross_signing_keys(response, stale).await?;
 
         let changes = Changes {
             identities: identities.clone(),
@@ -258,6 +299,12 @@ impl IdentityManager {
                     sequence_number,
                 )
                 .await?;
+        }
+
+        if stale {
+            let cache = self.store.cache().await?;
+            let key_query_manager = self.key_query_manager.synced(&cache).await?;
+            key_query_manager.mark_user_as_changed(self.user_id()).await?;
         }
 
         if enabled!(Level::DEBUG) {
@@ -852,6 +899,7 @@ impl IdentityManager {
     async fn handle_cross_signing_keys(
         &self,
         response: &KeysQueryResponse,
+        stale_own_identity: bool,
     ) -> StoreResult<(IdentityChanges, Option<PrivateCrossSigningIdentity>)> {
         let mut changes = IdentityChanges::default();
         let mut changed_identity = None;
@@ -867,6 +915,13 @@ impl IdentityManager {
             .filter(|own| own.is_verified());
 
         for (user_id, master_key) in &response.master_keys {
+            // Changed for Dirac: our identity as an answer asked for before
+            // our own reset serves it is left out, see
+            // `IdentityManager::asked_before_reset()`.
+            if stale_own_identity && user_id == self.user_id() {
+                continue;
+            }
+
             // Get the master and self-signing key for each identity; those are
             // required for every user identity type. If we don't have those we
             // skip over.
@@ -921,7 +976,11 @@ impl IdentityManager {
         // We assume that there aren't too many users here; if we find a usecase
         // that requires lots of users to be up-to-date we may need to rethink
         // this.
-        (TransactionId::new(), KeysQueryRequest::new(users.into_iter().map(|u| u.to_owned())))
+        let request_id = TransactionId::new();
+        let request = KeysQueryRequest::new(users.into_iter().map(|u| u.to_owned()));
+        // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
+        self.note_own_query(&request_id, &request);
+        (request_id, request)
     }
 
     /// Return the current signature upload request, if any, needed for updating
@@ -1022,6 +1081,8 @@ impl IdentityManager {
                 .map(|user_chunk| {
                     let request_id = TransactionId::new();
                     let request = KeysQueryRequest::new(user_chunk);
+                    // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
+                    self.note_own_query(&request_id, &request);
 
                     debug!(?request_id, users = ?request.device_keys.keys(), "Created a /keys/query request");
 
@@ -1899,7 +1960,8 @@ pub(crate) mod tests {
         });
 
         let response = ruma_response_from_json(&response);
-        let (_, private_identity) = manager.handle_cross_signing_keys(&response).await.unwrap();
+        let (_, private_identity) =
+            manager.handle_cross_signing_keys(&response, false).await.unwrap();
 
         assert!(private_identity.is_some());
         let private_identity = manager.store.private_identity();

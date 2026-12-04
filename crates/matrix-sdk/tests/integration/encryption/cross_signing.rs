@@ -1829,12 +1829,49 @@ async fn signature_uploads(server: &MatrixMockServer) -> usize {
     requests.iter().filter(signatures).count()
 }
 
-/// The homeserver takes a reset's keys, but its answer comes only after an
-/// answer served an identity another device made, which ended the attempt.
-/// The late success puts nothing in use and sends no signature by the new
-/// keys: they stay archived, and only a verification puts them in use.
+/// The homeserver takes a reset's keys, but its answer comes only after the
+/// user cancelled the reset, which ended the attempt. The late success puts
+/// nothing in use and sends no signature by the new keys: they stay
+/// archived, and only a verification puts them in use.
 #[async_test]
-async fn test_upload_answered_after_a_conflict_puts_nothing_in_use() {
+async fn test_upload_answered_after_a_cancellation_puts_nothing_in_use() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let (handle, approval) = reset_waiting_for_the_password(&server, &client).await;
+    drop(approval);
+
+    let late = server.mock_accepted_cross_signing_upload_after(Duration::from_secs(5)).await;
+    let before = key_uploads(&server).await.len();
+    let auth = tokio::spawn({
+        let auth = password(&handle, &client);
+        async move { handle.auth(auth).await }
+    });
+    while key_uploads(&server).await.len() == before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(late);
+    let our_key = first_key(&served_keys(&server).await, "master_keys");
+    assert_ne!(our_key, old_key);
+
+    client.encryption().cancel_identity_attempt().await.unwrap();
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Cancelled }));
+    let signatures = signature_uploads(&server).await;
+
+    assert!(!auth.await.unwrap().unwrap(), "the late answer completes nothing");
+    assert_eq!(in_use(&client).await, Some(old_key));
+    assert_eq!(status(&client, &our_key).await, Some(Status::Pending));
+    assert_eq!(signature_uploads(&server).await, signatures, "nothing is signed by the new keys");
+}
+
+/// An answer to a key query sent while the reset's upload awaited its answer
+/// may serve what the homeserver had before the upload: although it serves
+/// an identity another device made, it does not end the attempt. Once the
+/// upload is answered, the next answer decides: here the other device's
+/// identity, which retires the new keys and clears them.
+#[async_test]
+async fn test_answer_during_the_upload_decides_nothing() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1857,14 +1894,17 @@ async fn test_upload_answered_after_a_conflict_puts_nothing_in_use() {
 
     let their_key = reset_on_another_device(&server).await;
     ask(&client).await;
-    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Conflict }));
-    let signatures = signature_uploads(&server).await;
+    assert_eq!(attempt(&client).await, Some(AttemptState::Dispatched), "the answer is stale");
+    assert_eq!(in_use(&client).await, Some(old_key));
 
-    assert!(!auth.await.unwrap().unwrap(), "the late answer completes nothing");
-    assert_eq!(in_use(&client).await, None);
+    auth.await.unwrap().unwrap();
+    ask(&client).await;
     assert_eq!(own_master_key(&client).await, their_key);
-    assert_eq!(status(&client, &our_key).await, Some(Status::Pending));
-    assert_eq!(signature_uploads(&server).await, signatures, "nothing is signed by the new keys");
+    assert_eq!(in_use(&client).await, None);
+    assert_eq!(
+        status(&client, &our_key).await,
+        Some(Status::Retired { by: RetiredBy::OtherIdentity })
+    );
 }
 
 /// A reset waits for the password while an answer serves an identity another

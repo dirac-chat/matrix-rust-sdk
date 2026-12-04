@@ -2437,3 +2437,44 @@ async fn test_imported_keys_keep_the_identity_they_replace() {
     );
     assert!(archived.contains(&(imported, Status::Active)), "{archived:?}");
 }
+
+// Changed for Dirac: an answer to a key query sent before a reset attempt of
+// our own identity began serves what the homeserver had before it. Even if it
+// serves an identity this device did not make, it neither ends the attempt
+// nor puts that identity in the store, and our keys are asked for again.
+#[async_test]
+async fn test_answer_asked_for_before_a_reset_leaves_its_attempt_open() {
+    use crate::identity_archive::AttemptState;
+
+    let own_user = user_id!("@alice:example.org");
+    let machine = OlmMachine::new(own_user, device_id!("ALICEDEVICE")).await;
+    let asked_before = machine
+        .outgoing_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|request| matches!(request.request(), AnyOutgoingRequest::KeysQuery(_)))
+        .expect("our own keys are asked for");
+
+    let other = OlmMachine::new(own_user, device_id!("OTHERDEVICE")).await;
+    let theirs = other.bootstrap_cross_signing(false).await.unwrap().upload_signing_keys_req;
+    let reset = machine.reset_cross_signing().await.unwrap();
+    assert!(reset.keep().await.unwrap().is_some());
+
+    let response: KeysQueryResponse = ruma_response_from_json(&json!({
+        "device_keys": { own_user: {} },
+        "master_keys": { own_user: theirs.master_key },
+        "self_signing_keys": { own_user: theirs.self_signing_key },
+        "user_signing_keys": { own_user: theirs.user_signing_key },
+    }));
+    machine.mark_request_as_sent(asked_before.request_id(), &response).await.unwrap();
+
+    let state = machine.identity_archive_state().await.unwrap();
+    assert_eq!(state.attempt, Some(AttemptState::Dispatched), "the attempt stays open");
+    assert!(machine.get_identity(own_user, None).await.unwrap().is_none());
+    let asked_again = machine.outgoing_requests().await.unwrap().into_iter().any(|request| {
+        matches!(request.request(), AnyOutgoingRequest::KeysQuery(query)
+            if query.device_keys.contains_key(own_user))
+    });
+    assert!(asked_again, "our keys are asked for again");
+}

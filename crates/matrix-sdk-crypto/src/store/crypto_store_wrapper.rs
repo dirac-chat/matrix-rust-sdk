@@ -66,6 +66,11 @@ pub(crate) struct CryptoStoreWrapper {
     /// Changed for Dirac: how far the identity archive's clock is ahead of
     /// the system's, in milliseconds, see `identities::kept`. Tests move it.
     archive_clock_offset: std::sync::atomic::AtomicU64,
+    /// Changed for Dirac: see [`CryptoStoreWrapper::reset_epoch()`].
+    reset_epoch: std::sync::atomic::AtomicU64,
+    /// Changed for Dirac: how many uploads of new identity keys await their
+    /// answer, see [`CryptoStoreWrapper::reset_epoch()`].
+    identity_uploads: std::sync::atomic::AtomicU64,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -104,6 +109,8 @@ impl CryptoStoreWrapper {
             secret_requests: Mutex::new(()),
             kept_identities: Mutex::new(()),
             archive_clock_offset: Default::default(),
+            reset_epoch: Default::default(),
+            identity_uploads: Default::default(),
         }
     }
 
@@ -143,6 +150,39 @@ impl CryptoStoreWrapper {
     pub(crate) fn advance_archive_clock(&self, by: std::time::Duration) {
         self.archive_clock_offset
             .fetch_add(by.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Changed for Dirac: how many times a reset or setup attempt of our own
+    /// identity began, or an upload of new identity keys went out or was
+    /// answered, since the store was opened, and whether such an upload
+    /// awaits its answer now. A `/keys/query` request sent before one of
+    /// these, or while an upload awaits its answer, may be answered with
+    /// what the homeserver served before the upload: such an answer neither
+    /// ends nor establishes the attempt, see `identities::kept`.
+    pub(crate) fn reset_epoch(&self) -> (u64, bool) {
+        let epoch = self.reset_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let uploading = self.identity_uploads.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        (epoch, uploading)
+    }
+
+    /// Changed for Dirac: notes that a new reset or setup attempt begins,
+    /// before its upload goes out.
+    pub(crate) fn begin_reset_epoch(&self) {
+        self.reset_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Changed for Dirac: notes that an upload of new identity keys goes
+    /// out, see [`CryptoStoreWrapper::reset_epoch()`].
+    pub(crate) fn begin_identity_upload(&self) {
+        self.identity_uploads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.begin_reset_epoch();
+    }
+
+    /// Changed for Dirac: notes that an upload of new identity keys was
+    /// answered, or failed.
+    pub(crate) fn end_identity_upload(&self) {
+        self.begin_reset_epoch();
+        self.identity_uploads.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Save the set of changes to the store.

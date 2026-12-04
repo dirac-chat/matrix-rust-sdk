@@ -1081,6 +1081,16 @@ impl OlmMachine {
             .map(|key| key.to_base64())
     }
 
+    /// Changed for Dirac: note that an upload of new identity keys goes out,
+    /// until the returned value is dropped, once its answer came or it
+    /// failed. Answers to key queries sent before or meanwhile are not taken
+    /// as our identity, see [`IdentityUpload`].
+    pub fn begin_identity_upload(&self) -> IdentityUpload {
+        let store = self.inner.store.crypto_store();
+        store.begin_identity_upload();
+        IdentityUpload { store }
+    }
+
     /// Changed for Dirac: whether this device signs for the identity the
     /// homeserver serves: the installed private identity is that identity,
     /// or none is served. Not while an answer retired or set aside our keys,
@@ -3729,6 +3739,21 @@ pub struct CrossSigningBootstrapRequests {
     ///
     /// Should be sent last.
     pub upload_signatures_req: UploadSignaturesRequest,
+}
+
+/// Changed for Dirac: an upload of new identity keys awaiting its answer,
+/// from [`OlmMachine::begin_identity_upload()`] until it is dropped. A
+/// `/keys/query` answer to a request sent before or meanwhile neither ends
+/// nor establishes the attempt the keys belong to, see `identities::kept`.
+#[derive(Debug)]
+pub struct IdentityUpload {
+    store: Arc<CryptoStoreWrapper>,
+}
+
+impl Drop for IdentityUpload {
+    fn drop(&mut self) {
+        self.store.end_identity_upload();
+    }
 }
 
 /// Changed for Dirac: see [`OlmMachine::signs_for_served_identity()`].

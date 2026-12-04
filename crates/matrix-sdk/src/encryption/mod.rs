@@ -485,6 +485,11 @@ impl CrossSigningResetHandle {
         request: answered_signing_keys_upload::Request,
         config: Option<RequestConfig>,
     ) -> Result<Option<Result<(), HttpError>>> {
+        // Changed for Dirac: from before the attempt is kept until the upload
+        // is answered, see `OlmMachine::begin_identity_upload()`.
+        let olm = self.client.olm_machine().await;
+        let upload = olm.as_ref().map(|olm| olm.begin_identity_upload());
+        drop(olm);
         {
             let inner = self.inner.lock().await;
             let Some(handle) = inner.as_ref() else { return Ok(None) };
@@ -497,6 +502,7 @@ impl CrossSigningResetHandle {
         }
 
         let result = self.client.send(request).with_request_config(config).await;
+        drop(upload);
         Ok(Some(result.map(|_| ())))
     }
 
@@ -2431,6 +2437,9 @@ impl Encryption {
         // Changed for Dirac: a new identity is installed only once the
         // homeserver took it, and only while its attempt is open, see
         // `OlmMachine::bootstrap_cross_signing_uploading_first()`.
+        // From before the attempt is kept until the upload is answered, see
+        // `OlmMachine::begin_identity_upload()`.
+        let upload = olm.begin_identity_upload();
         let (handle, requests) = olm.bootstrap_cross_signing_uploading_first().await?;
         let CrossSigningBootstrapRequests {
             upload_signing_keys_req,
@@ -2454,6 +2463,7 @@ impl Encryption {
             .send::<upload_signing_keys::v3::Request>(upload_signing_keys_req)
             .with_request_config(Some(self.client.request_config().no_replay()))
             .await;
+        drop(upload);
         if let Err(error) = uploaded {
             if let Some(handle) = &handle
                 && error.as_uiaa_response().is_none()
@@ -2533,6 +2543,9 @@ impl Encryption {
         let _turn = activity.take_turn().await;
         let generation = activity.next_generation();
         let handle = olm.reset_cross_signing().await?;
+        // Changed for Dirac: from before the attempt is kept until the upload
+        // is answered, see `OlmMachine::begin_identity_upload()`.
+        let upload = olm.begin_identity_upload();
         handle.keep().await?;
 
         // Upload the signing keys first, since if the user bails out of the
@@ -2544,6 +2557,7 @@ impl Encryption {
             .send::<upload_signing_keys::v3::Request>(handle.upload_signing_keys_req().into())
             .with_request_config(Some(self.client.request_config().no_replay()))
             .await;
+        drop(upload);
         match uploaded {
             Ok(_) => {
                 self.commit_reset(olm, handle).await?;

@@ -556,6 +556,7 @@ pub(crate) async fn begin_attempt(
     close(&mut archive, Ended::Superseded);
     archive.generation += 1;
     let generation = archive.generation;
+    wrapper.begin_reset_epoch();
     if let Some(served) = served_master
         && Some(served.as_str()) != parts.master()
         && !archive.superseded.contains(&served)
