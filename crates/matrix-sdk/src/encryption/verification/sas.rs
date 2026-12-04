@@ -101,8 +101,13 @@ impl SasVerification {
 
     /// Cancel the interactive verification flow because the short auth strings
     /// didn't match on both sides.
+    ///
+    /// Changed for Dirac: called again after the cancel this side sent may
+    /// not have reached the other side, sends that cancel again, see
+    /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn mismatch(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel_with_code(CancelCode::MismatchedSas) {
+        let cancel = self.inner.cancel_with_code(CancelCode::MismatchedSas);
+        if let Some(request) = cancel.or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
 
@@ -110,8 +115,12 @@ impl SasVerification {
     }
 
     /// Cancel the interactive verification flow.
+    ///
+    /// Changed for Dirac: called again after the cancel this side sent may
+    /// not have reached the other side, sends that cancel again, see
+    /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel() {
+        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
 

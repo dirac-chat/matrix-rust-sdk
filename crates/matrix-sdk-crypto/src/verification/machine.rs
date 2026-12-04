@@ -1568,6 +1568,107 @@ mod tests {
         assert!(!request.is_done());
     }
 
+    /// Changed for Dirac: the write of a comparison's result fails. The
+    /// comparison and its request end with one cancel that says so, sent to
+    /// Bob; nothing is marked as verified, now or once the store is opened
+    /// again, no signature or done goes out after the MACs matched, and
+    /// Bob's done coming again does not finish it. The control, whose write
+    /// succeeds, is done and stored.
+    ///
+    /// The done sent when Bob's MAC matched comes before the write, as the
+    /// protocol orders it: it says the MACs matched.
+    #[async_test]
+    async fn test_a_result_that_cannot_be_stored_cancels_the_verification() {
+        use std::sync::atomic::Ordering;
+
+        use crate::{
+            types::requests::AnyOutgoingRequest,
+            verification::{
+                failing_store::FailingStore, store_failed_code, tests::setup_stores_over,
+            },
+        };
+
+        for fail in [true, false] {
+            let memory = Arc::new(MemoryStore::new());
+            let (store, switch) = FailingStore::new(memory.clone());
+            let (_, store, _, bob_store) = setup_stores_over(memory.clone(), store).await;
+            let machine = VerificationMachine {
+                store,
+                verifications: VerificationCache::new(),
+                requests: Default::default(),
+                awaiting_keys: Default::default(),
+                incoming: tokio::sync::broadcast::Sender::new(super::INCOMING_CAPACITY),
+            };
+            let (request, alice_sas, bob_sas) =
+                compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+            switch.store(fail, Ordering::SeqCst);
+
+            for r in alice_sas.confirm().await.unwrap().0 {
+                let content = OutgoingContent::try_from(r).unwrap();
+                bob_sas
+                    .receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+            }
+            let mut from_bob = Vec::new();
+            for r in bob_sas.confirm().await.unwrap().0 {
+                let event = wrap_any_to_device_content(bob_id(), r.try_into().unwrap());
+                if from_bob.is_empty() {
+                    // Bob's MAC: Alice's done, before anything is written.
+                    machine.receive_any_event(&event).await.unwrap();
+                    let sent = sent_by(&machine);
+                    assert!(sent.iter().all(|c| DoneContent::try_from(c).is_ok()), "{sent:?}");
+                    assert!(!alice_sas.is_done() && !alice_sas.is_cancelled());
+                } else {
+                    machine.receive_any_event(&event).await.unwrap();
+                }
+                from_bob.push(event);
+            }
+            assert_eq!(from_bob.len(), 2, "Bob's MAC and done");
+            let sent = machine.verifications.outgoing_requests();
+            let signatures = sent
+                .iter()
+                .filter(|r| matches!(r.request(), AnyOutgoingRequest::SignatureUpload(_)));
+            let sent: Vec<_> =
+                sent.iter().filter_map(|r| OutgoingContent::try_from(r.clone()).ok()).collect();
+            let cancels: Vec<_> =
+                sent.iter().filter_map(|c| CancelContent::try_from(c).ok()).collect();
+            let dones = sent.iter().filter(|c| DoneContent::try_from(*c).is_ok()).count();
+            let trusted = |wrapper: Arc<CryptoStoreWrapper>| async move {
+                let device = wrapper.get_device(bob_id(), bob_device_id()).await.unwrap();
+                device.unwrap().is_locally_trusted()
+            };
+            let reopened =
+                || Arc::new(CryptoStoreWrapper::new(alice_id(), alice_device_id(), memory.clone()));
+
+            if !fail {
+                assert!(alice_sas.is_done() && request.is_done());
+                assert!(cancels.is_empty(), "{dones} done");
+                assert!(trusted(machine.store.inner.clone()).await);
+                assert!(trusted(reopened()).await, "stored");
+                continue;
+            }
+
+            for info in [alice_sas.cancel_info(), request.cancel_info()] {
+                let info = info.expect("the comparison and its request are cancelled");
+                assert_eq!(info.cancel_code(), &store_failed_code());
+                assert!(info.cancelled_by_us());
+            }
+            assert_eq!(cancels.len(), 1, "one cancel goes to Bob");
+            assert_eq!(cancels[0].cancel_code(), &store_failed_code());
+            assert_eq!(dones, 0, "no done after the failure");
+            assert_eq!(signatures.count(), 0, "no signature");
+            assert!(!alice_sas.is_done() && !request.is_done());
+            assert!(!trusted(machine.store.inner.clone()).await, "nothing marked");
+            assert!(!trusted(reopened()).await, "nothing stored");
+
+            // Bob's MAC and done come again: the failure stays.
+            for event in &from_bob {
+                machine.receive_any_event(event).await.unwrap();
+            }
+            assert!(alice_sas.is_cancelled() && !alice_sas.is_done() && !request.is_done());
+            assert!(!trusted(reopened()).await, "still nothing stored");
+        }
+    }
+
     /// Changed for Dirac: Bob cancels while Alice's comparison reached its
     /// end and its result is being stored. The cancel reaches the request,
     /// which ends the comparison in the same step: storing the result then
@@ -1691,8 +1792,9 @@ mod tests {
                 assert!(alice_sas.is_cancelled() && request.is_cancelled(), "{case}");
                 continue;
             }
-            alice_sas.end_commit(false);
-            assert!(alice_sas.mark_as_done().await.unwrap().is_some(), "{case}");
+            let stored = alice_sas.store_committing().await.unwrap();
+            let cancelled = matches!(stored, super::VerificationResult::Cancel(_));
+            assert!(!cancelled, "{case}: {stored:?}");
             assert!(alice_sas.is_done() && !request.is_cancelled(), "{case}");
             assert!(trusted().await, "{case}: stored");
             request.receive_cancel(bob_id(), &cancel);

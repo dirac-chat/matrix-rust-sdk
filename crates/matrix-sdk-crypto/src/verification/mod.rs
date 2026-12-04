@@ -15,6 +15,8 @@
 
 mod cache;
 mod event_enums;
+#[cfg(test)]
+mod failing_store;
 mod machine;
 #[cfg(feature = "qrcode")]
 mod qrcode;
@@ -596,7 +598,9 @@ impl From<(&RoomId, &EventId)> for FlowId {
 /// the method's lock before anything is stored: a cancel before it ends the
 /// method and nothing is stored; a cancel after it, from either side, ends
 /// nothing. A result that is refused, or that cannot be stored, moves the
-/// method back to `Open`, for the caller to cancel.
+/// method to `Failed`, where it is never committed again, for the caller to
+/// cancel: a later event of the flow, such as a repeated done, does not
+/// store it after all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Commit {
     /// Nothing decided: a cancel ends the method.
@@ -606,6 +610,39 @@ pub(crate) enum Commit {
     Committing,
     /// The result is stored.
     Committed,
+    /// The result was refused or could not be stored: a cancel ends the
+    /// method, and nothing stores it.
+    Failed,
+}
+
+impl Commit {
+    /// Whether the result is being stored or is stored: no cancel ends the
+    /// method then.
+    pub(crate) fn decided(self) -> bool {
+        matches!(self, Self::Committing | Self::Committed)
+    }
+}
+
+/// Changed for Dirac: the cancel code of a verification whose result could
+/// not be stored. The specification has none for it.
+pub fn store_failed_code() -> CancelCode {
+    CancelCode::from("chat.dirac.store_failed")
+}
+
+/// Changed for Dirac: a cancel sent before, to send again, with a new
+/// transaction ID: the user's cancel repeated after the first one may not
+/// have reached the other side. Its code and reason are the first's.
+pub(crate) fn sent_again(sent: &OutgoingVerificationRequest) -> OutgoingVerificationRequest {
+    let mut again = sent.clone();
+    match &mut again {
+        OutgoingVerificationRequest::ToDevice(request) => {
+            request.txn_id = ruma::TransactionId::new();
+        }
+        OutgoingVerificationRequest::InRoom(request) => {
+            request.txn_id = ruma::TransactionId::new();
+        }
+    }
+    again
 }
 
 /// A result of a verification flow.
@@ -617,6 +654,14 @@ pub enum VerificationResult {
     Cancel(CancelCode),
     /// The verification is done and has signatures that need to be uploaded.
     SignatureUpload(SignatureUploadRequest),
+}
+
+/// Changed for Dirac: a copy of a device or identity that shares none of its
+/// state, such as its trust, with the original.
+fn detached<T: serde::Serialize + serde::de::DeserializeOwned>(
+    value: &T,
+) -> Result<T, CryptoStoreError> {
+    serde_json::to_value(value).and_then(serde_json::from_value).map_err(CryptoStoreError::from)
 }
 
 #[derive(Clone, Debug)]
@@ -662,7 +707,10 @@ impl IdentitiesBeingVerified {
         // Changed for Dirac: the keys compared are checked again as they are
         // stored. The other side's device and identity are below; ours must
         // still be the identity the verification began with: a reset on this
-        // side meanwhile ends it, and nothing is stored.
+        // side meanwhile ends it, and nothing is stored. No key query answer
+        // or reset changes them between this check and the saving of the
+        // trust, see `CryptoStoreWrapper::lock_identity_writes()`.
+        let _writes = self.store.inner.lock_identity_writes().await;
         if let Some(own) = &self.own_identity {
             let now = self.store.get_user_identity(self.user_id()).await?;
             if now.as_ref().and_then(|now| now.own()).map(|now| now.master_key())
@@ -706,6 +754,13 @@ impl IdentitiesBeingVerified {
             );
             return Ok(VerificationResult::Cancel(CancelCode::KeyMismatch));
         }
+        // Changed for Dirac: marked on copies that share nothing with what the
+        // store hands out: a store that keeps its objects in memory would
+        // show the trust before it is saved, and keep it if saving fails.
+        // The originals are marked too once it is saved.
+        let originals = (device.clone(), identity.clone());
+        let device = device.map(|device| detached(&device)).transpose()?;
+        let identity = identity.map(|identity| detached(&identity)).transpose()?;
         if let Some(device) = &device {
             device.set_trust_state(LocalTrust::Verified);
         }
@@ -828,6 +883,12 @@ impl IdentitiesBeingVerified {
 
         // TODO: store the signature upload request as well.
         self.store.save_changes(changes).await?;
+        if let Some(device) = &originals.0 {
+            device.set_trust_state(LocalTrust::Verified);
+        }
+        if let Some(UserIdentityData::Own(own)) = &originals.1 {
+            own.mark_as_verified();
+        }
 
         if let Some(own) = reactivate
             && let Err(error) = self.store.reactivate_own_identity(&own).await
@@ -985,7 +1046,7 @@ pub(crate) mod tests {
         Account, DeviceData, OtherUserIdentityData, OwnUserIdentityData,
         olm::PrivateCrossSigningIdentity,
         store::{
-            CryptoStore, CryptoStoreWrapper, MemoryStore,
+            CryptoStore, CryptoStoreWrapper, IntoCryptoStore, MemoryStore,
             types::{Changes, IdentityChanges},
         },
         types::{
@@ -1064,8 +1125,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn setup_stores() -> (Account, VerificationStore, Account, VerificationStore) {
+        let alice_store = Arc::new(MemoryStore::new());
+        setup_stores_over(alice_store.clone(), alice_store).await
+    }
+
+    /// Changed for Dirac: as [`setup_stores()`], Alice's data written to
+    /// `alice_memory`, which her store `alice_store` holds.
+    pub(crate) async fn setup_stores_over(
+        alice_memory: Arc<MemoryStore>,
+        alice_store: impl IntoCryptoStore,
+    ) -> (Account, VerificationStore, Account, VerificationStore) {
         let alice = Account::with_device_id(alice_id(), alice_device_id());
-        let alice_store = MemoryStore::new();
         let alice_private_identity = PrivateCrossSigningIdentity::for_account(
             &alice,
             #[cfg(feature = "experimental-x509-identity-verification")]
@@ -1106,8 +1176,8 @@ pub(crate) mod tests {
             },
             ..Default::default()
         };
-        alice_store.save_changes(alice_changes).await.unwrap();
-        alice_store.save_devices(vec![bob_device]);
+        alice_memory.save_changes(alice_changes).await.unwrap();
+        alice_memory.save_devices(vec![bob_device]);
 
         let bob_changes = Changes {
             identities: IdentityChanges {
@@ -1167,6 +1237,68 @@ pub(crate) mod tests {
         drop(marking);
         done.await.unwrap();
         assert!(!alice_store.inner.get_unsent_secret_requests().await.unwrap().is_empty());
+    }
+
+    /// Changed for Dirac: another device resets our identity, and a key query
+    /// answer serves the new one while a verification of the old one stores
+    /// its result, past its check of the keys it compared. The answer waits
+    /// for the result, and is saved after it: the old identity, marked as
+    /// verified, is not written over the new one.
+    #[async_test]
+    async fn test_a_reset_served_while_the_result_is_stored_is_saved_after_it() {
+        let (alice, alice_store, _, _) = setup_stores().await;
+        let own = alice_store.get_user_identity(alice.user_id()).await.unwrap().unwrap();
+        let identities = super::IdentitiesBeingVerified {
+            private_identity: alice_store.private_identity.lock().await.clone(),
+            store: alice_store.clone(),
+            device_being_verified: DeviceData::from_account(&alice),
+            own_identity: own.own().cloned(),
+            identity_being_verified: Some(own.clone()),
+        };
+
+        // Held between its check and its saving, where the secret requests
+        // it saves with the trust wait.
+        let marking = alice_store.inner.lock_secret_requests().await;
+        let verified = [own];
+        let mut done = std::pin::pin!(identities.mark_as_done(None, Some(&verified)));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut done).await.is_err());
+
+        let reset = PrivateCrossSigningIdentity::for_account(
+            &alice,
+            #[cfg(feature = "experimental-x509-identity-verification")]
+            None,
+        )
+        .await
+        .unwrap();
+        let reset = OwnUserIdentityData::from_private(&reset).await;
+        let reset_master = reset.master_key().clone();
+        // Saved as `IdentityManager::receive_keys_query_response()` does.
+        let wrapper = alice_store.inner.clone();
+        let mut answer = std::pin::pin!(async move {
+            let _writes = wrapper.lock_identity_writes().await;
+            wrapper
+                .save_changes(Changes {
+                    identities: IdentityChanges {
+                        new: vec![],
+                        changed: vec![reset.into()],
+                        unchanged: vec![],
+                    },
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut answer).await.is_err(),
+            "the answer waits for the result"
+        );
+
+        drop(marking);
+        done.await.unwrap();
+        answer.await;
+        let stored = alice_store.get_user_identity(alice.user_id()).await.unwrap().unwrap();
+        assert_eq!(stored.master_key(), &reset_master, "the new identity stays");
+        assert!(!stored.own().unwrap().is_verified(), "and is not taken as verified");
     }
 
     /// Changed for Dirac: the other user's identity changes while the

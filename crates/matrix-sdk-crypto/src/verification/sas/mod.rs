@@ -24,6 +24,7 @@ use eyeball::{ObservableWriteGuard, SharedObservable};
 use futures_core::Stream;
 use futures_util::StreamExt;
 use inner_sas::InnerSas;
+use matrix_sdk_common::locks::Mutex as StdMutex;
 use ruma::{
     DeviceId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId, TransactionId, UserId,
     api::client::keys::upload_signatures::v3::Request as SignatureUploadRequest,
@@ -33,10 +34,10 @@ use ruma::{
     },
 };
 pub use sas_state::AcceptedProtocols;
-use tracing::{debug, error, trace};
+use tracing::{debug, error, trace, warn};
 
 use super::{
-    CancelInfo, Commit, FlowId, IdentitiesBeingVerified, VerificationResult,
+    CancelInfo, Commit, FlowId, IdentitiesBeingVerified, VerificationResult, store_failed_code,
     cache::RequestInfo,
     event_enums::{AnyVerificationContent, OutgoingContent, OwnedAcceptContent, StartContent},
     requests::RequestHandle,
@@ -64,6 +65,9 @@ pub struct Sas {
     /// and one whose result is refused is cancelled: [`SasState::Done`] is
     /// never shown for something that was not verified.
     commit: SharedObservable<Commit>,
+    /// Changed for Dirac: the cancel this side sent, see
+    /// [`Sas::cancel_again()`].
+    sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -349,6 +353,7 @@ impl Sas {
                 we_started,
                 request_handle,
                 commit: SharedObservable::new(Commit::Open),
+                sent_cancel: Default::default(),
             },
             content,
         )
@@ -431,6 +436,7 @@ impl Sas {
             we_started,
             request_handle,
             commit: SharedObservable::new(Commit::Open),
+            sent_cancel: Default::default(),
         })
     }
 
@@ -570,19 +576,22 @@ impl Sas {
     }
 
     /// Changed for Dirac: stores what a committing flow verified, and ends
-    /// [`Commit::Committing`]: committed if it was stored, open again if it
-    /// was refused or could not be stored.
+    /// [`Commit::Committing`]: committed if it was stored, failed if it was
+    /// refused or could not be stored, for the caller to cancel with the
+    /// code returned, see [`store_failed_code()`].
     pub(crate) async fn store_committing(&self) -> Result<VerificationResult, CryptoStoreError> {
         let result = self
             .identities_being_verified
             .mark_as_done(self.verified_devices().as_deref(), self.verified_identities().as_deref())
-            .await;
+            .await
+            .unwrap_or_else(|error| {
+                warn!(?error, "Couldn't store what the verification verified, cancelling it");
+                VerificationResult::Cancel(store_failed_code())
+            });
 
-        let stored =
-            matches!(&result, Ok(result) if !matches!(result, VerificationResult::Cancel(_)));
-        self.end_commit(stored);
+        self.end_commit(!matches!(result, VerificationResult::Cancel(_)));
 
-        result
+        Ok(result)
     }
 
     /// Changed for Dirac: moves an open flow that reached its end to
@@ -599,10 +608,10 @@ impl Sas {
     }
 
     /// Changed for Dirac: ends [`Commit::Committing`], with the result
-    /// stored, or refused and the flow left open to be cancelled.
+    /// stored, or refused and the flow left to be cancelled.
     pub(crate) fn end_commit(&self, stored: bool) {
         let _guard = self.inner.write();
-        self.commit.set(if stored { Commit::Committed } else { Commit::Open });
+        self.commit.set(if stored { Commit::Committed } else { Commit::Failed });
     }
 
     /// Cancel the verification.
@@ -644,7 +653,22 @@ impl Sas {
                 cancel();
             }
         }
+        // Changed for Dirac: kept, see [`Sas::cancel_again()`].
+        if let Some(request) = &request {
+            *self.sent_cancel.lock() = Some(request.clone());
+        }
         request
+    }
+
+    /// Changed for Dirac: the cancel this side sent, again, with a new
+    /// transaction ID and the first one's code and reason, for the user's
+    /// cancel repeated after the first one may not have reached the other
+    /// side. `None` if this side did not cancel the comparison.
+    pub fn cancel_again(&self) -> Option<OutgoingVerificationRequest> {
+        if !self.cancel_info().is_some_and(|info| info.cancelled_by_us()) {
+            return None;
+        }
+        self.sent_cancel.lock().as_ref().map(super::sent_again)
     }
 
     /// Changed for Dirac: cancel the comparison alone, leaving its request to
@@ -666,7 +690,7 @@ impl Sas {
     /// Changed for Dirac: whether the comparison is committing or committed,
     /// see [`Commit`]: no cancel ends it.
     pub(crate) fn committing(&self) -> bool {
-        self.commit.get() != Commit::Open
+        self.commit.get().decided()
     }
 
     /// Changed for Dirac: puts the comparison in the middle of storing its
@@ -685,7 +709,7 @@ impl Sas {
 
         // Changed for Dirac: one committing or committed is decided, see
         // [`Commit`].
-        if self.commit.get() != Commit::Open {
+        if self.commit.get().decided() {
             return None;
         }
 
@@ -914,7 +938,7 @@ impl Sas {
                 // cancel too, as by ours in `cancel_alone()`; one committing
                 // or committed is decided, see [`Commit`].
                 (InnerSas::Done(s), AnyVerificationContent::Cancel(c)) => {
-                    if self.commit.get() == Commit::Open {
+                    if !self.commit.get().decided() {
                         (InnerSas::Cancelled(s.cancel(false, c.cancel_code().to_owned())), None)
                     } else {
                         (InnerSas::Done(s), None)
@@ -1094,6 +1118,38 @@ mod tests {
         };
 
         (alice_store, alice_device, bob_store, bob_device)
+    }
+
+    /// Changed for Dirac: the user cancels, by a mismatch here, and the
+    /// cancel may not have reached the other side: cancelling once more makes
+    /// nothing new, and `cancel_again()` gives the same cancel under a new
+    /// transaction ID, to be sent again. A side that did not cancel has none.
+    #[async_test]
+    async fn test_a_cancel_is_given_again_with_its_code() {
+        let (alice_store, alice_device, bob_store, bob_device) = machine_pair_test_helper();
+        let identities = alice_store.get_identities(bob_device).await.unwrap();
+        let (alice, content) = Sas::start(identities, TransactionId::new(), true, None, None);
+        let content = StartContent::try_from(&content).unwrap();
+        let identities = bob_store.get_identities(alice_device).await.unwrap();
+        let bob =
+            Sas::from_start_event(alice.flow_id().to_owned(), &content, identities, None, false)
+                .unwrap();
+        assert!(alice.cancel_again().is_none(), "nothing was cancelled");
+
+        let first = alice.cancel_with_code(CancelCode::MismatchedSas).expect("a cancel");
+        assert!(alice.cancel().is_none(), "cancelled already");
+        let again = alice.cancel_again().expect("the same cancel, once more");
+        assert_ne!(first.request_id(), again.request_id());
+        for request in [first, again] {
+            let content = OutgoingContent::try_from(request).unwrap();
+            let content = CancelContent::try_from(&content).unwrap();
+            assert_eq!(content.cancel_code(), &CancelCode::MismatchedSas);
+        }
+
+        let content = OutgoingContent::try_from(alice.cancel_again().unwrap()).unwrap();
+        bob.receive_any_event(alice.user_id(), &CancelContent::try_from(&content).unwrap().into());
+        assert!(bob.is_cancelled());
+        assert!(bob.cancel_again().is_none(), "the other side did not cancel");
     }
 
     /// Changed for Dirac: the other side cancels after the flow reached its

@@ -19,6 +19,7 @@ use as_variant::as_variant;
 use eyeball::{ObservableWriteGuard, SharedObservable};
 use futures_core::Stream;
 use futures_util::StreamExt;
+use matrix_sdk_common::locks::Mutex as StdMutex;
 use matrix_sdk_qrcode::{
     EncodingError, QrVerificationData, SelfVerificationData, SelfVerificationNoMasterKey,
     VerificationData, qrcode::QrCode,
@@ -42,12 +43,12 @@ use ruma::{
     serde::Base64,
 };
 use thiserror::Error;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 use vodozemac::Ed25519PublicKey;
 
 use super::{
     CancelInfo, Cancelled, Commit, Done, FlowId, IdentitiesBeingVerified, VerificationResult,
-    VerificationStore,
+    VerificationStore, store_failed_code,
     event_enums::{CancelContent, DoneContent, OutgoingContent, OwnedStartContent, StartContent},
     requests::RequestHandle,
 };
@@ -165,6 +166,9 @@ pub struct QrVerification {
     identities: IdentitiesBeingVerified,
     request_handle: Option<RequestHandle>,
     we_started: bool,
+    /// Changed for Dirac: the cancel this side sent, see
+    /// [`QrVerification::cancel_again()`].
+    sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -313,7 +317,22 @@ impl QrVerification {
                 cancel();
             }
         }
+        // Changed for Dirac: kept, see [`QrVerification::cancel_again()`].
+        if let Some(request) = &request {
+            *self.sent_cancel.lock() = Some(request.clone());
+        }
         request
+    }
+
+    /// Changed for Dirac: the cancel this side sent, again, with a new
+    /// transaction ID and the first one's code and reason, for the user's
+    /// cancel repeated after the first one may not have reached the other
+    /// side. `None` if this side did not cancel the verification.
+    pub fn cancel_again(&self) -> Option<OutgoingVerificationRequest> {
+        if !self.cancel_info().is_some_and(|info| info.cancelled_by_us()) {
+            return None;
+        }
+        self.sent_cancel.lock().as_ref().map(super::sent_again)
     }
 
     /// Changed for Dirac: cancel the verification alone, leaving its request
@@ -335,7 +354,7 @@ impl QrVerification {
     /// Changed for Dirac: whether the verification is committing or done,
     /// see [`Commit`]: no cancel ends it.
     pub(crate) fn committing(&self) -> bool {
-        self.commit.get() != Commit::Open
+        self.commit.get().decided()
     }
 
     /// A verification that is committing, or done with its result stored,
@@ -346,7 +365,7 @@ impl QrVerification {
         code: CancelCode,
     ) -> Option<OutgoingVerificationRequest> {
         let mut state = self.state.write();
-        if self.commit.get() != Commit::Open {
+        if self.commit.get().decided() {
             return None;
         }
 
@@ -465,31 +484,33 @@ impl QrVerification {
         }
 
         let (devices, identities) = new_state.verified_identities();
-        let result = self.identities.mark_as_done(Some(&devices), Some(&identities)).await;
+        let result = self
+            .identities
+            .mark_as_done(Some(&devices), Some(&identities))
+            .await
+            .unwrap_or_else(|error| {
+                warn!(?error, "Couldn't store what the verification verified, cancelling it");
+                VerificationResult::Cancel(store_failed_code())
+            });
 
-        let mut state = self.state.write();
-        let (new_state, content, request, commit) = match result {
-            Err(error) => {
-                self.commit.set(Commit::Open);
-                return Err(error);
-            }
-            Ok(VerificationResult::Ok) => {
-                (InnerState::Done(new_state), None, None, Commit::Committed)
-            }
-            Ok(VerificationResult::SignatureUpload(s)) => {
-                (InnerState::Done(new_state), None, Some(s), Commit::Committed)
-            }
-            // Refused: nothing was stored, and the verification is cancelled.
-            Ok(VerificationResult::Cancel(c)) => {
-                let canceled = QrState::<Cancelled>::new(true, c);
-                let content = canceled.as_content(self.flow_id());
-                (InnerState::Cancelled(canceled), Some(content), None, Commit::Open)
+        let request = match result {
+            VerificationResult::Ok => None,
+            VerificationResult::SignatureUpload(s) => Some(s),
+            // Refused, or not stored: nothing was stored, and the verification
+            // is cancelled, with its request, never committed again.
+            VerificationResult::Cancel(c) => {
+                {
+                    let _state = self.state.write();
+                    self.commit.set(Commit::Failed);
+                }
+                return Ok(Some((self.cancel_with_code(c), None)));
             }
         };
-        ObservableWriteGuard::set(&mut state, new_state);
-        self.commit.set(commit);
+        let mut state = self.state.write();
+        ObservableWriteGuard::set(&mut state, InnerState::Done(new_state));
+        self.commit.set(Commit::Committed);
         drop(state);
-        Ok(Some((content.map(|c| self.content_to_request(c)), request)))
+        Ok(Some((None, request)))
     }
 
     pub(crate) async fn receive_done(
@@ -581,7 +602,7 @@ impl QrVerification {
             let mut state = self.state.write();
             // Changed for Dirac: one committing or done is decided, see
             // [`Commit`].
-            if self.commit.get() != Commit::Open {
+            if self.commit.get().decided() {
                 return;
             }
 
@@ -775,6 +796,7 @@ impl QrVerification {
                 state: Reciprocated { secret, own_device_id },
             })),
             commit: SharedObservable::new(Commit::Open),
+            sent_cancel: Default::default(),
             identities,
             we_started,
             request_handle,
@@ -797,6 +819,7 @@ impl QrVerification {
                 state: Created { secret },
             })),
             commit: SharedObservable::new(Commit::Open),
+            sent_cancel: Default::default(),
             identities,
             we_started,
             request_handle,
@@ -1029,7 +1052,7 @@ mod tests {
         store::{CryptoStoreWrapper, MemoryStore, types::Changes},
         verification::{
             FlowId, VerificationStore,
-            event_enums::{DoneContent, OutgoingContent, StartContent},
+            event_enums::{CancelContent, DoneContent, OutgoingContent, StartContent},
         },
     };
 
@@ -1105,6 +1128,189 @@ mod tests {
         assert_matches!(verification.state(), QrVerificationState::Started);
         assert_eq!(verification.inner.first_key(), master_key);
         assert_eq!(verification.inner.second_key(), bob_master_key);
+    }
+
+    /// Changed for Dirac: the user cancels a verification by QR code, and the
+    /// cancel may not have reached the other side: `cancel_again()` gives
+    /// the same cancel under a new transaction ID, to be sent again.
+    #[async_test]
+    async fn test_a_cancel_is_given_again() {
+        let account = Account::with_device_id(user_id(), device_id());
+        let store = VerificationStore {
+            account: account.static_data.clone(),
+            inner: memory_store(account.user_id(), account.device_id()),
+            private_identity: Mutex::new(PrivateCrossSigningIdentity::empty(user_id())).into(),
+        };
+        let ours = PrivateCrossSigningIdentity::new(user_id().to_owned());
+        let other = DeviceData::from_account(&Account::with_device_id(user_id(), device_id!("B")));
+        let mut changes = Changes::default();
+        changes.identities.new.push(crate::OwnUserIdentityData::from_private(&ours).await.into());
+        changes.devices.new.push(other.clone());
+        store.save_changes(changes).await.unwrap();
+        let master_key = ours.master_public_key().await.unwrap();
+        let master_key = master_key.get_first_key().unwrap().to_owned();
+        let identities = store.get_identities(other).await.unwrap();
+        let flow_id = FlowId::ToDevice("test_transaction".into());
+        let qr = QrVerification::new_self_no_master(
+            store,
+            flow_id,
+            master_key,
+            identities,
+            false,
+            None,
+        );
+        assert!(qr.cancel_again().is_none(), "nothing was cancelled");
+
+        let first = qr.cancel().expect("a cancel");
+        assert!(qr.cancel().is_none(), "cancelled already");
+        let again = qr.cancel_again().expect("the same cancel, once more");
+        assert_ne!(first.request_id(), again.request_id());
+        for request in [first, again] {
+            let content = OutgoingContent::try_from(request).unwrap();
+            let content = CancelContent::try_from(&content).unwrap();
+            assert_eq!(content.cancel_code(), &CancelCode::User);
+        }
+    }
+
+    /// Changed for Dirac: Bob's device, ours, scans the code this device
+    /// shows, and the write of the result here fails: this device held our
+    /// identity's keys once, retired, which the verification would put back
+    /// in use. The verification ends with a cancel that says so; nothing is
+    /// marked as verified, no signature or secret request goes out, and the
+    /// keys stay retired, now and once the store is opened again; Bob's done
+    /// coming again does not finish it. The control, whose write succeeds,
+    /// stores the trust and puts the keys back in use after that.
+    #[async_test]
+    async fn test_a_result_that_cannot_be_stored_cancels_a_self_verification() {
+        use std::sync::atomic::Ordering;
+
+        use crate::{
+            identities::kept::keep_retired,
+            store::CryptoStore,
+            verification::{failing_store::FailingStore, store_failed_code},
+        };
+
+        for fail in [true, false] {
+            let flow_id = FlowId::ToDevice("test_transaction".into());
+            let alice_account = Account::with_device_id(user_id(), device_id());
+            let memory = Arc::new(MemoryStore::new());
+            let (failing, switch) = FailingStore::new(memory.clone());
+            let wrapper = Arc::new(CryptoStoreWrapper::new(user_id(), device_id(), failing));
+            let ours = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            keep_retired(&wrapper, &ours).await;
+            let store = VerificationStore {
+                account: alice_account.static_data.clone(),
+                inner: wrapper.clone(),
+                private_identity: Mutex::new(PrivateCrossSigningIdentity::empty(user_id())).into(),
+            };
+
+            let bob_account = Account::with_device_id(user_id(), device_id!("BOBDEVICE"));
+            // Not verified here yet, as the keys are not in use.
+            let identity = crate::OwnUserIdentityData::from_private(&ours).await;
+            let master_key = ours.master_public_key().await.unwrap();
+            let master_key = master_key.get_first_key().unwrap().to_owned();
+            let alice_device = DeviceData::from_account(&alice_account);
+            // Bob's device is signed by our identity, which vouches for it.
+            let mut bob_keys = DeviceData::from_account(&bob_account).as_device_keys().to_owned();
+            ours.sign_device_keys(&mut bob_keys).await.unwrap();
+            let bob_device = DeviceData::try_from(&bob_keys).unwrap();
+            let mut changes = Changes::default();
+            changes.identities.new.push(identity.clone().into());
+            changes.devices.new.push(bob_device.clone());
+            store.save_changes(changes).await.unwrap();
+
+            let identities = store.get_identities(bob_device.clone()).await.unwrap();
+            let alice = QrVerification::new_self_no_master(
+                store.clone(),
+                flow_id.clone(),
+                master_key,
+                identities,
+                false,
+                None,
+            );
+
+            let bob_store = VerificationStore {
+                account: bob_account.static_data.clone(),
+                inner: memory_store(bob_account.user_id(), bob_account.device_id()),
+                private_identity: Mutex::new(ours.clone()).into(),
+            };
+            let mut changes = Changes::default();
+            changes.identities.new.push(identity.into());
+            changes.devices.new.push(alice_device.clone());
+            bob_store.save_changes(changes).await.unwrap();
+
+            let qr_code = QrVerificationData::from_bytes(alice.to_bytes().unwrap()).unwrap();
+            let bob = QrVerification::from_scan(
+                bob_store,
+                user_id().to_owned(),
+                device_id().to_owned(),
+                flow_id,
+                qr_code,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            let content = OutgoingContent::try_from(bob.reciprocate().unwrap()).unwrap();
+            alice.receive_reciprocation(&StartContent::try_from(&content).unwrap());
+            let content = OutgoingContent::try_from(alice.confirm_scanning().unwrap()).unwrap();
+            let (request, _) =
+                bob.receive_done(&DoneContent::try_from(&content).unwrap()).await.unwrap();
+            let bob_done = OutgoingContent::try_from(request.unwrap()).unwrap();
+            let bob_done = DoneContent::try_from(&bob_done).unwrap();
+
+            switch.store(fail, Ordering::SeqCst);
+            let (request, signature) = alice.receive_done(&bob_done).await.unwrap();
+            // Our done went out with the confirmation of the scan.
+            let sent = request.map(|request| OutgoingContent::try_from(request).unwrap());
+
+            let installed =
+                || async { store.private_identity.lock().await.master_public_key().await };
+            let reopened =
+                || Arc::new(CryptoStoreWrapper::new(user_id(), device_id(), memory.clone()));
+            let bob_device_id = bob_device.device_id().to_owned();
+            let verified = |wrapper: Arc<CryptoStoreWrapper>| {
+                let bob_device_id = bob_device_id.clone();
+                async move {
+                    let own = wrapper.get_user_identity(user_id()).await.unwrap().unwrap();
+                    let device = wrapper.get_device(user_id(), &bob_device_id).await.unwrap();
+                    (own.own().unwrap().is_verified(), device.unwrap().is_locally_trusted())
+                }
+            };
+            let restored = || async {
+                match memory.load_identity().await.unwrap() {
+                    Some(identity) => !identity.is_empty().await,
+                    None => false,
+                }
+            };
+
+            if !fail {
+                assert!(alice.is_done() && sent.is_none(), "{sent:?}");
+                assert!(verified(reopened()).await.0, "our identity, stored");
+                assert!(installed().await.is_some(), "the keys are in use again");
+                assert!(restored().await, "and stored as such");
+                continue;
+            }
+
+            let info = alice.cancel_info().expect("the verification is cancelled");
+            assert_eq!(info.cancel_code(), &store_failed_code());
+            assert!(info.cancelled_by_us() && !alice.is_done());
+            let sent = sent.expect("a cancel goes out");
+            let cancel = CancelContent::try_from(&sent).expect("a cancel goes out");
+            assert_eq!(cancel.cancel_code(), &store_failed_code());
+            assert!(signature.is_none(), "no signature");
+            assert!(wrapper.get_unsent_secret_requests().await.unwrap().is_empty());
+            assert_eq!(verified(wrapper.clone()).await, (false, false), "nothing marked");
+            assert_eq!(verified(reopened()).await, (false, false), "nothing stored");
+            assert!(installed().await.is_none(), "the keys stay retired");
+            assert!(!restored().await, "also in the store");
+
+            let (request, signature) = alice.receive_done(&bob_done).await.unwrap();
+            assert!(request.is_none() && signature.is_none(), "the done comes again");
+            assert!(alice.is_cancelled() && !alice.is_done());
+            assert_eq!(verified(reopened()).await, (false, false), "still nothing stored");
+            assert!(!restored().await);
+        }
     }
 
     #[async_test]

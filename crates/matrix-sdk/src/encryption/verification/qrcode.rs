@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -105,8 +106,12 @@ impl QrVerification {
     }
 
     /// Abort the verification flow and notify the other side that we did so.
+    ///
+    /// Changed for Dirac: called again after the cancel this side sent may
+    /// not have reached the other side, sends that cancel again, see
+    /// [`QrVerification::cancel_again()`](matrix_sdk_base::crypto::QrVerification::cancel_again).
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel() {
+        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
 

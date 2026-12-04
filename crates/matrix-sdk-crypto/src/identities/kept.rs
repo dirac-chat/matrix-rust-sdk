@@ -688,6 +688,18 @@ pub(crate) async fn keep_installed(
     Ok(())
 }
 
+/// Archives `identity` as retired by another one, for the tests of its
+/// reactivation.
+#[cfg(test)]
+pub(crate) async fn keep_retired(db: &CryptoStoreWrapper, identity: &PrivateCrossSigningIdentity) {
+    let _lock = db.lock_kept_identities().await;
+    let mut archive = load(db).await.unwrap();
+    let mut all = parts_of(&archive).await;
+    let retired = Some(Status::Retired { by: RetiredBy::OtherIdentity });
+    upsert(db, &mut archive, &mut all, identity, Origin::Installed, retired).await;
+    save(db, &archive).await.unwrap();
+}
+
 /// Archives the installed `identity` before keys imported from recovery,
 /// another device or a login are written over it, retired by the import,
 /// unless it holds only keys of the `served` identity, which the import

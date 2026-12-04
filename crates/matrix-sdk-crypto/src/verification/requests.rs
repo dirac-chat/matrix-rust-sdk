@@ -980,17 +980,7 @@ impl VerificationRequest {
         if !cancelled_by_us || self.elsewhere.lock().ended.is_some() {
             return None;
         }
-        self.sent_cancel.lock().clone().map(|mut again| {
-            match &mut again {
-                OutgoingVerificationRequest::ToDevice(request) => {
-                    request.txn_id = TransactionId::new();
-                }
-                OutgoingVerificationRequest::InRoom(request) => {
-                    request.txn_id = TransactionId::new();
-                }
-            }
-            again
-        })
+        self.sent_cancel.lock().as_ref().map(super::sent_again)
     }
 
     pub(crate) fn cancel_if_timed_out(&self) -> Option<OutgoingVerificationRequest> {
