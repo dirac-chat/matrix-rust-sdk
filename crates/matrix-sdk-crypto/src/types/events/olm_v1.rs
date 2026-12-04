@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(
             reserialized,
             room_key::tests::written(room_key_event_json(SharedHistoryField::Spec)),
-            "Changed for Dirac: serialized under the spec's name and the unstable one"
+            "Changed for Dirac: serialized under the unstable name alone"
         );
     }
 

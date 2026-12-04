@@ -112,9 +112,9 @@ pub struct ExportedRoomKey {
     ///
     /// [MSC3061]: https://github.com/matrix-org/matrix-spec-proposals/pull/3061
     ///
-    /// Changed for Dirac: written under both `shared_history`, the spec's
-    /// name, and `org.matrix.msc3061.shared_history`, which the previous Dirac
-    /// release reads; read under either or `m.shared_history`. See
+    /// Changed for Dirac: written under `org.matrix.msc3061.shared_history`
+    /// alone, which every reader knows; read under it, the spec's
+    /// `shared_history` or `m.shared_history`. See
     /// `room_key::shared_history_names`.
     #[serde(flatten, with = "shared_history_names")]
     pub shared_history: bool,
@@ -207,9 +207,9 @@ pub struct BackedUpRoomKey {
     ///
     /// [MSC3061]: https://github.com/matrix-org/matrix-spec-proposals/pull/3061
     ///
-    /// Changed for Dirac: written under both `shared_history`, the spec's
-    /// name, and `org.matrix.msc3061.shared_history`, which the previous Dirac
-    /// release reads; read under either or `m.shared_history`. See
+    /// Changed for Dirac: written under `org.matrix.msc3061.shared_history`
+    /// alone, which every reader knows; read under it, the spec's
+    /// `shared_history` or `m.shared_history`. See
     /// `room_key::shared_history_names`.
     #[serde(flatten, with = "shared_history_names")]
     pub shared_history: bool,
@@ -342,12 +342,13 @@ mod tests {
     use serde_json::json;
 
     use super::{BackedUpRoomKey, ExportedRoomKey};
+    use crate::types::events::room_key::tests::UpstreamReader;
 
     // Changed for Dirac: exported and backed-up room keys carry the flag
-    // under the spec's name and the unstable one, which the previous Dirac
-    // release reads, whichever name it came with, and read it back.
+    // under the unstable name alone, which the previous Dirac release and
+    // upstream both read, whichever name it came with, and read it back.
     #[test]
-    fn test_shared_history_is_written_under_both_names() {
+    fn test_shared_history_is_written_under_the_unstable_name() {
         for name in ["shared_history", "m.shared_history", "org.matrix.msc3061.shared_history"] {
             let mut data = json!({
                 "algorithm": "m.megolm.v1.aes-sha2",
@@ -363,9 +364,12 @@ mod tests {
             data[name] = true.into();
 
             let check = |written: serde_json::Value| {
-                assert_eq!(written["shared_history"], true, "{written}");
                 assert_eq!(written["org.matrix.msc3061.shared_history"], true, "{written}");
+                assert!(written.get("shared_history").is_none(), "{written}");
                 assert!(written.get("m.shared_history").is_none(), "{written}");
+                let upstream: UpstreamReader = serde_json::from_value(written.clone())
+                    .unwrap_or_else(|error| panic!("upstream refuses {written}: {error}"));
+                assert!(upstream.shared_history, "{written}");
                 written
             };
 

@@ -1276,7 +1276,7 @@ mod tests {
         assert_eq!(
             serialized,
             room_key::tests::written(key_json(SharedHistoryField::Spec)),
-            "Changed for Dirac: serialized under the spec's name and the unstable one"
+            "Changed for Dirac: serialized under the unstable name alone"
         );
 
         let session = InboundGroupSession::from_room_key_content(sender_key, signing_key, &content)
@@ -1344,7 +1344,7 @@ mod tests {
         assert_eq!(
             serialized,
             room_key::tests::written(exported_key_json(SharedHistoryField::Spec)),
-            "Changed for Dirac: serialized under the spec's name and the unstable one"
+            "Changed for Dirac: serialized under the unstable name alone"
         );
 
         let session = InboundGroupSession::from_export(&content).expect(
@@ -1409,7 +1409,7 @@ mod tests {
         assert_eq!(
             serialized,
             room_key::tests::written(backed_up_room_key(SharedHistoryField::Spec)),
-            "Changed for Dirac: serialized under the spec's name and the unstable one"
+            "Changed for Dirac: serialized under the unstable name alone"
         );
 
         let room_key =
