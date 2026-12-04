@@ -1063,8 +1063,13 @@ impl Backups {
             let backup_info: RoomKeyBackupInfo = current_version.algorithm.deserialize_as()?;
             let stored_keys = backup_machine.get_backup_keys().await?;
 
+            // Changed for Dirac: asks the machine this future already
+            // borrows, not `are_enabled()`: a second read of the
+            // `OlmMachine` lock waits behind a writer that queued after the
+            // first one (a regenerated machine), which waits for the first
+            // one, so neither ever goes on.
             if stored_keys.backup_version.as_ref() == Some(&current_version.version)
-                && self.are_enabled().await
+                && backup_machine.enabled().await
             {
                 // If we already have a backup enabled which is using the
                 // currently active backup version, do nothing but tell the
@@ -2329,5 +2334,85 @@ mod test {
             server.mock_capture_put_to_device(client.user_id().unwrap()).await;
         client.send_outgoing_requests().await.unwrap();
         to_device.await;
+    }
+
+    /// Changed for Dirac: enabling backups again with the backup that is
+    /// already enabled reads the `OlmMachine` lock once. A second read
+    /// would queue behind a writer that came meanwhile (a regenerated
+    /// machine), which waits for the first read: neither would go on, and
+    /// every later reader of the machine, a key export among them, would
+    /// wait for good.
+    #[async_test]
+    async fn test_enabling_the_enabled_backup_again_does_not_block_a_new_machine() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+        let key = BackupDecryptionKey::new();
+        let public_key = derive_public_key_from(&key).to_base64();
+
+        server.mock_room_keys_version().exists_with_key(&public_key).up_to_n_times(1).mount().await;
+        assert!(backups.maybe_enable_backups(&key.to_base64()).await.unwrap());
+        assert!(backups.are_enabled().await);
+
+        // The second look at the server's backup is answered late, while the
+        // first read of the machine is held.
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/room_keys/version"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                        "auth_data": { "public_key": public_key, "signatures": {} },
+                        "count": 42,
+                        "etag": "anopaquestring",
+                        "version": "1",
+                    }))
+                    .set_delay(Duration::from_secs(3)),
+            )
+            .mount(server.server())
+            .await;
+
+        let enabling = client.clone();
+        let enable = tokio::spawn(async move {
+            enabling.encryption().backups().maybe_enable_backups(&key.to_base64()).await
+        });
+        let asked = async {
+            let looked_up = || async {
+                let requests = server.server().received_requests().await.unwrap_or_default();
+                requests.iter().filter(|r| r.url.path().ends_with("room_keys/version")).count()
+            };
+            while looked_up().await < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("the backup was never looked up again");
+
+        let regenerating = client.clone();
+        let regenerate =
+            tokio::spawn(async move { regenerating.base_client().regenerate_olm(None).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!regenerate.is_finished(), "the new machine did not wait for the first read");
+        assert!(!enable.is_finished(), "the backup was looked up too early for this test");
+
+        let enabled = tokio::time::timeout(Duration::from_secs(10), enable)
+            .await
+            .expect("enabling the backup waits behind the new machine, which waits for it");
+        assert!(enabled.unwrap().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), regenerate)
+            .await
+            .expect("the new machine was never put in place")
+            .unwrap()
+            .unwrap();
+
+        // Readers after the writer go on too.
+        let encryption = client.encryption();
+        let export = encryption
+            .export_room_keys_to_string_with(|_salt, _rounds| async { Ok(vec![7; 64]) }, |_| true);
+        tokio::time::timeout(Duration::from_secs(10), export)
+            .await
+            .expect("an export after the new machine waits")
+            .unwrap();
     }
 }

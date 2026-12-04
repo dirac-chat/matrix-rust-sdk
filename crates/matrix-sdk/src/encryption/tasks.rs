@@ -402,7 +402,11 @@ impl BackupDownloadTaskListenerState {
 
         // If backups aren't enabled, there's no point in trying to download a
         // room key.
-        if !client.encryption().backups().are_enabled().await {
+        //
+        // Changed for Dirac: asks the machine already borrowed, not
+        // `are_enabled()`, whose second read of the `OlmMachine` lock would
+        // wait behind a writer queued meanwhile, which waits for this one.
+        if !machine.backup_machine().enabled().await {
             debug!(
                 ?download_request,
                 "Not performing backup download because backups are not enabled"
