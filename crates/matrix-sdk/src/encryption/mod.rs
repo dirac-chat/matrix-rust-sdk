@@ -1991,17 +1991,19 @@ impl Encryption {
                     | AnySyncMessageLikeEvent::KeyVerificationDone(_)
             );
         if own_answer {
-            // Changed for Dirac: what the sync told of the room, else what
-            // the homeserver says; a room whose state cannot be told is not
-            // known to be unencrypted, and its plaintext events name no
+            // Changed for Dirac: what the homeserver itself says of the room,
+            // asked for unless it said so since this client started; the
+            // sync alone does not tell. A room whose state cannot be told is
+            // not known to be unencrypted, and its plaintext events name no
             // device.
-            let state = match room.encryption_state() {
-                crate::EncryptionState::Unknown => {
-                    room.latest_encryption_state().await.unwrap_or(crate::EncryptionState::Unknown)
-                }
-                state => state,
-            };
-            let plaintext_room = !state.is_encrypted() && !state.is_unknown();
+            if !room.encryption_state_confirmed()
+                && let Err(error) = room.request_encryption_state().await
+            {
+                warn!(?error, "Couldn't ask for the encryption state of a room");
+            }
+            let plaintext_room =
+                matches!(room.encryption_state(), crate::EncryptionState::NotEncrypted)
+                    && room.encryption_state_confirmed();
             return self
                 .receive_late_verification_event(
                     &event.clone().into_full_event(room_id.to_owned()),

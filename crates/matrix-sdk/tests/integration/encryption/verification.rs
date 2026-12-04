@@ -459,6 +459,48 @@ async fn test_request_read_from_the_history_is_taken_in() {
     alice.encryption().receive_room_verification_event(room_id, &next, None).await.unwrap();
     let next = alice.encryption().get_verification_request(&bob_id, "$asked_once_more").await;
     assert!(!next.unwrap().is_cancelled(), "the request that ended here does not cancel the next");
+
+    // Changed for Dirac: an answer in plaintext names no device of Alice's
+    // unless the homeserver itself says the room is not encrypted: the sync
+    // alone, which brought no encryption event here, does not tell. This
+    // homeserver says the room is encrypted, so the answer ends nothing.
+    let bob_cancels: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.key.verification.cancel",
+        "event_id": "$cancelled_once_more",
+        "sender": bob_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": {
+            "code": "m.user",
+            "reason": "Bob changed his mind",
+            "m.relates_to": { "rel_type": "m.reference", "event_id": "$asked_once_more" },
+        },
+    }))
+    .unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &bob_cancels, None).await.unwrap();
+    let secret_id = room_id!("!secret:example.org");
+    let (secret, members) = in_room(&[alice_id.as_str(), bob_id.as_str()], secret_id);
+    server.mock_get_members().ok(members).mount().await;
+    server.sync_room(&alice, secret).await;
+    server.mock_room_state_encryption().encrypted().mount().await;
+    let asked = request("$asked_in_secret", bob_id.as_str());
+    alice.encryption().receive_room_verification_event(secret_id, &asked, None).await.unwrap();
+    let asked =
+        alice.encryption().get_verification_request(&bob_id, "$asked_in_secret").await.unwrap();
+    assert!(!asked.is_cancelled(), "no other request of Bob's goes on");
+    let plaintext: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.key.verification.ready",
+        "event_id": "$plaintext_answer",
+        "sender": alice_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": {
+            "from_device": "0TH3R",
+            "methods": ["m.sas.v1"],
+            "m.relates_to": { "rel_type": "m.reference", "event_id": "$asked_in_secret" },
+        },
+    }))
+    .unwrap();
+    alice.encryption().receive_room_verification_event(secret_id, &plaintext, None).await.unwrap();
+    assert!(!asked.is_cancelled(), "a plaintext answer in an encrypted room names no device");
 }
 
 // Changed for Dirac: a device asks again for the secrets it misses once

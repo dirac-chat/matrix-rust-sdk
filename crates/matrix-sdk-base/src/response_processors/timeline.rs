@@ -109,9 +109,13 @@ pub async fn build<'notification, 'e2ee>(
 
                             _ => {
                                 // Changed for Dirac: a plaintext event, in a
-                                // room known not to be encrypted or not.
-                                let state = room_info.encryption_state();
-                                let plaintext_room = !state.is_encrypted() && !state.is_unknown();
+                                // room the homeserver itself said is not
+                                // encrypted, or not: the sync alone does not
+                                // tell, see `RoomInfo::encryption_state_confirmed()`.
+                                let plaintext_room = matches!(
+                                    room_info.encryption_state(),
+                                    crate::EncryptionState::NotEncrypted
+                                ) && room_info.encryption_state_confirmed();
                                 Box::pin(verification::process_if_relevant(
                                     &sync_timeline_event,
                                     e2ee,
