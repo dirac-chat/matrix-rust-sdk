@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1413,6 +1414,72 @@ mod tests {
             .await
             .unwrap(),
             None,
+        );
+    }
+
+    // Changed for Dirac: a room key bundle goes to no device this account
+    // blocked, whatever the strategy, and to none its owner did not sign,
+    // even one trusted here by hand.
+    #[async_test]
+    async fn test_room_key_bundle_skips_blocked_and_unsigned_devices() {
+        let machine = test_machine().await;
+        import_known_users_to_test_machine(&machine).await;
+        let recipients = async |user_id: &UserId, strategy: CollectStrategy| {
+            let mut devices: Vec<_> = machine
+                .inner
+                .group_session_manager
+                .room_key_bundle_recipients(user_id, &strategy)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|device| device.device_id().to_owned())
+                .collect();
+            devices.sort();
+            devices
+        };
+
+        // Both of @good's devices are signed by @good: both receive it, until
+        // one is blocked here.
+        let good = KeyDistributionTestData::good_id();
+        let mut both = vec![
+            KeyDistributionTestData::good_device_1_id().to_owned(),
+            KeyDistributionTestData::good_device_2_id().to_owned(),
+        ];
+        both.sort();
+        assert_eq!(recipients(good, CollectStrategy::IdentityBasedStrategy).await, both);
+        machine
+            .get_device(good, KeyDistributionTestData::good_device_2_id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .set_local_trust(LocalTrust::BlackListed)
+            .await
+            .unwrap();
+        for strategy in [
+            CollectStrategy::IdentityBasedStrategy,
+            CollectStrategy::AllDevices,
+            CollectStrategy::ErrorOnVerifiedUserProblem,
+        ] {
+            assert_eq!(
+                recipients(good, strategy).await,
+                [KeyDistributionTestData::good_device_1_id().to_owned()]
+            );
+        }
+
+        // @dan's unsigned device, trusted here by hand, receives nothing; his
+        // signed one does.
+        let dan = KeyDistributionTestData::dan_id();
+        machine
+            .get_device(dan, KeyDistributionTestData::dan_unsigned_device_id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .set_local_trust(LocalTrust::Verified)
+            .await
+            .unwrap();
+        assert_eq!(
+            recipients(dan, CollectStrategy::OnlyTrustedDevices).await,
+            [KeyDistributionTestData::dan_signed_device_id().to_owned()]
         );
     }
 

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -820,6 +821,9 @@ impl GroupSessionManager {
     /// [`CollectStrategy::ErrorOnVerifiedUserProblem`] are "unsafe" in this
     /// respect,and are treated the same as
     /// [`CollectStrategy::IdentityBasedStrategy`].
+    ///
+    /// Changed for Dirac: see [`Self::room_key_bundle_recipients`] for the
+    /// devices the bundle goes to.
     #[instrument(skip(self, bundle_data))]
     pub async fn share_room_key_bundle_data(
         &self,
@@ -827,32 +831,9 @@ impl GroupSessionManager {
         collect_strategy: &CollectStrategy,
         bundle_data: RoomKeyBundleContent,
     ) -> OlmResult<Vec<ToDeviceRequest>> {
-        // Only allow conservative sharing strategies
-        let collect_strategy = match collect_strategy {
-            CollectStrategy::AllDevices | CollectStrategy::ErrorOnVerifiedUserProblem => {
-                warn!(
-                    "Ignoring request to use unsafe sharing strategy {collect_strategy:?} \
-                     for room key history sharing",
-                );
-                &CollectStrategy::IdentityBasedStrategy
-            }
-            CollectStrategy::IdentityBasedStrategy | CollectStrategy::OnlyTrustedDevices => {
-                collect_strategy
-            }
-        };
-
         let mut changes = Changes::default();
 
-        let CollectRecipientsResult { devices, .. } =
-            share_strategy::collect_recipients_for_share_strategy(
-                &self.store,
-                iter::once(user_id),
-                collect_strategy,
-                None,
-            )
-            .await?;
-
-        let devices = devices.into_values().flatten().collect();
+        let devices = self.room_key_bundle_recipients(user_id, collect_strategy).await?;
         let event_type = bundle_data.event_type().to_owned();
         let (requests, _) = self
             .encrypt_content_for_devices(devices, &event_type, bundle_data, &mut changes)
@@ -873,6 +854,51 @@ impl GroupSessionManager {
         }
 
         Ok(requests)
+    }
+
+    /// Changed for Dirac: the devices of `user_id` that a room key bundle may
+    /// go to under `collect_strategy`. Whatever the strategy, a device this
+    /// account blocked gets nothing, and neither does one its owner did not
+    /// sign, even if it is trusted here by hand.
+    pub(crate) async fn room_key_bundle_recipients(
+        &self,
+        user_id: &UserId,
+        collect_strategy: &CollectStrategy,
+    ) -> OlmResult<Vec<DeviceData>> {
+        // Only allow conservative sharing strategies
+        let collect_strategy = match collect_strategy {
+            CollectStrategy::AllDevices | CollectStrategy::ErrorOnVerifiedUserProblem => {
+                warn!(
+                    "Ignoring request to use unsafe sharing strategy {collect_strategy:?} \
+                     for room key history sharing",
+                );
+                &CollectStrategy::IdentityBasedStrategy
+            }
+            CollectStrategy::IdentityBasedStrategy | CollectStrategy::OnlyTrustedDevices => {
+                collect_strategy
+            }
+        };
+
+        let CollectRecipientsResult { devices, .. } =
+            share_strategy::collect_recipients_for_share_strategy(
+                &self.store,
+                iter::once(user_id),
+                collect_strategy,
+                None,
+            )
+            .await?;
+
+        let owned = self.store.get_user_devices(user_id).await?;
+        Ok(devices
+            .into_values()
+            .flatten()
+            .filter(|device| {
+                !device.is_blacklisted()
+                    && owned
+                        .get(device.device_id())
+                        .is_some_and(|device| device.is_cross_signed_by_owner())
+            })
+            .collect())
     }
 
     /// Encrypt the given content for the given devices and build to-device
@@ -1111,7 +1137,11 @@ mod tests {
         DecryptionSettings, EncryptionSettings, LocalTrust, OlmMachine, TrustRequirement,
         identities::DeviceData,
         machine::{
-            EncryptionSyncChanges, test_helpers::get_machine_pair_with_setup_sessions_test_helper,
+            EncryptionSyncChanges,
+            test_helpers::{
+                bootstrap_requests_to_keys_query_response,
+                get_machine_pair_with_setup_sessions_test_helper,
+            },
         },
         olm::{Account, SenderData},
         session_manager::{CollectStrategy, group_sessions::CollectRecipientsResult},
@@ -1839,6 +1869,33 @@ mod tests {
             false,
         )
         .await;
+
+        // Changed for Dirac: Bob signed his device, as a bundle goes to no
+        // other.
+        let mut bob_identity = bootstrap_requests_to_keys_query_response(
+            bob.bootstrap_cross_signing(false).await.unwrap(),
+        );
+        let mut device_keys = bob
+            .get_device(bob.user_id(), bob.device_id(), None)
+            .await
+            .unwrap()
+            .unwrap()
+            .as_device_keys()
+            .clone();
+        {
+            let identity = bob.store().private_identity();
+            let identity = identity.lock().await;
+            let self_signing = identity.self_signing_key.lock().await;
+            self_signing.as_ref().unwrap().sign_device(&mut device_keys).unwrap();
+        }
+        bob_identity.device_keys = BTreeMap::from([(
+            bob.user_id().to_owned(),
+            BTreeMap::from([(
+                bob.device_id().to_owned(),
+                ruma::serde::Raw::from_json(serde_json::value::to_raw_value(&device_keys).unwrap()),
+            )]),
+        )]);
+        alice.mark_request_as_sent(&TransactionId::new(), &bob_identity).await.unwrap();
 
         // Alice trusts Bob's device
         let device = alice.get_device(bob.user_id(), bob.device_id(), None).await.unwrap().unwrap();
