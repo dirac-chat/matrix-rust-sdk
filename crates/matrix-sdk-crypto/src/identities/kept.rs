@@ -52,7 +52,9 @@
 //!    ([`complete()`]). Cancellation, refusal, a newer attempt, an answer
 //!    that serves an identity this device did not make, and [`MAX_AGE`]
 //!    since it went out close it ([`end_attempt()`]); its keys stay
-//!    archived.
+//!    archived. A closed attempt's keys are not uploaded again, and an
+//!    upload answered after it was closed puts nothing in use: the keys
+//!    are installed only once the archive took the answer, never before.
 //! 3. **Decided on every answer** ([`decide()`]), with the served identity S
 //!    and the installed one A:
 //!    - the open attempt's keys are served: they are put in use, and A is
@@ -513,25 +515,43 @@ fn expire(db: &CryptoStoreWrapper, archive: &mut Archive) {
 /// setup, before the upload goes out: a newer attempt closes the one before,
 /// and the identity the homeserver serves now, `served_master`, is noted as
 /// superseded by this device's own reset. Another upload of the open
-/// attempt's own keys, as each answer to the homeserver's question sends, is
-/// the same attempt. Returns the attempt's number.
+/// attempt's own keys is the same attempt. Returns the attempt's number.
+///
+/// `continuing` is the number an earlier upload of the same keys got, as
+/// each answer to the homeserver's question sends them again: they go out
+/// again only while that attempt is open. None then, once it was closed:
+/// cancelled, refused, superseded, in conflict or expired; its keys are not
+/// recorded again as a new attempt, and are not to be uploaded.
 pub(crate) async fn begin_attempt(
     store: &Store,
     identity: &PrivateCrossSigningIdentity,
     served_master: Option<String>,
-) -> Result<u64, CryptoStoreError> {
+    continuing: Option<u64>,
+) -> Result<Option<u64>, CryptoStoreError> {
     let parts = Parts::of(identity).await;
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let mut archive = load(&wrapper).await?;
     let mut all = parts_of(&archive).await;
 
+    let before = archive.attempt.as_ref().map(|attempt| attempt.state);
     expire(&wrapper, &mut archive);
-    if let Some(attempt) = archive.attempt.as_ref()
-        && attempt.state == AttemptState::Dispatched
-        && attempt.expected == parts
-    {
-        return Ok(attempt.generation);
+    let open = archive.attempt.as_ref().filter(|attempt| {
+        attempt.state == AttemptState::Dispatched && attempt.expected == parts
+    });
+    if let Some(generation) = continuing {
+        let open = open.is_some_and(|attempt| attempt.generation == generation);
+        if !open {
+            info!(generation, "The reset attempt was closed, not uploading its keys again");
+            if archive.attempt.as_ref().map(|attempt| attempt.state) != before {
+                save(&wrapper, &archive).await?;
+            }
+            return Ok(None);
+        }
+        return Ok(Some(generation));
+    }
+    if let Some(attempt) = open {
+        return Ok(Some(attempt.generation));
     }
     close(&mut archive, Ended::Superseded);
     archive.generation += 1;
@@ -558,7 +578,37 @@ pub(crate) async fn begin_attempt(
     });
     info!(generation, "Recorded a reset attempt before its upload");
     save(&wrapper, &archive).await?;
-    Ok(generation)
+    Ok(Some(generation))
+}
+
+/// The keys of the open attempt, to upload again: a setup asked for the
+/// homeserver's question goes on with the keys whose upload may have gone
+/// out, rather than making new ones. None if no attempt is open, or its
+/// keys cannot be read.
+pub(crate) async fn open_attempt_identity(
+    store: &Store,
+) -> Result<Option<PrivateCrossSigningIdentity>, CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
+    let mut archive = load(&wrapper).await?;
+    let before = archive.attempt.as_ref().map(|attempt| attempt.state);
+    expire(&wrapper, &mut archive);
+    if archive.attempt.as_ref().map(|attempt| attempt.state) != before {
+        save(&wrapper, &archive).await?;
+    }
+    let Some(attempt) =
+        archive.attempt.as_ref().filter(|attempt| attempt.state == AttemptState::Dispatched)
+    else {
+        return Ok(None);
+    };
+    let all = parts_of(&archive).await;
+    let own = Origin::OwnAttempt { reset: attempt.generation };
+    Ok(archive
+        .entries
+        .iter()
+        .zip(&all)
+        .find(|(entry, parts)| entry.origin == own && **parts == attempt.expected)
+        .and_then(|(entry, _)| read(entry)))
 }
 
 /// Closes the open attempt whose keys have the master key `master` for
@@ -581,8 +631,19 @@ pub(crate) async fn end_attempt(
 }
 
 /// The upload of the open attempt with the master key `master` was answered
-/// with success: its identity is the active one.
-pub(crate) async fn complete(store: &Store, master: &str) -> Result<(), CryptoStoreError> {
+/// with success: if the attempt is still open, its identity is the active
+/// one, and the `installed` identity, which it replaces, is archived as
+/// retired by this device's own reset. Says whether it was open: an attempt
+/// closed before the answer came, by a cancellation, a conflict or its age,
+/// puts nothing in use, and only a verification does.
+///
+/// The caller holds the private identity's lock, and installs the attempt's
+/// keys only if this says so.
+pub(crate) async fn complete(
+    store: &Store,
+    installed: &PrivateCrossSigningIdentity,
+    master: &str,
+) -> Result<bool, CryptoStoreError> {
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let mut archive = load(&wrapper).await?;
@@ -591,10 +652,18 @@ pub(crate) async fn complete(store: &Store, master: &str) -> Result<(), CryptoSt
         attempt.state == AttemptState::Dispatched && attempt.expected.master() == Some(master)
     });
     if open {
-        let all = parts_of(&archive).await;
+        let mut all = parts_of(&archive).await;
+        let replaced = Parts::of(installed).await;
+        if replaced.count() > 0 && replaced.master() != Some(master) {
+            let retired = Some(Status::Retired { by: RetiredBy::OwnReset });
+            upsert(&wrapper, &mut archive, &mut all, installed, Origin::Installed, retired).await;
+        }
         activate(&wrapper, &mut archive, &all, master, RetiredBy::OwnReset);
+    } else {
+        info!(master_key = master, "An upload was answered after its attempt was closed");
     }
-    save(&wrapper, &archive).await
+    save(&wrapper, &archive).await?;
+    Ok(open)
 }
 
 /// Archives the installed `identity` as in use, before an upload of it goes
@@ -1021,7 +1090,7 @@ mod tests {
         let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
         let empty = PrivateCrossSigningIdentity::empty(machine.user_id());
         imported(store, &old).await.unwrap();
-        begin_attempt(store, &new, Some(master(&old).await)).await.unwrap();
+        begin_attempt(store, &new, Some(master(&old).await), None).await.unwrap();
         let served_new = new.to_public_identity().await.unwrap();
         let served_old = old.to_public_identity().await.unwrap();
 

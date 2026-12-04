@@ -348,6 +348,27 @@ impl MatrixMockServer {
         switch
     }
 
+    /// Changed for Dirac: take uploaded cross-signing keys as the server's
+    /// keys at once, and answer with success only after `delay`, as long as
+    /// the switch lives: the answer of an upload that arrived is still on
+    /// its way while other requests are answered.
+    pub async fn mock_accepted_cross_signing_upload_after(&self, delay: Duration) -> MockSwitch {
+        let accept = mock_keys_device_signing_upload(self.keys.clone());
+        let switch = MockSwitch::new();
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(switch.matcher())
+            .respond_with(move |request: &Request| {
+                accept(request);
+                ResponseTemplate::new(200).set_body_json(json!({})).set_delay(delay)
+            })
+            .with_priority(1)
+            .mount(&self.server)
+            .await;
+        switch
+    }
+
     /// Changed for Dirac: answer `/keys/query` with the keys the server has
     /// now, as long as the switch lives, as a homeserver that is slow to serve
     /// the keys it is given.

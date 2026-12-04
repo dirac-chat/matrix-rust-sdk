@@ -488,7 +488,12 @@ impl CrossSigningResetHandle {
         {
             let inner = self.inner.lock().await;
             let Some(handle) = inner.as_ref() else { return Ok(None) };
-            handle.keep().await?;
+            // Changed for Dirac: the attempt was closed meanwhile, by a
+            // cancellation, an identity served since, or its age: its keys
+            // are not sent again.
+            if handle.keep().await?.is_none() {
+                return Ok(None);
+            }
         }
 
         let result = self.client.send(request).with_request_config(config).await;
@@ -637,12 +642,12 @@ impl CrossSigningResetHandle {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
-        self.client.encryption().commit_reset(olm, handle).await?;
-
         // We've already replaced `guard` with `None` above, so we don't need to
         // tidy that up now.
 
-        Ok(true)
+        // Changed for Dirac: false if the attempt was closed before the
+        // answer came; nothing was put in use then.
+        self.client.encryption().commit_reset(olm, handle).await
     }
 
     /// Changed for Dirac: the upload of the new keys failed with `error`.
@@ -2423,19 +2428,15 @@ impl Encryption {
         let activity = self.client.inner.e2ee.reset_activity.clone();
         let _turn = activity.take_turn().await;
 
+        // Changed for Dirac: a new identity is installed only once the
+        // homeserver took it, and only while its attempt is open, see
+        // `OlmMachine::bootstrap_cross_signing_uploading_first()`.
+        let (handle, requests) = olm.bootstrap_cross_signing_uploading_first().await?;
         let CrossSigningBootstrapRequests {
             upload_signing_keys_req,
             upload_keys_req,
             upload_signatures_req,
-        } = olm.bootstrap_cross_signing(false).await?;
-        // Changed for Dirac: the identity the upload carries, which the
-        // `OlmMachine` kept before handing it out; an answer may have put
-        // another one in use by now.
-        let master_key = upload_signing_keys_req
-            .master_key
-            .as_ref()
-            .and_then(|key| key.get_first_key_and_id())
-            .map(|(_, key)| key.to_base64());
+        } = requests;
 
         let mut upload_signing_keys_req: upload_signing_keys::v3::Request =
             upload_signing_keys_req.into();
@@ -2445,15 +2446,38 @@ impl Encryption {
             self.client.send_outgoing_request(req).await?;
         }
         // Changed for Dirac: sent once: not again after a transient error,
-        // nor after a token refresh, see `RequestConfig::no_replay()`.
-        self.client
+        // nor after a token refresh, see `RequestConfig::no_replay()`. A
+        // refusal that is not the homeserver's question closes the attempt;
+        // after a question, the next call uploads the same keys again.
+        let uploaded = self
+            .client
             .send::<upload_signing_keys::v3::Request>(upload_signing_keys_req)
             .with_request_config(Some(self.client.request_config().no_replay()))
-            .await?;
-        if let Some(master_key) = master_key {
-            olm.identity_uploaded(&master_key).await?;
+            .await;
+        if let Err(error) = uploaded {
+            if let Some(handle) = &handle
+                && error.as_uiaa_response().is_none()
+                && is_refusal(&error)
+            {
+                handle.end(AttemptEnded::Refused).await?;
+            }
+            return Err(error.into());
         }
-        self.client.send(upload_signatures_req).await?;
+
+        match handle {
+            Some(handle) => {
+                // The attempt closed before the answer came: nothing was put
+                // in use, and there is nothing to sign with.
+                let Some(upload_signatures_req) = handle.commit_uploaded().await? else {
+                    self.query_own_keys(olm).await;
+                    return Ok(());
+                };
+                self.upload_reset_signatures(olm, upload_signatures_req).await?;
+            }
+            None => {
+                self.client.send(upload_signatures_req).await?;
+            }
+        }
         self.query_own_keys(olm).await;
 
         Ok(())
@@ -2578,27 +2602,25 @@ impl Encryption {
     }
 
     /// Changed for Dirac: commit a reset whose keys the homeserver accepted,
-    /// note it as completed in the kept set, and upload the signatures of the
-    /// new identity. The identity in use until now stays kept, see
-    /// `matrix_sdk_base::crypto::identities::kept`.
+    /// if its attempt is still open, and upload the signatures of the new
+    /// identity. The identity in use until now stays archived, see
+    /// `matrix_sdk_base::crypto::identities::kept`. Says whether it did: an
+    /// attempt closed before the answer came puts nothing in use.
     async fn commit_reset(
         &self,
         olm: &OlmMachine,
         handle: UncommittedCrossSigningReset,
-    ) -> Result<()> {
-        let master_key = handle.master_key().map(|key| key.to_base64());
-        handle.owe_signatures().await?;
-        let upload_signatures_req = handle.commit().await?;
-        if let Some(master_key) = master_key {
-            olm.identity_uploaded(&master_key).await?;
-        }
+    ) -> Result<bool> {
+        let Some(upload_signatures_req) = handle.commit_uploaded().await? else {
+            return Ok(false);
+        };
 
         self.upload_reset_signatures(olm, upload_signatures_req).await?;
 
         // Query our own device keys since we just updated them.
         self.query_own_keys(olm).await;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Changed for Dirac: upload the signatures of a committed reset's new

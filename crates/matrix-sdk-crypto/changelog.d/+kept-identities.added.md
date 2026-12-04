@@ -12,8 +12,12 @@ until then. Archived keys are erased only when retired explicitly, with
 verified, with `OlmMachine::forget_recoverable_identity()`. After 90 days, an
 answer alone no longer puts an attempt's or a set-aside identity's keys in
 use; the keys stay. `UncommittedCrossSigningReset::keep()` begins the attempt,
-the same one again for the same keys, and `end()` ends it. Also add
-`OlmMachine::keep_own_identity()`, `identity_uploaded()`,
+the same one again for the same keys, and returns `None` for a later upload
+once the attempt was closed; `end()` ends it, and `commit_uploaded()`
+installs the identity after a successful upload only while its attempt is
+open. `OlmMachine::bootstrap_cross_signing_uploading_first()` sets up a first
+identity that is installed only once the homeserver took it. Also add
+`OlmMachine::keep_own_identity()`,
 `end_identity_attempt()`, `cancel_identity_attempt()`,
 `identity_archive_state()`, `archived_identities()`, `awaits_own_identity()`,
 `installed_master_key()` and `owed_reset_signatures()`. Identities saved by

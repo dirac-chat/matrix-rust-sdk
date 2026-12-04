@@ -1820,6 +1820,146 @@ async fn test_every_caller_waits_for_the_initialization_tasks() {
     assert_eq!(own_master_key(&client).await, master_key);
 }
 
+/// The uploads of signatures the homeserver received.
+async fn signature_uploads(server: &MatrixMockServer) -> usize {
+    let requests = server.server().received_requests().await.unwrap();
+    let signatures = |request: &&wiremock::Request| {
+        request.url.path().ends_with("/keys/signatures/upload")
+    };
+    requests.iter().filter(signatures).count()
+}
+
+/// The homeserver takes a reset's keys, but its answer comes only after an
+/// answer served an identity another device made, which ended the attempt.
+/// The late success puts nothing in use and sends no signature by the new
+/// keys: they stay archived, and only a verification puts them in use.
+#[async_test]
+async fn test_upload_answered_after_a_conflict_puts_nothing_in_use() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, old_key) = alice_with_identity(&server, dir.path()).await;
+    let (handle, approval) = reset_waiting_for_the_password(&server, &client).await;
+    drop(approval);
+
+    let late = server.mock_accepted_cross_signing_upload_after(Duration::from_secs(5)).await;
+    let before = key_uploads(&server).await.len();
+    let auth = tokio::spawn({
+        let auth = password(&handle, &client);
+        async move { handle.auth(auth).await }
+    });
+    while key_uploads(&server).await.len() == before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(late);
+    let our_key = first_key(&served_keys(&server).await, "master_keys");
+    assert_ne!(our_key, old_key);
+
+    let their_key = reset_on_another_device(&server).await;
+    ask(&client).await;
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Conflict }));
+    let signatures = signature_uploads(&server).await;
+
+    assert!(!auth.await.unwrap().unwrap(), "the late answer completes nothing");
+    assert_eq!(in_use(&client).await, None);
+    assert_eq!(own_master_key(&client).await, their_key);
+    assert_eq!(status(&client, &our_key).await, Some(Status::Pending));
+    assert_eq!(signature_uploads(&server).await, signatures, "nothing is signed by the new keys");
+}
+
+/// A reset waits for the password while an answer serves an identity another
+/// device made, which ends its attempt. The password given then uploads the
+/// new keys no more: they are not recorded as a new attempt either.
+#[async_test]
+async fn test_password_after_a_conflict_uploads_nothing() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _) = alice_with_identity(&server, dir.path()).await;
+    let (handle, approval) = reset_waiting_for_the_password(&server, &client).await;
+    let our_key = uploaded_master_key(key_uploads(&server).await.last().unwrap());
+    drop(approval);
+
+    reset_on_another_device(&server).await;
+    ask(&client).await;
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Conflict }));
+
+    assert!(!handle.auth(password(&handle, &client)).await.unwrap());
+    assert_eq!(uploads_of(&server, &our_key).await, 1, "the keys went out with the first try only");
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Conflict }));
+    assert_eq!(in_use(&client).await, None);
+}
+
+/// The first identity of an account is set up, and the homeserver refuses
+/// its upload. Nothing is put in use, as the keys are installed only once
+/// the homeserver took them, and the refusal closes the attempt.
+#[async_test]
+async fn test_refused_setup_puts_nothing_in_use() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = alice_on_disk(&server, dir.path()).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+
+    let refusal = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(refusal.matcher())
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN",
+            "error": "not now",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+
+    assert_eq!(in_use(&client).await, None);
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Refused }));
+    drop(refusal);
+
+    // A setup that follows makes new keys and puts them in use once taken.
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(attempt(&client).await, Some(AttemptState::Activated));
+}
+
+/// The first identity's upload is asked for the password; the setup given
+/// the password uploads the same keys again, as the same attempt, and puts
+/// them in use once the homeserver took them, not before.
+#[async_test]
+async fn test_setup_asked_for_the_password_uploads_the_same_keys() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = alice_on_disk(&server, dir.path()).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+
+    let approval = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(approval.matcher())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "flows": [{ "stages": ["m.login.password"] }],
+            "params": {},
+            "session": "dummy",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+    assert_eq!(in_use(&client).await, None, "nothing is in use before the homeserver took it");
+    let asked = uploaded_master_key(key_uploads(&server).await.last().unwrap());
+    let generation = client.encryption().identity_archive_state().await.unwrap().generation;
+    drop(approval);
+
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert_eq!(in_use(&client).await, Some(asked.clone()));
+    assert_eq!(uploads_of(&server, &asked).await, 2);
+    assert_eq!(client.encryption().identity_archive_state().await.unwrap().generation, generation);
+    assert!(holds_its_identity(&client).await);
+}
+
 /// This device resets the identity, and an outdated answer serving the old
 /// one sets the new one aside. Another device resets the identity next: its
 /// answer retires the set-aside identity too, which was in use here until

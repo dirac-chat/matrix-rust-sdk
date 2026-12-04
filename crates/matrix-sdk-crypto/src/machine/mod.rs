@@ -859,6 +859,83 @@ impl OlmMachine {
         Ok(requests)
     }
 
+    /// Changed for Dirac: [`OlmMachine::bootstrap_cross_signing()`] without a
+    /// reset, for an upload that puts a new identity in use only once the
+    /// homeserver took it.
+    ///
+    /// Without an installed identity, the keys of the open attempt are
+    /// uploaded again, as a setup asked for the homeserver's question goes
+    /// on, or else new keys; either way they are recorded as the attempt
+    /// before the requests are handed out, and nothing is installed: the
+    /// returned handle's [`UncommittedCrossSigningReset::commit_uploaded()`]
+    /// installs them once the upload was answered with success, if the
+    /// attempt is still open, and returns the signatures to send then. The
+    /// `upload_signatures_req` of the requests is not to be sent for them.
+    ///
+    /// With an installed identity, it is archived as in use and uploaded
+    /// again, as upstream does, and no handle is returned.
+    pub async fn bootstrap_cross_signing_uploading_first(
+        &self,
+    ) -> Result<
+        (Option<UncommittedCrossSigningReset>, CrossSigningBootstrapRequests),
+        BootstrapCrossSigningError,
+    > {
+        let identity = self.own_identity_copy().await?;
+
+        let (handle, mut requests) = if identity.is_empty().await {
+            let handle = match kept::open_attempt_identity(&self.inner.store).await? {
+                Some(open) => {
+                    info!("Uploading the keys of the open attempt again");
+                    self.uncommitted_reset_of(open).await?
+                }
+                None => self.reset_cross_signing().await?,
+            };
+            handle.keep().await?;
+            let requests = CrossSigningBootstrapRequests {
+                upload_signing_keys_req: handle.upload_signing_keys_req().clone(),
+                upload_keys_req: None,
+                upload_signatures_req: handle.upload_signatures_req.clone(),
+            };
+            (Some(handle), requests)
+        } else {
+            info!("Trying to upload the existing cross signing identity");
+            kept::keep_installed(&self.inner.store, &identity).await?;
+            let requests = CrossSigningBootstrapRequests {
+                upload_signing_keys_req: identity.as_upload_request().await,
+                upload_keys_req: None,
+                upload_signatures_req: identity
+                    .sign_account(self.inner.store.static_account())
+                    .await?,
+            };
+            (None, requests)
+        };
+
+        requests.upload_keys_req =
+            self.upload_device_keys().await?.map(|(_, request)| OutgoingRequest::from(request));
+
+        Ok((handle, requests))
+    }
+
+    /// Changed for Dirac: a handle on uploading `identity`, made earlier, as
+    /// [`OlmMachine::reset_cross_signing()`] has one on new keys.
+    async fn uncommitted_reset_of(
+        &self,
+        identity: PrivateCrossSigningIdentity,
+    ) -> Result<UncommittedCrossSigningReset, BootstrapCrossSigningError> {
+        let public = identity.to_public_identity().await?;
+        let upload_signing_keys_req = identity.as_upload_request().await;
+        let upload_signatures_req = identity.sign_account(self.inner.store.static_account()).await?;
+
+        Ok(UncommittedCrossSigningReset {
+            identity,
+            public,
+            upload_signing_keys_req,
+            upload_signatures_req,
+            olm_machine: self.clone(),
+            attempt: Default::default(),
+        })
+    }
+
     /// Generate a new cross signing identity and return a handle that can be
     /// used to commit it to the store once the new keys have been uploaded
     /// to the server.
@@ -891,6 +968,7 @@ impl OlmMachine {
             upload_signing_keys_req,
             upload_signatures_req,
             olm_machine: self.clone(),
+            attempt: Default::default(),
         })
     }
 
@@ -909,13 +987,6 @@ impl OlmMachine {
         let pickle = self.inner.user_identity.lock().await.pickle().await;
         PrivateCrossSigningIdentity::from_pickle(pickle)
             .map_err(|error| CryptoStoreError::Backend(Box::new(error)))
-    }
-
-    /// Changed for Dirac: note that the upload of the open reset attempt
-    /// with the given master key, unpadded base64, was answered with success:
-    /// its identity is the active one, see `identities::kept`.
-    pub async fn identity_uploaded(&self, master_key: &str) -> Result<(), CryptoStoreError> {
-        kept::complete(&self.inner.store, master_key).await
     }
 
     /// Changed for Dirac: close the open reset attempt with the given master
@@ -3699,6 +3770,9 @@ pub struct UncommittedCrossSigningReset {
     /// See [`CrossSigningBootstrapRequests::upload_signatures_req`] for more
     /// information.
     upload_signatures_req: UploadSignaturesRequest,
+    /// Changed for Dirac: the number of the attempt that uploads it, once
+    /// [`UncommittedCrossSigningReset::keep()`] recorded it.
+    attempt: std::sync::Mutex<Option<u64>>,
 }
 
 impl UncommittedCrossSigningReset {
@@ -3718,7 +3792,13 @@ impl UncommittedCrossSigningReset {
     /// stops, or the answer is lost. The first `/keys/query` answer that
     /// serves it while the attempt is open puts its keys in use, see
     /// `identities::kept`. Returns the attempt's number.
-    pub async fn keep(&self) -> Result<u64, CryptoStoreError> {
+    ///
+    /// Called again before each later upload of the same keys, as each
+    /// answer to the homeserver's question sends them: `None` once the
+    /// attempt was closed meanwhile (cancelled, refused, superseded, in
+    /// conflict with an identity served since, or expired), when its keys
+    /// are not to be uploaded again.
+    pub async fn keep(&self) -> Result<Option<u64>, CryptoStoreError> {
         let store = self.olm_machine.store();
         let served = store
             .get_identity(store.user_id())
@@ -3726,7 +3806,12 @@ impl UncommittedCrossSigningReset {
             .and_then(|identity| identity.own())
             .and_then(|identity| identity.master_key().get_first_key())
             .map(|key| key.to_base64());
-        kept::begin_attempt(store, &self.identity, served).await
+        let continuing = *self.attempt.lock().unwrap();
+        let attempt = kept::begin_attempt(store, &self.identity, served, continuing).await?;
+        if attempt.is_some() {
+            *self.attempt.lock().unwrap() = attempt;
+        }
+        Ok(attempt)
     }
 
     /// Changed for Dirac: close the attempt to upload the new identity for
@@ -3781,6 +3866,50 @@ impl UncommittedCrossSigningReset {
             .await?;
 
         Ok(upload_signatures_req.clone())
+    }
+
+    /// Changed for Dirac: commit the reset once the homeserver answered its
+    /// upload with success, if its attempt is still open: the new identity is
+    /// installed and active, the one it replaces is archived as retired by
+    /// this reset, and the new identity's signatures of this device are
+    /// noted as owed until they went out. Returns the request that uploads
+    /// them.
+    ///
+    /// `None` if the attempt was closed before the answer came (cancelled,
+    /// in conflict with an identity served meanwhile, or expired): nothing
+    /// is installed and no signature is owed, its keys stay archived, and
+    /// only a verification puts them in use, see `identities::kept`.
+    pub async fn commit_uploaded(
+        self,
+    ) -> Result<Option<UploadSignaturesRequest>, CryptoStoreError> {
+        let Self { olm_machine, identity, public, upload_signatures_req, .. } = self;
+        let Some(master_key) = public.master_key().get_first_key().map(|key| key.to_base64())
+        else {
+            return Ok(None);
+        };
+
+        {
+            let mut installed = olm_machine.inner.user_identity.lock().await;
+            if !kept::complete(olm_machine.store(), &installed, &master_key).await? {
+                return Ok(None);
+            }
+            kept::owe_signatures(olm_machine.store(), &master_key).await?;
+            *installed = identity.clone();
+        }
+
+        olm_machine
+            .store()
+            .save_changes(Changes {
+                identities: IdentityChanges {
+                    new: vec![public.into()],
+                    ..Default::default()
+                },
+                private_identity: Some(identity),
+                ..Default::default()
+            })
+            .await?;
+
+        Ok(Some(upload_signatures_req))
     }
 }
 
