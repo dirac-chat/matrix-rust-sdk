@@ -44,9 +44,22 @@ pub struct SendRequest<R> {
     pub(crate) request: R,
     pub(crate) config: Option<RequestConfig>,
     pub(crate) send_progress: SharedObservable<TransmissionProgress>,
+    /// Changed for Dirac: whether the request is sent again after an
+    /// access token refresh.
+    pub(crate) replay: bool,
 }
 
 impl<R> SendRequest<R> {
+    /// Changed for Dirac: sends the request once. It is not retried, and it
+    /// is not sent again after an `M_UNKNOWN_TOKEN` error: the access token
+    /// is still refreshed then, for the requests that follow, and this one
+    /// fails.
+    pub fn once(mut self) -> Self {
+        self.config = Some(self.config.unwrap_or_default().disable_retry());
+        self.replay = false;
+        self
+    }
+
     /// Replace the default `SharedObservable` used for tracking upload
     /// progress.
     ///
@@ -162,7 +175,7 @@ where
             true
         }
 
-        let Self { client, request, config, send_progress } = self;
+        let Self { client, request, config, send_progress, replay } = self;
 
         Box::pin(async move {
             let res =
@@ -170,6 +183,7 @@ where
 
             if let Err(e) = &res
                 && let RetryRequest::Yes = handle_unknown_token_error(e, &client).await?
+                && replay
             {
                 // Changed for Dirac: a request sent once is not sent again,
                 // see `RequestConfig::no_replay()`.

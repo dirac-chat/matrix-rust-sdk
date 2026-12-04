@@ -2690,6 +2690,7 @@ impl Client {
             request,
             config: None,
             send_progress: Default::default(),
+            replay: true,
         }
     }
 
@@ -6578,6 +6579,7 @@ pub(crate) mod tests {
             request: upload_request,
             config: None,
             send_progress: SharedObservable::new(TransmissionProgress::default()),
+            replay: true,
         };
         let media_request = SendMediaUploadRequest::new(request);
 

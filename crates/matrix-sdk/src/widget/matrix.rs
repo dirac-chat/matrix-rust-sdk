@@ -137,8 +137,9 @@ impl MatrixDriver {
     ) -> Result<RtcLivekitGetTokenResponse> {
         let RtcLivekitGetTokenRequest { server_name, url, room_id, slot_id, member_id } = req;
 
-        // Changed for Dirac: sent once, never tried again, so that every
-        // request that goes out is one the driver's action check saw.
+        // Changed for Dirac: sent once, never tried again and never sent
+        // again after a token refresh, so that every request that goes out
+        // is one the driver's action check saw.
         let request = assign!(
             ruma::api::client::rtc::livekit::get_token::v1::Request::new(
                 url, room_id, slot_id, member_id
@@ -148,7 +149,7 @@ impl MatrixDriver {
         self.room
             .client
             .send(request)
-            .with_request_config(crate::config::RequestConfig::new().disable_retry())
+            .once()
             .await
             .map(Into::into)
             .map_err(|error| Error::Http(Box::new(error)))
@@ -176,7 +177,7 @@ impl MatrixDriver {
         self.room
             .client
             .send(request)
-            .with_request_config(crate::config::RequestConfig::new().disable_retry())
+            .once()
             .await
             .map(Into::into)
             .map_err(|error| Error::Http(Box::new(error)))

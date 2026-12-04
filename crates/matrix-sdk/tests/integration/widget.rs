@@ -30,8 +30,7 @@ use matrix_sdk::{
     },
     widget::{
         ActionCheck, Capabilities, CapabilitiesProvider, RecipientCheck, WidgetDriver,
-        WidgetDriverHandle,
-        WidgetSettings,
+        WidgetDriverHandle, WidgetSettings,
     },
 };
 use matrix_sdk_base::crypto::CollectStrategy;
@@ -2881,7 +2880,8 @@ async fn test_unlisted_sender_device_is_not_named() {
 /// error, never an empty success.
 #[async_test]
 async fn test_checked_send_fails_when_the_check_cannot_tell() {
-    let failing: RecipientCheck = Arc::new(|_| Box::pin(async { Err("the store failed".to_owned()) }));
+    let failing: RecipientCheck =
+        Arc::new(|_| Box::pin(async { Err("the store failed".to_owned()) }));
     let (_, bob, mock_server, driver_handle) =
         run_test_driver_e2e_checked(false, true, Some(failing)).await;
     negotiate_capabilities(
@@ -2961,7 +2961,12 @@ async fn test_an_action_is_checked_when_it_runs() {
         .expect(0)
         .mount(mock_server.server())
         .await;
-    send_request(&driver_handle, "send", "send_event", json!({ "type": "m.reaction", "content": {} }));
+    send_request(
+        &driver_handle,
+        "send",
+        "send_event",
+        json!({ "type": "m.reaction", "content": {} }),
+    );
     send_request(
         &driver_handle,
         "token",
@@ -2992,9 +2997,7 @@ async fn test_a_token_request_is_not_tried_again() {
         .await;
     Mock::given(method("POST"))
         .and(path_regex(r"/rtc/livekit/get_token$"))
-        .respond_with(
-            ResponseTemplate::new(503).set_body_json(json!({ "errcode": "M_UNKNOWN" })),
-        )
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({ "errcode": "M_UNKNOWN" })))
         .expect(1)
         .mount(mock_server.server())
         .await;
@@ -3011,6 +3014,98 @@ async fn test_a_token_request_is_not_tried_again() {
     assert!(msg["response"]["error"].is_object(), "{msg:?}");
 }
 
+/// Changed for Dirac: a token or handover request whose access token ran
+/// out is not sent again after the refresh: one request reaches the
+/// homeserver, the widget gets its error, and the token is refreshed for the
+/// widget's next request, which the check decides on again.
+#[async_test]
+async fn test_a_token_request_is_not_replayed_after_a_refresh() {
+    for (capability, endpoint, data) in [
+        (
+            "org.matrix.msc4533.rtc_livekit_get_token",
+            r"/rtc/livekit/get_token$",
+            json!({
+                "url": "wss://livekit.example.org", "room_id": "!1:example.org",
+                "slot_id": "m.call#ROOM", "member_id": "member-id",
+            }),
+        ),
+        (
+            "org.matrix.msc4533.rtc_livekit_delegate_delayed_leave",
+            r"/rtc/livekit/delegate_delayed_leave$",
+            json!({
+                "url": "wss://livekit.example.org", "room_id": "!1:example.org",
+                "slot_id": "m.call#ROOM", "member_id": "member-id", "delay_id": "delay-id",
+            }),
+        ),
+    ] {
+        let mock_server = MatrixMockServer::new().await;
+        let client = mock_server
+            .client_builder()
+            .unlogged()
+            .on_builder(|builder| builder.handle_refresh_tokens())
+            .build()
+            .await;
+        client
+            .matrix_auth()
+            .restore_session(
+                matrix_sdk::authentication::matrix::MatrixSession {
+                    meta: matrix_sdk::test_utils::client::mock_session_meta(),
+                    tokens: matrix_sdk::test_utils::client::mock_session_tokens_with_refresh(),
+                },
+                matrix_sdk::store::RoomLoadSettings::default(),
+            )
+            .await
+            .unwrap();
+        let room = mock_server.sync_default_joined_room(&client).await;
+        mock_server.mock_room_state_encryption().plain().mount().await;
+        let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let (driver, driver_handle) = WidgetDriver::new(
+            WidgetSettings::new(WIDGET_ID.to_owned(), false, "https://foo.bar/widget").unwrap(),
+        );
+        let driver = driver.with_action_check(deciding(refuse.clone(), seen.clone()));
+        spawn(async move {
+            if let Err(()) = driver.run(room, DummyCapabilitiesProvider).await {
+                error!("An error encountered in running the WidgetDriver");
+            }
+        });
+        negotiate_capabilities(&driver_handle, json!([capability])).await;
+        mock_server
+            .mock_refresh(Some(matrix_sdk_test::TestAuthToken::RefreshDefault))
+            .ok_with_access_token(matrix_sdk_test::TestAuthToken::AccessAlt1)
+            .expect(1)
+            .mount()
+            .await;
+        Mock::given(method("POST"))
+            .and(path_regex(endpoint))
+            .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+                "errcode": "M_UNKNOWN_TOKEN",
+                "error": "Unrecognized access token",
+                "soft_logout": true,
+            })))
+            .expect(1)
+            .mount(mock_server.server())
+            .await;
+
+        send_request(&driver_handle, "first", capability, data.clone());
+        let first = recv_message(&driver_handle).await;
+        assert_eq!(first["requestId"], "first");
+        assert!(first["response"]["error"].is_object(), "{first:?}");
+        assert_eq!(
+            client.access_token().as_deref(),
+            Some(matrix_sdk_test::TestAuthToken::AccessAlt1.as_str())
+        );
+
+        // The offer was taken back meanwhile: the next request is refused,
+        // and nothing more reaches the homeserver.
+        refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+        send_request(&driver_handle, "second", capability, data);
+        let second = recv_message(&driver_handle).await;
+        assert_eq!(second["response"]["error"]["message"], "not the call's now", "{second:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+}
+
 /// Changed for Dirac: a send that names a parent delayed event is refused,
 /// never sent as an event of another kind.
 #[async_test]
@@ -3024,7 +3119,11 @@ async fn test_a_send_naming_a_parent_delay_is_refused() {
         ]),
     )
     .await;
-    Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).expect(0).mount(mock_server.server()).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(mock_server.server())
+        .await;
     send_request(
         &driver_handle,
         "leave",
