@@ -1896,6 +1896,9 @@ async fn test_answer_during_the_upload_decides_nothing() {
     let our_key = first_key(&served_keys(&server).await, "master_keys");
     assert_ne!(our_key, old_key);
 
+    let state = client.encryption().identity_archive_state().await.unwrap();
+    assert_eq!(state.attempt_master.as_deref(), Some(our_key.as_str()));
+
     let their_key = reset_on_another_device(&server).await;
     ask(&client).await;
     assert_eq!(attempt(&client).await, Some(AttemptState::Dispatched), "the answer is stale");

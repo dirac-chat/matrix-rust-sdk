@@ -330,12 +330,15 @@ pub(crate) enum Decision {
 
 /// What the archive says of the identity the homeserver serves, for the
 /// account's reset progress.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveState {
     /// The latest attempt, and where it stands; none if there was none.
     pub attempt: Option<AttemptState>,
     /// The number of the latest attempt.
     pub generation: u64,
+    /// The master key, unpadded base64, of the keys the latest attempt
+    /// uploads, if it has one.
+    pub attempt_master: Option<String>,
     /// Whether an identity this device did not make replaced the one it had
     /// in use, and no identity is active since: the device needs to be
     /// verified again.
@@ -992,6 +995,10 @@ pub(crate) async fn state(store: &Store) -> Result<ArchiveState, CryptoStoreErro
     Ok(ArchiveState {
         attempt: archive.attempt.as_ref().map(|attempt| attempt.state),
         generation: archive.generation,
+        attempt_master: archive
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.expected.master().map(ToOwned::to_owned)),
         replaced: replaced && !active,
     })
 }
