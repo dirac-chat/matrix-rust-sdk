@@ -709,6 +709,12 @@ impl StateChanges {
         redacted_event_id: &EventId,
         redaction: Raw<SyncRoomRedactionEvent>,
     ) {
+        // Dirac: what is redacted here is a pending target too, whatever
+        // found it.
+        self.redaction_targets
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(redacted_event_id.to_owned());
         self.redactions
             .entry(room_id.to_owned())
             .or_default()

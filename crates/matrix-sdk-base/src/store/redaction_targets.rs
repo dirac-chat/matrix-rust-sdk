@@ -46,11 +46,8 @@ use std::{
 };
 
 use matrix_sdk_common::deserialized_responses::TimelineEvent;
-use ruma::{
-    OwnedEventId, OwnedRoomId, RoomId, events::room::redaction::SyncRoomRedactionEvent,
-    room_version_rules::RedactionRules, serde::Raw,
-};
-use serde::{Deserialize, Serialize, de::IgnoredAny};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId, room_version_rules::RedactionRules};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tokio::sync::watch;
 
@@ -590,32 +587,52 @@ impl RedactionTargets {
     }
 }
 
+/// The top level of an event, each part read on its own: a part that
+/// cannot be read leaves the others readable.
 #[derive(Deserialize)]
-struct Peek {
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    event_id: Option<OwnedEventId>,
-    unsigned: Option<PeekUnsigned>,
+struct Peek<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<&'a RawValue>,
+    #[serde(borrow)]
+    event_id: Option<&'a RawValue>,
+    #[serde(borrow)]
+    unsigned: Option<&'a RawValue>,
+    #[serde(borrow)]
+    redacts: Option<&'a RawValue>,
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct PeekUnsigned {
-    redacted_because: Option<IgnoredAny>,
-    #[serde(rename = "m.relations")]
-    relations: Option<PeekRelations>,
+struct PeekContent<'a> {
+    #[serde(borrow)]
+    redacts: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct PeekRelations {
-    #[serde(rename = "m.replace")]
-    replace: Option<Box<RawValue>>,
-    #[serde(rename = "m.thread")]
-    thread: Option<PeekThread>,
+struct PeekUnsigned<'a> {
+    #[serde(borrow)]
+    redacted_because: Option<&'a RawValue>,
+    #[serde(rename = "m.relations", borrow)]
+    relations: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
-struct PeekThread {
-    latest_event: Option<Box<RawValue>>,
+struct PeekRelations<'a> {
+    #[serde(rename = "m.replace", borrow)]
+    replace: Option<&'a RawValue>,
+    #[serde(rename = "m.thread", borrow)]
+    thread: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct PeekThread<'a> {
+    #[serde(borrow)]
+    latest_event: Option<&'a RawValue>,
+}
+
+fn part<'a, T: Deserialize<'a>>(json: Option<&'a RawValue>) -> Option<T> {
+    serde_json::from_str(json?.get()).ok()
 }
 
 /// The targets one event carries, its bundled events' included: what a
@@ -631,21 +648,23 @@ fn targets_of_json_at(
     out: &mut BTreeSet<OwnedEventId>,
     depth: usize,
 ) {
-    let Ok(peek) = serde_json::from_str::<Peek>(json.get()) else {
+    let Ok(peek) = serde_json::from_str::<Peek<'_>>(json.get()) else {
         return;
     };
-    if peek.kind.as_deref() == Some("m.room.redaction")
-        && let Ok(redaction) =
-            Raw::<SyncRoomRedactionEvent>::from_json(json.to_owned()).deserialize()
-        && let Some(redacts) = redaction.redacts(rules)
-    {
-        out.insert(redacts.to_owned());
+    if part::<String>(peek.kind).as_deref() == Some("m.room.redaction") {
+        // Where the room's rules put it, else the other place, as the
+        // event's own type reads it.
+        let top = part::<OwnedEventId>(peek.redacts);
+        let inside =
+            part::<PeekContent<'_>>(peek.content).and_then(|c| part::<OwnedEventId>(c.redacts));
+        let redacts = if rules.content_field_redacts { inside.or(top) } else { top.or(inside) };
+        out.extend(redacts);
     }
-    let Some(unsigned) = peek.unsigned else {
+    let Some(unsigned) = part::<PeekUnsigned<'_>>(peek.unsigned) else {
         return;
     };
-    if unsigned.redacted_because.is_some()
-        && let Some(event_id) = peek.event_id
+    if unsigned.redacted_because.is_some_and(|because| because.get() != "null")
+        && let Some(event_id) = part::<OwnedEventId>(peek.event_id)
     {
         out.insert(event_id);
     }
@@ -654,12 +673,13 @@ fn targets_of_json_at(
     if depth >= 4 {
         return;
     }
-    if let Some(relations) = unsigned.relations {
+    if let Some(relations) = part::<PeekRelations<'_>>(unsigned.relations) {
         if let Some(replace) = relations.replace {
-            targets_of_json_at(&replace, rules, out, depth + 1);
+            targets_of_json_at(replace, rules, out, depth + 1);
         }
-        if let Some(latest) = relations.thread.and_then(|thread| thread.latest_event) {
-            targets_of_json_at(&latest, rules, out, depth + 1);
+        if let Some(latest) = part::<PeekThread<'_>>(relations.thread).and_then(|t| t.latest_event)
+        {
+            targets_of_json_at(latest, rules, out, depth + 1);
         }
     }
 }
@@ -679,7 +699,7 @@ pub fn targets_of_events(
 
 #[cfg(test)]
 mod tests {
-    use ruma::{owned_room_id, room_version_rules::RoomVersionRules};
+    use ruma::{owned_room_id, room_version_rules::RoomVersionRules, serde::Raw};
     use serde_json::json;
 
     use super::*;
@@ -726,11 +746,49 @@ mod tests {
             BTreeSet::from(["$edit".try_into().unwrap(), "$reply".try_into().unwrap()])
         );
 
+        // What the event says at its top level is read whatever its
+        // bundles hold.
+        let copy = json!({
+            "type": "m.room.message", "event_id": "$copy", "sender": "@a:x",
+            "origin_server_ts": 1, "content": {},
+            "unsigned": {
+                "redacted_because": { "type": "m.room.redaction" },
+                "m.relations": { "m.thread": 42, "m.replace": "not an event" },
+            },
+        });
+        assert_eq!(targets(copy), BTreeSet::from(["$copy".try_into().unwrap()]));
+        let redaction = json!({
+            "type": "m.room.redaction", "event_id": "$r", "sender": "@a:x",
+            "origin_server_ts": 1, "content": { "redacts": "$gone" },
+            "unsigned": { "m.relations": { "m.thread": 42 } },
+        });
+        assert_eq!(targets(redaction), BTreeSet::from(["$gone".try_into().unwrap()]));
+
         let plain = json!({
             "type": "m.room.message", "event_id": "$p", "sender": "@a:x",
             "origin_server_ts": 1, "content": { "body": "hi" },
         });
         assert!(targets(plain).is_empty());
+    }
+
+    /// A redaction the state changes take is a pending target of the same
+    /// write, whichever processor found it.
+    #[test]
+    fn a_redaction_the_state_changes_take_is_a_target() {
+        let room = owned_room_id!("!r:x");
+        let redaction = Raw::from_json(
+            serde_json::value::to_raw_value(&json!({
+                "type": "m.room.redaction", "event_id": "$r", "sender": "@a:x",
+                "origin_server_ts": 1, "content": { "redacts": "$gone" },
+            }))
+            .unwrap(),
+        );
+        let mut changes = crate::StateChanges::default();
+        changes.add_redaction(&room, ruma::event_id!("$gone"), redaction);
+        assert_eq!(
+            changes.redaction_targets.get(&room),
+            Some(&BTreeSet::from([ruma::owned_event_id!("$gone")]))
+        );
     }
 
     /// An acknowledgement asked before a write of the target it takes was
