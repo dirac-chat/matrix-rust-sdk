@@ -1286,6 +1286,10 @@ impl Room {
     /// per room. Bounded: a few quick tries, and a deadline also where the
     /// transport has none (the browser's). The deadline covers the whole
     /// wait, also for a lookup of the room that another caller started.
+    ///
+    /// Changed for Dirac: any failure is
+    /// [`Error::EncryptionStateUnconfirmed`], which the send queue retries by
+    /// itself: whatever the homeserver answered, nothing was sent.
     async fn ask_encryption_state(&self) -> Result<()> {
         const DEADLINE: Duration = Duration::from_secs(20);
         let config = RequestConfig::short_retry().timeout(Duration::from_secs(10));
@@ -1294,7 +1298,14 @@ impl Room {
             .locks()
             .encryption_state_deduplicated_handler
             .run(self.room_id().to_owned(), self.fetch_encryption_event(Some(config)));
-        timeout(ask, DEADLINE).await.map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
+        match timeout(ask, DEADLINE).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                warn!(room_id = %self.room_id(), %error, "could not ask whether the room is encrypted");
+                Err(Error::EncryptionStateUnconfirmed)
+            }
+            Err(_elapsed) => Err(Error::EncryptionStateUnconfirmed),
+        }
     }
 
     /// Reads the room's `m.room.encryption` state event from the homeserver

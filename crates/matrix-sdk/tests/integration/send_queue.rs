@@ -786,6 +786,42 @@ async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
     assert!(watch.is_empty());
 }
 
+// Changed for Dirac: a homeserver that refuses to say whether the room is
+// encrypted (a 403 on its state) fails the send in a way the queue tries
+// again, never as final: the message stays queued, and goes once the
+// homeserver answers.
+#[async_test]
+async fn test_a_refused_encryption_lookup_is_tried_again() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let room = mock.sync_default_joined_room(&client).await;
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    let refused = mock
+        .mock_room_state_encryption()
+        .respond_with_code_and_json(
+            403,
+            json!({ "errcode": "M_FORBIDDEN", "error": "You may not." }),
+        )
+        .mount_as_scoped()
+        .await;
+    q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "1" });
+    let error = assert_update!((global_watch, watch) => error { recoverable=true, txn=txn });
+    assert_matches!(*error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+    assert!(errors.recv().await.unwrap().is_recoverable);
+    assert!(!q.is_enabled());
+
+    drop(refused);
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$sent")).expect(1).mount().await;
+    q.set_enabled(true);
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$sent") });
+}
+
 #[async_test]
 async fn test_error_then_locally_reenabling() {
     let mock = MatrixMockServer::new().await;
