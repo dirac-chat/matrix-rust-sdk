@@ -2155,7 +2155,10 @@ impl Client {
 
     /// Prepare to join a room by ID, by getting the current details about it
     fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
-        Some(PreJoinRoomInfo { room_id: room_id.to_owned() })
+        // Changed for Dirac: a room this client is in already accepts no
+        // invite by being joined again.
+        let joined = self.get_room(room_id).is_some_and(|room| room.state() == RoomState::Joined);
+        Some(PreJoinRoomInfo { room_id: room_id.to_owned(), joined })
     }
 
     /// Finish joining a room.
@@ -2196,21 +2199,29 @@ impl Client {
             false
         };
 
-        // Changed for Dirac: who sent the invite this join accepted is one
-        // fact with one source, the homeserver after the join (the invite the
-        // own join replaced); both the record below and the import use it,
-        // and nothing seen before the join stands in for it. Two invites from
-        // the same person cannot be told apart this way.
+        // Changed for Dirac: who sent the invite this join accepted, and when,
+        // is one fact with one source, the homeserver after the join (the
+        // invite the own join replaced, and the time of the join); the record
+        // below holds it, and both the import here and a later one go by
+        // that record. Nothing seen before the join stands in for it, and a
+        // room this client was in already before the join accepts nothing.
+        // Two invites from the same person cannot be told apart this way.
         #[cfg(feature = "e2e-encryption")]
-        let inviter = if pre_join_room_info.is_some() && self.inner.enable_share_history_on_invite {
-            crate::room::shared_room_history::inviter_after_join(self, room_id).await
-        } else {
-            None
+        let accepted = match &pre_join_room_info {
+            Some(info) if !info.joined && self.inner.enable_share_history_on_invite => {
+                crate::room::shared_room_history::invite_accepted_by_join(self, room_id).await
+            }
+            _ => None,
+        };
+        #[cfg(feature = "e2e-encryption")]
+        let base_room = match &accepted {
+            Some((inviter, at)) => {
+                self.base_client().room_joined_accepting_invite(room_id, inviter, *at).await?
+            }
+            None => self.base_client().room_joined(room_id, None).await?,
         };
         #[cfg(not(feature = "e2e-encryption"))]
-        let inviter = pre_join_room_info.as_ref().and_then(|_| None);
-
-        let base_room = self.base_client().room_joined(room_id, inviter.clone()).await?;
+        let base_room = self.base_client().room_joined(room_id, None).await?;
         let room = Room::new(self.clone(), base_room);
 
         if mark_as_dm {
@@ -2224,10 +2235,15 @@ impl Client {
         // has completed: see the notes on `BundleReceiverTask::handle_bundle`
         // on avoiding a race.
         #[cfg(feature = "e2e-encryption")]
-        if self.inner.enable_share_history_on_invite
-            && let Some(inviter) = &inviter
+        if accepted.is_some()
+            && let Some(details) =
+                self.base_client().get_pending_key_bundle_details_for_room(room_id).await?
+            && crate::room::shared_room_history::should_process_room_pending_key_bundle_details(
+                &details,
+            )
         {
-            crate::room::shared_room_history::maybe_accept_key_bundle(&room, inviter).await?;
+            crate::room::shared_room_history::maybe_accept_key_bundle(&room, &details.inviter)
+                .await?;
         }
 
         Ok(room)
@@ -4809,6 +4825,9 @@ impl WeakClient {
 struct PreJoinRoomInfo {
     /// Changed for Dirac: the room these details are about.
     pub room_id: OwnedRoomId,
+    /// Changed for Dirac: whether this client was in the room already.
+    #[cfg_attr(not(feature = "e2e-encryption"), allow(dead_code))]
+    pub joined: bool,
 }
 
 // The http mocking library is not supported for wasm32

@@ -40,7 +40,7 @@ use matrix_sdk_crypto::{
 };
 #[cfg(doc)]
 use ruma::DeviceId;
-#[cfg(feature = "unstable-msc4536")]
+#[cfg(any(feature = "unstable-msc4536", feature = "e2e-encryption"))]
 use ruma::MilliSecondsSinceUnixEpoch;
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::room::{history_visibility::HistoryVisibility, member::MembershipState};
@@ -568,34 +568,40 @@ impl BaseClient {
         room_id: &RoomId,
         inviter: Option<OwnedUserId>,
     ) -> Result<Room> {
-        // A room unknown before the join had no invite here.
-        #[cfg(feature = "e2e-encryption")]
-        let known = self.get_room(room_id).is_some();
         let room = self.state_store.get_or_create_room(room_id, RoomState::Joined);
-
-        // Changed for Dirac: an invite accepted here is remembered whatever
-        // state the room is in by now, for a sync can mark it joined at any
-        // point of this. `inviter` is who sent the invite the join accepted,
-        // as the homeserver said after the join. Without this, a key bundle
-        // from the inviter that arrives later is refused.
-        #[cfg(feature = "e2e-encryption")]
-        if known
-            && let Some(inviter) = &inviter
-            && let Some(olm_machine) = self.olm_machine().await.as_ref()
-        {
-            let _store_guard = self.state_store_lock().lock().await;
-            olm_machine.store().store_room_pending_key_bundle(room_id, inviter).await?
-        }
-        #[cfg(not(feature = "e2e-encryption"))]
-        {
-            // suppress unused argument warning
-            let _ = inviter;
-        }
 
         // If the state isn't `RoomState::Joined` then this means that we knew
         // about this room before. Let's modify the existing state now.
         if room.state() != RoomState::Joined {
             let store_guard = self.state_store_lock().lock().await;
+
+            #[cfg(feature = "e2e-encryption")]
+            {
+                // If our previous state was an invite and we're now in the
+                // joined state, this means that the user has explicitly
+                // accepted an invite. Let's remember some details about the
+                // invite.
+                //
+                // This is somewhat of a workaround for our lack of
+                // cryptographic membership. Later on we will decide if historic
+                // room keys should be accepted based on this info. If a user
+                // has accepted an invite and we receive a room key bundle
+                // shortly after, we might accept it. If we don't do this, the
+                // homeserver could trick us into accepting any historic room
+                // key bundle.
+                let previous_state = room.state();
+                if previous_state == RoomState::Invited
+                    && let Some(inviter) = inviter
+                    && let Some(olm_machine) = self.olm_machine().await.as_ref()
+                {
+                    olm_machine.store().store_room_pending_key_bundle(room_id, &inviter).await?
+                }
+            }
+            #[cfg(not(feature = "e2e-encryption"))]
+            {
+                // suppress unused argument warning
+                let _ = inviter;
+            }
 
             room.update_and_save_room_info_with_store_guard(&store_guard, |mut info| {
                 info.mark_as_joined();
@@ -607,6 +613,33 @@ impl BaseClient {
         }
 
         Ok(room)
+    }
+
+    /// Changed for Dirac: the user joined a room accepting an invite from
+    /// `inviter`, as the homeserver said after the join, at `accepted_at`, the
+    /// time of the own join event.
+    ///
+    /// Like [`BaseClient::room_joined`], but the accepted invite is remembered
+    /// whatever state the room is in here, for a sync can mark it joined at
+    /// any point of the join, and also for a room this client has not seen
+    /// the invite of yet. A key bundle from `inviter` is accepted until a day
+    /// after `accepted_at`, so a join repeated later finds the same join event
+    /// and opens no new window.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn room_joined_accepting_invite(
+        &self,
+        room_id: &RoomId,
+        inviter: &UserId,
+        accepted_at: MilliSecondsSinceUnixEpoch,
+    ) -> Result<Room> {
+        if let Some(olm_machine) = self.olm_machine().await.as_ref() {
+            let _store_guard = self.state_store_lock().lock().await;
+            olm_machine
+                .store()
+                .store_room_pending_key_bundle_accepted_at(room_id, inviter, accepted_at)
+                .await?
+        }
+        self.room_joined(room_id, None).await
     }
 
     /// User has left a room.
@@ -1506,7 +1539,7 @@ mod tests {
         ProfileFieldValue, StatusProfileField, UserProfileChanges, UserProfileUpdate,
     };
     use ruma::{
-        RoomId,
+        MilliSecondsSinceUnixEpoch, RoomId,
         api::client::{self as api, sync::sync_events::msc4186},
         event_id,
         events::{StateEventType, room::member::MembershipState},
@@ -2289,7 +2322,10 @@ mod tests {
         client.receive_sync_response(response).await.unwrap();
         assert_eq!(client.get_room(room_id).unwrap().state(), RoomState::Joined);
 
-        client.room_joined(room_id, Some(inviter.to_owned())).await.unwrap();
+        client
+            .room_joined_accepting_invite(room_id, inviter, MilliSecondsSinceUnixEpoch::now())
+            .await
+            .unwrap();
         assert_let!(
             Ok(Some(details)) = client.get_pending_key_bundle_details_for_room(room_id).await
         );

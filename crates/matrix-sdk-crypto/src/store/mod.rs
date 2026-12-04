@@ -1940,7 +1940,24 @@ impl Store {
         room_id: &RoomId,
         inviter: &UserId,
     ) -> Result<(), CryptoStoreError> {
-        let invite_accepted_at = MilliSecondsSinceUnixEpoch::now();
+        self.store_room_pending_key_bundle_accepted_at(
+            room_id,
+            inviter,
+            MilliSecondsSinceUnixEpoch::now(),
+        )
+        .await
+    }
+
+    /// Changed for Dirac: as [`Store::store_room_pending_key_bundle`], for an
+    /// invite accepted at `accepted_at`, which a later time stands in for
+    /// only if it is in the future.
+    pub async fn store_room_pending_key_bundle_accepted_at(
+        &self,
+        room_id: &RoomId,
+        inviter: &UserId,
+        accepted_at: MilliSecondsSinceUnixEpoch,
+    ) -> Result<(), CryptoStoreError> {
+        let invite_accepted_at = accepted_at.min(MilliSecondsSinceUnixEpoch::now());
         self.save_changes(Changes {
             rooms_pending_key_bundle: HashMap::from([(
                 room_id.to_owned(),

@@ -649,6 +649,113 @@ async fn test_join_accepting_a_replacement_invite_takes_only_the_replacer_bundle
     assert_eq!(details.inviter, oskar_user_id);
 }
 
+// Changed for Dirac: a join of a room this client is in already accepts no
+// invite: the homeserver is not even asked, and nothing is recorded.
+#[async_test]
+async fn test_a_join_of_a_joined_room_accepts_no_invite() {
+    let room_id = room_id!("!joined:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+    let f = EventFactory::new().room(room_id).sender(bob_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(f.member(bob_user_id)));
+        })
+        .await;
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    let _not_asked = server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(200, serde_json::json!({}))
+        .never()
+        .mount_as_scoped()
+        .await;
+    bob.join_room_by_id(room_id).await.expect("Bob should be able to join again");
+
+    let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
+    assert!(details.is_none(), "no invite should be accepted: {details:?}");
+}
+
+// Changed for Dirac: the accepted invite is dated by the join the homeserver
+// names, not by the call: a join of a room that this client still takes for
+// an invite, while the account joined it two days ago, finds that old join
+// and opens no new window for a bundle.
+#[async_test]
+async fn test_a_repeated_join_keeps_the_time_of_the_first() {
+    let room_id = room_id!("!stale:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    let two_days_ago = now_ms() - 2 * 24 * 60 * 60 * 1000;
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    join_at_replacing_invite(&server, room_id, bob_user_id, "$bob-invite", alice_user_id, two_days_ago)
+        .await;
+    bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
+
+    let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
+    assert!(
+        details.as_ref().is_none_or(|details| u64::from(details.invite_accepted_at.get()) == two_days_ago),
+        "the window should be the first join's: {details:?}"
+    );
+}
+
+// Changed for Dirac: an invite the homeserver proves after the join counts
+// also when this client never saw it: the join was the first it heard of
+// the room.
+#[async_test]
+async fn test_a_join_before_the_invite_synced_remembers_the_proven_invite() {
+    let room_id = room_id!("!unseen:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+    assert!(bob.get_room(room_id).is_none());
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    join_replacing_invite(&server, room_id, bob_user_id, "$bob-invite", alice_user_id).await;
+    bob.join_room_by_id(room_id).await.expect("Bob should be able to join");
+
+    let details = bob
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .unwrap()
+        .expect("the proven invite should be remembered");
+    assert_eq!(details.inviter, alice_user_id);
+}
+
 // Changed for Dirac: a homeserver that does not say which invite the join
 // replaced leaves nothing to import from: no inviter is guessed.
 #[async_test]
@@ -1042,7 +1149,21 @@ async fn join_replacing_invite(
     invite: &str,
     inviter: &UserId,
 ) {
+    join_at_replacing_invite(server, room_id, user, invite, inviter, now_ms()).await;
+}
+
+/// Changed for Dirac: as `join_replacing_invite`, for a join at `joined_at`
+/// (milliseconds since the epoch).
+async fn join_at_replacing_invite(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+    user: &UserId,
+    invite: &str,
+    inviter: &UserId,
+    joined_at: u64,
+) {
     let mut join = member_event(user.as_str(), user.as_str(), "join", "$the-join");
+    join["origin_server_ts"] = joined_at.into();
     join["unsigned"] = serde_json::json!({ "replaces_state": invite });
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, format!(".*{}.*", user.localpart()))

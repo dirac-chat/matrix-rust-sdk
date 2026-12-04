@@ -24,7 +24,7 @@ use matrix_sdk_base::{
     media::{MediaFormat, MediaRequestParameters},
 };
 use ruma::{
-    OwnedEventId, OwnedUserId, RoomId, UserId,
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UserId,
     api::{
         client::{
             membership::get_member_events,
@@ -130,12 +130,16 @@ async fn may_share(room: &Room, user_id: &UserId) -> Result<()> {
 }
 
 /// Changed for Dirac: who sent the invite that this account's join in the
-/// room accepted, as the homeserver says after the join: the event the own
-/// join replaced, when that was an invite. `None` when the homeserver does
-/// not say, or the join followed no invite; nothing known before the join
-/// stands in for it. The join waits for the answer, so a homeserver that
-/// keeps failing is asked a few times only.
-pub(crate) async fn inviter_after_join(client: &Client, room_id: &RoomId) -> Option<OwnedUserId> {
+/// room accepted, and when the join was, as the homeserver says after the
+/// join: the event the own join replaced, when that was an invite, and the
+/// own join's time. `None` when the homeserver does not say, or the join
+/// followed no invite; nothing known before the join stands in for it. The
+/// join waits for the answer, so a homeserver that keeps failing is asked a
+/// few times only.
+pub(crate) async fn invite_accepted_by_join(
+    client: &Client,
+    room_id: &RoomId,
+) -> Option<(OwnedUserId, MilliSecondsSinceUnixEpoch)> {
     let own = client.user_id()?;
     let config = Some(RequestConfig::short_retry());
     let event = match current_member_event(client, room_id, own, config).await {
@@ -149,6 +153,7 @@ pub(crate) async fn inviter_after_join(client: &Client, room_id: &RoomId) -> Opt
     if event.pointer("/content/membership") != Some(&Value::from("join")) {
         return None;
     }
+    let joined_at = serde_json::from_value(event["origin_server_ts"].clone()).ok()?;
     let replaced = event.pointer("/unsigned/replaces_state").and_then(Value::as_str)?;
     let replaced = OwnedEventId::try_from(replaced).ok()?;
     let request = get_room_event::v3::Request::new(room_id.to_owned(), replaced.clone());
@@ -165,7 +170,8 @@ pub(crate) async fn inviter_after_join(client: &Client, room_id: &RoomId) -> Opt
     if !is_own_invite {
         return None;
     }
-    replaced["sender"].as_str().and_then(|sender| OwnedUserId::try_from(sender).ok())
+    let inviter = replaced["sender"].as_str().and_then(|sender| OwnedUserId::try_from(sender).ok())?;
+    Some((inviter, joined_at))
 }
 
 /// Changed for Dirac: a key bundle that is built and uploaded, and not yet
