@@ -1333,6 +1333,8 @@ impl Room {
     /// does not settle it.
     fn sending_encryption(&self) -> (Option<SendingEncryption>, EncryptionGuardReading) {
         let snapshot = self.inner.encryption_snapshot();
+        #[cfg(test)]
+        self.client.run_encryption_read_hook();
         let reading = self.client.encryption_guard_reading(self.room_id());
         (SendingEncryption::from_reading(&snapshot, &reading), reading)
     }
@@ -6724,6 +6726,50 @@ mod tests {
         });
         let decided = room.encryption_state_for_sending().await.unwrap();
         assert!(decided.is_encrypted(), "decided to send in plaintext: {decided:?}");
+    }
+
+    // Changed for Dirac: a send's last reading takes the room's state, then
+    // the guards. Encryption that sync brings between the two, and the
+    // expectation another send retires on seeing it, must not pair with the
+    // state read before: retiring an expectation drops what the homeserver
+    // said of the room before, under the guards' lock.
+    #[async_test]
+    async fn test_an_expectation_retired_between_the_two_readings_is_not_plain() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+
+        let writer = client.clone();
+        let syncing = room.clone();
+        once_decided_plain(&client, move || async move {
+            let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+            let writing = writer.begin_encryption_write(syncing.room_id(), content).await.unwrap();
+            writing.succeeded().await;
+            let retiring = writer.clone();
+            *writer.locks().encryption_read_hook.lock().unwrap() = Some(Box::new(move || {
+                let store = retiring.base_client().state_store_lock().try_lock().unwrap();
+                syncing
+                    .inner
+                    .update_room_info_with_store_guard(&store, |mut info| {
+                        info.set_encryption_event(Some(
+                            serde_json::from_value(
+                                serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
+                            )
+                            .unwrap(),
+                        ));
+                        (info, matrix_sdk_base::RoomInfoNotableUpdateReasons::empty())
+                    })
+                    .unwrap();
+                assert!(retiring.retire_encryption_guards(syncing.room_id()));
+            }));
+        });
+        let decided = room.encryption_state_for_sending().await;
+        assert!(
+            !matches!(decided, Ok(crate::room::SendingEncryption::ConfirmedPlain)),
+            "{decided:?}"
+        );
     }
 
     // Changed for Dirac: once the homeserver has said that the room is

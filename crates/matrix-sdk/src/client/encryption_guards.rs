@@ -522,6 +522,9 @@ impl Client {
                 guards.creates_stored = false;
                 changed = true;
             }
+            if changed {
+                guards.drop_confirmation(room_id);
+            }
             changed
         })
         .unwrap_or(false)
@@ -692,6 +695,16 @@ impl Client {
         let hook = self.locks().encryption_decided_hook.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook().await;
+        }
+    }
+
+    /// Runs, once, the hook a test set to run between a send's reading of a
+    /// room's state and its reading of the guards.
+    #[cfg(test)]
+    pub(crate) fn run_encryption_read_hook(&self) {
+        let hook = self.locks().encryption_read_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
         }
     }
 }

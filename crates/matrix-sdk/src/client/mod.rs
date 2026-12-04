@@ -328,6 +328,12 @@ pub(crate) struct ClientLocks {
         Option<Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>>,
     >,
 
+    /// Changed for Dirac: run once by a send between its reading of a room's
+    /// state and its reading of `ClientLocks::encryption_guards`, for tests.
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) encryption_read_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
     pub(crate) read_receipt_deduplicated_handler: DeduplicatingHandler<(String, OwnedEventId)>,
