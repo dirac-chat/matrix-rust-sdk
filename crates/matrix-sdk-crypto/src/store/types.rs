@@ -320,14 +320,16 @@ impl BackupDecryptionKey {
     /// in account data for instance, so that only the devices holding this
     /// key can read it.
     ///
-    /// The data is encrypted the way secret storage encrypts a secret, with a
-    /// key derived from this one for `name`: data encrypted for one name does
-    /// not decrypt for another, and no name of secret storage's own reaches
-    /// the key, which is derived for `name` under a prefix of its own.
+    /// The data is encrypted with AES-CTR and HMAC-SHA-256 as secret storage
+    /// encrypts a secret, with a key derived from this one for `name` under a
+    /// versioned label of its own, so that data encrypted for one name does
+    /// not decrypt for another. Unlike secret storage, the MAC covers the
+    /// initialization vector as well as the ciphertext: data whose vector
+    /// was changed does not decrypt.
     pub fn encrypt_app_data(&self, plaintext: Vec<u8>, name: &str) -> AesHmacSha2EncryptedData {
         let key = self.app_data_key(name);
         let (ciphertext, iv) = key.encrypt(plaintext);
-        let mac = key.create_mac_tag(&ciphertext).into_bytes();
+        let mac = key.create_mac_tag(&Self::app_data_authenticated(&iv, &ciphertext)).into_bytes();
 
         AesHmacSha2EncryptedData { iv, ciphertext: ruma::serde::Base64::new(ciphertext), mac }
     }
@@ -343,7 +345,7 @@ impl BackupDecryptionKey {
     ) -> Result<Vec<u8>, MacError> {
         let key = self.app_data_key(name);
         let ciphertext = data.ciphertext.to_owned().into_inner();
-        key.verify_mac(&ciphertext, &data.mac)?;
+        key.verify_mac(&Self::app_data_authenticated(&data.iv, &ciphertext), &data.mac)?;
 
         Ok(key.decrypt(ciphertext, &data.iv))
     }
@@ -359,6 +361,10 @@ impl BackupDecryptionKey {
         data: &AesHmacSha2EncryptedData,
         name: &str,
     ) -> Result<Vec<u8>, MacError> {
+        // The keys of application data are not secret storage items.
+        if name.starts_with(Self::APP_DATA_LABEL) {
+            return Err(MacError);
+        }
         let key = AesHmacSha2Key::from_secret_storage_key(&self.inner, name);
         let ciphertext = data.ciphertext.to_owned().into_inner();
         key.verify_mac(&ciphertext, &data.mac)?;
@@ -366,8 +372,20 @@ impl BackupDecryptionKey {
         Ok(key.decrypt(ciphertext, &data.iv))
     }
 
+    /// What the key of application data is derived for, before its name.
+    const APP_DATA_LABEL: &'static str = "dirac.app_data.v2:";
+
     fn app_data_key(&self, name: &str) -> AesHmacSha2Key {
-        AesHmacSha2Key::from_secret_storage_key(&self.inner, &format!("app_data:{name}"))
+        AesHmacSha2Key::from_secret_storage_key(
+            &self.inner,
+            &format!("{}{name}", Self::APP_DATA_LABEL),
+        )
+    }
+
+    /// What the MAC of application data covers: the initialization vector,
+    /// of fixed size, then the ciphertext.
+    fn app_data_authenticated(iv: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+        [iv, ciphertext].concat()
     }
 }
 
@@ -688,6 +706,19 @@ mod app_data_tests {
         );
         let ciphertext = encrypted.ciphertext.to_owned().into_inner();
         secret_storage.verify_mac(&ciphertext, &encrypted.mac).unwrap_err();
+
+        // Nor does it once its initialization vector was changed, though the
+        // ciphertext and its MAC are untouched.
+        let mut moved = encrypted.clone();
+        moved.iv[15] ^= 1;
+        key.decrypt_app_data(&moved, "com.example.recent").unwrap_err();
+        let mut moved = encrypted.clone();
+        moved.iv[0] ^= 0x80;
+        key.decrypt_app_data(&moved, "com.example.recent").unwrap_err();
+
+        // Nor does the secret storage reader under the label of the key.
+        key.decrypt_secret_storage_item(&encrypted, "dirac.app_data.v2:com.example.recent")
+            .unwrap_err();
 
         // It survives a trip through JSON, as account data.
         let json = serde_json::to_value(&encrypted).unwrap();
