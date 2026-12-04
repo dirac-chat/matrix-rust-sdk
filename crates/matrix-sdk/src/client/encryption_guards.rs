@@ -478,11 +478,14 @@ impl Client {
     }
 
     /// Changed for Dirac: the room's encryption event is known here: nothing
-    /// is expected of it any more, and a creation that may have made it did.
-    /// In memory under the guards' one lock, with what the homeserver said
-    /// of the room before dropped, so that a send that read the room before
-    /// its encryption arrived cannot pair that with the guards emptied
-    /// after; then in the store.
+    /// is expected of it any more, and a creation that ended without saying
+    /// which room it made no longer holds it. Such a creation keeps holding
+    /// every other room it may have made: another encrypted room of the
+    /// account, made elsewhere, says nothing of which room it made. In
+    /// memory under the guards' one lock, with what the homeserver said of
+    /// the room before dropped, so that a send that read the room before its
+    /// encryption arrived cannot pair that with the guards emptied after;
+    /// then in the store.
     pub(crate) async fn room_encryption_known(&self, room_id: &RoomId) {
         let _store = self.locks().encryption_guards_store.lock().await;
         if !self.retire_encryption_guards(room_id) {
@@ -511,16 +514,17 @@ impl Client {
                 guards.interrupted.remove(room_id);
                 changed = true;
             }
-            let before = guards.creates.len();
             if created_here {
-                guards.creates.retain(|create| {
-                    !matches!(create.state, CreateState::Left)
-                        || create.stored.known.contains(room_id)
-                });
-            }
-            if guards.creates.len() != before {
-                guards.creates_stored = false;
-                changed = true;
+                let mut excluded = false;
+                for create in &mut guards.creates {
+                    if matches!(create.state, CreateState::Left) {
+                        excluded |= create.stored.known.insert(room_id.to_owned());
+                    }
+                }
+                if excluded {
+                    guards.creates_stored = false;
+                    changed = true;
+                }
             }
             if changed {
                 guards.drop_confirmation(room_id);

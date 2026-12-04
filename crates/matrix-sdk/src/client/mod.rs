@@ -7284,6 +7284,39 @@ pub(crate) mod tests {
         );
     }
 
+    // Changed for Dirac: an encrypted creation that ended without saying which
+    // room it made may have made any room of the account the client did not
+    // know when it started. Another such room known as encrypted (one made on
+    // another device) is only not the creation's room: the room the creation
+    // did make is still held, also on a "not found" from the homeserver.
+    #[async_test]
+    async fn test_another_encrypted_room_does_not_release_a_creation() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        drop(client.begin_encrypted_create().await.unwrap());
+
+        let elsewhere = ruma::owned_room_id!("!elsewhere:example.org");
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(&elsewhere).add_state_event(
+                    EventFactory::new().sender(user_id!("@example:localhost")).room_encryption(),
+                ),
+            )
+            .await;
+        let elsewhere = client.get_room(&elsewhere).unwrap();
+        assert!(elsewhere.encryption_state_for_sending().await.unwrap().is_encrypted());
+        assert!(!client.expects_room_encryption(elsewhere.room_id()));
+
+        let made = server.sync_joined_room(&client, ruma::room_id!("!made:example.org")).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        let decided = made.encryption_state_for_sending().await;
+        assert!(
+            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::NotOn))),
+            "{decided:?}"
+        );
+    }
+
     // Changed for Dirac: a room created encrypted is not created when the
     // store cannot keep that it is being created.
     #[cfg(feature = "e2e-encryption")]
