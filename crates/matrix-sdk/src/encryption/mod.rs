@@ -2900,10 +2900,7 @@ impl Encryption {
         passphrase: &str,
         predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
     ) -> Result<String> {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        let keys = olm.store().export_room_keys(predicate).await?;
+        let keys = self.room_keys_to_export(predicate).await?;
         let passphrase = zeroize::Zeroizing::new(passphrase.to_owned());
 
         let encrypt = move || -> Result<String> {
@@ -2916,6 +2913,22 @@ impl Encryption {
         let export = encrypt();
 
         export
+    }
+
+    /// Changed for Dirac: the room keys an export holds, read from a handle on
+    /// the crypto store, without holding the `OlmMachine` lock meanwhile or
+    /// while the export is encrypted: a writer of the lock (a regenerated
+    /// machine) would otherwise wait for the whole export, and every reader
+    /// after it, sync included, behind that writer.
+    async fn room_keys_to_export(
+        &self,
+        predicate: impl FnMut(&matrix_sdk_base::crypto::olm::InboundGroupSession) -> bool,
+    ) -> Result<Vec<matrix_sdk_base::crypto::olm::ExportedRoomKey>> {
+        let store = {
+            let olm = self.client.olm_machine().await;
+            olm.as_ref().ok_or(Error::NoOlmMachine)?.store().clone()
+        };
+        Ok(store.export_room_keys(predicate).await?)
     }
 
     /// Export E2EE keys that match the given predicate, like
@@ -2946,10 +2959,7 @@ impl Encryption {
         D: FnOnce(Vec<u8>, u32) -> F,
         F: Future<Output = Result<Vec<u8>, String>>,
     {
-        let olm = self.client.olm_machine().await;
-        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        let keys = olm.store().export_room_keys(predicate).await?;
+        let keys = self.room_keys_to_export(predicate).await?;
 
         matrix_sdk_base::crypto::encrypt_room_key_export_with(&keys, 500_000, derive).await.map_err(
             |error| match error {
@@ -3831,6 +3841,52 @@ mod tests {
             client::mock_matrix_session, logged_in_client, no_retry_test_client, set_client_session,
         },
     };
+
+    /// Changed for Dirac: an export lets go of the `OlmMachine` lock before
+    /// its key derivation, so a regenerated machine is put in place while
+    /// the derivation still runs, and readers queued behind that writer
+    /// (sync among them) do not wait for the export.
+    #[async_test]
+    async fn test_export_derivation_does_not_hold_the_olm_machine() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        let (started, derive_started) = tokio::sync::oneshot::channel();
+        let (release, derive_released) = tokio::sync::oneshot::channel::<()>();
+        let exporting = client.clone();
+        let export = tokio::spawn(async move {
+            exporting
+                .encryption()
+                .export_room_keys_to_string_with(
+                    move |_salt, _rounds| {
+                        let _ = started.send(());
+                        async move {
+                            let _ = derive_released.await;
+                            Ok(vec![7; 64])
+                        }
+                    },
+                    |_| true,
+                )
+                .await
+        });
+
+        derive_started.await.expect("the export never derived its key");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.base_client().regenerate_olm(None),
+        )
+        .await
+        .expect("the new OlmMachine waited for the export's key derivation")
+        .expect("the OlmMachine could not be regenerated");
+
+        release.send(()).unwrap();
+        let exported = tokio::time::timeout(std::time::Duration::from_secs(10), export)
+            .await
+            .expect("the export did not finish once its derivation did")
+            .unwrap()
+            .expect("the export failed");
+        assert!(exported.starts_with("-----BEGIN MEGOLM SESSION DATA-----"));
+    }
 
     #[async_test]
     async fn test_reaction_sending() {
