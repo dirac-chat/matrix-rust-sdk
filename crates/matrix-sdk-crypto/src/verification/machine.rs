@@ -1713,8 +1713,9 @@ mod tests {
         RequestCancel,
         /// The comparison times out, by the clock alone.
         Expire,
-        /// Bob's MAC comes again.
-        DuplicateMac,
+        /// Bob's MAC and done come, which ends the comparison here if it is
+        /// still open, or they come again.
+        Mac,
     }
 
     const END_STEPS: [EndStep; 7] = [
@@ -1724,12 +1725,12 @@ mod tests {
         EndStep::UserCancel,
         EndStep::RequestCancel,
         EndStep::Expire,
-        EndStep::DuplicateMac,
+        EndStep::Mac,
     ];
 
-    /// Changed for Dirac: every sequence of three steps on a comparison that
-    /// reached its end, the storing of its result split in two around the
-    /// others. Whatever the order, once storing ends: the trust is stored
+    /// Changed for Dirac: every sequence of three steps on a comparison whose
+    /// user confirmed here, Bob's MAC arriving among them, the storing of its
+    /// result split in two around the others. Whatever the order, once storing ends: the trust is stored
     /// if and only if the comparison is done; a done comparison's request is
     /// not cancelled; a cancelled comparison's request is cancelled; and
     /// nothing is sent for the flow after either end.
@@ -1760,18 +1761,17 @@ mod tests {
                             &MacContent::try_from(&content).unwrap().into(),
                         );
                     }
-                    let mut bob_mac = None;
+                    let (mut bob_mac, mut bob_done) = (None, None);
                     for r in bob_sas.confirm().await.unwrap().0 {
                         let content = OutgoingContent::try_from(r).unwrap();
-                        if let Ok(mac) = MacContent::try_from(&content) {
-                            alice_sas.receive_any_event(bob_id(), &mac.clone().into());
+                        if MacContent::try_from(&content).is_ok() {
                             bob_mac = Some(content);
-                        } else if let Ok(done) = DoneContent::try_from(&content) {
-                            alice_sas.receive_any_event(bob_id(), &done.into());
+                        } else if DoneContent::try_from(&content).is_ok() {
+                            bob_done = Some(content);
                         }
                     }
                     let bob_mac = bob_mac.unwrap();
-                    assert!(alice_sas.reached_done(), "{case}: reached");
+                    assert!(!alice_sas.reached_done(), "{case}: Bob's MAC is still to come");
                     sent_by(&machine);
 
                     let mut began = false;
@@ -1795,11 +1795,17 @@ mod tests {
                                 );
                                 machine.garbage_collect();
                             }
-                            EndStep::DuplicateMac => {
+                            EndStep::Mac => {
                                 alice_sas.receive_any_event(
                                     bob_id(),
                                     &MacContent::try_from(&bob_mac).unwrap().into(),
                                 );
+                                if let Some(done) = &bob_done {
+                                    alice_sas.receive_any_event(
+                                        bob_id(),
+                                        &DoneContent::try_from(done).unwrap().into(),
+                                    );
+                                }
                             }
                         }
                         let mut sent: Vec<OutgoingContent> =

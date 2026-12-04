@@ -283,8 +283,11 @@ impl VerificationRequest {
     }
 
     /// Cancel the verification request
+    ///
+    /// Changed for Dirac: a cancel of this side repeated sends the cancel
+    /// again, as the first may not have reached the other side.
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel() {
+        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
 

@@ -325,6 +325,9 @@ pub struct VerificationRequest {
     sent_at: Option<MilliSecondsSinceUnixEpoch>,
     /// Changed for Dirac: what our other devices did with it.
     elsewhere: Arc<StdMutex<Elsewhere>>,
+    /// Changed for Dirac: the cancel this side sent, which a repeated cancel
+    /// sends again, as the first may not have reached the other side.
+    sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
     we_started: bool,
     recipient_devices: Arc<Vec<OwnedDeviceId>>,
 }
@@ -405,6 +408,7 @@ impl VerificationRequest {
             creation_time: Instant::now().into(),
             sent_at: Some(MilliSecondsSinceUnixEpoch::now()),
             elsewhere: Default::default(),
+            sent_cancel: Default::default(),
             we_started: true,
             recipient_devices: recipient_devices.into(),
         }
@@ -496,9 +500,15 @@ impl VerificationRequest {
 
     /// Get info about the cancellation if the verification request has been
     /// cancelled.
+    ///
+    /// Changed for Dirac: with what another device of ours did, if that ended
+    /// the request here, see [`CancelInfo::ended_elsewhere()`], read under
+    /// the request's lock as the state is.
     pub fn cancel_info(&self) -> Option<CancelInfo> {
-        as_variant!(&*self.inner.read(), InnerRequest::Cancelled(c) => {
-            c.state.clone().into()
+        let guard = self.inner.read();
+        as_variant!(&*guard, InnerRequest::Cancelled(c) => {
+            CancelInfo::from(c.state.clone())
+                .with_ended_elsewhere(self.elsewhere.lock().ended.clone())
         })
     }
 
@@ -713,6 +723,7 @@ impl VerificationRequest {
             creation_time: Instant::now().into(),
             sent_at: None,
             elsewhere: Default::default(),
+            sent_cancel: Default::default(),
             recipient_devices: vec![].into(),
         }
     }
@@ -921,7 +932,7 @@ impl VerificationRequest {
         })
         .filter(|_| ended_here && !was_passive);
 
-        let request = content.map(|c| match c {
+        let request: Option<OutgoingVerificationRequest> = content.map(|c| match c {
             OutgoingContent::ToDevice(content) => {
                 if send_to_everyone {
                     ToDeviceRequest::for_recipients(
@@ -947,8 +958,39 @@ impl VerificationRequest {
         });
 
         drop(guard);
+        // Changed for Dirac: kept, see `VerificationRequest::cancel_again()`.
+        if let Some(request) = &request {
+            *self.sent_cancel.lock() = Some(request.clone());
+        }
 
         request
+    }
+
+    /// Changed for Dirac: the cancel this side sent, again, with a new
+    /// transaction ID, for the user's cancel repeated after the first one
+    /// may not have reached the other side. `None` if this side did not
+    /// cancel the request, or the other side or another device of ours
+    /// ended it.
+    pub fn cancel_again(&self) -> Option<OutgoingVerificationRequest> {
+        let guard = self.inner.read();
+        let cancelled_by_us = as_variant!(&*guard, InnerRequest::Cancelled(c) => {
+            c.state.cancelled_by_us
+        })
+        .unwrap_or(false);
+        if !cancelled_by_us || self.elsewhere.lock().ended.is_some() {
+            return None;
+        }
+        self.sent_cancel.lock().clone().map(|mut again| {
+            match &mut again {
+                OutgoingVerificationRequest::ToDevice(request) => {
+                    request.txn_id = TransactionId::new();
+                }
+                OutgoingVerificationRequest::InRoom(request) => {
+                    request.txn_id = TransactionId::new();
+                }
+            }
+            again
+        })
     }
 
     pub(crate) fn cancel_if_timed_out(&self) -> Option<OutgoingVerificationRequest> {
@@ -2176,7 +2218,7 @@ mod tests {
     use crate::verification::qrcode::ScanError;
     use crate::{
         DeviceData, VerificationRequestState,
-        types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest},
+        types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest},
         verification::{
             FlowId, Verification, VerificationStore,
             cache::VerificationCache,
@@ -2413,6 +2455,37 @@ mod tests {
             assert!(request.is_cancelled(), "the passive request should have ended");
             assert!(request.cancel_if_timed_out().is_none());
         }
+    }
+
+    /// Changed for Dirac: a cancel of ours is sent again on request, to the
+    /// same device, with a new transaction ID, as the first may not have
+    /// reached the other side. Once the other side ended the request, nothing
+    /// is sent.
+    #[async_test]
+    async fn test_a_repeated_cancel_is_sent_again() {
+        let (_alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+
+        let first = alice_request.cancel().unwrap();
+        assert!(alice_request.cancel().is_none(), "nothing is sent by itself after the end");
+        let again = alice_request.cancel_again().expect("the cancel is sent again");
+        assert_ne!(first.request_id(), again.request_id());
+        assert_let!(OutgoingVerificationRequest::ToDevice(first) = first);
+        assert_let!(OutgoingVerificationRequest::ToDevice(again) = again);
+        let targets = |request: &ToDeviceRequest| {
+            let devices = request.messages.values().flat_map(|devices| devices.keys().cloned());
+            devices.collect::<Vec<_>>()
+        };
+        assert_eq!(targets(&first), targets(&again));
+
+        let (_alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        let content = OutgoingContent::try_from(bob_request.cancel().unwrap()).unwrap();
+        alice_request.receive_cancel(bob_id(), &CancelContent::try_from(&content).unwrap());
+        assert!(alice_request.is_cancelled());
+        assert!(alice_request.cancel_again().is_none(), "the other side ended it");
     }
 
     #[async_test]
