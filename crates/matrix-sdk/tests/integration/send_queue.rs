@@ -1875,6 +1875,65 @@ async fn test_abort_with_reason_while_being_sent_then_sent() {
     assert!(watch.is_empty());
 }
 
+// Changed for Dirac: an edit that leaves an event being sent alone changes
+// nothing: the event goes out as it was, and no edit follows it.
+#[async_test]
+async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
+    let mock = MatrixMockServer::new().await;
+
+    // Mark the room as joined.
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+
+    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
+    assert!(local_echoes.is_empty());
+    assert!(watch.is_empty());
+
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    // Sending will take a moment, so the edit happens while the event is being
+    // sent. It is the only event sent.
+    mock.mock_room_send()
+        .with_delay(Duration::from_secs(1))
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let handle = q.send(RoomMessageEventContent::text_plain("hey there").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "hey there" });
+
+    // Let the background task pick the request up.
+    sleep(Duration::from_millis(250)).await;
+
+    let edited = handle
+        .edit_raw_unless_being_sent(
+            Raw::new(&RoomMessageEventContent::text_plain("hey here"))
+                .unwrap()
+                .cast_unchecked(),
+            "m.room.message".to_owned(),
+        )
+        .await
+        .unwrap();
+    assert!(!edited, "an event being sent is left alone");
+
+    // The event is sent as it was.
+    assert_update!((global_watch, watch) => sent { txn = txn, });
+
+    // No edit follows it.
+    sleep(Duration::from_secs(1)).await;
+    let requests = mock.server().received_requests().await.unwrap();
+    let sent: Vec<_> =
+        requests.iter().filter(|request| request.url.path().contains("/send/")).collect();
+    assert_eq!(sent.len(), 1, "only the event itself was sent");
+    let body: serde_json::Value = sent[0].body_json().unwrap();
+    assert_eq!(body["body"], "hey there");
+    assert!(watch.is_empty());
+}
+
 #[async_test]
 async fn test_unrecoverable_errors() {
     let mock = MatrixMockServer::new().await;

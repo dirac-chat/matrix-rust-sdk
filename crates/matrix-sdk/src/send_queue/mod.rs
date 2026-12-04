@@ -2476,10 +2476,15 @@ impl QueueStorage {
     /// Returns whether the given transaction has been effectively edited. If
     /// false, this either means that the transaction id was unrelated to this
     /// queue, or that the request was sent before we edited it.
+    ///
+    /// Changed for Dirac: if the request is being sent, the edit is sent
+    /// once it's sent and `true` is returned when `edit_if_being_sent` is set;
+    /// otherwise nothing changes and `false` is returned.
     async fn replace_event(
         &self,
         transaction_id: &TransactionId,
         serializable: SerializableEventContent,
+        edit_if_being_sent: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
@@ -2496,6 +2501,10 @@ impl QueueStorage {
         if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
             == Some(transaction_id)
         {
+            if !edit_if_being_sent {
+                return Ok(false);
+            }
+
             // Save the intent to edit the associated event.
             store
                 .save_dependent_queued_request(
@@ -4055,12 +4064,45 @@ impl SendHandle {
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
     ) -> Result<bool, RoomSendQueueStorageError> {
+        self.edit_raw_impl(new_content, event_type, true).await
+    }
+
+    /// Changed for Dirac: edits the content of a local echo with a raw event
+    /// content, if it wasn't sent yet and isn't being sent.
+    ///
+    /// Unlike [`Self::edit_raw`], an event whose request is being sent is
+    /// left alone instead of being edited once it's sent: the caller learns
+    /// that the event goes out as it is, and can edit it once it has its
+    /// event ID, answering for that edit itself.
+    ///
+    /// Returns true if the event to be sent was replaced, false if not.
+    #[instrument(skip(self, new_content), fields(room_id = %self.room.inner.room.room_id(), txn_id = %self.transaction_id))]
+    pub async fn edit_raw_unless_being_sent(
+        &self,
+        new_content: Raw<AnyMessageLikeEventContent>,
+        event_type: String,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        self.edit_raw_impl(new_content, event_type, false).await
+    }
+
+    async fn edit_raw_impl(
+        &self,
+        new_content: Raw<AnyMessageLikeEventContent>,
+        event_type: String,
+        edit_if_being_sent: bool,
+    ) -> Result<bool, RoomSendQueueStorageError> {
         trace!("received an edit request");
         self.nyi_for_uploads()?;
 
         let serializable = SerializableEventContent::from_raw(new_content, event_type);
 
-        if self.room.inner.queue.replace_event(&self.transaction_id, serializable.clone()).await? {
+        if self
+            .room
+            .inner
+            .queue
+            .replace_event(&self.transaction_id, serializable.clone(), edit_if_being_sent)
+            .await?
+        {
             trace!("successful edit");
 
             // Wake up the queue, in case the room was asleep before the edit.
