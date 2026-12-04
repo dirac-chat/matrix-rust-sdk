@@ -170,7 +170,8 @@ pub(crate) async fn invite_accepted_by_join(
     if !is_own_invite {
         return None;
     }
-    let inviter = replaced["sender"].as_str().and_then(|sender| OwnedUserId::try_from(sender).ok())?;
+    let inviter =
+        replaced["sender"].as_str().and_then(|sender| OwnedUserId::try_from(sender).ok())?;
     Some((inviter, joined_at))
 }
 

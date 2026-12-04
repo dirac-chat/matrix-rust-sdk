@@ -1911,9 +1911,7 @@ async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
 
     let edited = handle
         .edit_raw_unless_being_sent(
-            Raw::new(&RoomMessageEventContent::text_plain("hey here"))
-                .unwrap()
-                .cast_unchecked(),
+            Raw::new(&RoomMessageEventContent::text_plain("hey here")).unwrap().cast_unchecked(),
             "m.room.message".to_owned(),
         )
         .await

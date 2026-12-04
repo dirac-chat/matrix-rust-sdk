@@ -36,11 +36,13 @@ use vodozemac::{Curve25519PublicKey, megolm::SessionKeyDecodeError};
 
 #[cfg(feature = "experimental-algorithms")]
 use crate::types::events::forwarded_room_key::ForwardedMegolmV2AesSha2Content;
-use crate::types::events::room_key::shared_history_names;
 use crate::types::{
     EventEncryptionAlgorithm, RoomKeyExport, SigningKey, SigningKeys, deserialize_curve_key,
     deserialize_curve_key_vec,
-    events::forwarded_room_key::{ForwardedMegolmV1AesSha2Content, ForwardedRoomKeyContent},
+    events::{
+        forwarded_room_key::{ForwardedMegolmV1AesSha2Content, ForwardedRoomKeyContent},
+        room_key::shared_history_names,
+    },
     serialize_curve_key, serialize_curve_key_vec,
 };
 

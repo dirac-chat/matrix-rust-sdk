@@ -667,7 +667,9 @@ async fn test_a_join_of_a_joined_room_accepts_no_invite() {
     server
         .mock_sync()
         .ok_and_run(&bob, |builder| {
-            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(f.member(bob_user_id)));
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id).add_state_event(f.member(bob_user_id)),
+            );
         })
         .await;
 
@@ -715,13 +717,22 @@ async fn test_a_repeated_join_keeps_the_time_of_the_first() {
 
     let two_days_ago = now_ms() - 2 * 24 * 60 * 60 * 1000;
     server.mock_room_join(room_id).ok().mock_once().mount().await;
-    join_at_replacing_invite(&server, room_id, bob_user_id, "$bob-invite", alice_user_id, two_days_ago)
-        .await;
+    join_at_replacing_invite(
+        &server,
+        room_id,
+        bob_user_id,
+        "$bob-invite",
+        alice_user_id,
+        two_days_ago,
+    )
+    .await;
     bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
 
     let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
     assert!(
-        details.as_ref().is_none_or(|details| u64::from(details.invite_accepted_at.get()) == two_days_ago),
+        details
+            .as_ref()
+            .is_none_or(|details| u64::from(details.invite_accepted_at.get()) == two_days_ago),
         "the window should be the first join's: {details:?}"
     );
 }
@@ -788,7 +799,12 @@ async fn test_join_without_the_homeserver_naming_the_invite_records_no_inviter()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@bob:localhost", "@bob:localhost", "join", "$bob-join")))
+        .respond_with(as_asked(member_event(
+            "@bob:localhost",
+            "@bob:localhost",
+            "join",
+            "$bob-join",
+        )))
         .mount()
         .await;
     bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
@@ -849,7 +865,8 @@ async fn test_join_reads_the_member_list_when_the_answer_is_a_content() {
     join["origin_server_ts"] = now_ms().into();
     join["unsigned"] = serde_json::json!({ "replaces_state": "$bob-invite" });
     server.mock_get_members().ok(vec![Raw::new(&join).unwrap().cast_unchecked()]).mount().await;
-    for (inviter, invite) in [(alice_user_id, "$bob-invite"), (mallory_user_id, "$mallory-invite")] {
+    for (inviter, invite) in [(alice_user_id, "$bob-invite"), (mallory_user_id, "$mallory-invite")]
+    {
         let invite = EventFactory::new()
             .room(room_id)
             .sender(inviter)
@@ -1102,7 +1119,8 @@ fn member_event(user: &str, sender: &str, membership: &str, event_id: &str) -> s
 /// content otherwise.
 fn as_asked(event: serde_json::Value) -> impl wiremock::Respond {
     move |request: &wiremock::Request| {
-        let whole = request.url.query_pairs().any(|(name, value)| name == "format" && value == "event");
+        let whole =
+            request.url.query_pairs().any(|(name, value)| name == "format" && value == "event");
         wiremock::ResponseTemplate::new(200).set_body_json(if whole {
             event.clone()
         } else {
@@ -1122,7 +1140,12 @@ async fn members_as_the_homeserver_has_them(
         server
             .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
             .expect_any_access_token()
-            .respond_with(as_asked(member_event("@bob:localhost", "@alice:localhost", "invite", invite)))
+            .respond_with(as_asked(member_event(
+                "@bob:localhost",
+                "@alice:localhost",
+                "invite",
+                invite,
+            )))
             .mount_as_scoped()
             .await,
     ]
@@ -1134,7 +1157,12 @@ async fn alice_in_the_room(server: &MatrixMockServer) -> wiremock::MockGuard {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@alice:localhost", "@alice:localhost", "join", "$alice-join")))
+        .respond_with(as_asked(member_event(
+            "@alice:localhost",
+            "@alice:localhost",
+            "join",
+            "$alice-join",
+        )))
         .mount_as_scoped()
         .await
 }
@@ -1237,7 +1265,12 @@ async fn test_history_is_not_sent_once_the_invite_is_gone() {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@bob:localhost", "@alice:localhost", "leave", "$bob-withdrawn")))
+        .respond_with(as_asked(member_event(
+            "@bob:localhost",
+            "@alice:localhost",
+            "leave",
+            "$bob-withdrawn",
+        )))
         .mount()
         .await;
     let _no_key =
@@ -1297,7 +1330,12 @@ async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@bob:localhost", "@oskar:localhost", "invite", "$oskar-invite")))
+        .respond_with(as_asked(member_event(
+            "@bob:localhost",
+            "@oskar:localhost",
+            "invite",
+            "$oskar-invite",
+        )))
         .mount()
         .await;
     let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
@@ -1313,7 +1351,12 @@ async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@alice:localhost", "@alice:localhost", "leave", "$alice-left")))
+        .respond_with(as_asked(member_event(
+            "@alice:localhost",
+            "@alice:localhost",
+            "leave",
+            "$alice-left",
+        )))
         .mount()
         .await;
     let _no_key =
@@ -1336,7 +1379,12 @@ async fn test_invite_of_someone_without_devices_says_no_device_could_receive() {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
         .expect_any_access_token()
-        .respond_with(as_asked(member_event("@carol:localhost", "@alice:localhost", "invite", "$carol-invite")))
+        .respond_with(as_asked(member_event(
+            "@carol:localhost",
+            "@alice:localhost",
+            "invite",
+            "$carol-invite",
+        )))
         .mount()
         .await;
     let _no_key =
@@ -1382,12 +1430,7 @@ async fn test_an_invite_goes_when_its_history_cannot_be_prepared() {
     let (server, _alice, room) = alice_room_with_history().await;
     let bob_user_id = user_id!("@bob:localhost");
 
-    server
-        .mock_upload()
-        .error500()
-        .with_priority(1)
-        .mount()
-        .await;
+    server.mock_upload().error500().with_priority(1).mount().await;
     server.mock_invite_user_by_id().ok().expect(1).mount().await;
     let _no_key =
         server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
