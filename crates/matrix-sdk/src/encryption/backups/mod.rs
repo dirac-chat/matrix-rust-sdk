@@ -1172,7 +1172,9 @@ impl Backups {
     /// The current backup is read once more, and deleted by its version only
     /// if its version and public key are the confirmed ones; otherwise
     /// nothing is written, and the backup there is now is returned, to show
-    /// and confirm again. No account data is written: the recovery key, its
+    /// and confirm again. A backup whose public key cannot be read, as one
+    /// of an algorithm this device does not know, is not deleted: what was
+    /// confirmed cannot be compared. No account data is written: the recovery key, its
     /// copies of the secrets and the account's backup setting stay as they
     /// are, as another device may be changing them, and an event of account
     /// data can only be replaced whole. This device stops using the backup,
@@ -1183,6 +1185,10 @@ impl Backups {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
+        if plan.public_key.is_none() {
+            info!(?plan, "Not deleting a backup whose public key cannot be read");
+            return Ok(BackupDeletion::KeyUnreadable);
+        }
         let now = self.get_current_version().await?.map(|current| BackupToDelete::of(&current));
         if now.as_ref() != Some(plan) {
             info!(?plan, ?now, "Not deleting the backup, it changed since it was shown");
@@ -1207,20 +1213,25 @@ impl Backups {
 
     /// Changed for Dirac: whether a backup was deleted from this device and
     /// none set up from it since: it then makes no new one on its own, see
-    /// [`Backups::delete_as_planned()`].
-    pub(crate) async fn deleted_here(&self) -> Result<bool, Error> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-        Ok(olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?.is_some())
-    }
-
-    /// Changed for Dirac: forgets that a backup was deleted from this device,
-    /// once one is set up from it or another device made one.
-    pub(crate) async fn forget_deleted_here(&self) -> Result<(), Error> {
+    /// [`Backups::delete_as_planned()`]. The pause ends once the homeserver
+    /// serves a backup of another version, which another device made: the
+    /// same version served means that its deletion did not land yet.
+    pub async fn deleted_here(&self) -> Result<bool, Error> {
+        let deleted = {
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?
+        };
+        let Some(deleted) = deleted else { return Ok(false) };
+        let Some(current) = self.get_current_version().await? else { return Ok(true) };
+        if current.version.as_bytes() == deleted.as_slice() {
+            return Ok(true);
+        }
+        info!(version = current.version, "Another device made a backup, ending the pause");
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
         olm_machine.store().remove_custom_value(BACKUP_DELETED_HERE).await?;
-        Ok(())
+        Ok(false)
     }
 
     /// Changed for Dirac: compares the backup this device uses with the
@@ -1558,6 +1569,10 @@ pub enum BackupDeletion {
     /// The homeserver's backup is another one than the user confirmed, or
     /// none: nothing was deleted. This is the one there is now.
     Changed(Option<BackupToDelete>),
+    /// The confirmed backup's public key cannot be read, so that it cannot
+    /// be told apart from another backup of the same version: nothing was
+    /// deleted.
+    KeyUnreadable,
 }
 
 /// An error that happened while we were attempting to enable key backups.

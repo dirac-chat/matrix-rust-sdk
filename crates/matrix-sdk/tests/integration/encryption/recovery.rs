@@ -26,7 +26,7 @@ use matrix_sdk::{
     config::RequestConfig,
     encryption::{
         BackupDownloadStrategy, CrossSigningResetAuthType,
-        backups::{BackupDeletion, BackupState},
+        backups::{BackupDeletion, BackupState, BackupToDelete},
         recovery::{EnableProgress, RecoveryError, RecoveryState},
     },
     test_utils::{
@@ -1998,6 +1998,25 @@ async fn test_backup_deletion_refused_when_the_backup_changed_after_the_confirma
     }
 }
 
+/// Changed for Dirac: a backup whose public key cannot be read is not
+/// deleted: what the user confirmed cannot be compared with what is there.
+#[async_test]
+async fn test_backup_with_an_unreadable_key_is_not_deleted() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
+    let served = serve_backups(&client, &server).await;
+    *served.lock().unwrap() = [Served::Ours("1")].into();
+    mock_delete_backup(&server, 200).await;
+
+    let plan = BackupToDelete { version: "1".to_owned(), public_key: None };
+    let from = received(&server).await;
+    assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::KeyUnreadable);
+    assert_eq!(sent_since(&server, from, "DELETE").await, Vec::<String>::new());
+    assert!(backups.are_enabled().await);
+}
+
 /// Changed for Dirac: a device a backup was deleted from makes no new one on
 /// its own when it starts again, although the account's backup setting is
 /// still on.
@@ -2041,6 +2060,56 @@ async fn test_no_backup_made_on_its_own_after_one_was_deleted() {
     client.encryption().wait_for_e2ee_initialization_tasks().await;
 
     assert!(!client.encryption().backups().are_enabled().await);
+    server.verify().await;
+}
+
+/// Changed for Dirac: while the homeserver still serves the version whose
+/// deletion went out from this device, the delete did not land: the pause on
+/// making a backup stays, and no backup is made once the delete landed. A
+/// backup of another version, which another device made, ends the pause.
+#[async_test]
+async fn test_pause_stays_while_the_deleted_version_is_served() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let dir = tempfile::tempdir().unwrap();
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = started_client(user_id, builder.sqlite_store(dir.path(), None), &server).await;
+    enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
+    let served = serve_backups(&client, &server).await;
+    *served.lock().unwrap() = [Served::Ours("1")].into();
+    mock_delete_backup(&server, 500).await;
+    let plan = backups.deletion_plan().await.unwrap().unwrap();
+    backups.delete_as_planned(&plan).await.unwrap_err();
+    drop(backups);
+    drop(client);
+
+    let account_data = AccountData::default();
+    account_data
+        .events
+        .lock()
+        .unwrap()
+        .insert("m.key_backup".to_owned(), json!({ "enabled": true }));
+    account_data.mount(user_id, &server).await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.+/room_keys/version$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "version": "2" })))
+        .expect(0)
+        .named("no new backup")
+        .mount(&server)
+        .await;
+
+    for now in [Served::Ours("1"), Served::Nothing, Served::Theirs("2")] {
+        *served.lock().unwrap() = [now].into();
+        let client =
+            configured(test_client_builder(Some(server.uri())).sqlite_store(dir.path(), None))
+                .build()
+                .await
+                .unwrap();
+        client.restore_session(test_session(user_id)).await.unwrap();
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+        let paused = client.encryption().backups().deleted_here().await.unwrap();
+        assert_eq!(paused, !matches!(now, Served::Theirs(_)), "with {now:?}");
+    }
     server.verify().await;
 }
 

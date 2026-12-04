@@ -947,22 +947,21 @@ impl Recovery {
         // the server, and finally if backups have not been marked to be
         // explicitly disabled, then we can automatically enable them.
         let backups = self.client.encryption().backups();
+        // Changed for Dirac: a device a backup was deleted from makes none on
+        // its own, until one is set up from it, or the homeserver serves one
+        // of another version, see `Backups::deleted_here()`. Checked first,
+        // also while a backup is enabled here, so that the pause ends once
+        // another device replaced the deleted backup.
+        if backups.deleted_here().await? {
+            info!("A backup was deleted from this device, not making a new one");
+            return Ok(false);
+        }
         if !self.client.inner.e2ee.encryption_settings.auto_enable_backups
             || backups.are_enabled().await
         {
             return Ok(false);
         }
-        // Changed for Dirac: a device a backup was deleted from makes none on
-        // its own, until one is set up from it, or another device made one,
-        // see `Backups::delete_as_planned()`.
         if backups.fetch_exists_on_server().await? {
-            if backups.deleted_here().await? {
-                backups.forget_deleted_here().await?;
-            }
-            return Ok(false);
-        }
-        if backups.deleted_here().await? {
-            info!("A backup was deleted from this device, not making a new one");
             return Ok(false);
         }
         Ok(!self.are_backups_marked_as_disabled().await?)
