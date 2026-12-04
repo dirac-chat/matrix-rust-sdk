@@ -1201,7 +1201,7 @@ async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() 
     let _members = members_as_the_homeserver_has_them(&server, "$bob-invite").await;
     server.mock_send_to_device().expect_any_access_token().error500().mock_once().mount().await;
 
-    let error = room.invite_user_by_id(bob_user_id).await.unwrap_err();
+    let error = room.invite_user_sharing_history(bob_user_id, None).await.unwrap_err();
     assert!(
         matches!(error, matrix_sdk::Error::InvitedWithoutHistory(_)),
         "the invite went through, its history did not: {error:?}"
@@ -1243,7 +1243,7 @@ async fn test_history_is_not_sent_once_the_invite_is_gone() {
     let _no_key =
         server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
 
-    let error = room.invite_user_by_id(bob_user_id).await.unwrap_err();
+    let error = room.invite_user_sharing_history(bob_user_id, None).await.unwrap_err();
     assert_matches::assert_matches!(
         error,
         matrix_sdk::Error::InvitedWithoutHistory(inner)
@@ -1342,12 +1342,58 @@ async fn test_invite_of_someone_without_devices_says_no_device_could_receive() {
     let _no_key =
         server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
 
-    let error = room.invite_user_by_id(carol_user_id).await.unwrap_err();
+    let error = room.invite_user_sharing_history(carol_user_id, None).await.unwrap_err();
     assert_matches::assert_matches!(
         error,
         matrix_sdk::Error::InvitedWithoutHistory(inner)
             if matches!(*inner, matrix_sdk::Error::HistoryNotShared(HistoryNotShared::NoDevices))
     );
+}
+
+// Changed for Dirac: the plain invite answers that the invite went through
+// when the homeserver took it, even when the history could not go with it:
+// a caller that knows nothing of the history does not try the invite again.
+#[async_test]
+async fn test_the_plain_invite_succeeds_once_the_invite_is_taken() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let carol_user_id = user_id!("@carol:localhost");
+
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    let _alice_in = alice_in_the_room(&server).await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
+        .expect_any_access_token()
+        .respond_with(as_asked(member_event(
+            "@carol:localhost",
+            "@alice:localhost",
+            "invite",
+            "$carol-invite",
+        )))
+        .mount()
+        .await;
+
+    room.invite_user_by_id(carol_user_id).await.expect("the invite went through");
+}
+
+// Changed for Dirac: the history that cannot even be prepared keeps no one
+// out: the invite goes, and the error says the history did not.
+#[async_test]
+async fn test_an_invite_goes_when_its_history_cannot_be_prepared() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let bob_user_id = user_id!("@bob:localhost");
+
+    server
+        .mock_upload()
+        .error500()
+        .with_priority(1)
+        .mount()
+        .await;
+    server.mock_invite_user_by_id().ok().expect(1).mount().await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let error = room.invite_user_sharing_history(bob_user_id, None).await.unwrap_err();
+    assert!(matches!(error, matrix_sdk::Error::InvitedWithoutHistory(_)), "{error:?}");
 }
 
 // Changed for Dirac: an invite into a room this device holds no keys of

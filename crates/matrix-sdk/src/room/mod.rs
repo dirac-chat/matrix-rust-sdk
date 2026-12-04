@@ -2506,8 +2506,17 @@ impl Room {
         user_id: &UserId,
         reason: Option<&str>,
     ) -> Result<()> {
+        // Changed for Dirac: the invite went through when the homeserver took
+        // it, whatever became of the history; the detailed answer is
+        // `invite_user_sharing_history`'s.
         #[cfg(feature = "e2e-encryption")]
-        self.invite_user_sharing_history(user_id, reason).await?;
+        match self.invite_user_sharing_history(user_id, reason).await {
+            Ok(_) => {}
+            Err(Error::InvitedWithoutHistory(error)) => {
+                warn!(%error, "The invite went through, the room's history did not");
+            }
+            Err(error) => return Err(error),
+        }
         #[cfg(not(feature = "e2e-encryption"))]
         self.send_invite(user_id, reason).await?;
         Ok(())
@@ -2518,8 +2527,8 @@ impl Room {
     /// of it.
     ///
     /// The room's history is prepared first, and its key goes to the
-    /// invitee only once the homeserver took the invite. When that last
-    /// part fails, the invite stands and the error is
+    /// invitee only once the homeserver took the invite. When preparing it
+    /// or sending it fails, the invite stands and the error is
     /// `Error::InvitedWithoutHistory`; `share_history_with` tries again.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
@@ -2529,20 +2538,22 @@ impl Room {
         reason: Option<&str>,
     ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            Some(shared_room_history::prepare_room_history(self).await?)
+            Some(shared_room_history::prepare_room_history(self).await)
         } else {
             None
         };
 
         self.send_invite(user_id, reason).await?;
 
+        let without_history = |error| Error::InvitedWithoutHistory(Box::new(error));
         Ok(match prepared {
             None => crate::InviteHistory::Off,
-            Some(Err(why)) => crate::InviteHistory::NotShared(why),
-            Some(Ok(prepared)) => crate::InviteHistory::Sent(
+            Some(Err(error)) => return Err(without_history(error)),
+            Some(Ok(Err(why))) => crate::InviteHistory::NotShared(why),
+            Some(Ok(Ok(prepared))) => crate::InviteHistory::Sent(
                 shared_room_history::deliver_room_history(self, user_id, prepared)
                     .await
-                    .map_err(|error| Error::InvitedWithoutHistory(Box::new(error)))?,
+                    .map_err(without_history)?,
             ),
         })
     }
