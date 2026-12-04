@@ -29,7 +29,8 @@ use matrix_sdk::{
         MatrixMockServer, RoomMessagesResponseTemplate, encryption::PendingToDeviceMessages,
     },
     widget::{
-        Capabilities, CapabilitiesProvider, RecipientCheck, WidgetDriver, WidgetDriverHandle,
+        ActionCheck, Capabilities, CapabilitiesProvider, RecipientCheck, WidgetDriver,
+        WidgetDriverHandle,
         WidgetSettings,
     },
 };
@@ -85,6 +86,16 @@ async fn run_test_driver(
     init_on_content_load: bool,
     is_room_e2ee: bool,
 ) -> (Client, MatrixMockServer, WidgetDriverHandle) {
+    run_test_driver_with_actions(init_on_content_load, is_room_e2ee, None).await
+}
+
+/// Changed for Dirac: like [`run_test_driver`], with the driver's actions
+/// checked by `actions`.
+async fn run_test_driver_with_actions(
+    init_on_content_load: bool,
+    is_room_e2ee: bool,
+    actions: Option<ActionCheck>,
+) -> (Client, MatrixMockServer, WidgetDriverHandle) {
     let mock_server = MatrixMockServer::new().await;
     let client = mock_server.client_builder().build().await;
 
@@ -96,10 +107,13 @@ async fn run_test_driver(
         mock_server.mock_room_state_encryption().plain().mount().await;
     }
 
-    let (driver, handle) = WidgetDriver::new(
+    let (mut driver, handle) = WidgetDriver::new(
         WidgetSettings::new(WIDGET_ID.to_owned(), init_on_content_load, "https://foo.bar/widget")
             .unwrap(),
     );
+    if let Some(check) = actions {
+        driver = driver.with_action_check(check);
+    }
 
     spawn(async move {
         if let Err(()) = driver.run(room, DummyCapabilitiesProvider).await {
@@ -127,12 +141,24 @@ async fn run_test_driver_e2e_with_room_encryption(
     run_test_driver_e2e_checked(init_on_content_load, is_room_e2ee, None).await
 }
 
-/// Changed for Dirac: like [`run_test_driver_e2e_with_room_encryption`], with
-/// the driver's to-device recipients checked by `check`.
+/// Changed for Dirac: like [`run_test_driver_e2e_with_room_encryption`],
+/// with the driver's to-device recipients checked by `check`.
 async fn run_test_driver_e2e_checked(
     init_on_content_load: bool,
     is_room_e2ee: bool,
     check: Option<RecipientCheck>,
+) -> (Client, Client, MatrixMockServer, WidgetDriverHandle) {
+    run_test_driver_e2e_with_checks(init_on_content_load, is_room_e2ee, check, None).await
+}
+
+/// Changed for Dirac: like [`run_test_driver_e2e_with_room_encryption`], with
+/// the driver's to-device recipients checked by `check` and its actions by
+/// `actions`.
+async fn run_test_driver_e2e_with_checks(
+    init_on_content_load: bool,
+    is_room_e2ee: bool,
+    check: Option<RecipientCheck>,
+    actions: Option<ActionCheck>,
 ) -> (Client, Client, MatrixMockServer, WidgetDriverHandle) {
     let mock_server = MatrixMockServer::new().await;
     mock_server.mock_crypto_endpoints_preset().await;
@@ -151,6 +177,9 @@ async fn run_test_driver_e2e_checked(
     );
     if let Some(check) = check {
         driver = driver.with_recipient_check(check);
+    }
+    if let Some(check) = actions {
+        driver = driver.with_action_check(check);
     }
 
     spawn(async move {
@@ -2662,10 +2691,10 @@ fn keeping(
         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let kept = kept.lock().unwrap().clone();
         Box::pin(async move {
-            listed
+            Ok(listed
                 .into_iter()
                 .filter(|(user, device)| kept.contains(&(user.to_string(), device.to_string())))
-                .collect()
+                .collect())
         })
     })
 }
@@ -2718,7 +2747,8 @@ async fn test_checked_send_goes_only_to_the_devices_kept() {
         }),
     );
     let msg = recv_message(&driver_handle).await;
-    assert_eq!(msg["response"], json!({}));
+    // The device left out is named, so the host may send to it later.
+    assert_eq!(msg["response"], json!({ "omitted": { carl_id: [carl_device_id] } }));
     mock_server.sync_back_pending_to_device_messages(queue.clone(), &bob).await;
     mock_server.sync_back_pending_to_device_messages(queue.clone(), &carl).await;
     drop(guard);
@@ -2794,7 +2824,11 @@ async fn test_checked_send_asks_again_before_trying_again() {
         }),
     );
     let msg = recv_message(&driver_handle).await;
-    assert_eq!(msg["response"], json!({}), "nothing left to send to: no failure");
+    assert_eq!(
+        msg["response"],
+        json!({ "omitted": { bob_id: [bob_device_id] } }),
+        "nothing left to send to: no failure, the device left out named"
+    );
     // Before the devices were resolved, before the first attempt, and before
     // the attempt that was not made.
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
@@ -2840,4 +2874,170 @@ async fn test_unlisted_sender_device_is_not_named() {
     assert_eq!(data["sender"], "@dana:example.org");
     assert_eq!(data["encrypted"], true);
     assert!(!data.contains_key("sender_device"), "{data:?}");
+}
+
+/// Changed for Dirac: a check that cannot tell which devices may get a
+/// message fails the send: nothing goes out, and the widget is answered an
+/// error, never an empty success.
+#[async_test]
+async fn test_checked_send_fails_when_the_check_cannot_tell() {
+    let failing: RecipientCheck = Arc::new(|_| Box::pin(async { Err("the store failed".to_owned()) }));
+    let (_, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, true, Some(failing)).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    mock_server.mock_send_to_device().ok().expect(0).mount().await;
+    send_request(
+        &driver_handle,
+        "0000000",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": true,
+            "messages": { bob.user_id().unwrap(): { bob.device_id().unwrap(): { "param1": "test" } } }
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(msg["response"]["error"]["message"], "the store failed", "{msg:?}");
+}
+
+/// Changed for Dirac: a check that answers what the shared `refuse` flag
+/// says when an action runs, and records each action it was asked about.
+fn deciding(
+    refuse: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) -> ActionCheck {
+    Arc::new(move |action: matrix_sdk::widget::request::WidgetAction| {
+        use matrix_sdk::widget::request::WidgetAction;
+        let name = match &action {
+            WidgetAction::SendEvent(sent) => format!("send_event {}", sent.event_type),
+            WidgetAction::LivekitToken(token) => format!("token {}", token.url),
+            WidgetAction::LivekitHandover(handover) => format!("handover {}", handover.url),
+            other => format!("{other:?}"),
+        };
+        seen.lock().unwrap().push(name);
+        let refused = refuse.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move { if refused { Err("not the call's now".to_owned()) } else { Ok(()) } })
+    })
+}
+
+/// Changed for Dirac: an action is decided on when it runs, after the
+/// actions ahead of it in the driver's queue: a token request queued behind
+/// a send is refused by what the check says then, and nothing of it reaches
+/// the homeserver.
+#[async_test]
+async fn test_an_action_is_checked_when_it_runs() {
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let (_, mock_server, driver_handle) =
+        run_test_driver_with_actions(false, false, Some(deciding(refuse.clone(), seen.clone())))
+            .await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc4533.rtc_livekit_get_token",
+            "org.matrix.msc2762.send.event:m.reaction",
+        ]),
+    )
+    .await;
+    // The check changes its mind while the send is on its way: the token
+    // request, queued behind it in the driver, is decided on after that.
+    let flip = refuse.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/send/m\.reaction/"))
+        .respond_with(move |_: &wiremock::Request| {
+            flip.store(true, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$sent" }))
+        })
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/rtc/livekit/get_token$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "jwt": "the-jwt" })))
+        .expect(0)
+        .mount(mock_server.server())
+        .await;
+    send_request(&driver_handle, "send", "send_event", json!({ "type": "m.reaction", "content": {} }));
+    send_request(
+        &driver_handle,
+        "token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        json!({
+            "url": "wss://livekit.example.org", "room_id": "!1:example.org",
+            "slot_id": "m.call#ROOM", "member_id": "member-id",
+        }),
+    );
+    let first = recv_message(&driver_handle).await;
+    let second = recv_message(&driver_handle).await;
+    let (sent, token) =
+        if first["requestId"] == "send" { (first, second) } else { (second, first) };
+    assert_eq!(sent["response"]["event_id"], "$sent", "{sent:?}");
+    assert_eq!(token["response"]["error"]["message"], "not the call's now", "{token:?}");
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["send_event m.reaction".to_owned(), "token wss://livekit.example.org".to_owned()]
+    );
+}
+
+/// Changed for Dirac: a token request goes out once: a failure is the
+/// widget's to handle, so every request that goes out is one the check saw.
+#[async_test]
+async fn test_a_token_request_is_not_tried_again() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+    negotiate_capabilities(&driver_handle, json!(["org.matrix.msc4533.rtc_livekit_get_token"]))
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"/rtc/livekit/get_token$"))
+        .respond_with(
+            ResponseTemplate::new(503).set_body_json(json!({ "errcode": "M_UNKNOWN" })),
+        )
+        .expect(1)
+        .mount(mock_server.server())
+        .await;
+    send_request(
+        &driver_handle,
+        "token",
+        "org.matrix.msc4533.rtc_livekit_get_token",
+        json!({
+            "url": "wss://livekit.example.org", "room_id": "!1:example.org",
+            "slot_id": "m.call#ROOM", "member_id": "member-id",
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert!(msg["response"]["error"].is_object(), "{msg:?}");
+}
+
+/// Changed for Dirac: a send that names a parent delayed event is refused,
+/// never sent as an event of another kind.
+#[async_test]
+async fn test_a_send_naming_a_parent_delay_is_refused() {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc4157.send.delayed_event",
+            "org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#_k",
+        ]),
+    )
+    .await;
+    Mock::given(method("PUT")).respond_with(ResponseTemplate::new(200)).expect(0).mount(mock_server.server()).await;
+    send_request(
+        &driver_handle,
+        "leave",
+        "send_event",
+        json!({
+            "type": "org.matrix.msc3401.call.member", "state_key": "_k",
+            "content": {}, "parent_delay_id": "d1",
+        }),
+    );
+    let msg = recv_message(&driver_handle).await;
+    assert_eq!(
+        msg["response"]["error"]["message"],
+        "a delayed event with a parent delayed event is not supported",
+        "{msg:?}"
+    );
 }

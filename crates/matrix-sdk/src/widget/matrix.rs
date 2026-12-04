@@ -137,9 +137,18 @@ impl MatrixDriver {
     ) -> Result<RtcLivekitGetTokenResponse> {
         let RtcLivekitGetTokenRequest { server_name, url, room_id, slot_id, member_id } = req;
 
+        // Changed for Dirac: sent once, never tried again, so that every
+        // request that goes out is one the driver's action check saw.
+        let request = assign!(
+            ruma::api::client::rtc::livekit::get_token::v1::Request::new(
+                url, room_id, slot_id, member_id
+            ),
+            { server_name }
+        );
         self.room
             .client
-            .rtc_livekit_get_token(url, room_id, slot_id, member_id, server_name)
+            .send(request)
+            .with_request_config(crate::config::RequestConfig::new().disable_retry())
             .await
             .map(Into::into)
             .map_err(|error| Error::Http(Box::new(error)))
@@ -160,9 +169,14 @@ impl MatrixDriver {
         let RtcLivekitDelegateDelayedLeaveRequest { url, room_id, slot_id, member_id, delay_id } =
             req;
 
+        // Changed for Dirac: sent once, never tried again, as a token request.
+        let request = ruma::api::client::rtc::livekit::delegate_delayed_leave::v1::Request::new(
+            url, room_id, slot_id, member_id, delay_id,
+        );
         self.room
             .client
-            .rtc_livekit_delegate_delayed_leave(url, room_id, slot_id, member_id, delay_id)
+            .send(request)
+            .with_request_config(crate::config::RequestConfig::new().disable_retry())
             .await
             .map(Into::into)
             .map_err(|error| Error::Http(Box::new(error)))
@@ -584,14 +598,19 @@ impl MatrixDriver {
         }
 
         let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let mut omitted: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
 
         for (content, recipients) in content_to_recipients_map {
             let content = Raw::from_json_string(content.to_owned())?;
             let content_failures = match &self.recipients {
                 Some(check) => {
-                    client
+                    let sent = client
                         .send_encrypted_to_device_checked(&event_type, recipients, content, check)
-                        .await?
+                        .await?;
+                    for (user_id, device_ids) in sent.omitted {
+                        omitted.entry(user_id).or_default().extend(device_ids);
+                    }
+                    sent.failures
                 }
                 None => client.send_encrypted_to_device(&event_type, recipients, content).await?,
             };
@@ -601,14 +620,16 @@ impl MatrixDriver {
             }
         }
 
-        let failures = failures
-            .into_iter()
-            .map(|(u, list_of_devices)| {
-                (u.into(), list_of_devices.into_iter().map(|d| d.into()).collect())
-            })
-            .collect();
+        let named = |devices: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>| {
+            devices
+                .into_iter()
+                .map(|(u, list_of_devices)| {
+                    (u.into(), list_of_devices.into_iter().map(|d| d.into()).collect())
+                })
+                .collect()
+        };
 
-        Ok(SendToDeviceEventResponse { failures })
+        Ok(SendToDeviceEventResponse { failures: named(failures), omitted: named(omitted) })
     }
 }
 

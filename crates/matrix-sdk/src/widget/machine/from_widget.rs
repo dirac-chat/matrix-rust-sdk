@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -306,12 +307,17 @@ impl From<update_delayed_event::msc4140_v1::Response> for UpdateDelayedEventResp
 pub(crate) struct SendToDeviceEventResponse {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub failures: BTreeMap<String, Vec<String>>,
+    /// Changed for Dirac: the devices the driver's recipient check left out,
+    /// to which nothing was sent. Not part of the widget API: a widget
+    /// ignores it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub omitted: BTreeMap<String, Vec<String>>,
 }
 
 impl FromMatrixDriverResponse for SendToDeviceEventResponse {
     fn from_response(matrix_driver_response: MatrixDriverResponse) -> Option<Self> {
         match matrix_driver_response {
-            MatrixDriverResponse::ToDeviceSent(resp) => Some(Self { failures: resp.failures }),
+            MatrixDriverResponse::ToDeviceSent(resp) => Some(resp),
             _ => {
                 error!("bug in MatrixDriver, received wrong event response");
                 None

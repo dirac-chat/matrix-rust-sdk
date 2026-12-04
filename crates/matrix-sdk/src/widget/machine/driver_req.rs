@@ -336,6 +336,16 @@ pub(crate) struct SendEventRequest {
     /// [MSC4407](https://github.com/matrix-org/matrix-spec-proposals/pull/4407).
     #[cfg(feature = "unstable-msc4354")]
     pub(crate) sticky_duration_ms: Option<u64>,
+    /// Changed for Dirac: whether the widget named a parent delayed event
+    /// (`parent_delay_id`, MSC4157), whatever its value. Such a request is
+    /// refused rather than sent as an event of another kind.
+    #[serde(default, rename = "parent_delay_id", deserialize_with = "named")]
+    pub(crate) names_parent_delay: bool,
+}
+
+/// Changed for Dirac: true for a field that is there, whatever it holds.
+fn named<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
 impl From<SendEventRequest> for MatrixDriverRequestData {

@@ -71,6 +71,7 @@ use crate::{
     },
 };
 
+pub(crate) mod decode;
 mod driver_req;
 mod from_widget;
 mod incoming;
@@ -91,6 +92,11 @@ pub(crate) use self::{
     },
     incoming::{IncomingMessage, MatrixDriverResponse},
 };
+
+/// Changed for Dirac: the answer to a `send_event` that names a parent
+/// delayed event.
+pub(crate) const PARENT_DELAY_NOT_SUPPORTED: &str =
+    "a delayed event with a parent delayed event is not supported";
 
 /// A command to perform in reaction to an [`IncomingMessage`].
 ///
@@ -527,6 +533,15 @@ impl WidgetMachine {
             error!("Received send event request before capabilities negotiation");
             return None;
         };
+
+        // Changed for Dirac: a delayed event under a parent delayed event is
+        // not supported, and is never sent as anything else.
+        if request.names_parent_delay {
+            return Some(Self::send_from_widget_error_string_response(
+                raw_request,
+                PARENT_DELAY_NOT_SUPPORTED,
+            ));
+        }
 
         if !capabilities.send_delayed_event && request.delay.is_some() {
             return Some(Self::send_from_widget_error_string_response(

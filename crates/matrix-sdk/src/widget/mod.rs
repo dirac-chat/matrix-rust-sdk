@@ -46,6 +46,31 @@ mod settings;
 
 pub use crate::encryption::RecipientCheck;
 
+/// Changed for Dirac: a widget's request read as the driver reads it
+/// ([`request::decode`]).
+pub mod request {
+    pub use super::machine::decode::{
+        Decoded, Livekit, SendEvent, SendToDevice, UpdateDelayedEvent, WidgetAction, decode,
+    };
+}
+
+/// Changed for Dirac: decides on an action of the widget right before the
+/// driver runs it ([`WidgetDriver::with_action_check`]): `Err` refuses it,
+/// with the reason the widget is answered.
+#[cfg(not(target_family = "wasm"))]
+pub type ActionCheck = std::sync::Arc<
+    dyn Fn(request::WidgetAction) -> matrix_sdk_common::BoxFuture<'static, Result<(), String>>
+        + Send
+        + Sync,
+>;
+/// Changed for Dirac: decides on an action of the widget right before the
+/// driver runs it ([`WidgetDriver::with_action_check`]): `Err` refuses it,
+/// with the reason the widget is answered.
+#[cfg(target_family = "wasm")]
+pub type ActionCheck = std::sync::Arc<
+    dyn Fn(request::WidgetAction) -> matrix_sdk_common::BoxFuture<'static, Result<(), String>>,
+>;
+
 pub use self::{
     capabilities::{Capabilities, CapabilitiesProvider},
     filter::{Filter, MessageLikeEventFilter, StateEventFilter, ToDeviceEventFilter},
@@ -80,6 +105,10 @@ pub struct WidgetDriver {
     /// Changed for Dirac: the devices the widget's to-device messages may
     /// go to, asked as they are sent ([`Self::with_recipient_check`]).
     recipients: Option<RecipientCheck>,
+
+    /// Changed for Dirac: decides on each action right before it runs
+    /// ([`Self::with_action_check`]).
+    actions: Option<ActionCheck>,
 }
 
 /// A handle that encapsulates the communication between a widget driver and the
@@ -150,6 +179,7 @@ impl WidgetDriver {
             to_widget_tx,
             event_forwarding_guard: None,
             recipients: None,
+            actions: None,
         };
         let channels =
             WidgetDriverHandle { from_widget_tx, to_widget_rx: Mutex::new(to_widget_rx) };
@@ -163,6 +193,16 @@ impl WidgetDriver {
     /// send any in the clear.
     pub fn with_recipient_check(mut self, check: RecipientCheck) -> Self {
         self.recipients = Some(check);
+        self
+    }
+
+    /// Changed for Dirac: asks `check` about every event, to-device message,
+    /// delayed event update, LiveKit token request and delayed leave
+    /// hand-over right before the driver runs it, after it waited its turn
+    /// in the driver's queue. A refused one is answered to the widget as an
+    /// error and nothing of it is sent.
+    pub fn with_action_check(mut self, check: ActionCheck) -> Self {
+        self.actions = Some(check);
         self
     }
 
@@ -223,6 +263,7 @@ impl WidgetDriver {
 
         let to_widget_tx = self.to_widget_tx;
         let mut event_forwarding_guard = self.event_forwarding_guard;
+        let actions = self.actions;
 
         // Let's now process all actions we receive forever.
         while let Some(action) = combined.next().await {
@@ -232,6 +273,7 @@ impl WidgetDriver {
                 &matrix_driver,
                 &incoming_msg_tx,
                 &capabilities_provider,
+                actions.as_ref(),
                 action,
             )
             .await?;
@@ -247,6 +289,7 @@ impl WidgetDriver {
         matrix_driver: &MatrixDriver,
         incoming_msg_tx: &UnboundedSender<IncomingMessage>,
         capabilities_provider: &impl CapabilitiesProvider,
+        actions: Option<&ActionCheck>,
         action: Action,
     ) -> Result<(), ()> {
         match action {
@@ -255,6 +298,21 @@ impl WidgetDriver {
             }
 
             Action::MatrixDriverRequest { request_id, data } => {
+                // Changed for Dirac: the host decides on the action now, as
+                // it is about to run, not only when the widget asked for it.
+                let refused = match (actions, machine::decode::queued(&data)) {
+                    (Some(check), Some(queued)) => check(queued).await.err(),
+                    _ => None,
+                };
+                if let Some(reason) = refused {
+                    incoming_msg_tx
+                        .send(IncomingMessage::MatrixDriverResponse {
+                            request_id,
+                            response: Err(crate::Error::UnknownError(reason.into())),
+                        })
+                        .map_err(|_| ())?;
+                    return Ok(());
+                }
                 let response = match data {
                     MatrixDriverRequestData::AcquireCapabilities(cmd) => {
                         let obtained = capabilities_provider
@@ -290,6 +348,7 @@ impl WidgetDriver {
                             delay,
                             #[cfg(feature = "unstable-msc4354")]
                             sticky_duration_ms,
+                            names_parent_delay: _,
                         } = req;
                         // The widget api action does not use the unstable
                         // prefix: `org.matrix.msc4140.delay` so we cannot use

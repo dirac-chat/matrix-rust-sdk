@@ -1459,23 +1459,42 @@ impl Client {
 }
 
 /// Changed for Dirac: the devices, of those listed, that may get a
-/// to-device message now ([`Client::send_encrypted_to_device_checked`]).
+/// to-device message now ([`Client::send_encrypted_to_device_checked`]), or
+/// why that cannot be told, in which case nothing is sent.
 #[cfg(all(feature = "experimental-send-custom-to-device", not(target_family = "wasm")))]
 pub type RecipientCheck = Arc<
     dyn Fn(
             Vec<(OwnedUserId, OwnedDeviceId)>,
-        ) -> matrix_sdk_common::BoxFuture<'static, Vec<(OwnedUserId, OwnedDeviceId)>>
-        + Send
+        ) -> matrix_sdk_common::BoxFuture<
+            'static,
+            std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+        > + Send
         + Sync,
 >;
 /// Changed for Dirac: the devices, of those listed, that may get a
-/// to-device message now ([`Client::send_encrypted_to_device_checked`]).
+/// to-device message now ([`Client::send_encrypted_to_device_checked`]), or
+/// why that cannot be told, in which case nothing is sent.
 #[cfg(all(feature = "experimental-send-custom-to-device", target_family = "wasm"))]
 pub type RecipientCheck = Arc<
     dyn Fn(
         Vec<(OwnedUserId, OwnedDeviceId)>,
-    ) -> matrix_sdk_common::BoxFuture<'static, Vec<(OwnedUserId, OwnedDeviceId)>>,
+    ) -> matrix_sdk_common::BoxFuture<
+        'static,
+        std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+    >,
 >;
+
+/// Changed for Dirac: what became of a checked to-device send
+/// ([`Client::send_encrypted_to_device_checked`]).
+#[cfg(feature = "experimental-send-custom-to-device")]
+#[derive(Debug, Default)]
+pub(crate) struct CheckedSend {
+    /// The devices that were asked for and could not be reached.
+    pub failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+    /// The devices the check left out, at any of its turns: nothing was sent
+    /// to them.
+    pub omitted: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+}
 
 /// Changed for Dirac: how many times a checked to-device send is tried
 /// again when the homeserver cannot be reached.
@@ -1555,15 +1574,23 @@ impl Client {
     /// asked right before the devices are resolved and keys claimed, and
     /// again right before every attempt to send, the SDK's own retries
     /// included (they are made here, each after a new check). A device
-    /// left out is not counted as a failure.
+    /// left out is not counted as a failure: it is named as omitted. A check
+    /// that cannot tell fails the send, and nothing more goes out.
     pub(crate) async fn send_encrypted_to_device_checked(
         &self,
         event_type: &ToDeviceEventType,
         recipients: BTreeMap<OwnedUserId, Vec<DeviceIdOrAllDevices>>,
         content: Raw<AnyToDeviceEventContent>,
         check: &RecipientCheck,
-    ) -> Result<BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>> {
+    ) -> Result<CheckedSend> {
         let mut failures: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let mut omitted: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>> = BTreeMap::new();
+        let mut omit = |user_id: &OwnedUserId, device_id: &OwnedDeviceId| {
+            let entry = omitted.entry(user_id.clone()).or_default();
+            if !entry.contains(device_id) {
+                entry.push(device_id.clone());
+            }
+        };
         let mut recipient_devices = Vec::<Device>::new();
         for (user_id, recipient_device_ids) in recipients {
             let (devices, unknown_devices) =
@@ -1577,12 +1604,18 @@ impl Client {
             .iter()
             .map(|device| (device.user_id().to_owned(), device.device_id().to_owned()))
             .collect();
-        let allowed: BTreeSet<_> = check(listed).await.into_iter().collect();
+        let allowed: BTreeSet<_> =
+            check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?.into_iter().collect();
         recipient_devices.retain(|device| {
-            allowed.contains(&(device.user_id().to_owned(), device.device_id().to_owned()))
+            let keep =
+                allowed.contains(&(device.user_id().to_owned(), device.device_id().to_owned()));
+            if !keep {
+                omit(&device.user_id().to_owned(), &device.device_id().to_owned());
+            }
+            keep
         });
         if recipient_devices.is_empty() {
-            return Ok(failures);
+            return Ok(CheckedSend { failures, omitted });
         }
 
         self.claim_one_time_keys(recipient_devices.iter().map(|device| device.user_id())).await?;
@@ -1619,12 +1652,18 @@ impl Client {
                         })
                     })
                     .collect();
-                let allowed: BTreeSet<_> = check(listed).await.into_iter().collect();
+                let allowed: BTreeSet<_> =
+                    check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?.into_iter().collect();
                 messages.retain(|user_id, devices| {
                     devices.retain(|device, _| {
-                        as_variant!(device, DeviceIdOrAllDevices::DeviceId).is_some_and(
-                            |device_id| allowed.contains(&(user_id.clone(), device_id.clone())),
-                        )
+                        let device_id = as_variant!(device, DeviceIdOrAllDevices::DeviceId);
+                        let keep = device_id.is_some_and(|device_id| {
+                            allowed.contains(&(user_id.clone(), device_id.clone()))
+                        });
+                        if !keep && let Some(device_id) = device_id {
+                            omit(user_id, device_id);
+                        }
+                        keep
                     });
                     !devices.is_empty()
                 });
@@ -1662,7 +1701,7 @@ impl Client {
             }
         }
 
-        Ok(failures)
+        Ok(CheckedSend { failures, omitted })
     }
 
     /// Resolve the devices ([`Device`]) of a single user from a list of
