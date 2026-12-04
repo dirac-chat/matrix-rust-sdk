@@ -377,6 +377,7 @@ impl WidgetDriver {
                         send_to_device_request.event_type.into(),
                         send_to_device_request.messages,
                         send_to_device_request.encrypted,
+                        send_to_device_request.not_after,
                     )
                     .await
                     .map(MatrixDriverResponse::ToDeviceSent)

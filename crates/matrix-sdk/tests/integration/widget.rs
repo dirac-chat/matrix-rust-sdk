@@ -3247,3 +3247,46 @@ async fn test_a_request_is_answered_by_its_deadline() {
     );
     assert!(took < Duration::from_millis(9_800), "answered after {took:?}");
 }
+
+/// Changed for Dirac: a checked send carrying a deadline that has passed
+/// sends nothing: every device is left out, and named as such.
+#[async_test]
+async fn test_a_checked_send_past_its_deadline_sends_nothing() {
+    let kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>> = Default::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (alice, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, true, Some(keeping(kept.clone(), asked.clone()))).await;
+    let (bob_id, bob_device_id) = (bob.user_id().unwrap(), bob.device_id().unwrap());
+    kept.lock().unwrap().insert((bob_id.to_string(), bob_device_id.to_string()));
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    let queue: Arc<std::sync::Mutex<PendingToDeviceMessages>> = Default::default();
+    let guard =
+        mock_server.capture_put_to_device_traffic(alice.user_id().unwrap(), queue.clone()).await;
+    let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0);
+    let send = |id: &str, not_after: u64| {
+        send_request(
+            &driver_handle,
+            id,
+            "send_to_device",
+            json!({
+                "type": "my.custom.to_device_type",
+                "encrypted": true,
+                "chat.dirac.not_after": not_after,
+                "messages": { bob_id: { bob_device_id: { "param1": id } } },
+            }),
+        )
+    };
+    send("late", now - 1);
+    let late = recv_message(&driver_handle).await;
+    assert_eq!(late["response"], json!({ "omitted": { bob_id: [bob_device_id] } }));
+    assert!(queue.lock().unwrap().is_empty(), "nothing was sent");
+    send("in-time", now + 60_000);
+    let in_time = recv_message(&driver_handle).await;
+    assert_eq!(in_time["response"], json!({}), "{in_time:?}");
+    drop(guard);
+    assert!(!queue.lock().unwrap().is_empty(), "the send in time went out");
+}

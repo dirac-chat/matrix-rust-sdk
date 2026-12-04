@@ -385,6 +385,11 @@ pub(crate) struct SendToDeviceRequest {
     /// They are encrypted anyway in an encrypted room.
     #[serde(default)]
     pub(crate) encrypted: bool,
+    /// Changed for Dirac: a time, in milliseconds since the Unix epoch, past
+    /// which nothing of the send goes out: a recipient check made after it
+    /// leaves every device out. Only a host sets it.
+    #[serde(default, rename = "chat.dirac.not_after")]
+    pub(crate) not_after: Option<u64>,
 }
 
 impl From<SendToDeviceRequest> for MatrixDriverRequestData {

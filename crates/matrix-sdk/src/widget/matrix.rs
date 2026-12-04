@@ -541,6 +541,7 @@ impl MatrixDriver {
             BTreeMap<DeviceIdOrAllDevices, Raw<AnyToDeviceEventContent>>,
         >,
         encrypted: bool,
+        not_after: Option<u64>,
     ) -> Result<SendToDeviceEventResponse> {
         // TODO: block this at the negotiation stage, no reason to let widget
         // believe they can do that
@@ -603,7 +604,13 @@ impl MatrixDriver {
 
         for (content, recipients) in content_to_recipients_map {
             let content = Raw::from_json_string(content.to_owned())?;
-            let content_failures = match &self.recipients {
+            // Changed for Dirac: past `not_after`, every device is left out
+            // at the check, whichever attempt it is.
+            let bounded = self.recipients.as_ref().map(|check| match not_after {
+                Some(not_after) => past_deadline(check.clone(), not_after),
+                None => check.clone(),
+            });
+            let content_failures = match &bounded {
                 Some(check) => {
                     let sent = client
                         .send_encrypted_to_device_checked(&event_type, recipients, content, check)
@@ -894,4 +901,18 @@ mod tests {
         assert_eq!(unexpired.len(), 1);
         assert_eq!(unexpired[0].event_id, "$alice3");
     }
+}
+
+/// Changed for Dirac: `check`, leaving every device out once `not_after`
+/// (milliseconds since the Unix epoch) has passed.
+fn past_deadline(check: RecipientCheck, not_after: u64) -> RecipientCheck {
+    std::sync::Arc::new(
+        move |listed| -> matrix_sdk_common::BoxFuture<
+            'static,
+            std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+        > {
+            let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0);
+            if now > not_after { Box::pin(std::future::ready(Ok(Vec::new()))) } else { check(listed) }
+        },
+    )
 }
