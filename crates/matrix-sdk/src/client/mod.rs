@@ -87,8 +87,8 @@ use ruma::{
     },
     assign,
     events::{
-        AnyInitialStateEvent, AnyToDeviceEvent, ToDeviceEventType,
-        beacon_info::OriginalSyncBeaconInfoEvent, direct::DirectUserIdentifier,
+        AnyToDeviceEvent, ToDeviceEventType, beacon_info::OriginalSyncBeaconInfoEvent,
+        direct::DirectUserIdentifier,
     },
     presence::PresenceState,
     push::Ruleset,
@@ -149,6 +149,9 @@ use crate::{
 
 mod builder;
 pub(crate) mod caches;
+// Changed for Dirac: what this client knows of the rooms it made, or is
+// making, encrypted.
+mod encryption_guards;
 pub(crate) mod futures;
 #[cfg(feature = "unstable-msc4536")]
 pub(crate) mod global_profiles;
@@ -156,6 +159,10 @@ pub(crate) mod homeserver_capabilities;
 pub(crate) mod thread_subscriptions;
 
 pub use self::builder::{ClientBuildError, ClientBuilder, sanitize_server_name};
+pub use self::encryption_guards::{
+    EncryptedCreateGuard, EncryptionHold, EncryptionWriteGuard, initial_state_turns_encryption_on,
+};
+pub(crate) use self::encryption_guards::{EncryptionGuardReading, EncryptionGuards, Hold};
 #[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndex;
 
@@ -307,6 +314,11 @@ pub(crate) struct ClientLocks {
     /// fail, for tests.
     #[cfg(test)]
     pub(crate) encryption_store_fails: std::sync::atomic::AtomicBool,
+
+    /// Changed for Dirac: makes the store of the rooms' own records of
+    /// `ClientLocks::encryption_guards` fail, for tests.
+    #[cfg(test)]
+    pub(crate) encryption_room_records_fail: std::sync::atomic::AtomicBool,
 
     /// Changed for Dirac: run by a send once it has decided to go in
     /// plaintext, before it checks that again, for tests.
@@ -2341,19 +2353,38 @@ impl Client {
         // Changed for Dirac: a room created encrypted is expected to be from
         // the start, also by a send into a room the homeserver lists before
         // its encryption (see `Client::begin_encrypted_create`).
-        let creating = request
-            .initial_state
-            .iter()
-            .any(initial_state_turns_encryption_on)
-            .then(|| self.begin_encrypted_create());
+        // It is kept in the store before the request goes, and the request
+        // does not go if it cannot be.
+        let creating = if request.initial_state.iter().any(initial_state_turns_encryption_on) {
+            Some(self.begin_encrypted_create().await?)
+        } else {
+            None
+        };
 
         let request_config = self.request_config().disable_retry();
-        let response = self.send(request).with_request_config(request_config).await?;
+        let response = match self.send(request).with_request_config(request_config).await {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(creating) = creating
+                    && error
+                        .as_client_api_error()
+                        .is_some_and(|error| error.status_code.is_client_error())
+                {
+                    creating.refused().await;
+                }
+                return Err(error.into());
+            }
+        };
 
-        if let Some(creating) = creating
-            && let Err(error) = creating.created(&response.room_id).await
-        {
-            warn!(%error, "could not store that the new room is expected to be encrypted");
+        match creating {
+            // The store keeps the creation until it keeps the room's record,
+            // so a failure here still holds the room after a restart.
+            Some(creating) => {
+                if let Err(error) = creating.created(&response.room_id).await {
+                    warn!(%error, "could not store that the new room is expected to be encrypted");
+                }
+            }
+            None => self.room_created_unencrypted(&response.room_id).await,
         }
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
@@ -4290,233 +4321,6 @@ impl Client {
         self.inner.sync_beat.listen()
     }
 
-    /// Changed for Dirac: says that the room is, or is about to be,
-    /// encrypted because this client made it so (created it with
-    /// encryption, or turned encryption on). Until its encryption event is
-    /// known here, nothing is sent to the room in plaintext: a send fails
-    /// with [`Error::EncryptionStateUnconfirmed`], which the send queue
-    /// retries.
-    ///
-    /// Kept in the store, so that it also holds after a restart for what is
-    /// still queued: loaded before the first send decides. Holds in memory
-    /// at once; fails if the store could not keep it, and until the store
-    /// does, every room counts as expected to be encrypted.
-    pub async fn expect_room_encryption(&self, room_id: &RoomId) -> Result<()> {
-        let _store = self.locks().encryption_guards_store.lock().await;
-        let loaded = self.load_encryption_guards().await;
-        let inserted =
-            self.with_encryption_guards(|guards| guards.expected.insert(room_id.to_owned()));
-        loaded?;
-        if inserted == Some(false) {
-            return Ok(());
-        }
-        self.store_encryption_guards().await
-    }
-
-    /// Changed for Dirac: the room's encryption event is known here: it is
-    /// no longer expected (see [`Client::expect_room_encryption`]).
-    pub(crate) async fn room_encryption_known(&self, room_id: &RoomId) {
-        let _store = self.locks().encryption_guards_store.lock().await;
-        if let Err(error) = self.load_encryption_guards().await {
-            warn!(%error, "could not load the rooms expected to be encrypted");
-            return;
-        }
-        let removed = self.with_encryption_guards(|guards| guards.expected.remove(room_id));
-        if removed == Some(true)
-            && let Err(error) = self.store_encryption_guards().await
-        {
-            warn!(%error, "could not store the rooms expected to be encrypted");
-        }
-    }
-
-    /// Changed for Dirac: makes sure that what the store keeps of the rooms
-    /// expected to be encrypted is known here, and that the store keeps
-    /// what is known here: tries again what failed before. Until both hold,
-    /// every room counts as expected to be encrypted (see
-    /// [`Client::expect_room_encryption`]).
-    pub(crate) async fn encryption_guards_durable(&self) {
-        let _store = self.locks().encryption_guards_store.lock().await;
-        if let Err(error) = self.load_encryption_guards().await {
-            warn!(%error, "could not load the rooms expected to be encrypted");
-            return;
-        }
-        if self.with_encryption_guards(|guards| guards.durable) == Some(false)
-            && let Err(error) = self.store_encryption_guards().await
-        {
-            warn!(%error, "could not store the rooms expected to be encrypted");
-        }
-    }
-
-    /// The store key of [`Client::expect_room_encryption`]: the rooms
-    /// expected to be encrypted, with those whose encryption write is on its
-    /// way, so that a restart finds them too.
-    const EXPECTED_ROOM_ENCRYPTION_KEY: &[u8] = b"dirac.expected_room_encryption";
-
-    /// Runs `f` on the guards; `None` if their lock is poisoned.
-    fn with_encryption_guards<T>(&self, f: impl FnOnce(&mut EncryptionGuards) -> T) -> Option<T> {
-        self.locks().encryption_guards.lock().ok().map(|mut guards| f(&mut guards))
-    }
-
-    /// Reads what the store keeps, once; held under
-    /// `ClientLocks::encryption_guards_store`. A store that cannot be read,
-    /// or holds what cannot be decoded, is not taken as empty: it is read
-    /// again next time, and every room counts as expected meanwhile.
-    async fn load_encryption_guards(&self) -> Result<()> {
-        if self.with_encryption_guards(|guards| guards.loaded) != Some(false) {
-            return Ok(());
-        }
-        #[cfg(test)]
-        if self.locks().encryption_store_fails.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(StoreError::Backend("the store fails, for the test".into()).into());
-        }
-        let value = self.state_store().get_custom_value(Self::EXPECTED_ROOM_ENCRYPTION_KEY).await?;
-        let rooms: Vec<OwnedRoomId> = match value {
-            Some(value) => serde_json::from_slice(&value).map_err(StoreError::Json)?,
-            None => Vec::new(),
-        };
-        let complete = self
-            .with_encryption_guards(|guards| {
-                let held_more = guards.persisted() != rooms.iter().cloned().collect();
-                // Rooms whose write was on its way when the last run stopped
-                // may have been made encrypted: they are expected.
-                guards.expected.extend(rooms);
-                guards.loaded = true;
-                guards.durable = !held_more;
-                !held_more
-            })
-            .unwrap_or(false);
-        if complete { Ok(()) } else { self.store_encryption_guards().await }
-    }
-
-    /// Writes what the store keeps; held under
-    /// `ClientLocks::encryption_guards_store`, after a load. Until it
-    /// succeeds, every room counts as expected.
-    async fn store_encryption_guards(&self) -> Result<()> {
-        let Some(rooms) = self.with_encryption_guards(|guards| {
-            guards.durable = false;
-            guards.persisted()
-        }) else {
-            return Err(Error::EncryptionStateUnconfirmed);
-        };
-        let rooms: Vec<OwnedRoomId> = rooms.into_iter().collect();
-        #[cfg(test)]
-        if self.locks().encryption_store_fails.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(StoreError::Backend("the store fails, for the test".into()).into());
-        }
-        let value = serde_json::to_vec(&rooms).map_err(StoreError::Json)?;
-        self.state_store().set_custom_value(Self::EXPECTED_ROOM_ENCRYPTION_KEY, value).await?;
-        // Only rooms added under the store's lock count as kept; one taken
-        // out meanwhile is still kept, which only protects it longer.
-        self.with_encryption_guards(|guards| guards.durable = true);
-        Ok(())
-    }
-
-    /// Changed for Dirac: says that this client is about to write the room's
-    /// `m.room.encryption` state event (with the empty state key). Until the
-    /// returned guard is told how the write ended, the room is expected to
-    /// be encrypted (see [`Client::expect_room_encryption`]), and so is it
-    /// in the store before this returns, so that a restart during the write
-    /// finds it; fails, and nothing should be written, if the store cannot
-    /// keep it. Each write is counted on its own, so one that fails does not
-    /// undo another.
-    ///
-    /// - [`EncryptionWriteGuard::succeeded`]: the homeserver took it; the room
-    ///   is expected to be encrypted from now on.
-    /// - [`EncryptionWriteGuard::refused`]: the homeserver answered that it
-    ///   did not take it; nothing more is expected.
-    /// - [`EncryptionWriteGuard::failed`] without a refusal, or dropped: the
-    ///   write may have been taken, so what the homeserver said of the room's
-    ///   encryption before is dropped, and the next send asks again.
-    pub async fn begin_encryption_write(&self, room_id: &RoomId) -> Result<EncryptionWriteGuard> {
-        let _store = self.locks().encryption_guards_store.lock().await;
-        self.load_encryption_guards().await?;
-        self.with_encryption_guards(|guards| {
-            *guards.writes.entry(room_id.to_owned()).or_default() += 1;
-        });
-        let guard = EncryptionWriteGuard {
-            client: self.clone(),
-            room_id: room_id.to_owned(),
-            ended: false,
-        };
-        // On failure, the guard ends as a write that was never sent.
-        if let Err(error) = self.store_encryption_guards().await {
-            let mut guard = guard;
-            guard.end(WriteEnding::Refused);
-            return Err(error);
-        }
-        Ok(guard)
-    }
-
-    /// Changed for Dirac: whether the room is expected to be encrypted:
-    /// [`Client::expect_room_encryption`] holds for it, a write of its
-    /// encryption is on its way ([`Client::begin_encryption_write`]), or the
-    /// store does not hold what is known of these.
-    pub fn expects_room_encryption(&self, room_id: &RoomId) -> bool {
-        self.encryption_guard_reading(room_id).expected
-    }
-
-    /// Changed for Dirac: what the guards say of the room, read at one
-    /// moment.
-    pub(crate) fn encryption_guard_reading(&self, room_id: &RoomId) -> EncryptionGuardReading {
-        self.with_encryption_guards(|guards| EncryptionGuardReading {
-            expected: !guards.durable
-                || guards.expected.contains(room_id)
-                || guards.writes.get(room_id).is_some_and(|count| *count > 0),
-            creating: guards.creates.iter().any(|create| !create.known.contains(room_id)),
-            dropped_at: guards.dropped.get(room_id).copied().unwrap_or(0),
-        })
-        .unwrap_or(EncryptionGuardReading {
-            expected: true,
-            creating: true,
-            dropped_at: u64::MAX,
-        })
-    }
-
-    /// Changed for Dirac: says that this client is creating an encrypted
-    /// room, until the returned guard is dropped or told the room's ID
-    /// ([`EncryptedCreateGuard::created`]).
-    ///
-    /// A homeserver can list the new room, and answer that it is not
-    /// encrypted, before the creation has returned. Meanwhile a send into a
-    /// room that this client did not know when the creation started, which
-    /// the homeserver calls unencrypted, waits until the creation has
-    /// returned and is decided then.
-    pub fn begin_encrypted_create(&self) -> EncryptedCreateGuard {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let known = self.rooms().iter().map(|room| room.room_id().to_owned()).collect();
-        let (done, waiting) = tokio::sync::watch::channel(false);
-        self.with_encryption_guards(|guards| {
-            guards.creates.push(EncryptedCreate { id, known, done: waiting });
-        });
-        EncryptedCreateGuard { client: self.clone(), id, done, created: false }
-    }
-
-    /// Changed for Dirac: forgets what the homeserver said of the room's
-    /// encryption, also an answer still on its way: the next send asks
-    /// again.
-    pub(crate) fn drop_encryption_confirmation(&self, room_id: &RoomId) {
-        self.with_encryption_guards(|guards| guards.drop_confirmation(room_id));
-    }
-
-    /// Changed for Dirac: waits until no encrypted room being created may be
-    /// this one.
-    pub(crate) async fn after_encrypted_creates(&self, room_id: &RoomId) {
-        let waiting: Vec<_> = self
-            .with_encryption_guards(|guards| {
-                guards
-                    .creates
-                    .iter()
-                    .filter(|create| !create.known.contains(room_id))
-                    .map(|create| create.done.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        for mut done in waiting {
-            let _ = done.wait_for(|done| *done).await;
-        }
-    }
-
     /// The [`EventCache`] instance for this [`Client`].
     pub fn event_cache(&self) -> Option<&EventCache> {
         self.inner.event_cache.get()
@@ -4979,227 +4783,6 @@ struct PreJoinRoomInfo {
 }
 
 // The http mocking library is not supported for wasm32
-/// Changed for Dirac: whether an event of a room creation's initial state
-/// turns encryption on: an `m.room.encryption` event with the empty state key
-/// (one that says none is taken as empty). One with another state key is not
-/// the room's encryption.
-pub fn initial_state_turns_encryption_on(event: &Raw<AnyInitialStateEvent>) -> bool {
-    event.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.encryption")
-        && event
-            .get_field::<String>("state_key")
-            .map_or(true, |key| key.unwrap_or_default().is_empty())
-}
-
-/// Changed for Dirac: what this client knows of the rooms it made, or is
-/// making, encrypted (see [`Client::expect_room_encryption`]).
-#[derive(Default)]
-pub(crate) struct EncryptionGuards {
-    /// The rooms expected to be encrypted until their encryption event is
-    /// known here.
-    expected: BTreeSet<OwnedRoomId>,
-    /// By room, how many writes of its encryption state event are on their
-    /// way (see [`Client::begin_encryption_write`]).
-    writes: BTreeMap<OwnedRoomId, usize>,
-    /// The encrypted rooms being created (see
-    /// [`Client::begin_encrypted_create`]).
-    creates: Vec<EncryptedCreate>,
-    /// By room, when what the homeserver said of its encryption was last
-    /// dropped by this client, for events that happen outside the room's
-    /// own state: an answer to a question asked before then is not taken
-    /// (see [`matrix_sdk_base::RoomInfo::encryption_moment`]).
-    dropped: BTreeMap<OwnedRoomId, u64>,
-    /// Whether the store was read.
-    loaded: bool,
-    /// Whether the store holds every room of `expected` and `writes`: false
-    /// until it was read, and from the start of a write of it until that
-    /// succeeds. While false, every room counts as expected.
-    durable: bool,
-}
-
-impl EncryptionGuards {
-    /// What the store keeps: the rooms expected, and those being written.
-    fn persisted(&self) -> BTreeSet<OwnedRoomId> {
-        self.expected.iter().chain(self.writes.keys()).cloned().collect()
-    }
-
-    fn drop_confirmation(&mut self, room_id: &RoomId) {
-        self.dropped.insert(room_id.to_owned(), matrix_sdk_base::RoomInfo::encryption_moment());
-    }
-}
-
-/// Changed for Dirac: what [`EncryptionGuards`] say of one room, read at one
-/// moment.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct EncryptionGuardReading {
-    /// The room is expected to be encrypted, or this client cannot tell.
-    pub expected: bool,
-    /// An encrypted room being created may be this one.
-    pub creating: bool,
-    /// When what the homeserver said of the room's encryption was last
-    /// dropped (0 if never).
-    pub dropped_at: u64,
-}
-
-/// Changed for Dirac: an encrypted room being created, with the rooms the
-/// client knew when it started.
-pub(crate) struct EncryptedCreate {
-    id: u64,
-    known: BTreeSet<OwnedRoomId>,
-    done: tokio::sync::watch::Receiver<bool>,
-}
-
-/// Changed for Dirac: held while this client writes a room's encryption state
-/// event (see [`Client::begin_encryption_write`]).
-#[derive(Debug)]
-pub struct EncryptionWriteGuard {
-    client: Client,
-    room_id: OwnedRoomId,
-    ended: bool,
-}
-
-/// How a write of a room's encryption ended.
-enum WriteEnding {
-    Taken,
-    Refused,
-    Unknown,
-}
-
-impl EncryptionWriteGuard {
-    /// The homeserver took the write: the room is expected to be encrypted
-    /// from now on. The store kept it from the start of the write.
-    pub fn succeeded(mut self) {
-        self.end(WriteEnding::Taken);
-    }
-
-    /// The homeserver answered that it did not take the write.
-    pub async fn refused(mut self) {
-        self.end(WriteEnding::Refused);
-        self.client.store_encryption_guards_logged().await;
-    }
-
-    /// Ends the write as its error says: [`EncryptionWriteGuard::refused`] if
-    /// the homeserver answered with a refusal (a 4xx status), else as if
-    /// dropped (the write may have been taken).
-    pub async fn failed(mut self, error: &Error) {
-        if error.as_client_api_error().is_some_and(|error| error.status_code.is_client_error()) {
-            self.refused().await;
-        } else {
-            self.end(WriteEnding::Unknown);
-            self.client.store_encryption_guards_logged().await;
-        }
-    }
-
-    /// Hands the write over to what follows from how it ended, under the
-    /// guards' one lock, so that no reading finds the room unprotected in
-    /// between.
-    fn end(&mut self, ending: WriteEnding) {
-        if self.ended {
-            return;
-        }
-        self.ended = true;
-        self.client.with_encryption_guards(|guards| {
-            match ending {
-                WriteEnding::Taken => {
-                    guards.expected.insert(self.room_id.clone());
-                }
-                WriteEnding::Refused => {}
-                WriteEnding::Unknown => guards.drop_confirmation(&self.room_id),
-            }
-            if let Some(count) = guards.writes.get_mut(&self.room_id) {
-                *count -= 1;
-                if *count == 0 {
-                    guards.writes.remove(&self.room_id);
-                }
-            }
-        });
-    }
-}
-
-impl Drop for EncryptionWriteGuard {
-    /// Dropped without saying how the write ended: it may have been taken.
-    /// The store keeps the room until it is next written, so a restart
-    /// meanwhile finds it expected.
-    fn drop(&mut self) {
-        self.end(WriteEnding::Unknown);
-    }
-}
-
-impl Client {
-    /// Runs the hook a test set to run once a send decided to go in
-    /// plaintext.
-    #[cfg(test)]
-    pub(crate) async fn run_encryption_decided_hook(&self) {
-        let hook = self.locks().encryption_decided_hook.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook().await;
-        }
-    }
-
-    /// Writes what the store keeps of the guards, logging a failure (every
-    /// room counts as expected until a later write succeeds).
-    async fn store_encryption_guards_logged(&self) {
-        let _store = self.locks().encryption_guards_store.lock().await;
-        if let Err(error) = self.store_encryption_guards().await {
-            warn!(%error, "could not store the rooms expected to be encrypted");
-        }
-    }
-}
-
-/// Changed for Dirac: held while an encrypted room is being created (see
-/// [`Client::begin_encrypted_create`]).
-#[derive(Debug)]
-pub struct EncryptedCreateGuard {
-    client: Client,
-    id: u64,
-    done: tokio::sync::watch::Sender<bool>,
-    created: bool,
-}
-
-impl EncryptedCreateGuard {
-    /// The room was created: it is expected to be encrypted from now on
-    /// ([`Client::expect_room_encryption`]), and the sends waiting for the
-    /// creation are decided. The expectation takes the creation's place
-    /// under the guards' one lock. Fails if the store could not keep it;
-    /// every room counts as expected until it does.
-    pub async fn created(mut self, room_id: &RoomId) -> Result<()> {
-        let _store = self.client.locks().encryption_guards_store.lock().await;
-        let loaded = self.client.load_encryption_guards().await;
-        self.client.with_encryption_guards(|guards| {
-            guards.expected.insert(room_id.to_owned());
-            guards.creates.retain(|create| create.id != self.id);
-        });
-        self.created = true;
-        let _ = self.done.send(true);
-        loaded?;
-        self.client.store_encryption_guards().await
-    }
-}
-
-impl Drop for EncryptedCreateGuard {
-    /// A creation that ended without saying which room it made (it failed,
-    /// or its answer was lost) may have made any room the client came to
-    /// know meanwhile: what the homeserver said of their encryption before
-    /// now is dropped, under the same lock that ends the creation, and they
-    /// are asked again.
-    fn drop(&mut self) {
-        if !self.created {
-            let client = &self.client;
-            client.with_encryption_guards(|guards| {
-                let Some(at) = guards.creates.iter().position(|create| create.id == self.id) else {
-                    return;
-                };
-                let ended = guards.creates.remove(at);
-                for room in client.rooms() {
-                    if !ended.known.contains(room.room_id()) {
-                        guards.drop_confirmation(room.room_id());
-                    }
-                }
-            });
-        }
-        let _ = self.done.send(true);
-    }
-}
-
 #[cfg(all(test, not(target_family = "wasm")))]
 pub(crate) mod tests {
     use std::{
@@ -7621,7 +7204,10 @@ pub(crate) mod tests {
 
         encryption_store_fails(&client, true);
         let decided = room.encryption_state_for_sending().await;
-        assert!(matches!(decided, Err(Error::EncryptionStateUnconfirmed)), "{decided:?}");
+        assert!(
+            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::Storage))),
+            "{decided:?}"
+        );
         assert!(client.expects_room_encryption(room.room_id()));
 
         encryption_store_fails(&client, false);
@@ -7629,10 +7215,10 @@ pub(crate) mod tests {
     }
 
     // Changed for Dirac: when the store cannot keep a room expected to be
-    // encrypted, the caller hears of it, and no room gets anything in
-    // plaintext until the store keeps it.
+    // encrypted, the caller hears of it, the room is held in memory, and the
+    // store gets it once it works again; other rooms are not held by it.
     #[async_test]
-    async fn test_a_store_that_cannot_keep_an_expectation_holds_plaintext_everywhere() {
+    async fn test_a_store_that_cannot_keep_an_expectation_holds_that_room() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room = server.sync_default_joined_room(&client).await;
@@ -7642,20 +7228,77 @@ pub(crate) mod tests {
         encryption_store_fails(&client, true);
         let other = ruma::owned_room_id!("!other:example.org");
         client.expect_room_encryption(&other).await.unwrap_err();
-        let decided = room.encryption_state_for_sending().await;
-        assert!(matches!(decided, Err(Error::EncryptionStateUnconfirmed)), "{decided:?}");
+        assert!(client.expects_room_encryption(&other));
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
 
         encryption_store_fails(&client, false);
         assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
         assert!(client.expects_room_encryption(&other));
-        let kept = client
-            .state_store()
-            .get_custom_value(Client::EXPECTED_ROOM_ENCRYPTION_KEY)
-            .await
-            .unwrap()
-            .unwrap();
-        let kept: Vec<ruma::OwnedRoomId> = serde_json::from_slice(&kept).unwrap();
-        assert_eq!(kept, vec![other]);
+        let key = [b"dirac.room_encryption.".as_slice(), other.as_bytes()].concat();
+        assert!(client.state_store().get_custom_value(&key).await.unwrap().is_some());
+    }
+
+    // Changed for Dirac: an encrypted creation is in the store before its
+    // request goes, or the request does not go; the room it made replaces it
+    // there only once the room's record is written. If that write fails, the
+    // creation stays: after a restart, a room the client did not know when it
+    // started is held, also on a "not found" from the homeserver, until it is
+    // known as encrypted.
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_a_creation_whose_room_was_not_stored_holds_it_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MatrixMockServer::new().await;
+        let room_id = ruma::owned_room_id!("!made:example.org");
+        {
+            let client = server
+                .client_builder()
+                .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+                .build()
+                .await;
+            encryption_store_fails(&client, true);
+            client.begin_encrypted_create().await.unwrap_err();
+            encryption_store_fails(&client, false);
+            let creating = client.begin_encrypted_create().await.unwrap();
+            client.locks().encryption_room_records_fail.store(true, Ordering::SeqCst);
+            creating.created(&room_id).await.unwrap_err();
+        }
+
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+            .build()
+            .await;
+        let room = server.sync_joined_room(&client, room_id.clone()).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        let decided = room.encryption_state_for_sending().await;
+        assert!(
+            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::NotOn))),
+            "{decided:?}"
+        );
+    }
+
+    // Changed for Dirac: a room created encrypted is not created when the
+    // store cannot keep that it is being created.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_an_encrypted_room_is_not_created_unless_the_store_keeps_it() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        // What the store keeps is read; only keeping the creation fails.
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        server.mock_create_room().ok().never().mount().await;
+        encryption_store_fails(&client, true);
+        let mut request = ruma::api::client::room::create_room::v3::Request::new();
+        request.initial_state = vec![
+            ruma::events::InitialStateEvent::with_empty_state_key(
+                ruma::events::room::encryption::RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        client.create_room(request).await.unwrap_err();
     }
 
     // Changed for Dirac: a write of a room's encryption is not sent when the
@@ -7671,9 +7314,8 @@ pub(crate) mod tests {
 
         encryption_store_fails(&client, true);
         room.enable_encryption().await.unwrap_err();
-        // Every room counts as expected until the store keeps what is known
-        // here again, which the next send tries; the write left nothing.
-        assert!(client.expects_room_encryption(room.room_id()));
+        // The write never went, and left the room as it was.
+        assert!(!client.expects_room_encryption(room.room_id()));
         encryption_store_fails(&client, false);
         assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
         assert!(!client.expects_room_encryption(room.room_id()));

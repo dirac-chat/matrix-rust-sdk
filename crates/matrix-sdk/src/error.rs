@@ -323,6 +323,13 @@ pub enum Error {
     #[error("the room's encryption is not confirmed yet")]
     EncryptionStateUnconfirmed,
 
+    /// Changed for Dirac: the room's encryption was being turned on, or the
+    /// room created encrypted, by this client, and it is not known as
+    /// encrypted: nothing was sent. The hold says whether the send queue
+    /// tries again by itself, or what the user can do.
+    #[error("the room's encryption is not on: {0}")]
+    EncryptionHeld(crate::EncryptionHold),
+
     /// Attempting to restore a session after the olm-machine has already been
     /// set up fails
     #[cfg(feature = "e2e-encryption")]

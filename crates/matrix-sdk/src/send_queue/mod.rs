@@ -1326,6 +1326,9 @@ impl RoomSendQueue {
                         // is not confirmed yet; nothing went out, and asking
                         // again later can settle it.
                         crate::Error::EncryptionStateUnconfirmed => true,
+                        // Changed for Dirac: some holds clear by themselves,
+                        // others need the user (see `EncryptionHold`).
+                        crate::Error::EncryptionHeld(hold) => hold.is_recoverable(),
 
                         // As of 2024-06-27, all other error types are considered unrecoverable.
                         _ => false,

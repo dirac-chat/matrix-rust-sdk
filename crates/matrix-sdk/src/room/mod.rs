@@ -179,7 +179,7 @@ use crate::room::futures::SendStateEvent;
 use crate::{
     BaseRoom, Client, Error, HttpResult, Result, RoomState, TransmissionProgress,
     attachment::{AttachmentConfig, AttachmentInfo},
-    client::{EncryptionGuardReading, WeakClient},
+    client::{EncryptionGuardReading, Hold, WeakClient},
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
@@ -1198,6 +1198,9 @@ impl Room {
                     Err(Error::EncryptionStateUnconfirmed) => {
                         matrix_sdk_common::sleep::sleep(PAUSE).await;
                     }
+                    Err(Error::EncryptionHeld(hold)) if hold.is_recoverable() => {
+                        matrix_sdk_common::sleep::sleep(PAUSE).await;
+                    }
                     decided => return decided,
                 }
             }
@@ -1210,13 +1213,14 @@ impl Room {
     async fn decide_encryption_state(&self, always_ask: bool) -> Result<SendingEncryption> {
         /// How long a send waits for an encrypted room being created.
         const CREATE_DEADLINE: Duration = Duration::from_secs(20);
-        /// How many times a decision to send in plaintext that a reading
-        /// taken after it contradicts is made again.
+        /// How many times a decision is made again: after a decision to send
+        /// in plaintext that a reading taken after it contradicts, or after
+        /// finishing a write of the room's encryption that was cut off.
         const ROUNDS: usize = 3;
         for _ in 0..ROUNDS {
-            // What an earlier run expected to be encrypted counts from the
-            // first send on, and the store keeps what is expected here.
-            self.client.encryption_guards_durable().await;
+            // What the store keeps for the room counts from the first send
+            // on, and what it could not keep is tried again.
+            self.client.prepare_encryption_guards(self.room_id()).await;
             let mut decision = self.sending_encryption().0;
             if let Some(encrypted) = decision.filter(|decision| decision.is_encrypted()) {
                 return Ok(self.known_as(encrypted).await);
@@ -1241,7 +1245,10 @@ impl Room {
                     decision = self.sending_encryption().0;
                 }
             }
-            let decision = decision.ok_or(Error::EncryptionStateUnconfirmed)?;
+            let Some(decision) = decision else {
+                self.held_encryption().await?;
+                continue;
+            };
             if decision.is_encrypted() {
                 return Ok(self.known_as(decision).await);
             }
@@ -1261,6 +1268,54 @@ impl Room {
             }
         }
         Err(Error::EncryptionStateUnconfirmed)
+    }
+
+    /// Changed for Dirac: what holds a send to a room that is neither known
+    /// as encrypted nor free to get plaintext. A write of its encryption
+    /// that was cut off is finished here, once the homeserver has just said
+    /// that the room is not encrypted, as the user asked when they began it;
+    /// `Ok` then, to decide again.
+    async fn held_encryption(&self) -> Result<()> {
+        use crate::EncryptionHold;
+        let snapshot = self.inner.encryption_snapshot();
+        let reading = self.client.encryption_guard_reading(self.room_id());
+        let absent = SendingEncryption::confirmed_absent(&snapshot, &reading);
+        match reading.hold {
+            Some(Hold::Storage) => Err(Error::EncryptionHeld(EncryptionHold::Storage)),
+            Some(Hold::Write) if absent => {
+                match Box::pin(self.client.write_room_encryption_again(self)).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        warn!(room_id = %self.room_id(), %error, "could not finish turning encryption on");
+                        let refused = error
+                            .as_client_api_error()
+                            .is_some_and(|error| error.status_code.is_client_error());
+                        Err(Error::EncryptionHeld(if refused {
+                            EncryptionHold::Refused
+                        } else {
+                            EncryptionHold::Finishing
+                        }))
+                    }
+                }
+            }
+            Some(Hold::Unknown | Hold::Created) if absent => {
+                Err(Error::EncryptionHeld(EncryptionHold::NotOn))
+            }
+            _ => Err(Error::EncryptionStateUnconfirmed),
+        }
+    }
+
+    /// Changed for Dirac: turns encryption on in the room on the user's word,
+    /// to release what is held because turning it on was cut off (see
+    /// [`crate::EncryptionHold`]): with what that write asked for if it is
+    /// known, else with the default. Does nothing in a room the homeserver
+    /// says is encrypted already. A refusal keeps what is held.
+    pub async fn finish_encryption(&self) -> Result<()> {
+        if self.latest_encryption_state().await?.is_encrypted() {
+            self.client.room_encryption_known(self.room_id()).await;
+            return Ok(());
+        }
+        Box::pin(self.client.write_room_encryption_again(self)).await
     }
 
     /// Changed for Dirac: a room known here as encrypted is no longer
@@ -2555,9 +2610,15 @@ impl Room {
             // Changed for Dirac: nothing goes out in plaintext from here on
             // until the homeserver confirms the encryption, and a failed write
             // that may have been taken keeps it so.
-            let writing = self.client.begin_encryption_write(self.room_id()).await?;
+            let writing = self
+                .client
+                .begin_encryption_write(
+                    self.room_id(),
+                    serde_json::to_value(&content).map_err(crate::StoreError::Json)?,
+                )
+                .await?;
             match self.send_state_event(content).await {
-                Ok(_) => writing.succeeded(),
+                Ok(_) => writing.succeeded().await,
                 Err(error) => {
                     writing.failed(&error).await;
                     return Err(error);
@@ -5443,15 +5504,27 @@ impl SendingEncryption {
         snapshot: &EncryptionSnapshot,
         reading: &EncryptionGuardReading,
     ) -> Option<Self> {
-        let confirmed = snapshot.confirmed_at.is_some_and(|asked_at| asked_at > reading.dropped_at);
-        let expected = reading.expected;
         match snapshot.state {
             EncryptionState::Encrypted => Some(Self::Encrypted),
             #[cfg(feature = "experimental-encrypted-state-events")]
             EncryptionState::StateEncrypted => Some(Self::StateEncrypted),
-            EncryptionState::NotEncrypted if confirmed && !expected => Some(Self::ConfirmedPlain),
+            EncryptionState::NotEncrypted
+                if Self::confirmed_absent(snapshot, reading) && reading.hold.is_none() =>
+            {
+                Some(Self::ConfirmedPlain)
+            }
             EncryptionState::NotEncrypted | EncryptionState::Unknown => None,
         }
+    }
+
+    /// Whether the homeserver itself said that the room is not encrypted,
+    /// since what this client knew of it last changed.
+    pub(crate) fn confirmed_absent(
+        snapshot: &EncryptionSnapshot,
+        reading: &EncryptionGuardReading,
+    ) -> bool {
+        matches!(snapshot.state, EncryptionState::NotEncrypted)
+            && snapshot.confirmed_at.is_some_and(|asked_at| asked_at > reading.dropped_at)
     }
 }
 
@@ -6522,12 +6595,20 @@ mod tests {
 
         use crate::room::SendingEncryption;
 
-        use crate::client::EncryptionGuardReading;
+        use crate::client::{EncryptionGuardReading, Hold};
 
+        let holds = [
+            None,
+            Some(Hold::Storage),
+            Some(Hold::Expected),
+            Some(Hold::Write),
+            Some(Hold::Unknown),
+            Some(Hold::Created),
+        ];
         for state in 0..3 {
             for confirmed_at in [None, Some(5), Some(10)] {
                 for dropped_at in [0, 7, u64::MAX] {
-                    for expected in [false, true] {
+                    for hold in holds {
                         for creating in [false, true] {
                             let state = match state {
                                 0 => EncryptionState::Encrypted,
@@ -6537,11 +6618,11 @@ mod tests {
                             let encrypted = state.is_encrypted();
                             let plain_state = matches!(state, EncryptionState::NotEncrypted);
                             let snapshot = EncryptionSnapshot { state, confirmed_at };
-                            let reading = EncryptionGuardReading { expected, creating, dropped_at };
+                            let reading = EncryptionGuardReading { hold, creating, dropped_at };
                             let decided = SendingEncryption::from_reading(&snapshot, &reading);
                             let plain = plain_state
                                 && confirmed_at.is_some_and(|at| at > dropped_at)
-                                && !expected;
+                                && hold.is_none();
                             match decided {
                                 Some(SendingEncryption::ConfirmedPlain) => {
                                     assert!(plain, "plain from {snapshot:?} and {reading:?}")
@@ -6590,7 +6671,8 @@ mod tests {
         let writer = client.clone();
         let room_id = room.room_id().to_owned();
         once_decided_plain(&client, move || async move {
-            writer.begin_encryption_write(&room_id).await.unwrap().succeeded();
+            let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+            writer.begin_encryption_write(&room_id, content).await.unwrap().succeeded().await;
         });
         let decided = room.encryption_state_for_sending().await;
         assert!(matches!(decided, Err(crate::Error::EncryptionStateUnconfirmed)), "{decided:?}");
@@ -6610,7 +6692,7 @@ mod tests {
         let creator = client.clone();
         let room_id = room.room_id().to_owned();
         once_decided_plain(&client, move || async move {
-            creator.begin_encrypted_create().created(&room_id).await.unwrap();
+            creator.begin_encrypted_create().await.unwrap().created(&room_id).await.unwrap();
         });
         let decided = room.encryption_state_for_sending().await;
         assert!(matches!(decided, Err(crate::Error::EncryptionStateUnconfirmed)), "{decided:?}");

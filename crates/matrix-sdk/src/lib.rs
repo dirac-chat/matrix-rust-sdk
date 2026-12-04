@@ -82,9 +82,11 @@ pub use client::{
     SessionChange, StoreSizes, SyncApplied, TileServerInfo, ToDeviceMessage, WeakClient,
     sanitize_server_name,
 };
-// Changed for Dirac: held while an encrypted room is being created, and what
-// counts as creating one.
-pub use client::{EncryptedCreateGuard, EncryptionWriteGuard, initial_state_turns_encryption_on};
+// Changed for Dirac: held while an encrypted room is being created, what
+// counts as creating one, and why plaintext is held back.
+pub use client::{
+    EncryptedCreateGuard, EncryptionHold, EncryptionWriteGuard, initial_state_turns_encryption_on,
+};
 pub use error::{
     BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, RefreshTokenError,
     Result, RumaApiError,
