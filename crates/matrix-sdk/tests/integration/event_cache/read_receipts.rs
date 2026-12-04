@@ -1,4 +1,3 @@
-// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -208,63 +207,6 @@ async fn test_unread_count_receipt_only_no_new_message() {
 
     // Only ev3 (after the receipt) is unread now.
     assert_eq!(room.num_unread_messages(), 1);
-}
-
-/// Changed for Dirac: the room is read up to where the read position is on one
-/// of the account's own receipts. A message of the account's own after it
-/// moves the position, and leaves where the room is read up to; a receipt on
-/// that message moves it there.
-#[async_test]
-async fn test_own_read_up_to_follows_receipts_only() {
-    let server = MatrixMockServer::new().await;
-    let client = server.client_builder().build().await;
-
-    let room_id = room_id!("!omelette:fromage.fr");
-    let f = EventFactory::new().room(room_id).sender(User::Bob);
-    let own_user_id = client.user_id().unwrap();
-    let receipt = |event_id| {
-        f.read_receipts()
-            .add(event_id, own_user_id, ReceiptType::Read, ReceiptThread::Unthreaded)
-            .into_event()
-    };
-
-    let room = server.sync_joined_room(&client, room_id).await;
-    let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
-    let (_, mut room_cache_updates) = room_event_cache.subscribe().await.unwrap();
-    assert_eq!(room.own_read_up_to(), None);
-
-    server
-        .sync_room(
-            &client,
-            JoinedRoomBuilder::new(room_id)
-                .add_timeline_event(f.text_msg("ev1").event_id(event_id!("$1")))
-                .add_timeline_event(f.text_msg("ev2").event_id(event_id!("$2")))
-                .add_receipt(receipt(event_id!("$2"))),
-        )
-        .await;
-    assert_let_timeout!(Ok(_) = room_cache_updates.recv());
-    assert_eq!(room.own_read_up_to().as_deref(), Some(event_id!("$2")));
-
-    // The account writes: the position moves onto its message, and the room
-    // stays read up to the receipt.
-    server
-        .sync_room(
-            &client,
-            JoinedRoomBuilder::new(room_id).add_timeline_event(
-                f.text_msg("mine").sender(own_user_id).event_id(event_id!("$3")),
-            ),
-        )
-        .await;
-    assert_let_timeout!(Ok(_) = room_cache_updates.recv());
-    assert_eq!(room.read_receipts().latest_active.unwrap().event_id, "$3");
-    assert_eq!(room.own_read_up_to().as_deref(), Some(event_id!("$2")));
-
-    // A receipt on that message: read up to it.
-    server
-        .sync_room(&client, JoinedRoomBuilder::new(room_id).add_receipt(receipt(event_id!("$3"))))
-        .await;
-    assert_eq!(room.own_read_up_to().as_deref(), Some(event_id!("$3")));
 }
 
 /// Test that a read receipt for an unknown event is stored as pending, and
