@@ -131,6 +131,12 @@ pub async fn update_any_room(
                 );
                 disputed = Some(action);
             }
+            Some(_) if is_new_room => {
+                // A late copy of the leave of a room forgotten here: it stays
+                // forgotten, and its tombstone stays for the next copy.
+                state_store.own_memberships.lock().note_change(room_id);
+                return Ok(None);
+            }
             Some(_) => {}
             None => news = true,
         }

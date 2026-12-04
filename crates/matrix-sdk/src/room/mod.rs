@@ -4406,21 +4406,28 @@ impl Room {
         }
 
         let room_id = self.room_id();
+        let was_direct = self.inner.direct_targets_length() != 0;
 
+        // A sync result that changes the membership while the forget is on its
+        // way may be newer than the forget.
+        let ticket = self.client.own_membership_ticket();
         let request = forget_room::v3::Request::new(room_id.to_owned());
         let _response = self.client.send(request).await?;
 
+        if !self.client.base_client().forget_room_since(room_id, ticket).await? {
+            // Kept as the sync left it, in doubt: it is forgotten once the
+            // homeserver says the account is not in it (see
+            // `Self::settle_own_membership`).
+            return Ok(());
+        }
+
         // If it was a DM, remove the room from the `m.direct` global account
         // data.
-        if self.inner.direct_targets_length() != 0
-            && let Err(e) = self.set_is_direct(false).await
-        {
+        if was_direct && let Err(e) = self.set_is_direct(false).await {
             // It is not important whether we managed to remove the room, it
             // will not have any consequences, so just log the error.
             warn!(?room_id, "failed to remove room from m.direct account data: {e}");
         }
-
-        self.client.base_client().forget_room(room_id).await?;
 
         if let Some(event_cache) = self.client.event_cache() {
             event_cache.forget_room(room_id).await?;
@@ -4442,11 +4449,20 @@ impl Room {
         said: matrix_sdk_base::ServerMembership,
         still_valid: impl FnOnce() -> bool,
     ) -> Result<bool> {
-        Ok(self
+        let settled = self
             .client
             .base_client()
             .settle_own_membership(&self.inner, ticket, said, still_valid)
-            .await?)
+            .await?;
+        // A room the answer forgot goes from the event cache too, as a
+        // forget's does.
+        if settled
+            && self.client.get_room(self.room_id()).is_none()
+            && let Some(event_cache) = self.client.event_cache()
+        {
+            event_cache.forget_room(self.room_id()).await?;
+        }
+        Ok(settled)
     }
 
     fn ensure_room_joined(&self) -> Result<()> {

@@ -13,6 +13,10 @@ room is not brought back by such a response either.
 `BaseClient::process_sliding_sync_sent_at()` takes the time the position was
 first sent; `process_sliding_sync()` takes it as unknown. The answers
 (`BaseClient::room_joined_since()`, `room_left_since()`,
-`room_knocked_since()`) read and write under the sync's lock, and never
-promote a room whose membership the sync changed otherwise after the request
-was sent.
+`room_knocked_since()`) read and write under the sync's lock and always show
+the state the homeserver accepted; when the sync changed the membership
+otherwise after the request was sent, the room is also marked in doubt.
+`BaseClient::forget_room_since()` forgets a room only if its membership did
+not change after the ticket was taken: a new invitation that came meanwhile
+keeps the room, in doubt. A forget is saved before the room is removed, and
+one cut short is finished when the store loads.

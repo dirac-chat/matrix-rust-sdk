@@ -702,6 +702,7 @@ impl BaseClient {
         inviter: Option<OwnedUserId>,
         ticket: Option<MembershipTicket>,
     ) -> Result<Room> {
+        let known = self.state_store.room_exists(room_id);
         let room = self.state_store.get_or_create_room(room_id, expected);
         let previous = room.state();
         let (changed, stamp) = {
@@ -710,19 +711,22 @@ impl BaseClient {
             (changed, own.note_change(room_id))
         };
 
-        if changed && previous == expected {
-            // The sync brought this change before its answer: every response
-            // still to come was put together after it.
-            return Ok(room);
-        }
-        let in_doubt = changed;
+        // The sync changed the membership to something else while the request
+        // was on its way: that change may be newer than this one. The room
+        // shows what the request set meanwhile, since the homeserver took it,
+        // and the homeserver is asked. A sync that brought the same
+        // membership, or the change itself, leaves nothing in doubt; the
+        // change is recorded either way, so that a response sent before it
+        // cannot undo it.
+        let in_doubt = changed && previous != expected;
 
         #[cfg(feature = "e2e-encryption")]
         if let Some(olm_machine) = self.olm_machine().await.as_ref() {
             if expected == RoomState::Joined {
-                // If the room was an invitation, the user has explicitly
-                // accepted an invite (or, in doubt, may have): remember who
-                // invited them.
+                // An inviter is given only when the user explicitly accepted
+                // an invite: remember who invited them, whatever the sync
+                // brought while the join was on its way. A room unknown
+                // before the join had no invite.
                 //
                 // This is somewhat of a workaround for our lack of
                 // cryptographic membership. Later on we will decide if historic
@@ -732,9 +736,7 @@ impl BaseClient {
                 // homeserver could trick us into accepting any historic room
                 // key bundle. A doubt that ends in anything but joined clears
                 // it again.
-                if previous == RoomState::Invited
-                    && let Some(inviter) = inviter
-                {
+                if known && let Some(inviter) = inviter {
                     olm_machine.store().store_room_pending_key_bundle(room_id, &inviter).await?
                 }
             } else if !in_doubt && previous != expected {
@@ -757,17 +759,15 @@ impl BaseClient {
                 debug!(?room_id, ?expected, state = ?previous, "Own membership in doubt");
                 info.membership_doubt.get_or_insert_with(MembershipDoubt::default);
                 reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT;
-            } else {
+            } else if info.membership_doubt.take().is_some() {
                 // This answer is newer than anything a doubt was about.
-                if info.membership_doubt.take().is_some() {
-                    reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT;
-                }
-                if previous != expected {
-                    info.set_state(expected);
-                    info.mark_state_partially_synced();
-                    info.mark_members_missing(); // the own member event changed
-                    reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP;
-                }
+                reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT;
+            }
+            if previous != expected {
+                info.set_state(expected);
+                info.mark_state_partially_synced();
+                info.mark_members_missing(); // the own member event changed
+                reasons |= RoomInfoNotableUpdateReasons::MEMBERSHIP;
             }
             (info, reasons)
         })
@@ -1296,8 +1296,9 @@ impl BaseClient {
     /// room's doubt ([`RoomInfo::membership_doubt`]) and records the answer
     /// as the room's latest own membership change
     /// ([`RoomInfo::membership_action`]), so that a sync response sent before
-    /// it cannot undo it. A room kept only to hold a doubt is forgotten again
-    /// if the account is not in it. A pending acceptance of the room's
+    /// it cannot undo it. A room the homeserver has no membership of, or one
+    /// kept only to hold a doubt that the account is not in, is forgotten
+    /// (again). A pending acceptance of the room's
     /// history keys is cleared unless the answer is joined.
     ///
     /// Changes nothing, and returns `false`, if the account's membership of
@@ -1369,8 +1370,13 @@ impl BaseClient {
             olm_machine.store().clear_room_pending_key_bundle(room_id).await?
         }
 
-        if forgotten && matches!(state, RoomState::Left | RoomState::Banned) {
-            // Forgetting records the change, and keeps the tombstone.
+        if matches!(said, ServerMembership::None)
+            || (forgotten && matches!(state, RoomState::Left | RoomState::Banned))
+        {
+            // The homeserver has the room as forgotten, or it was forgotten
+            // here and the account is not in it: it goes, as a forget, which
+            // records the change and keeps a tombstone. Nothing stays of it,
+            // so nothing says another membership than the homeserver's.
             self.state_store.forget_room_with_guard(&guard, room_id).await?;
             return Ok(true);
         }
@@ -1489,6 +1495,38 @@ impl BaseClient {
         self.state_store.forget_room(room_id).await?;
 
         Ok(())
+    }
+
+    /// [`Self::forget_room`], for the answer to a forget sent after `ticket`
+    /// was taken.
+    ///
+    /// If the sync changed the account's membership of the room while the
+    /// forget was on its way (a new invitation, say), that change may be
+    /// newer than the forget: the room is kept as the sync left it, marked as
+    /// in doubt ([`RoomInfo::membership_doubt`], `forgotten`) for the
+    /// homeserver to be asked, and forgotten once it says the account is not
+    /// in it ([`Self::settle_own_membership`]). Returns whether the room was
+    /// forgotten.
+    ///
+    /// [`RoomInfo::membership_doubt`]: crate::RoomInfo::membership_doubt
+    pub async fn forget_room_since(
+        &self,
+        room_id: &RoomId,
+        ticket: MembershipTicket,
+    ) -> Result<bool> {
+        let guard = self.state_store_lock().lock().await;
+        let changed = self.state_store.own_memberships.lock().changed_since(room_id, ticket);
+        if changed && let Some(room) = self.state_store.room(room_id) {
+            debug!(?room_id, "The sync changed the membership while the room was forgotten");
+            room.update_and_save_room_info_with_store_guard(&guard, |mut info| {
+                info.membership_doubt.get_or_insert_with(MembershipDoubt::default).forgotten = true;
+                (info, RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT)
+            })
+            .await?;
+            return Ok(false);
+        }
+        self.state_store.forget_room_with_guard(&guard, room_id).await?;
+        Ok(true)
     }
 
     /// Get the olm machine.

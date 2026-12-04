@@ -270,7 +270,7 @@ impl BaseStateStore {
     ) -> Result<()> {
         *self.room_load_settings.write().await = room_load_settings.clone();
 
-        let room_infos = self.load_and_migrate_room_infos(room_load_settings).await?;
+        let mut room_infos = self.load_and_migrate_room_infos(room_load_settings).await?;
 
         // The clock of the account's own memberships runs on from every
         // point saved with the rooms and the forgotten rooms.
@@ -286,6 +286,20 @@ impl BaseStateStore {
                 }
             }
         }
+        // A forget cut short between saving its tombstone and removing the
+        // room is finished.
+        let unfinished: Vec<_> = {
+            let own = self.own_memberships.lock();
+            room_infos
+                .iter()
+                .filter(|room_info| own.forget_unfinished(room_info))
+                .map(|room_info| room_info.room_id().to_owned())
+                .collect()
+        };
+        for room_id in &unfinished {
+            self.inner.remove_room(room_id).await?;
+        }
+        room_infos.retain(|room_info| !unfinished.iter().any(|id| id == room_info.room_id()));
 
         let mut rooms = self.rooms.write().unwrap();
 
@@ -456,12 +470,15 @@ impl BaseStateStore {
         guard: &tokio::sync::MutexGuard<'_, ()>,
         room_id: &RoomId,
     ) -> Result<()> {
+        // A sliding sync response put together before the forget must not
+        // bring the room back unasked. The forget is saved before the room
+        // goes: one cut short is finished when the store loads
+        // (`OwnMemberships::forget_unfinished`), never lost.
+        let (tombstone, tombstones) = self.own_memberships.lock().bury(room_id);
+        self.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
+        self.own_memberships.lock().buried(room_id, tombstone);
         self.inner.remove_room_with_guard(guard, room_id).await?;
         self.rooms.write().unwrap().remove(room_id);
-        // A sliding sync response put together before the forget must not
-        // bring the room back unasked.
-        let tombstones = self.own_memberships.lock().bury(room_id);
-        self.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
         Ok(())
     }
 }

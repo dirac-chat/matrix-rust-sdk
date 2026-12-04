@@ -171,6 +171,15 @@ fn since_epoch() -> std::time::Duration {
     SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default()
 }
 
+fn tombstones_blob(tombstones: &BTreeMap<OwnedRoomId, Tombstone>) -> Vec<u8> {
+    let now = since_epoch().as_secs();
+    let kept: BTreeMap<_, _> = tombstones
+        .iter()
+        .filter(|(_, tombstone)| now.saturating_sub(tombstone.at) < TOMBSTONE_SECS)
+        .collect();
+    serde_json::to_vec(&kept).unwrap_or_default()
+}
+
 impl OwnMemberships {
     /// The key the tombstones are saved under in the state store.
     pub(crate) const TOMBSTONES_KEY: &'static [u8] = b"chat.dirac.forgotten_rooms";
@@ -212,30 +221,26 @@ impl OwnMemberships {
             .map(|tombstone| MembershipAction { expected: RoomState::Left, stamp: tombstone.stamp })
     }
 
-    /// Notes that a room was forgotten here now, and returns the tombstones
-    /// to save.
-    pub(crate) fn bury(&mut self, room_id: &RoomId) -> Vec<u8> {
+    /// The forget of a room now: its tombstone, and the tombstones to save
+    /// with it. Taken in by [`Self::buried`] once saved.
+    pub(crate) fn bury(&mut self, room_id: &RoomId) -> (Tombstone, Vec<u8>) {
         let stamp = self.note_change(room_id);
-        self.tombstones
-            .insert(room_id.to_owned(), Tombstone { stamp, at: since_epoch().as_secs() });
-        self.tombstones_blob()
+        let tombstone = Tombstone { stamp, at: since_epoch().as_secs() };
+        let mut tombstones = self.tombstones.clone();
+        tombstones.insert(room_id.to_owned(), tombstone);
+        (tombstone, tombstones_blob(&tombstones))
+    }
+
+    /// Takes in a tombstone of [`Self::bury`], saved.
+    pub(crate) fn buried(&mut self, room_id: &RoomId, tombstone: Tombstone) {
+        self.tombstones.insert(room_id.to_owned(), tombstone);
     }
 
     /// Drops a room's tombstone, when it is back. Returns the tombstones to
     /// save, if there was one.
     pub(crate) fn unbury(&mut self, room_id: &RoomId) -> Option<Vec<u8>> {
         self.tombstones.remove(room_id)?;
-        Some(self.tombstones_blob())
-    }
-
-    fn tombstones_blob(&self) -> Vec<u8> {
-        let now = since_epoch().as_secs();
-        let kept: BTreeMap<_, _> = self
-            .tombstones
-            .iter()
-            .filter(|(_, tombstone)| now.saturating_sub(tombstone.at) < TOMBSTONE_SECS)
-            .collect();
-        serde_json::to_vec(&kept).unwrap_or_default()
+        Some(tombstones_blob(&self.tombstones))
     }
 
     /// Takes in the tombstones saved in the store, but old ones.
@@ -250,6 +255,17 @@ impl OwnMemberships {
                 self.tombstones.insert(room_id, tombstone);
             }
         }
+    }
+
+    /// Whether a room the store still holds was being forgotten when the
+    /// client stopped: its tombstone is saved, and nothing happened to the
+    /// room after it (no doubt held for it, no own change of it since).
+    /// The forget is finished then.
+    pub(crate) fn forget_unfinished(&self, room_info: &crate::RoomInfo) -> bool {
+        self.tombstones.get(room_info.room_id()).is_some_and(|tombstone| {
+            room_info.membership_doubt.is_none()
+                && room_info.membership_action.is_none_or(|action| action.stamp < tombstone.stamp)
+        })
     }
 }
 
@@ -277,7 +293,7 @@ mod tests {
         BaseClient, DmRoomDefinition, RequestedRequiredStates, RoomInfoNotableUpdateReasons,
         RoomState, SessionMeta, ThreadingSupport,
         deserialized_responses::RawAnySyncOrStrippedState,
-        store::{MemoryStore, RoomLoadSettings, StoreConfig},
+        store::{MemoryStore, RoomLoadSettings, StateChanges, StateStore, StoreConfig},
         sync::SyncResponse,
     };
 
@@ -435,7 +451,7 @@ mod tests {
             assert_eq!(state(&client), (RoomState::Joined, DOUBT));
             // The invitation was not taken in.
             assert!(sync.rooms.invited.is_empty());
-            let update = updates.recv().await.unwrap();
+            let update = updates.try_recv().expect("the doubt is notified with the response");
             assert_eq!(update.room_id, hall());
             assert!(update.reasons.contains(RoomInfoNotableUpdateReasons::MEMBERSHIP_DOUBT));
         }
@@ -481,11 +497,12 @@ mod tests {
         process_sent_at(&client, &own_member("$join", "join"), sent).await;
         assert_eq!(state(&client), (RoomState::Joined, None));
         let room = client.get_room(hall()).unwrap();
-        assert!(room.get_member(me()).await.unwrap().is_some());
+        let member = room.get_member(me()).await.unwrap().unwrap();
+        assert_eq!(member.event().event_id().map(|id| id.as_str()), Some("$join"));
     }
 
     #[async_test]
-    async fn test_an_echo_before_the_answer_arms_nothing() {
+    async fn test_an_echo_before_the_answer_still_records_the_join() {
         let client = client().await;
         process(&client, &invitation("@frank:localhost")).await;
         let ticket = client.own_membership_ticket();
@@ -495,13 +512,57 @@ mod tests {
         assert_eq!(state(&client), (RoomState::Joined, None));
         let sent = client.own_membership_ticket();
         client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+        assert_eq!(state(&client), (RoomState::Joined, None));
         let room = client.get_room(hall()).unwrap();
-        assert_eq!(room.clone_info().membership_action(), None);
+        let action = room.clone_info().membership_action().copied();
+        assert_eq!(action.map(|action| action.expected), Some(RoomState::Joined));
 
-        // Every later response was put together after the join: an
-        // invitation in one is a new one.
+        // A response whose request was out before the answer still cannot
+        // undo the join unasked.
         process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        // A later one is news.
+        process(&client, &invitation("@grace:localhost")).await;
         assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_the_same_membership_brought_again_while_joining_is_no_echo() {
+        let client = client().await;
+        // Shown as joined, though the homeserver kicked the account and
+        // invited it again; the user joins again.
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        // An older response brings the old join again while the join is on
+        // its way.
+        process(&client, &own_member("$join", "join")).await;
+        let sent = client.own_membership_ticket();
+        client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+        assert_eq!(state(&client), (RoomState::Joined, None));
+
+        // The response to the request out during the join has the invitation
+        // the homeserver held before it took the join.
+        process_sent_at(&client, &invitation("@frank:localhost"), sent).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+    }
+
+    #[async_test]
+    async fn test_an_accepted_or_declined_invitation_shows_the_answer_while_asked() {
+        for expected in [RoomState::Joined, RoomState::Left] {
+            let client = client().await;
+            process(&client, &invitation("@frank:localhost")).await;
+            let ticket = client.own_membership_ticket();
+            // The invitation comes again while the request is on its way.
+            process(&client, &invitation("@frank:localhost")).await;
+            if expected == RoomState::Joined {
+                client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
+            } else {
+                client.room_left_since(hall(), Some(ticket)).await.unwrap();
+            }
+            // The homeserver took the request: the room shows what it set,
+            // while the homeserver is asked whether the invitation is newer.
+            assert_eq!(state(&client), (expected, DOUBT), "{expected:?}");
+        }
     }
 
     #[async_test]
@@ -517,7 +578,7 @@ mod tests {
         process(&client, &invitation("@grace:localhost")).await;
         assert_eq!(state(&client), (RoomState::Invited, None));
         client.room_joined_since(hall(), None, Some(ticket)).await.unwrap();
-        assert_eq!(state(&client), (RoomState::Invited, DOUBT));
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
         let room = client.get_room(hall()).unwrap();
         let action = *room.clone_info().membership_action().unwrap();
         assert_eq!(action.expected, RoomState::Joined);
@@ -595,6 +656,11 @@ mod tests {
         client.forget_room(hall()).await.unwrap();
         assert!(client.get_room(hall()).is_none());
 
+        // A late copy of the leave changes nothing, and keeps the forget for
+        // the next copy.
+        process_sent_at(&client, &own_member("$leave", "leave"), sent).await;
+        assert!(client.get_room(hall()).is_none());
+
         // The response to the request out before the leave.
         process_sent_at(&client, &own_member("$join", "join"), sent).await;
         assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
@@ -614,6 +680,94 @@ mod tests {
         let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
         assert!(settle(&client, ticket, said).await);
         assert_eq!(state(&client), (RoomState::Invited, None));
+    }
+
+    #[async_test]
+    async fn test_a_forget_overtaken_by_the_sync_keeps_the_room_until_asked() {
+        let client = client().await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+
+        // A new invitation comes while the forget is on its way: it may be
+        // newer than the forget, and stays until the homeserver is asked.
+        let ticket = client.own_membership_ticket();
+        process(&client, &invitation("@grace:localhost")).await;
+        assert!(!client.forget_room_since(hall(), ticket).await.unwrap());
+        assert_eq!(state(&client), (RoomState::Invited, FORGOTTEN));
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(vec![stripped_invite("@grace:localhost")]);
+        assert!(settle(&client, ticket, said).await);
+        assert_eq!(state(&client), (RoomState::Invited, None));
+
+        // Declined, and forgotten while a late copy of the invitation comes:
+        // the room goes once the homeserver says it has the account as left.
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        let ticket = client.own_membership_ticket();
+        process(&client, &invitation("@grace:localhost")).await;
+        assert!(!client.forget_room_since(hall(), ticket).await.unwrap());
+        assert_eq!(state(&client).1, FORGOTTEN);
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Left(None)).await);
+        assert!(client.get_room(hall()).is_none());
+
+        // With nothing in between, the forget goes through.
+        process(&client, &own_member("$leave", "leave")).await;
+        let ticket = client.own_membership_ticket();
+        assert!(client.forget_room_since(hall(), ticket).await.unwrap());
+        assert!(client.get_room(hall()).is_none());
+    }
+
+    #[async_test]
+    async fn test_a_forget_cut_short_is_finished_when_the_store_loads() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        let info = client.get_room(hall()).unwrap().clone_info();
+        client.forget_room(hall()).await.unwrap();
+        // The client stopped once the forget was saved, before the room
+        // went from the store.
+        let mut changes = StateChanges::default();
+        changes.add_room(info);
+        store.save_changes(&changes).await.unwrap();
+        drop(client);
+
+        let client = client_on(store.clone()).await;
+        assert!(client.get_room(hall()).is_none());
+        assert!(store.get_room_infos(&RoomLoadSettings::default()).await.unwrap().is_empty());
+        // And it is still guarded against a late copy of the join.
+        process_sent_at(&client, &own_member("$join", "join"), MembershipTicket::EARLIEST).await;
+        assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
+
+        // A room held for a doubt is no forget cut short.
+        drop(client);
+        let client = client_on(store).await;
+        assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
+    }
+
+    #[async_test]
+    async fn test_no_membership_on_the_homeserver_forgets_the_room() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::None).await);
+        // Nothing stays that says the account joined.
+        assert!(client.get_room(hall()).is_none());
+        assert!(
+            client
+                .state_store()
+                .get_state_event(hall(), StateEventType::RoomMember, ME)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(client);
+        let client = client_on(store).await;
+        assert!(client.get_room(hall()).is_none());
     }
 
     #[async_test]
@@ -748,7 +902,7 @@ mod tests {
         let ticket = client.own_membership_ticket();
         process(&client, &invitation("@frank:localhost")).await;
         client.room_joined_since(hall(), Some(frank.clone()), Some(ticket)).await.unwrap();
-        assert_eq!(state(&client), (RoomState::Invited, DOUBT));
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
         let details = client.get_pending_key_bundle_details_for_room(hall()).await.unwrap();
         assert_eq!(details.map(|details| details.inviter), Some(frank.clone()));
 
@@ -768,6 +922,14 @@ mod tests {
         let said = ServerMembership::Invited(vec![stripped_invite("@frank:localhost")]);
         assert!(settle(&client, ticket, said).await);
         assert!(client.get_pending_key_bundle_details_for_room(hall()).await.unwrap().is_none());
+
+        // The sync brings the join before the join's answer: the acceptance
+        // is recorded all the same.
+        let ticket = client.own_membership_ticket();
+        process(&client, &own_member("$join", "join")).await;
+        client.room_joined_since(hall(), Some(frank.clone()), Some(ticket)).await.unwrap();
+        let details = client.get_pending_key_bundle_details_for_room(hall()).await.unwrap();
+        assert_eq!(details.map(|details| details.inviter), Some(frank));
     }
 
     #[test]
