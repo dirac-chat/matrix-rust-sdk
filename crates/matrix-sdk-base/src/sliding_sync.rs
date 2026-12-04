@@ -185,29 +185,25 @@ impl BaseClient {
                 continue;
             };
             let mut room_info = room_info;
-            // Changed for Dirac: the homeserver's counts, with the read
-            // position they describe: the account's receipts once this
-            // response's are taken in.
-            let given = &room_response.unread_notifications;
-            let receipts = match extensions.receipts.rooms.get(room_id) {
-                Some(raw) => raw.deserialize().ok().map(|event| event.content),
-                None => None,
+            // Changed for Dirac: the homeserver's counts, as the account's
+            // own reads in this response leave them.
+            let own_reads = match extensions.receipts.rooms.get(room_id) {
+                Some(raw) => match raw.deserialize() {
+                    Ok(event) => {
+                        crate::sync::OwnReads::of(
+                            &self.state_store,
+                            room_id,
+                            &user_id,
+                            &event.content,
+                        )
+                        .await
+                    }
+                    Err(_) => Default::default(),
+                },
+                None => Default::default(),
             };
-            let counted = given.highlight_count.is_some() || given.notification_count.is_some();
-            let named = receipts
-                .as_ref()
-                .is_some_and(|content| crate::sync::ReadAt::named_in(content, &user_id));
-            if counted || named {
-                let at = crate::sync::ReadAt::after(
-                    &self.state_store,
-                    room_id,
-                    &user_id,
-                    receipts.as_ref(),
-                )
-                .await?;
-                room_info.update_given_notification_counts(given, &at);
-                room_info.set_own_read_at(at);
-            }
+            room_info
+                .update_given_notification_counts(&room_response.unread_notifications, own_reads);
 
             context.state_changes.add_room(room_info);
 
@@ -231,32 +227,31 @@ impl BaseClient {
             }
         }
 
-        // Changed for Dirac: the account's receipts in the rooms only the
-        // receipts extension names.
+        // Changed for Dirac: a read of the account's own in a room the
+        // response has nothing else of retires the homeserver's counts it
+        // gave before (see `GivenNotificationCounts`).
         for (room_id, raw) in &extensions.receipts.rooms {
             if rooms.contains_key(room_id) {
                 continue;
             }
-            let Some(content) = raw.deserialize().ok().map(|event| event.content) else {
+            let Ok(event) = raw.deserialize() else {
                 continue;
             };
-            if !crate::sync::ReadAt::named_in(&content, &user_id) {
+            let own_reads =
+                crate::sync::OwnReads::of(&self.state_store, room_id, &user_id, &event.content)
+                    .await;
+            if own_reads == Default::default() {
                 continue;
             }
             let Some(room) = self.state_store.room(room_id) else {
                 continue;
             };
-            let at =
-                crate::sync::ReadAt::after(&self.state_store, room_id, &user_id, Some(&content))
-                    .await?;
-            let mut room_info = context
-                .state_changes
-                .room_infos
-                .get(room_id)
-                .cloned()
-                .unwrap_or_else(|| room.clone_info());
-            room_info.set_own_read_at(at);
-            context.state_changes.add_room(room_info);
+            let mut room_info = room.clone_info();
+            let before = room_info.given_notification_counts;
+            room_info.update_given_notification_counts(&Default::default(), own_reads);
+            if room_info.given_notification_counts != before {
+                context.state_changes.add_room(room_info);
+            }
         }
 
         // Handle read receipts and typing notifications independently of the
@@ -671,19 +666,12 @@ mod tests {
         assert_eq!(room.unread_notification_counts().notification_count, 0);
     }
 
-    /// Changed for Dirac: each count the homeserver gives carries the read
-    /// position it describes: the account's own receipts for the room as a
-    /// whole and for its own timeline, those of the same response first,
-    /// those stored before otherwise. A receipt for another thread is not
-    /// one, and a receipt alone moves no count's position. A count once past
-    /// stays past when it is given again at the same position.
+    /// Changed for Dirac: a read receipt of the account's own for the room as
+    /// whole that moves retires what the server gave before, also in a
+    /// response with nothing else of the room; one for a thread only, or one
+    /// sent again on its event, retires nothing.
     #[async_test]
-    async fn test_given_notification_counts_carry_the_read_position_they_describe() {
-        use crate::{
-            read_receipts::{LatestReadReceipt, ReadReceipts},
-            sync::{GivenNotificationCounts, ReadAt},
-        };
-
+    async fn test_given_notification_counts_retire_on_the_accounts_own_read() {
         let client = logged_in_base_client(None).await;
         let room_id = room_id!("!room:example.org");
         let me = client.session_meta().expect("logged in").user_id.to_owned();
@@ -735,118 +723,22 @@ mod tests {
                         )
                         .await
                         .expect("Failed to process receipts");
-                    client.get_room(room_id).expect("found room").given_notification_counts()
+                    let given =
+                        client.get_room(room_id).expect("found room").given_notification_counts();
+                    (given.highlight_count, given.notification_count)
                 }
             };
-        let at = |public: Option<&str>, main_public: Option<&str>| ReadAt {
-            public: public.map(|id| id.try_into().unwrap()),
-            main_public: main_public.map(|id| id.try_into().unwrap()),
-            ..ReadAt::default()
-        };
-        let given = |counts: (u64, u64), read_at: ReadAt| GivenNotificationCounts {
-            highlight_count: Some(counts.0),
-            notification_count: Some(counts.1),
-            highlight_read_at: read_at.clone(),
-            notification_read_at: read_at,
-        };
 
-        assert_eq!(respond(Some((1, 8)), None).await, given((1, 8), ReadAt::default()));
-        // Read on another device: the receipt comes alone, and the counts stay
-        // as they were given, at the position they describe.
-        assert_eq!(respond(None, Some(("$one", None))).await, given((1, 8), ReadAt::default()));
-        let room = client.get_room(room_id).expect("found room");
-        assert_eq!(room.own_read_at(), at(Some("$one"), None));
-        assert_eq!(respond(Some((0, 2)), None).await, given((0, 2), at(Some("$one"), None)));
-        // A thread read is not a position of the room's.
-        assert_eq!(
-            respond(Some((0, 3)), Some(("$two", Some("$root")))).await,
-            given((0, 3), at(Some("$one"), None))
-        );
-        // Counts given with a receipt: at that receipt.
-        assert_eq!(
-            respond(Some((0, 1)), Some(("$three", None))).await,
-            given((0, 1), at(Some("$three"), None))
-        );
-        // A receipt for the room's own timeline.
-        let counts = respond(Some((0, 0)), Some(("$four", Some("main")))).await;
-        assert_eq!(counts, given((0, 0), at(Some("$three"), Some("$four"))));
-
-        // An event of the account's own, where the SDK's position can be,
-        // moves nothing: the homeserver counts from receipts.
-        let mine = ReadReceipts {
-            latest_active: Some(LatestReadReceipt { event_id: "$mine".try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        let now = room.own_read_at();
-        assert_eq!(now, at(Some("$three"), Some("$four")));
-        assert!(!counts.notification_read_at.passed_by(&mine, &now));
-
-        // Read on another device: the receipt comes alone, and once the SDK's
-        // position is on it, the counts given before are past.
-        let kept = respond(None, Some(("$five", None))).await;
-        assert_eq!(kept, counts);
-        let now = room.own_read_at();
-        assert_eq!(now, at(Some("$five"), Some("$four")));
-        let read = ReadReceipts {
-            latest_active: Some(LatestReadReceipt { event_id: "$five".try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        assert!(kept.notification_read_at.passed_by(&read, &now));
-        assert!(kept.highlight_read_at.passed_by(&read, &now));
-        // Counted again from there: current.
-        let counts = respond(Some((0, 4)), None).await;
-        assert!(!counts.notification_read_at.passed_by(&read, &now));
-        assert!(!counts.highlight_read_at.passed_by(&read, &now));
-    }
-
-    /// Changed for Dirac: a count is past once the SDK's read position is on
-    /// one of the account's receipts now and on none of the receipts it was
-    /// given at: a public receipt behind a private one moves nothing, an event
-    /// of the account's own moves nothing, and while the SDK waits for one of
-    /// their events nothing can be told.
-    #[test]
-    fn test_read_at_passed_by_goes_by_the_sdks_read_position() {
-        use crate::{
-            read_receipts::{LatestReadReceipt, ReadReceipts},
-            sync::ReadAt,
-        };
-
-        let at = ReadAt {
-            public: Some("$public".try_into().unwrap()),
-            private: Some("$private".try_into().unwrap()),
-            ..ReadAt::default()
-        };
-        let on = |event_id: Option<&str>| ReadReceipts {
-            latest_active: event_id
-                .map(|id| LatestReadReceipt { event_id: id.try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        let now = at.clone();
-        // No position known: nothing moved.
-        assert!(!at.passed_by(&on(None), &now));
-        // The private receipt is ahead and the position is on it; a public
-        // receipt that moves but stays behind leaves it there.
-        assert!(!at.passed_by(&on(Some("$private")), &now));
-        assert!(!at.passed_by(&on(Some("$public")), &now));
-        // The account's own message, newer than both: no receipt moved.
-        assert!(!at.passed_by(&on(Some("$mine")), &now));
-        // The private receipt moves past both.
-        let later = ReadAt { private: Some("$later".try_into().unwrap()), ..at.clone() };
-        assert!(at.passed_by(&on(Some("$later")), &later));
-        // Past both, unless the SDK still waits for one of their events.
-        let mut waiting = on(Some("$later"));
-        waiting.pending.push("$private".try_into().unwrap());
-        assert!(!at.passed_by(&waiting, &later));
-
-        // Given before any receipt: nothing to go by, and the account's own
-        // join, where the position is, is no receipt.
-        let none = ReadAt::default();
-        assert!(!none.passed_by(&on(None), &none));
-        assert!(!none.passed_by(&on(Some("$my-join")), &none));
-        // A receipt comes, and the position is on it.
-        let read = ReadAt { public: Some("$read".try_into().unwrap()), ..ReadAt::default() };
-        assert!(!none.passed_by(&on(Some("$my-join")), &read));
-        assert!(none.passed_by(&on(Some("$read")), &read));
+        assert_eq!(respond(Some((1, 8)), None).await, (Some(1), Some(8)));
+        // Read on another device: the receipt comes alone.
+        assert_eq!(respond(None, Some(("$one", None))).await, (None, None));
+        assert_eq!(respond(Some((0, 2)), None).await, (Some(0), Some(2)));
+        // The same receipt again moves nothing.
+        assert_eq!(respond(None, Some(("$one", None))).await, (Some(0), Some(2)));
+        // A thread read: the counts stay.
+        assert_eq!(respond(None, Some(("$two", Some("$root")))).await, (Some(0), Some(2)));
+        // Counts given with a receipt that moves: the counts are new.
+        assert_eq!(respond(Some((0, 1)), Some(("$three", None))).await, (Some(0), Some(1)));
     }
 
     #[async_test]

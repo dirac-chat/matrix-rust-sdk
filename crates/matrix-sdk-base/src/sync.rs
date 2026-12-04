@@ -214,25 +214,18 @@ impl From<RumaUnreadNotificationsCount> for UnreadNotificationsCount {
 /// nothing of it, and a given zero is a zero: unlike
 /// [`UnreadNotificationsCount`], which takes a field left out as a zero.
 ///
-/// Each field keeps the read position it describes ([`ReadAt`]): the
-/// account's own read receipts for the room as a whole as they stood once
-/// the response that gave it was taken in. A reader retires a field once the
-/// room's effective read position has moved past that (see
-/// [`ReadAt::passed_by`]); the field stays as given, so a later response that
-/// leaves it out does not bring it back, and only a response that gives it
-/// again, with its own position, does.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+/// A read receipt of the account's own for the room as a whole that moves,
+/// in a response that leaves a field out, retires that field: it is `None`
+/// again until the homeserver gives it anew, since what it counted was
+/// counted from where the room was read before. A receipt for one thread
+/// only retires nothing: the count covers the other threads and the room's
+/// own timeline too.
+#[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GivenNotificationCounts {
     /// The number of unread notifications with the highlight flag set.
     pub highlight_count: Option<u64>,
     /// The number of unread notifications.
     pub notification_count: Option<u64>,
-    /// The read position [`Self::highlight_count`] describes.
-    #[serde(default, skip_serializing_if = "ReadAt::is_none")]
-    pub highlight_read_at: ReadAt,
-    /// The read position [`Self::notification_count`] describes.
-    #[serde(default, skip_serializing_if = "ReadAt::is_none")]
-    pub notification_read_at: ReadAt,
 }
 
 impl GivenNotificationCounts {
@@ -241,152 +234,92 @@ impl GivenNotificationCounts {
         self.highlight_count.is_none() && self.notification_count.is_none()
     }
 
-    /// Takes in the fields a response gives, each with the read position
-    /// `at` it describes, and keeps the others.
-    pub(crate) fn take_given(&mut self, given: &RumaUnreadNotificationsCount, at: &ReadAt) {
+    /// Takes in the fields a response gives, and keeps the others, but for
+    /// those the account's own reads in the same response retire.
+    pub(crate) fn take_given(&mut self, given: &RumaUnreadNotificationsCount, reads: OwnReads) {
+        if reads.room {
+            self.highlight_count = None;
+            self.notification_count = None;
+        }
         if let Some(count) = given.highlight_count {
             self.highlight_count = Some(count.into());
-            self.highlight_read_at = at.clone();
         }
         if let Some(count) = given.notification_count {
             self.notification_count = Some(count.into());
-            self.notification_read_at = at.clone();
         }
     }
 }
 
-/// Changed for Dirac: a read position as the homeserver counts from it: the
-/// account's own read receipts (public and private) for the room as a whole,
-/// and those for the room's own timeline (`main`), which read its events as
-/// well. A receipt for another thread is not one. The SDK's read position
-/// ([`crate::read_receipts::ReadReceipts::latest_active`]) goes by the same
-/// receipts.
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-pub struct ReadAt {
-    /// The event the public receipt (`m.read`) is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub public: Option<OwnedEventId>,
-    /// The event the private receipt (`m.read.private`) is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub private: Option<OwnedEventId>,
-    /// The event the public receipt for the room's own timeline is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub main_public: Option<OwnedEventId>,
-    /// The event the private receipt for the room's own timeline is on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub main_private: Option<OwnedEventId>,
+/// Changed for Dirac: whether a response moves one of the account's own read
+/// receipts (public or private) for a room as a whole. A receipt for one
+/// thread or for the room's own timeline only (`main`) does not count. A
+/// receipt sent again on the event it was on already (a sliding sync
+/// session that starts over sends them all again) moves nothing.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnReads {
+    /// A receipt for the room as a whole moved.
+    pub room: bool,
 }
 
-impl ReadAt {
-    /// Whether neither receipt is known.
-    pub fn is_none(&self) -> bool {
-        self.slots().iter().all(|slot| slot.is_none())
-    }
-
-    /// Whether `event_id` is one of the receipts' events.
-    pub fn is_at(&self, event_id: &ruma::EventId) -> bool {
-        self.slots().iter().any(|slot| slot.as_deref() == Some(event_id))
-    }
-
-    fn slots(&self) -> [&Option<OwnedEventId>; 4] {
-        [&self.public, &self.private, &self.main_public, &self.main_private]
-    }
-
-    /// Whether the room's read position has moved past this one: the
-    /// position the SDK counts from
-    /// ([`crate::read_receipts::ReadReceipts::latest_active`], which only
-    /// moves forward over the events it holds) is on one of the receipts the
-    /// account has `now` ([`crate::Room::own_read_at`]), and on none of these.
-    /// A receipt that goes back, or one behind another (a public receipt
-    /// behind a private one), leaves the position where it was and moves
-    /// nothing. While the SDK still waits for the event of one of these
-    /// receipts ([`crate::read_receipts::ReadReceipts::pending`]), nothing can
-    /// be told, and nothing counts as moved; without a position, nothing has
-    /// moved either.
-    ///
-    /// The account's own latest event, where the SDK's position can be too,
-    /// moves nothing here: the SDK finds it as history comes in, long after
-    /// it was written, and the homeserver counts from receipts only, giving
-    /// new counts when the room changes.
-    pub fn passed_by(&self, receipts: &crate::read_receipts::ReadReceipts, now: &ReadAt) -> bool {
-        let Some(effective) = &receipts.latest_active else {
-            return false;
-        };
-        if receipts.pending.iter().any(|pending| self.is_at(pending)) {
-            return false;
-        }
-        now.is_at(&effective.event_id) && !self.is_at(&effective.event_id)
-    }
-
-    /// Whether `content` holds a receipt of `user_id`'s that is one of these.
-    pub(crate) fn named_in(
-        content: &ruma::events::receipt::ReceiptEventContent,
-        user_id: &ruma::UserId,
-    ) -> bool {
-        use ruma::events::receipt::{ReceiptThread, ReceiptType};
-
-        content.values().any(|receipts| {
-            [ReceiptType::Read, ReceiptType::ReadPrivate].iter().any(|receipt_type| {
-                receipts.get(receipt_type).and_then(|users| users.get(user_id)).is_some_and(
-                    |receipt| {
-                        matches!(receipt.thread, ReceiptThread::Unthreaded | ReceiptThread::Main)
-                    },
-                )
-            })
-        })
-    }
-
-    /// The read position once a response's receipts are taken in, as the
-    /// store takes them: those of `content` (the last receipt event of the
-    /// response for the room; the store keeps only that one), and for a type
-    /// it does not have, the receipt stored before.
-    pub(crate) async fn after(
+impl OwnReads {
+    /// The account's reads that `content`, a receipt event of a response for
+    /// the room, moves, against the receipts in `store` before the response.
+    pub(crate) async fn of(
         store: &crate::store::BaseStateStore,
         room_id: &ruma::RoomId,
         user_id: &ruma::UserId,
-        content: Option<&ruma::events::receipt::ReceiptEventContent>,
-    ) -> crate::store::Result<Self> {
+        content: &ruma::events::receipt::ReceiptEventContent,
+    ) -> Self {
         use ruma::events::receipt::{ReceiptThread, ReceiptType};
 
         use crate::store::StateStore as _;
 
-        let mut at = Self::default();
-        for (receipt_type, thread, slot) in [
-            (ReceiptType::Read, ReceiptThread::Unthreaded, &mut at.public),
-            (ReceiptType::ReadPrivate, ReceiptThread::Unthreaded, &mut at.private),
-            (ReceiptType::Read, ReceiptThread::Main, &mut at.main_public),
-            (ReceiptType::ReadPrivate, ReceiptThread::Main, &mut at.main_private),
-        ] {
-            if let Some(content) = content {
-                for (event_id, receipts) in content.iter() {
-                    let own = receipts
-                        .get(&receipt_type)
-                        .and_then(|users| users.get(user_id))
-                        .is_some_and(|receipt| receipt.thread == thread);
-                    if own {
-                        *slot = Some(event_id.clone());
-                    }
+        let mut reads = Self::default();
+        for (event_id, receipts) in content.iter() {
+            for (receipt_type, users) in receipts {
+                if !matches!(receipt_type, ReceiptType::Read | ReceiptType::ReadPrivate) {
+                    continue;
                 }
-            }
-            if slot.is_none() {
-                *slot = store
-                    .get_user_room_receipt_event(room_id, receipt_type, &thread, user_id)
-                    .await?
-                    .map(|(event_id, _)| event_id);
+                let Some(receipt) = users.get(user_id) else {
+                    continue;
+                };
+                if receipt.thread != ReceiptThread::Unthreaded {
+                    continue;
+                }
+                let before = store
+                    .get_user_room_receipt_event(
+                        room_id,
+                        receipt_type.clone(),
+                        &receipt.thread,
+                        user_id,
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                if before.is_some_and(|(before, _)| before == *event_id) {
+                    continue;
+                }
+                reads.room = true;
             }
         }
-        Ok(at)
+        reads
     }
 
-    /// The receipts of a room's ephemeral events of a sync v2 response, as
-    /// the store takes them in: the last receipt event among them.
-    pub(crate) fn last_receipts(
+    /// The account's reads that a room's ephemeral events of a response move.
+    pub(crate) async fn of_ephemeral(
+        store: &crate::store::BaseStateStore,
+        room_id: &ruma::RoomId,
+        user_id: &ruma::UserId,
         events: &[Raw<AnySyncEphemeralRoomEvent>],
-    ) -> Option<ruma::events::receipt::ReceiptEventContent> {
-        events.iter().rev().find_map(|raw| match raw.deserialize() {
-            Ok(AnySyncEphemeralRoomEvent::Receipt(event)) => Some(event.content),
-            _ => None,
-        })
+    ) -> Self {
+        let mut reads = Self::default();
+        for raw in events {
+            if let Ok(AnySyncEphemeralRoomEvent::Receipt(event)) = raw.deserialize() {
+                let more = Self::of(store, room_id, user_id, &event.content).await;
+                reads.room |= more.room;
+            }
+        }
+        reads
     }
 }
 

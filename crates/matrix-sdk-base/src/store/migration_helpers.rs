@@ -106,7 +106,6 @@ impl RoomInfoV1 {
             room_state: room_type,
             notification_counts,
             given_notification_counts: Default::default(),
-            own_read_at: Default::default(),
             summary,
             members_synced,
             last_prev_batch,
