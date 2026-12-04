@@ -563,14 +563,14 @@ impl Client {
             .with_encryption_guards(|guards| {
                 let before = guards.rooms.get(room_id).and_then(|kept| kept.intent.clone());
                 *guards.writes.entry(room_id.to_owned()).or_default() += 1;
-                guards.set(room_id, Some(Intent::Write { content }));
+                guards.set(room_id, Some(Intent::Write { content: content.clone() }));
                 before
             })
             .flatten();
         let guard = EncryptionWriteGuard {
             client: self.clone(),
             room_id: room_id.to_owned(),
-            forget_on_refusal: before.is_none(),
+            forget_on_refusal: before.is_none().then_some(Intent::Write { content }),
             ended: false,
         };
         if let Err(error) = self.store_room_intent(room_id).await {
@@ -730,9 +730,10 @@ impl EncryptionGuards {
 pub struct EncryptionWriteGuard {
     client: Client,
     room_id: OwnedRoomId,
-    /// A refusal forgets the write: it is the first, and the room had no
-    /// record before it.
-    forget_on_refusal: bool,
+    /// What this write recorded, if a refusal forgets it: it is the first,
+    /// and the room had no record before it. Only that record is forgotten:
+    /// not what another write, taken meanwhile, recorded after it.
+    forget_on_refusal: Option<Intent>,
     ended: bool,
 }
 
@@ -773,13 +774,15 @@ impl EncryptionWriteGuard {
         self.ended = true;
         let client = self.client.clone();
         let _store = client.locks().encryption_guards_store.lock().await;
-        let forget = refused && self.forget_on_refusal;
+        let recorded = self.forget_on_refusal.take();
         let forgotten = client
             .with_encryption_guards(|guards| {
                 guards.end_write(&self.room_id);
                 if refused {
-                    let forget = forget
-                        && !guards.writes.contains_key(&self.room_id)
+                    let forget = recorded.is_some_and(|recorded| {
+                        guards.rooms.get(&self.room_id).and_then(|kept| kept.intent.as_ref())
+                            == Some(&recorded)
+                    }) && !guards.writes.contains_key(&self.room_id)
                         && !guards.interrupted.contains(&self.room_id);
                     if forget {
                         guards.set(&self.room_id, None);

@@ -1153,6 +1153,15 @@ async fn test_a_failed_encryption_write_keeps_the_room_protected() {
     taken.succeeded().await;
     refused.refused().await;
     assert!(client.expects_room_encryption(&room_id));
+
+    // Two writes at once, and the first is refused after the second was
+    // taken: the refusal forgets only what it recorded, not the second.
+    let other = room_id!("!other:example.org");
+    let refused = client.begin_encryption_write(other, megolm()).await.unwrap();
+    let taken = client.begin_encryption_write(other, megolm()).await.unwrap();
+    taken.succeeded().await;
+    refused.refused().await;
+    assert!(client.expects_room_encryption(other));
 }
 
 // Changed for Dirac: a room created with encryption requested in its initial
