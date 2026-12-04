@@ -3140,3 +3140,55 @@ async fn test_a_send_naming_a_parent_delay_is_refused() {
         "{msg:?}"
     );
 }
+
+/// Changed for Dirac: a widget that leaves the driver's notifications
+/// unanswered never makes a later one be dropped: new events beyond the
+/// number of requests the driver keeps waiting all come, and the state update
+/// after them too.
+#[async_test]
+async fn test_unanswered_notifications_never_drop_a_state_update() {
+    let (client, mock_server, driver_handle) = run_test_driver(false, false).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc2762.receive.event:m.room.message#m.text",
+            "org.matrix.msc2762.receive.state_event:m.room.name#",
+        ]),
+    )
+    .await;
+    assert_state_synced(&driver_handle, json!([])).await;
+
+    let f = EventFactory::new().default_room();
+    mock_server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            let mut room = JoinedRoomBuilder::default();
+            for n in 0..20 {
+                room = room.add_timeline_event(f.text_msg(format!("message {n}")).sender(User::Alice));
+            }
+            sync_builder.add_joined_room(room);
+        })
+        .await;
+    // None of them is answered.
+    for n in 0..20 {
+        let msg = recv_message(&driver_handle).await;
+        assert_eq!(msg["action"], "send_event", "message {n}");
+    }
+
+    let name: Raw<AnySyncStateEvent> = f.room_name("a new name").sender(User::Bob).into();
+    mock_server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_joined_room(
+                JoinedRoomBuilder::default()
+                    .add_timeline_event(name.clone().cast())
+                    .add_state_event(name),
+            );
+        })
+        .await;
+    let first = recv_message(&driver_handle).await;
+    let second = recv_message(&driver_handle).await;
+    let update = if first["action"] == "update_state" { first } else { second };
+    assert_eq!(update["action"], "update_state");
+    assert_eq!(update["data"]["state"][0]["content"]["name"], "a new name");
+}

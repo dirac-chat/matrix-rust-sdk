@@ -229,9 +229,7 @@ impl WidgetMachine {
                 };
 
                 if capabilities.allow_reading(&event_raw) {
-                    self.send_to_widget_request(NotifyNewMatrixEvent(event_raw))
-                        .map(|(_request, action)| vec![action])
-                        .unwrap_or_default()
+                    vec![self.send_to_widget_notification(NotifyNewMatrixEvent(event_raw))]
                 } else {
                     vec![]
                 }
@@ -243,9 +241,7 @@ impl WidgetMachine {
                 };
 
                 if capabilities.allow_reading(&to_device_raw) {
-                    self.send_to_widget_request(NotifyNewToDeviceMessage(to_device_raw))
-                        .map(|(_request, action)| vec![action])
-                        .unwrap_or_default()
+                    vec![self.send_to_widget_notification(NotifyNewToDeviceMessage(to_device_raw))]
                 } else {
                     vec![]
                 }
@@ -783,8 +779,33 @@ impl WidgetMachine {
     /// Sends a [`NotifyStateUpdate`] action to the widget. The `events`
     /// indicate which room state entries (may) have changed.
     fn send_state_update(&mut self, events: Vec<Raw<AnyStateEvent>>) -> Option<Action> {
-        self.send_to_widget_request(NotifyStateUpdate { state: events })
-            .map(|(_request, action)| action)
+        Some(self.send_to_widget_notification(NotifyStateUpdate { state: events }))
+    }
+
+    /// Changed for Dirac: sends a request to the widget whose answer nothing
+    /// waits for (a new event, a to-device message, a state update), without
+    /// a place among the requests that wait for one: a widget slow to answer
+    /// them, or that never does, can never make a later one be dropped. Its
+    /// answer, if any, is not matched to anything.
+    fn send_to_widget_notification<T: ToWidgetRequest>(&mut self, to_widget_request: T) -> Action {
+        #[derive(Serialize)]
+        #[serde(tag = "api", rename = "toWidget", rename_all = "camelCase")]
+        struct ToWidgetRequestSerdeHelper<'a, T> {
+            widget_id: &'a str,
+            request_id: Uuid,
+            action: &'static str,
+            data: T,
+        }
+
+        let full_request = ToWidgetRequestSerdeHelper {
+            widget_id: &self.widget_id,
+            request_id: Uuid::new_v4(),
+            action: T::ACTION,
+            data: to_widget_request,
+        };
+        Action::SendToWidget(
+            serde_json::to_string(&full_request).expect("Failed to serialize request"),
+        )
     }
 
     /// Processes a response to one of the read state requests sent to the
