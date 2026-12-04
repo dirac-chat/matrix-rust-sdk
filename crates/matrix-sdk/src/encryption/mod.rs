@@ -2727,18 +2727,31 @@ impl Encryption {
 
     /// Query the user's own device keys, if, and only if, we didn't have their
     /// identity in the first place.
+    ///
+    /// Changed for Dirac: the `OlmMachine` is read only for as long as each
+    /// step needs it. Held across the steps, which read it again, the first
+    /// read and a new machine waiting to be put in place waited for each
+    /// other for good: the second read queues behind the writer.
     async fn ensure_initial_key_query(&self) -> Result<()> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let user_id = self.own_user_id().await?;
 
-        let user_id = olm_machine.user_id();
-
-        if self.client.encryption().get_user_identity(user_id).await?.is_none() {
-            let (request_id, request) = olm_machine.query_keys_for_users([olm_machine.user_id()]);
+        if self.client.encryption().get_user_identity(&user_id).await?.is_none() {
+            let (request_id, request) = {
+                let olm_machine = self.client.olm_machine().await;
+                let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+                olm_machine.query_keys_for_users([&*user_id])
+            };
             self.client.keys_query(&request_id, request.device_keys).await?;
         }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: our user ID, from the `OlmMachine`, which is let go
+    /// of at once.
+    async fn own_user_id(&self) -> Result<OwnedUserId> {
+        let olm_machine = self.client.olm_machine().await;
+        Ok(olm_machine.as_ref().ok_or(Error::NoOlmMachine)?.user_id().to_owned())
     }
 
     /// Create and upload a new cross signing identity, if that has not been
@@ -2793,13 +2806,13 @@ impl Encryption {
         &self,
         auth_data: Option<AuthData>,
     ) -> Result<()> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-        let user_id = olm_machine.user_id();
+        // Changed for Dirac: the `OlmMachine` is not held across the steps,
+        // which read it again (see `ensure_initial_key_query`).
+        let user_id = self.own_user_id().await?;
 
         self.ensure_initial_key_query().await?;
 
-        if self.client.encryption().get_user_identity(user_id).await?.is_none() {
+        if self.client.encryption().get_user_identity(&user_id).await?.is_none() {
             self.bootstrap_cross_signing(auth_data).await?;
         }
 
@@ -3886,6 +3899,59 @@ mod tests {
             .unwrap()
             .expect("the export failed");
         assert!(exported.starts_with("-----BEGIN MEGOLM SESSION DATA-----"));
+    }
+
+    /// Changed for Dirac: bootstrapping cross-signing does not hold the
+    /// `OlmMachine` across its key query. A new machine asked for while the
+    /// query is out (a new crypto store generation, after a reload) is put
+    /// in place, and the bootstrap, which reads the machine again once the
+    /// answer is in, goes on instead of waiting behind it for good.
+    #[async_test]
+    async fn test_cross_signing_bootstrap_does_not_block_a_new_machine() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "device_keys": {}, "failures": {} }))
+                    .set_delay(std::time::Duration::from_secs(3)),
+            )
+            .mount(&server)
+            .await;
+
+        let bootstrapping = client.clone();
+        let bootstrap = tokio::spawn(async move {
+            bootstrapping.encryption().bootstrap_cross_signing_if_needed(None).await
+        });
+        let queried = async {
+            let asked = || async {
+                let requests = server.received_requests().await.unwrap_or_default();
+                requests.iter().any(|r| r.url.path().ends_with("keys/query"))
+            };
+            while !asked().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), queried)
+            .await
+            .expect("the bootstrap never queried our keys");
+        assert!(!bootstrap.is_finished(), "the key query was answered too early for this test");
+
+        let regenerating = client.clone();
+        let regenerate =
+            tokio::spawn(async move { regenerating.base_client().regenerate_olm(None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), regenerate)
+            .await
+            .expect("the new machine waited for the bootstrap, which waits for it")
+            .unwrap()
+            .expect("the OlmMachine could not be regenerated");
+        // The bootstrap itself fails further on, against this server: what
+        // matters is that it ends.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), bootstrap)
+            .await
+            .expect("the bootstrap waited behind the new machine for good");
     }
 
     #[async_test]
