@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -82,6 +83,7 @@ use crate::{
         algorithms::rfind_event_by_item_id,
         controller::decryption_retry_task::compute_redecryption_candidates,
         date_dividers::DateDividerAdjuster,
+        event_handler::ReactionShortcode,
         event_item::TimelineItemHandle,
         tasks::{event_focused_task, pinned_events_task, thread_updates_task},
     },
@@ -933,11 +935,15 @@ impl<P: RoomDataProvider> TimelineController<P> {
     }
 
     /// Creates the local echo for an event we're sending.
+    ///
+    /// Changed for Dirac: given the shortcode a reaction's content gives its
+    /// key.
     #[instrument(skip_all)]
     pub(super) async fn handle_local_event(
         &self,
         txn_id: OwnedTransactionId,
         content: AnyMessageLikeEventContent,
+        reaction_shortcode: Option<String>,
         send_handle: Option<SendHandle>,
     ) {
         let sender = self.room_data_provider.own_user_id().to_owned();
@@ -947,7 +953,15 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
         let mut state = self.state.write().await;
         state
-            .handle_local_event(sender, profile, date_divider_mode, txn_id, send_handle, content)
+            .handle_local_event(
+                sender,
+                profile,
+                date_divider_mode,
+                txn_id,
+                send_handle,
+                content,
+                reaction_shortcode,
+            )
             .await;
     }
 
@@ -1333,9 +1347,25 @@ impl<P: RoomDataProvider> TimelineController<P> {
                         return;
                     }
                 };
+                let reaction_shortcode = matches!(content, AnyMessageLikeEventContent::Reaction(_))
+                    .then(|| {
+                        serialized_event
+                            .clone()
+                            .into_raw()
+                            .0
+                            .deserialize_as_unchecked::<ReactionShortcode>()
+                            .ok()?
+                            .into_shortcode()
+                    })
+                    .flatten();
 
-                self.handle_local_event(echo.transaction_id.clone(), content, Some(send_handle))
-                    .await;
+                self.handle_local_event(
+                    echo.transaction_id.clone(),
+                    content,
+                    reaction_shortcode,
+                    Some(send_handle),
+                )
+                .await;
 
                 if let Some(send_error) = send_error {
                     self.update_event_send_state(
@@ -1400,6 +1430,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
                 key: reaction_key.clone(),
                 sender: self.room_data_provider.own_user_id().to_owned(),
                 timestamp: MilliSecondsSinceUnixEpoch::now(),
+                // A reaction to a local echo is sent without extra content.
                 shortcode: None,
             },
             Some(send_handle),

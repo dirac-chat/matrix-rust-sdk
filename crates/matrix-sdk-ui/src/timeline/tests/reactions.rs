@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,11 +21,11 @@ use futures_util::{FutureExt as _, StreamExt as _};
 use imbl::vector;
 use matrix_sdk::{assert_next_matches_with_timeout, send_queue::RoomSendQueueUpdate};
 use matrix_sdk_base::store::QueueWedgeError;
-use matrix_sdk_test::{User, async_test};
+use matrix_sdk_test::{User, async_test, sync_timeline_event};
 use ruma::{
-    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, event_id,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, TransactionId, event_id,
     events::{AnyMessageLikeEventContent, reaction::ReactionEventContent, relation::Annotation},
-    owned_event_id, server_name, uint,
+    owned_event_id, server_name, uint, user_id,
 };
 use strass::assert_let;
 use stream_assert::{assert_next_matches, assert_pending};
@@ -595,4 +596,83 @@ async fn test_a_custom_emoji_reaction_keeps_its_shortcode() {
         .unwrap();
     let by_sender = message.reactions().get("mxc://example.org/party").unwrap();
     assert_eq!(by_sender.values().next().unwrap().shortcode.as_deref(), Some("party"));
+}
+
+#[async_test]
+async fn test_reactions_keep_the_shortcode_of_their_key() {
+    let timeline = TestTimeline::new().await;
+    let mut stream = timeline.subscribe_events().await;
+    let f = &timeline.factory;
+
+    let event_id = owned_event_id!("$1");
+    timeline.handle_live_event(f.text_msg("hello").sender(User::Alice).event_id(&event_id)).await;
+    assert_next_matches!(stream, VectorDiff::PushBack { .. });
+
+    let key = "mxc://example.org/party";
+    let reaction = |event_id: &str, sender: &str, extra: serde_json::Value| {
+        let mut content = serde_json::json!({
+            "m.relates_to": { "rel_type": "m.annotation", "event_id": "$1", "key": key },
+        });
+        content.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        matrix_sdk::deserialized_responses::TimelineEvent::from_plaintext(sync_timeline_event!({
+            "content": content,
+            "event_id": event_id,
+            "origin_server_ts": 10,
+            "sender": sender,
+            "type": "m.reaction",
+        }))
+    };
+
+    // The field most clients send.
+    timeline
+        .handle_live_event(reaction(
+            "$r1",
+            "@bob:example.org",
+            serde_json::json!({ "shortcode": "party" }),
+        ))
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    let info = item.reactions().get(key).unwrap().get(user_id!("@bob:example.org")).unwrap();
+    assert_eq!(info.shortcode.as_deref(), Some("party"));
+
+    // MSC4027's field, when the other one is not a string.
+    timeline
+        .handle_live_event(reaction(
+            "$r2",
+            "@carol:example.org",
+            serde_json::json!({ "shortcode": 3, "com.beeper.reaction.shortcode": ":party:" }),
+        ))
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    let info = item.reactions().get(key).unwrap().get(user_id!("@carol:example.org")).unwrap();
+    assert_eq!(info.shortcode.as_deref(), Some(":party:"));
+
+    // None at all, or an empty one.
+    timeline
+        .handle_live_event(reaction(
+            "$r3",
+            "@dan:example.org",
+            serde_json::json!({ "shortcode": "" }),
+        ))
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    let info = item.reactions().get(key).unwrap().get(user_id!("@dan:example.org")).unwrap();
+    assert_eq!(info.shortcode, None);
+
+    // Our own local echo keeps the shortcode it is sent with.
+    timeline
+        .controller
+        .handle_local_event(
+            TransactionId::new(),
+            ReactionEventContent::new(Annotation::new(event_id.clone(), key.to_owned())).into(),
+            Some("party".to_owned()),
+            None,
+        )
+        .await;
+    let item = assert_next_matches!(stream, VectorDiff::Set { index: 0, value } => value);
+    let info = item.reactions().get(key).unwrap().get(&User::Alice).unwrap();
+    assert_matches!(&info.send_state, Some(EventSendState::NotSentYet { .. }));
+    assert_eq!(info.shortcode.as_deref(), Some("party"));
+
+    assert_pending!(stream);
 }

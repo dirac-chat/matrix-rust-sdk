@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -878,7 +879,9 @@ pub struct ReactionInfo {
     /// Send state of the reaction when it's one of our own local echoes; `None`
     /// when it came from the server.
     pub send_state: Option<EventSendState>,
-    /// The shortcode a custom emoji was sent with (MSC4027), if any.
+    /// Changed for Dirac: the shortcode the reaction's content gives its key,
+    /// as clients sending a custom emoji (an `mxc://` key) do, in a
+    /// `shortcode` field or MSC4027's `com.beeper.reaction.shortcode`.
     pub shortcode: Option<String>,
 }
 

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -31,7 +32,9 @@ use super::{
     super::{
         Profile,
         date_dividers::DateDividerAdjuster,
-        event_handler::{Flow, TimelineAction, TimelineEventContext, TimelineEventHandler},
+        event_handler::{
+            Flow, HandleAggregationKind, TimelineAction, TimelineEventContext, TimelineEventHandler,
+        },
         event_item::RemoteEventOrigin,
         traits::RoomDataProvider,
     },
@@ -163,6 +166,7 @@ impl<P: RoomDataProvider> TimelineState<P> {
         txn_id: OwnedTransactionId,
         send_handle: Option<SendHandle>,
         content: AnyMessageLikeEventContent,
+        reaction_shortcode: Option<String>,
     ) {
         let mut txn = self.transaction();
 
@@ -200,7 +204,15 @@ impl<P: RoomDataProvider> TimelineState<P> {
             should_add_new_items,
         };
 
-        let timeline_action = TimelineAction::from_content(content, in_reply_to, thread_root, None);
+        let mut timeline_action =
+            TimelineAction::from_content(content, in_reply_to, thread_root, None);
+        if let TimelineAction::HandleAggregation {
+            kind: HandleAggregationKind::Reaction { shortcode, .. },
+            ..
+        } = &mut timeline_action
+        {
+            *shortcode = reaction_shortcode;
+        }
         TimelineEventHandler::new(&mut txn, &ctx)
             .handle_event(&mut date_divider_adjuster, timeline_action, None)
             .await;

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1533,6 +1534,26 @@ fn transfer_details(new_item: &mut EventTimelineItem, old_item: &EventTimelineIt
     }
 }
 
+/// Changed for Dirac: the fields in which a reaction's content may name the
+/// shortcode of its key. Read as any JSON, so that a field of another type
+/// does not hide the other one.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(super) struct ReactionShortcode {
+    shortcode: Option<serde_json::Value>,
+    #[serde(rename = "com.beeper.reaction.shortcode")]
+    msc4027: Option<serde_json::Value>,
+}
+
+impl ReactionShortcode {
+    /// The first of the fields that is a string that is not empty.
+    pub(super) fn into_shortcode(self) -> Option<String> {
+        [self.shortcode, self.msc4027].into_iter().flatten().find_map(|value| match value {
+            serde_json::Value::String(shortcode) if !shortcode.is_empty() => Some(shortcode),
+            _ => None,
+        })
+    }
+}
+
 /// The reason found in a redacted event's `unsigned.redacted_because`, if any.
 fn redaction_reason(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
     #[derive(serde::Deserialize)]
@@ -1554,9 +1575,5 @@ fn redaction_reason(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
 /// The shortcode a reaction with a custom emoji was sent with (MSC4027), if
 /// any.
 fn reaction_shortcode(raw_event: &Raw<AnySyncTimelineEvent>) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct Content {
-        shortcode: Option<String>,
-    }
-    raw_event.get_field::<Content>("content").ok()??.shortcode
+    raw_event.get_field::<ReactionShortcode>("content").ok()??.into_shortcode()
 }
