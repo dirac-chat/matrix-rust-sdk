@@ -907,15 +907,26 @@ impl Timeline {
     /// asked for again a few times, then the poll's references are left
     /// [`PollReferences::Incomplete`].
     ///
-    /// Does nothing while they are being loaded, nor once they were unless
-    /// `again`, as when a room key arrives for those that couldn't be
-    /// decrypted. They are loaded again once the timeline is cleared.
+    /// Does nothing once they were loaded unless `again`, as when a room key
+    /// arrives for those that couldn't be decrypted. Asked `again` while they
+    /// are being loaded, the load that runs reads them once more when it
+    /// ends if some are still unreadable. They are loaded again once the
+    /// timeline is cleared.
     #[instrument(skip(self), fields(room_id = ?self.room().room_id()))]
-    pub async fn load_poll_references(&self, poll_id: &EventId, again: bool) {
-        let Some(generation) = self.controller.begin_loading_references(poll_id, again).await
-        else {
-            return;
-        };
+    pub async fn load_poll_references(&self, poll_id: &EventId, mut again: bool) {
+        while let Some(generation) =
+            self.controller.begin_loading_references(poll_id, again).await
+        {
+            if !self.load_poll_references_once(poll_id, generation).await {
+                return;
+            }
+            again = true;
+        }
+    }
+
+    /// Loads a poll's references page by page, for the aggregations of
+    /// `generation`; returns whether to load them once more.
+    async fn load_poll_references_once(&self, poll_id: &EventId, generation: u64) -> bool {
         let mut from = None;
         let complete = loop {
             let mut tries = 0;
@@ -958,7 +969,7 @@ impl Timeline {
                 None => break true,
             }
         };
-        self.controller.end_loading_references(poll_id, generation, complete).await;
+        self.controller.end_loading_references(poll_id, generation, complete).await
     }
 
     /// Fetch all member events for the room this timeline is displaying.

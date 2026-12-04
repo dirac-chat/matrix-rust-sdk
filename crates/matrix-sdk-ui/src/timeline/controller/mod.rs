@@ -1086,7 +1086,8 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
     /// Begins loading a poll's references: returns the generation of the
     /// aggregations they are loaded for, or `None` if they are being loaded,
-    /// or were loaded and `again` is false.
+    /// or were loaded and `again` is false. Asked `again` while they are
+    /// being loaded, it is noted for [`Self::end_loading_references`].
     pub(super) async fn begin_loading_references(
         &self,
         poll_id: &EventId,
@@ -1096,14 +1097,24 @@ impl<P: RoomDataProvider> TimelineController<P> {
         let mut txn = state.transaction();
         let load = txn.meta.aggregations.poll_load(poll_id);
         match load.references {
-            PollReferences::Loading => return None,
+            PollReferences::Loading => {
+                if again && !load.asked_again {
+                    txn.meta.aggregations.set_poll_load(
+                        poll_id,
+                        PollLoad { asked_again: true, ..load },
+                        &mut txn.items,
+                    );
+                    txn.commit();
+                }
+                return None;
+            }
             PollReferences::Complete | PollReferences::Incomplete if !again => return None,
             PollReferences::NotLoaded | PollReferences::Complete | PollReferences::Incomplete => {}
         }
         let generation = txn.meta.aggregations.generation();
         txn.meta.aggregations.set_poll_load(
             poll_id,
-            PollLoad { references: PollReferences::Loading, ..load },
+            PollLoad { references: PollReferences::Loading, asked_again: false, ..load },
             &mut txn.items,
         );
         txn.commit();
@@ -1165,28 +1176,34 @@ impl<P: RoomDataProvider> TimelineController<P> {
 
     /// Ends loading a poll's references, begun for the aggregations of this
     /// generation: unless they were cleared since, they are complete or not.
+    ///
+    /// Returns whether to load them once more: they were asked for again
+    /// while being loaded (a room key arrived) and some are still
+    /// unreadable, which the key may decrypt now.
     pub(super) async fn end_loading_references(
         &self,
         poll_id: &EventId,
         generation: u64,
         complete: bool,
-    ) {
+    ) -> bool {
         let mut state = self.state.write().await;
         let mut txn = state.transaction();
         let load = txn.meta.aggregations.poll_load(poll_id);
         // Cleared since: the references are loaded again for the poll's new
         // item.
         if txn.meta.aggregations.generation() != generation {
-            return;
+            return false;
         }
+        let once_more = load.asked_again && !load.unreadable.is_empty();
         let references =
             if complete { PollReferences::Complete } else { PollReferences::Incomplete };
         txn.meta.aggregations.set_poll_load(
             poll_id,
-            PollLoad { references, ..load },
+            PollLoad { references, asked_again: false, ..load },
             &mut txn.items,
         );
         txn.commit();
+        once_more
     }
 
     pub(super) async fn discard_local_echo(&self, txn_id: &TransactionId) -> bool {

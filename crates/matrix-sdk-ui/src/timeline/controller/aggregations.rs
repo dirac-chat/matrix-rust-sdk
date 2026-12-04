@@ -582,6 +582,9 @@ pub(crate) struct PollLoad {
     /// The references that couldn't be decrypted, with the session that
     /// would decrypt each.
     pub unreadable: BTreeMap<OwnedEventId, Option<String>>,
+    /// They were asked for again while being loaded, as when a room key
+    /// arrives: those still unreadable once loaded are loaded once more.
+    pub asked_again: bool,
 }
 
 impl Aggregations {
