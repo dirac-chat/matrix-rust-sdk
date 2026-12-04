@@ -7034,6 +7034,64 @@ mod tests {
             ["sending $refused".to_owned(), "answered Refused".to_owned()]
         );
     }
+
+    // Changed for Dirac: a redaction its observer could not write down is
+    // not sent: `Room::redact` fails, the homeserver is never asked, and
+    // there is no answer to tell.
+    #[async_test]
+    async fn test_a_redaction_its_observer_refuses_is_not_sent() {
+        use std::sync::{Arc, Mutex};
+
+        use ruma::{EventId, RoomId, TransactionId};
+
+        use super::{RedactionObserver, RedactionOutcome};
+
+        #[derive(Default)]
+        struct Refusing(Mutex<Vec<String>>);
+
+        impl RedactionObserver for Refusing {
+            fn sending<'a>(
+                &'a self,
+                _room_id: &'a RoomId,
+                event_id: &'a EventId,
+                _txn_id: &'a TransactionId,
+            ) -> matrix_sdk_common::BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(format!("sending {event_id}"));
+                    Err("could not write it down".to_owned())
+                })
+            }
+
+            fn answered<'a>(
+                &'a self,
+                _txn_id: &'a TransactionId,
+                outcome: RedactionOutcome,
+            ) -> matrix_sdk_common::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    self.0.lock().unwrap().push(format!("answered {outcome:?}"));
+                })
+            }
+        }
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, room_id!("!redact:b.c")).await;
+        let refusing = Arc::new(Refusing::default());
+        client.set_redaction_observer(Some(refusing.clone()));
+        server.mock_room_redact().ok(event_id!("$redaction")).never().mount().await;
+
+        room.redact(event_id!("$kept"), None, None).await.unwrap_err();
+        assert_eq!(*refusing.0.lock().unwrap(), ["sending $kept".to_owned()]);
+        let asked = server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| request.url.path().contains("/redact/"))
+            .count();
+        assert_eq!(asked, 0, "the homeserver was asked");
+    }
 }
 
 /// Told of each redaction [`Room::redact`] sends, as it happens: a client
