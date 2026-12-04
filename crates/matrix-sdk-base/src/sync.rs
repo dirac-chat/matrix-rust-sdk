@@ -213,13 +213,6 @@ impl From<RumaUnreadNotificationsCount> for UnreadNotificationsCount {
 /// response that leaves a field out (sliding sync sends what changed) changes
 /// nothing of it, and a given zero is a zero: unlike
 /// [`UnreadNotificationsCount`], which takes a field left out as a zero.
-///
-/// A read receipt of the account's own for the room as a whole that moves,
-/// in a response that leaves a field out, retires that field: it is `None`
-/// again until the homeserver gives it anew, since what it counted was
-/// counted from where the room was read before. A receipt for one thread
-/// only retires nothing: the count covers the other threads and the room's
-/// own timeline too.
 #[derive(Copy, Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct GivenNotificationCounts {
     /// The number of unread notifications with the highlight flag set.
@@ -234,92 +227,14 @@ impl GivenNotificationCounts {
         self.highlight_count.is_none() && self.notification_count.is_none()
     }
 
-    /// Takes in the fields a response gives, and keeps the others, but for
-    /// those the account's own reads in the same response retire.
-    pub(crate) fn take_given(&mut self, given: &RumaUnreadNotificationsCount, reads: OwnReads) {
-        if reads.room {
-            self.highlight_count = None;
-            self.notification_count = None;
-        }
+    /// Takes in the fields a response gives, and keeps the others.
+    pub(crate) fn take_given(&mut self, given: &RumaUnreadNotificationsCount) {
         if let Some(count) = given.highlight_count {
             self.highlight_count = Some(count.into());
         }
         if let Some(count) = given.notification_count {
             self.notification_count = Some(count.into());
         }
-    }
-}
-
-/// Changed for Dirac: whether a response moves one of the account's own read
-/// receipts (public or private) for a room as a whole. A receipt for one
-/// thread or for the room's own timeline only (`main`) does not count. A
-/// receipt sent again on the event it was on already (a sliding sync
-/// session that starts over sends them all again) moves nothing.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct OwnReads {
-    /// A receipt for the room as a whole moved.
-    pub room: bool,
-}
-
-impl OwnReads {
-    /// The account's reads that `content`, a receipt event of a response for
-    /// the room, moves, against the receipts in `store` before the response.
-    pub(crate) async fn of(
-        store: &crate::store::BaseStateStore,
-        room_id: &ruma::RoomId,
-        user_id: &ruma::UserId,
-        content: &ruma::events::receipt::ReceiptEventContent,
-    ) -> Self {
-        use ruma::events::receipt::{ReceiptThread, ReceiptType};
-
-        use crate::store::StateStore as _;
-
-        let mut reads = Self::default();
-        for (event_id, receipts) in content.iter() {
-            for (receipt_type, users) in receipts {
-                if !matches!(receipt_type, ReceiptType::Read | ReceiptType::ReadPrivate) {
-                    continue;
-                }
-                let Some(receipt) = users.get(user_id) else {
-                    continue;
-                };
-                if receipt.thread != ReceiptThread::Unthreaded {
-                    continue;
-                }
-                let before = store
-                    .get_user_room_receipt_event(
-                        room_id,
-                        receipt_type.clone(),
-                        &receipt.thread,
-                        user_id,
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                if before.is_some_and(|(before, _)| before == *event_id) {
-                    continue;
-                }
-                reads.room = true;
-            }
-        }
-        reads
-    }
-
-    /// The account's reads that a room's ephemeral events of a response move.
-    pub(crate) async fn of_ephemeral(
-        store: &crate::store::BaseStateStore,
-        room_id: &ruma::RoomId,
-        user_id: &ruma::UserId,
-        events: &[Raw<AnySyncEphemeralRoomEvent>],
-    ) -> Self {
-        let mut reads = Self::default();
-        for raw in events {
-            if let Ok(AnySyncEphemeralRoomEvent::Receipt(event)) = raw.deserialize() {
-                let more = Self::of(store, room_id, user_id, &event.content).await;
-                reads.room |= more.room;
-            }
-        }
-        reads
     }
 }
 

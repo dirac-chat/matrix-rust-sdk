@@ -77,15 +77,6 @@ pub async fn update_joined_room(
     )
     .await?;
 
-    // Changed for Dirac: read against the receipts stored before this
-    // response.
-    let own_reads = crate::sync::OwnReads::of_ephemeral(
-        state_store,
-        room_id,
-        room.own_user_id(),
-        &joined_room.ephemeral.events,
-    )
-    .await;
     ephemeral_events::dispatch(context, &joined_room.ephemeral.events, room_id);
 
     if joined_room.timeline.limited {
@@ -136,7 +127,7 @@ pub async fn update_joined_room(
 
     updated_members_in_room.insert(room_id.to_owned(), new_user_ids);
 
-    room_info.update_given_notification_counts(&joined_room.unread_notifications, own_reads);
+    room_info.update_given_notification_counts(&joined_room.unread_notifications);
     let notification_count = joined_room.unread_notifications.into();
     room_info.update_notification_count(notification_count);
 

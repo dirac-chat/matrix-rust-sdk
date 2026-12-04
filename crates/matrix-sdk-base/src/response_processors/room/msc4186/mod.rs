@@ -177,6 +177,7 @@ pub async fn update_any_room(
     )
     .await?;
 
+    room_info.update_given_notification_counts(&room_response.unread_notifications);
     let notification_count = room_response.unread_notifications.clone().into();
     room_info.update_notification_count(notification_count);
 
