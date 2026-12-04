@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -284,7 +285,12 @@ impl UserIdentity {
                     }
                     room.clone()
                 } else {
-                    self.client.create_dm(i.user_id()).await?
+                    // Changed for Dirac: the request goes once the new room
+                    // is known to be encrypted (`create_dm` creates it so),
+                    // never into a room that only looks unencrypted yet.
+                    let room = self.client.create_dm(i.user_id()).await?;
+                    room.settled_encryption_for_sending().await?;
+                    room
                 };
 
                 let result = room.send(RoomMessageEventContent::new(content)).await?;

@@ -1185,6 +1185,26 @@ impl Room {
         Box::pin(self.decide_encryption_state(false)).await
     }
 
+    /// Changed for Dirac: decides as [`Room::encryption_state_for_sending`]
+    /// does, again while that is not settled, for at most 20 seconds: for
+    /// what is sent right after creating the room encrypted, which must not
+    /// go before its encryption is known.
+    pub(crate) async fn settled_encryption_for_sending(&self) -> Result<SendingEncryption> {
+        const DEADLINE: Duration = Duration::from_secs(20);
+        const PAUSE: Duration = Duration::from_millis(500);
+        let settle = async {
+            loop {
+                match self.encryption_state_for_sending().await {
+                    Err(Error::EncryptionStateUnconfirmed) => {
+                        matrix_sdk_common::sleep::sleep(PAUSE).await;
+                    }
+                    decided => return decided,
+                }
+            }
+        };
+        timeout(settle, DEADLINE).await.map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
+    }
+
     /// Changed for Dirac: see [`Room::encryption_state_for_sending`];
     /// `always_ask` also asks when the homeserver has answered already.
     async fn decide_encryption_state(&self, always_ask: bool) -> Result<SendingEncryption> {

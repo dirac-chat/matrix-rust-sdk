@@ -87,7 +87,8 @@ use ruma::{
     },
     assign,
     events::{
-        AnyToDeviceEvent, ToDeviceEventType, beacon_info::OriginalSyncBeaconInfoEvent, direct::DirectUserIdentifier,
+        AnyInitialStateEvent, AnyToDeviceEvent, ToDeviceEventType,
+        beacon_info::OriginalSyncBeaconInfoEvent, direct::DirectUserIdentifier,
     },
     presence::PresenceState,
     push::Ruleset,
@@ -2337,8 +2338,23 @@ impl Client {
         let invite = request.invite.clone();
         let is_direct_room = request.is_direct;
 
+        // Changed for Dirac: a room created encrypted is expected to be from
+        // the start, also by a send into a room the homeserver lists before
+        // its encryption (see `Client::begin_encrypted_create`).
+        let creating = request
+            .initial_state
+            .iter()
+            .any(initial_state_turns_encryption_on)
+            .then(|| self.begin_encrypted_create());
+
         let request_config = self.request_config().disable_retry();
         let response = self.send(request).with_request_config(request_config).await?;
+
+        if let Some(creating) = creating
+            && let Err(error) = creating.created(&response.room_id).await
+        {
+            warn!(%error, "could not store that the new room is expected to be encrypted");
+        }
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
 
@@ -4963,6 +4979,17 @@ struct PreJoinRoomInfo {
 }
 
 // The http mocking library is not supported for wasm32
+/// Changed for Dirac: whether an event of a room creation's initial state
+/// turns encryption on: an `m.room.encryption` event with the empty state key
+/// (one that says none is taken as empty). One with another state key is not
+/// the room's encryption.
+pub fn initial_state_turns_encryption_on(event: &Raw<AnyInitialStateEvent>) -> bool {
+    event.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.encryption")
+        && event
+            .get_field::<String>("state_key")
+            .map_or(true, |key| key.unwrap_or_default().is_empty())
+}
+
 /// Changed for Dirac: what this client knows of the rooms it made, or is
 /// making, encrypted (see [`Client::expect_room_encryption`]).
 #[derive(Default)]
