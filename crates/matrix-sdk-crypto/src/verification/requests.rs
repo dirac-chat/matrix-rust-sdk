@@ -1161,6 +1161,11 @@ impl VerificationRequest {
                         );
                         if let Some(method) = method {
                             let _ = method.cancel_alone(CancelCode::UnknownMethod);
+                            // A method committing ends neither, see
+                            // [`Commit`](super::Commit).
+                            if method.committing() {
+                                return Vec::new();
+                            }
                         }
                         if let Some(updated) = guard.cancel(true, &CancelCode::UnknownMethod) {
                             ObservableWriteGuard::set(&mut guard, updated);
@@ -1318,7 +1323,8 @@ impl VerificationRequest {
     }
 
     /// Changed for Dirac: cancels the request's method, and the request, under
-    /// the request's lock `guard`, queueing what the method sends.
+    /// the request's lock `guard`, queueing what the method sends. A method
+    /// committing or committed ends neither, see [`Commit`](super::Commit).
     fn cancel_method_here(
         &self,
         guard: &mut ObservableWriteGuard<'_, InnerRequest>,
@@ -1327,6 +1333,10 @@ impl VerificationRequest {
     ) {
         if let Some(request) = method.cancel_alone(code.clone()) {
             self.verification_cache.add_verification_request(request);
+        }
+        if method.committing() {
+            debug!(flow_id = self.flow_id().as_str(), "The method is committing, not cancelling");
+            return;
         }
         if let Some(updated) = guard.cancel(true, &code) {
             ObservableWriteGuard::set(guard, updated);
@@ -2997,6 +3007,36 @@ mod tests {
         assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
         assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
         assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: a second start while the comparison's result is
+    /// being stored ends neither the comparison nor the request: the result
+    /// is decided, see [`Commit`](super::Commit).
+    #[async_test]
+    async fn test_second_start_while_committing_ends_nothing() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, None);
+
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+        let alice_sas = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
+        assert!(alice_sas.accept().is_some());
+        for sent in alice_request.verification_cache.outgoing_requests() {
+            alice_request.verification_cache.mark_request_as_sent(sent.request_id());
+        }
+        alice_sas.committing_for_tests();
+
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+
+        assert!(!alice_sas.is_cancelled());
+        assert!(!alice_request.is_cancelled(), "{:?}", alice_request.state());
+        assert!(alice_request.verification_cache.outgoing_requests().is_empty());
     }
 
     /// Changed for Dirac: a reciprocation of our code that arrives after we

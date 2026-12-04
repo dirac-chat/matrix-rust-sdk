@@ -680,22 +680,55 @@ impl IdentitiesBeingVerified {
         let (identity, should_request_secrets) =
             self.mark_identity_as_verified(verified_identities).await?;
 
-        // Changed for Dirac: a finished verification that vouched for our own
-        // identity and verified the other device puts archived keys of that
-        // identity back in use, see `identities::kept`.
-        if should_request_secrets
-            && device.is_some()
-            && let Some(UserIdentityData::Own(own)) = &identity
-            && let Err(error) = self.store.reactivate_own_identity(own).await
-        {
-            warn!(?error, "Couldn't put the archived keys of our identity back in use");
-        }
-
         if device.is_none() && identity.is_none() {
             // Something went wrong if nothing was verified. We use key mismatch
             // here, since it's the closest to nothing was verified
             return Ok(VerificationResult::Cancel(CancelCode::KeyMismatch));
         }
+
+        // Changed for Dirac: a device or identity the verification vouched for
+        // that changed or went meanwhile fails the whole verification: what
+        // is left is not stored on its own.
+        let covers_device = verified_devices.is_some_and(|verified| {
+            verified.iter().any(|verified| {
+                verified.user_id() == self.other_user_id()
+                    && verified.device_id() == self.other_device_id()
+            })
+        });
+        let covers_identity = self.identity_being_verified.is_some()
+            && verified_identities.is_some_and(|verified| {
+                verified.iter().any(|verified| verified.user_id() == self.other_user_id())
+            });
+        if (covers_device && device.is_none()) || (covers_identity && identity.is_none()) {
+            warn!(
+                "A device or identity the verification vouched for changed while it was going \
+                 on, not marking anything as verified."
+            );
+            return Ok(VerificationResult::Cancel(CancelCode::KeyMismatch));
+        }
+        if let Some(device) = &device {
+            device.set_trust_state(LocalTrust::Verified);
+        }
+        if let Some(UserIdentityData::Own(own)) = &identity {
+            own.mark_as_verified();
+        }
+
+        // Changed for Dirac: a finished verification that vouched for our own
+        // identity puts archived keys of it back in use, see
+        // `identities::kept`, once the other device is verified too: by this
+        // verification, or, as a QR code verification verifies only one of
+        // them, by the signature of that identity. That happens after the
+        // verification's own changes are stored.
+        let reactivate = match &identity {
+            Some(UserIdentityData::Own(own)) if should_request_secrets => {
+                let other_device =
+                    self.store.get_device(self.other_user_id(), self.other_device_id()).await?;
+                let vouched = device.is_some()
+                    || other_device.is_some_and(|other| own.is_device_signed(&other));
+                vouched.then(|| own.clone())
+            }
+            _ => None,
+        };
 
         let mut changes = Changes::default();
 
@@ -796,6 +829,12 @@ impl IdentitiesBeingVerified {
         // TODO: store the signature upload request as well.
         self.store.save_changes(changes).await?;
 
+        if let Some(own) = reactivate
+            && let Err(error) = self.store.reactivate_own_identity(&own).await
+        {
+            warn!(?error, "Couldn't put the archived keys of our identity back in use");
+        }
+
         Ok(merged_request
             .map(VerificationResult::SignatureUpload)
             .unwrap_or(VerificationResult::Ok))
@@ -838,12 +877,9 @@ impl IdentitiesBeingVerified {
                         the remote user: marking as verified."
                     );
 
-                    let should_request_secrets = if let UserIdentityData::Own(i) = &identity {
-                        i.mark_as_verified();
-                        true
-                    } else {
-                        false
-                    };
+                    // Changed for Dirac: marked by the caller, once every check
+                    // passed, see `mark_as_done()`.
+                    let should_request_secrets = matches!(identity, UserIdentityData::Own(_));
 
                     (Some(identity), should_request_secrets)
                 } else {
@@ -912,8 +948,8 @@ impl IdentitiesBeingVerified {
                 "The interactive verification process verified the remote device: marking as verified.",
             );
 
-            device.set_trust_state(LocalTrust::Verified);
-
+            // Changed for Dirac: marked by the caller, once every check
+            // passed, see `mark_as_done()`.
             Ok(Some(device))
         } else {
             // Note, this is normal. For example, if we're a new device in a QR
@@ -1131,6 +1167,47 @@ pub(crate) mod tests {
         drop(marking);
         done.await.unwrap();
         assert!(!alice_store.inner.get_unsent_secret_requests().await.unwrap().is_empty());
+    }
+
+    /// Changed for Dirac: the other user's identity changes while the
+    /// verification of their device and identity goes on: the device, which
+    /// did not change, is not marked as verified on its own either.
+    #[async_test]
+    async fn test_a_changed_peer_identity_fails_the_whole_verification() {
+        let (_, alice_store, _, _) = setup_stores().await;
+        let bob_device = alice_store.get_device(bob_id(), bob_device_id()).await.unwrap().unwrap();
+        let identities = alice_store.get_identities(bob_device.clone()).await.unwrap();
+        let bob_identity = alice_store.get_user_identity(bob_id()).await.unwrap().unwrap();
+
+        let bob = Account::with_device_id(bob_id(), bob_device_id());
+        let reset = PrivateCrossSigningIdentity::for_account(
+            &bob,
+            #[cfg(feature = "experimental-x509-identity-verification")]
+            None,
+        )
+        .await
+        .unwrap();
+        let reset = OtherUserIdentityData::from_private(&reset).await;
+        alice_store
+            .save_changes(Changes {
+                identities: IdentityChanges {
+                    new: vec![],
+                    changed: vec![reset.into()],
+                    unchanged: vec![],
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let result =
+            identities.mark_as_done(Some(&[bob_device]), Some(&[bob_identity])).await.unwrap();
+        assert!(
+            matches!(result, super::VerificationResult::Cancel(super::CancelCode::KeyMismatch)),
+            "{result:?}"
+        );
+        let stored = alice_store.get_device(bob_id(), bob_device_id()).await.unwrap().unwrap();
+        assert!(!stored.is_locally_trusted(), "the other device is not marked as verified");
     }
 
     /// Changed for Dirac: a reset of our own identity while a verification

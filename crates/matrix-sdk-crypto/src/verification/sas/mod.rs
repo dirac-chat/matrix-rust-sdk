@@ -669,6 +669,13 @@ impl Sas {
         self.commit.get() != Commit::Open
     }
 
+    /// Changed for Dirac: puts the comparison in the middle of storing its
+    /// result, see [`Commit`], for tests.
+    #[cfg(test)]
+    pub(crate) fn committing_for_tests(&self) {
+        self.commit.set(Commit::Committing);
+    }
+
     fn cancel_alone_by(
         &self,
         by_us: bool,
