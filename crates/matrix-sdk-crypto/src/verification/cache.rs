@@ -169,10 +169,10 @@ impl VerificationCache {
     }
 
     pub fn garbage_collect(&self) -> Vec<OutgoingVerificationRequest> {
-        // Changed for Dirac: the comparisons that time out are cancelled once
-        // the cache's lock is released, see the lock order in
-        // `verification::requests`.
-        let comparisons: Vec<Box<Sas>> = {
+        // Changed for Dirac: the comparisons and verifications by QR code that
+        // time out are cancelled once the cache's lock is released, see the
+        // lock order in `verification::requests`.
+        let verifications: Vec<Verification> = {
             let verification = &mut self.inner.verification.write();
 
             for user_verification in verification.values_mut() {
@@ -181,14 +181,17 @@ impl VerificationCache {
 
             verification.retain(|_, m| !m.is_empty());
 
-            verification
-                .values()
-                .flat_map(BTreeMap::values)
-                .filter_map(|s| as_variant!(s, Verification::SasV1).cloned())
-                .collect()
+            verification.values().flat_map(BTreeMap::values).cloned().collect()
         };
 
-        comparisons.iter().filter_map(|sas| sas.cancel_if_timed_out()).collect()
+        verifications
+            .iter()
+            .filter_map(|verification| match verification {
+                Verification::SasV1(sas) => sas.cancel_if_timed_out(),
+                #[cfg(feature = "qrcode")]
+                Verification::QrV1(qr) => qr.cancel_if_timed_out(),
+            })
+            .collect()
     }
 
     pub fn get_sas(&self, user_id: &UserId, flow_id: &str) -> Option<Box<Sas>> {

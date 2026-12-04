@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use as_variant::as_variant;
 use eyeball::{ObservableWriteGuard, SharedObservable};
@@ -41,6 +41,7 @@ use ruma::{
         relation::Reference,
     },
     serde::Base64,
+    time::Instant,
 };
 use thiserror::Error;
 use tracing::{debug, trace, warn};
@@ -58,6 +59,18 @@ use crate::{
 };
 
 const SECRET_SIZE: usize = 16;
+
+/// Changed for Dirac: how long a verification by QR code may take, as a
+/// comparison of emoji may, from when the code is made or scanned. It ends at
+/// its request's timeout if that comes first.
+const MAX_AGE: Duration = Duration::from_secs(60 * 5);
+
+/// Changed for Dirac: the deadline of a verification by QR code made or
+/// scanned now, for the request of `handle`, see [`MAX_AGE`].
+fn deadline(handle: Option<&RequestHandle>) -> Instant {
+    let own = Instant::now() + MAX_AGE;
+    handle.and_then(RequestHandle::deadline).map_or(own, |request| request.min(own))
+}
 
 /// An error for the different failure modes that can happen during the
 /// validation of a scanned QR code.
@@ -169,6 +182,8 @@ pub struct QrVerification {
     /// Changed for Dirac: the cancel this side sent, see
     /// [`QrVerification::cancel_again()`].
     sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
+    /// Changed for Dirac: when the verification times out, see [`MAX_AGE`].
+    deadline: Instant,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -238,6 +253,36 @@ impl QrVerification {
     /// Has the verification flow been cancelled.
     pub fn is_cancelled(&self) -> bool {
         matches!(*self.state.read(), InnerState::Cancelled(_))
+    }
+
+    /// Changed for Dirac: has the verification timed out: five minutes after
+    /// the code was made or scanned, or at its request's timeout if that
+    /// comes first. A verification that timed out is not completed.
+    pub fn timed_out(&self) -> bool {
+        Instant::now() > self.deadline
+    }
+
+    /// Changed for Dirac: cancels the verification, and its request, if it
+    /// timed out and is neither over nor storing its result.
+    pub(crate) fn cancel_if_timed_out(&self) -> Option<OutgoingVerificationRequest> {
+        if self.is_cancelled() || self.is_done() || self.committing() || !self.timed_out() {
+            None
+        } else {
+            self.cancel_with_code(CancelCode::Timeout)
+        }
+    }
+
+    /// Changed for Dirac: moves the deadline to `deadline`, for the tests of
+    /// the timeout.
+    #[cfg(test)]
+    pub(crate) fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = deadline;
+    }
+
+    /// Changed for Dirac: when the verification times out.
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// Is this a verification that is verifying one of our own devices
@@ -425,6 +470,10 @@ impl QrVerification {
     /// Confirm that the other side has scanned our QR code.
     pub fn confirm_scanning(&self) -> Option<OutgoingVerificationRequest> {
         debug!("User confirmed other side scanned our QR code");
+        // Changed for Dirac: too late, the verification ends instead.
+        if let Some(cancel) = self.cancel_if_timed_out() {
+            return Some(cancel);
+        }
         let mut state = self.state.write();
 
         match &*state {
@@ -479,6 +528,13 @@ impl QrVerification {
             {
                 debug!("The QR verification ended before it could be marked as done");
                 return Ok(None);
+            }
+            // Changed for Dirac: a verification that timed out is not
+            // completed, whatever the other side says.
+            if self.timed_out() {
+                drop(state);
+                debug!("The QR verification timed out before it could be marked as done");
+                return Ok(Some((self.cancel_with_code(CancelCode::Timeout), None)));
             }
             self.commit.set(Commit::Committing);
         }
@@ -797,6 +853,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
+            deadline: deadline(request_handle.as_ref()),
             identities,
             we_started,
             request_handle,
@@ -820,6 +877,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
+            deadline: deadline(request_handle.as_ref()),
             identities,
             we_started,
             request_handle,
@@ -1128,6 +1186,96 @@ mod tests {
         assert_matches!(verification.state(), QrVerificationState::Started);
         assert_eq!(verification.inner.first_key(), master_key);
         assert_eq!(verification.inner.second_key(), bob_master_key);
+    }
+
+    /// Changed for Dirac: Bob's device scanned this one's code, and the done
+    /// comes after the verification timed out: it is not completed, but
+    /// cancelled, and nothing is stored. Confirming the scan after the
+    /// timeout cancels it too.
+    #[async_test]
+    async fn test_a_verification_that_timed_out_is_not_completed() {
+        use ruma::time::Instant;
+
+        for confirm_late in [false, true] {
+            let flow_id = FlowId::ToDevice("test_transaction".into());
+            let alice_account = Account::with_device_id(user_id(), device_id());
+            let store = memory_store(alice_account.user_id(), alice_account.device_id());
+            let ours = PrivateCrossSigningIdentity::new(user_id().to_owned());
+            let store = VerificationStore {
+                account: alice_account.static_data.clone(),
+                inner: store,
+                private_identity: Mutex::new(PrivateCrossSigningIdentity::empty(user_id())).into(),
+            };
+            let bob_account = Account::with_device_id(user_id(), device_id!("BOBDEVICE"));
+            let identity = crate::OwnUserIdentityData::from_private(&ours).await;
+            let master_key = ours.master_public_key().await.unwrap();
+            let master_key = master_key.get_first_key().unwrap().to_owned();
+            let alice_device = DeviceData::from_account(&alice_account);
+            let bob_device = DeviceData::from_account(&bob_account);
+            let mut changes = Changes::default();
+            changes.identities.new.push(identity.clone().into());
+            changes.devices.new.push(bob_device.clone());
+            store.save_changes(changes).await.unwrap();
+            let identities = store.get_identities(bob_device.clone()).await.unwrap();
+            let mut alice = QrVerification::new_self_no_master(
+                store.clone(),
+                flow_id.clone(),
+                master_key,
+                identities,
+                false,
+                None,
+            );
+
+            let bob_store = VerificationStore {
+                account: bob_account.static_data.clone(),
+                inner: memory_store(bob_account.user_id(), bob_account.device_id()),
+                private_identity: Mutex::new(ours.clone()).into(),
+            };
+            let mut changes = Changes::default();
+            changes.identities.new.push(identity.into());
+            changes.devices.new.push(alice_device.clone());
+            bob_store.save_changes(changes).await.unwrap();
+            let qr_code = QrVerificationData::from_bytes(alice.to_bytes().unwrap()).unwrap();
+            let bob = QrVerification::from_scan(
+                bob_store,
+                user_id().to_owned(),
+                device_id().to_owned(),
+                flow_id,
+                qr_code,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+            let content = OutgoingContent::try_from(bob.reciprocate().unwrap()).unwrap();
+            alice.receive_reciprocation(&StartContent::try_from(&content).unwrap());
+            let timed_out = Instant::now() - std::time::Duration::from_secs(1);
+
+            if confirm_late {
+                alice.set_deadline(timed_out);
+                let sent = OutgoingContent::try_from(alice.confirm_scanning().unwrap()).unwrap();
+                let cancel = CancelContent::try_from(&sent).expect("a cancel goes out");
+                assert_eq!(cancel.cancel_code(), &CancelCode::Timeout);
+                assert!(alice.is_cancelled());
+                continue;
+            }
+
+            let content = OutgoingContent::try_from(alice.confirm_scanning().unwrap()).unwrap();
+            let (request, _) =
+                bob.receive_done(&DoneContent::try_from(&content).unwrap()).await.unwrap();
+            let bob_done = OutgoingContent::try_from(request.unwrap()).unwrap();
+            let bob_done = DoneContent::try_from(&bob_done).unwrap();
+
+            alice.set_deadline(timed_out);
+            let (request, signature) = alice.receive_done(&bob_done).await.unwrap();
+            let sent = OutgoingContent::try_from(request.expect("a cancel")).unwrap();
+            let cancel = CancelContent::try_from(&sent).expect("a cancel goes out");
+            assert_eq!(cancel.cancel_code(), &CancelCode::Timeout);
+            assert!(signature.is_none());
+            assert!(alice.is_cancelled() && !alice.is_done());
+            let own = store.get_user_identity(user_id()).await.unwrap().unwrap();
+            assert!(!own.own().unwrap().is_verified(), "nothing stored");
+        }
     }
 
     /// Changed for Dirac: the user cancels a verification by QR code, and the

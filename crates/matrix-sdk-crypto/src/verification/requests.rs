@@ -343,6 +343,10 @@ pub struct VerificationRequest {
 #[derive(Debug, Clone)]
 pub(crate) struct RequestHandle {
     inner: WeakObservable<InnerRequest>,
+    /// Changed for Dirac: when the request times out, for a QR code
+    /// verification's deadline, see [`QrVerification`].
+    #[cfg(feature = "qrcode")]
+    deadline: Option<Instant>,
 }
 
 impl RequestHandle {
@@ -373,11 +377,23 @@ impl RequestHandle {
     }
 }
 
+#[cfg(feature = "qrcode")]
+impl RequestHandle {
+    /// Changed for Dirac: when the request times out, if it was told.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+}
+
 impl From<SharedObservable<InnerRequest>> for RequestHandle {
     fn from(inner: SharedObservable<InnerRequest>) -> Self {
         let inner = inner.downgrade();
 
-        Self { inner }
+        Self {
+            inner,
+            #[cfg(feature = "qrcode")]
+            deadline: None,
+        }
     }
 }
 
@@ -527,6 +543,23 @@ impl VerificationRequest {
         self.creation_time.elapsed() > VERIFICATION_TIMEOUT
     }
 
+    /// Changed for Dirac: a handle on this request that knows when it times
+    /// out, for a QR code verification's deadline.
+    #[cfg(feature = "qrcode")]
+    fn timed_handle(&self) -> RequestHandle {
+        RequestHandle {
+            inner: self.inner.downgrade(),
+            deadline: Some(*self.creation_time + VERIFICATION_TIMEOUT),
+        }
+    }
+
+    /// Changed for Dirac: makes the request as old as if it was made at
+    /// `time`, for the tests of its timeout.
+    #[cfg(test)]
+    pub(crate) fn set_creation_time(&mut self, time: Instant) {
+        self.creation_time = Arc::new(time);
+    }
+
     /// Get the time left before the verification flow will time out, without
     /// further action.
     pub fn time_remaining(&self) -> Duration {
@@ -601,7 +634,7 @@ impl VerificationRequest {
         let inner = self.inner.get();
 
         let ret = if let Some((state, verification)) =
-            inner.generate_qr_code(self.we_started, self.inner.clone().into()).await?
+            inner.generate_qr_code(self.we_started, self.timed_handle()).await?
         {
             self.show_code(state, verification)
         } else {
@@ -649,20 +682,13 @@ impl VerificationRequest {
 
         let (new_state, qr_verification) = match inner {
             InnerRequest::Ready(r) => {
-                scan_qr_code(data, &r, &r.state, self.we_started, self.inner.to_owned().into())
-                    .await?
+                scan_qr_code(data, &r, &r.state, self.we_started, self.timed_handle()).await?
             }
             // Changed for Dirac: only in place of a code that we show and
             // nobody scanned yet.
             InnerRequest::Transitioned(r) if r.open_to_another_method() => {
-                scan_qr_code(
-                    data,
-                    &r,
-                    &r.state.ready,
-                    self.we_started,
-                    self.inner.to_owned().into(),
-                )
-                .await?
+                scan_qr_code(data, &r, &r.state.ready, self.we_started, self.timed_handle())
+                    .await?
             }
             _ => return Ok(None),
         };
@@ -2372,6 +2398,45 @@ mod tests {
         assert!(code.is_cancelled());
         assert!(!code.cancel_info().unwrap().cancelled_by_us());
         assert!(code.cancel().is_none());
+    }
+
+    /// Changed for Dirac: a verification by QR code times out five minutes
+    /// after its code was made, or at its request's timeout if that comes
+    /// first. The cache's garbage collection, which the SDK runs every few
+    /// seconds, cancels it then, with its request, and not before.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_a_code_times_out_at_the_earlier_deadline() {
+        use ruma::{events::key::verification::cancel::CancelCode, time::Instant};
+
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        for (request_age, left) in [(0, Some(5)), (8, Some(2)), (11, None)] {
+            let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+            let alice_device_data = DeviceData::from_account(&alice);
+            let bob_request = build_test_request(&bob_store, alice_id(), Some(all_methods()));
+            let mut alice_request =
+                build_incoming_verification_request(&alice_store, &bob_request).await;
+            alice_request.set_creation_time(Instant::now() - minutes(request_age));
+            do_accept_request(&alice_request, alice_device_data, &bob_request, Some(all_methods()));
+            let code = alice_request.generate_qr_code().await.unwrap().unwrap();
+            let remaining = code.deadline().saturating_duration_since(Instant::now());
+
+            if let Some(left) = left {
+                assert!(remaining <= minutes(left), "{request_age}: {remaining:?}");
+                assert!(remaining > minutes(left) - minutes(1), "{request_age}: {remaining:?}");
+                assert!(!code.timed_out());
+                assert!(alice_request.verification_cache.garbage_collect().is_empty());
+                assert!(!code.is_cancelled() && !alice_request.is_cancelled());
+                continue;
+            }
+
+            assert!(code.timed_out(), "the request's timeout passed");
+            let cancels = alice_request.verification_cache.garbage_collect();
+            assert_eq!(cancels.len(), 1, "one cancel goes out");
+            assert_eq!(code.cancel_info().unwrap().cancel_code(), &CancelCode::Timeout);
+            assert!(alice_request.is_cancelled(), "with the request");
+            assert!(alice_request.verification_cache.garbage_collect().is_empty(), "once");
+        }
     }
 
     /// Changed for Dirac: the request ends while a code for it is made. The
