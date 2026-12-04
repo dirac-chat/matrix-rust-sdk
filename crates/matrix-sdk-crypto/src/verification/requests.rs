@@ -1072,6 +1072,18 @@ impl VerificationRequest {
         let mut guard = self.inner.write();
 
         match &*guard {
+            // Changed for Dirac: a request sent to some devices only is
+            // answered by one of them, not by another device of the user.
+            InnerRequest::Created(_)
+                if !self.recipient_devices.is_empty()
+                    && !self.recipient_devices.iter().any(|d| d == content.from_device()) =>
+            {
+                warn!(
+                    flow_id = self.flow_id().as_str(),
+                    device_id = content.from_device().as_str(),
+                    "A device the request was not sent to answered it; ignoring the answer"
+                );
+            }
             InnerRequest::Created(s) => {
                 let new_value =
                     InnerRequest::Ready(s.clone().into_ready(sender, content, from_device_data));
@@ -2204,11 +2216,11 @@ mod tests {
     use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
     use ruma::{
-        UserId, device_id, event_id,
+        OwnedDeviceId, UserId, device_id, event_id,
         events::key::verification::{
             VerificationMethod, cancel::CancelCode, start::ToDeviceKeyVerificationStartEventContent,
         },
-        owned_event_id, owned_room_id, room_id,
+        owned_device_id, owned_event_id, owned_room_id, room_id,
         to_device::DeviceIdOrAllDevices,
     };
     use strass::assert_let;
@@ -2639,6 +2651,37 @@ mod tests {
         assert!(!alice_sas.is_cancelled());
         assert!(alice_sas.started_from_request());
         assert!(bob_sas.started_from_request());
+    }
+
+    #[async_test]
+    async fn test_ready_only_from_a_device_the_request_was_sent_to() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+        let alice_device_data = DeviceData::from_account(&alice);
+
+        let request_to = |devices: Vec<OwnedDeviceId>| {
+            VerificationRequest::new(
+                VerificationCache::new(),
+                bob_store.clone(),
+                FlowId::ToDevice("TEST_FLOW_ID".into()),
+                alice_id(),
+                devices,
+                None,
+            )
+        };
+
+        // Sent to another device of Alice's: her answer is not taken.
+        let bob_request = request_to(vec![owned_device_id!("ANOTHERDEVICE")]);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        let content: OutgoingContent = alice_request.accept().unwrap().try_into().unwrap();
+        let content = ReadyContent::try_from(&content).unwrap();
+        bob_request.receive_ready(alice_id(), &content, alice_device_data.clone());
+        assert!(!bob_request.is_ready());
+        assert_matches!(bob_request.state(), VerificationRequestState::Created { .. });
+
+        // Sent to hers: it is.
+        let bob_request = request_to(vec![alice.device_id().to_owned()]);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, alice_device_data, &bob_request, None);
     }
 
     #[async_test]
