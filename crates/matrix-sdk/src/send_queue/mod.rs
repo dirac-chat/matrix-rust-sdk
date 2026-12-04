@@ -1693,6 +1693,9 @@ impl From<&crate::Error> for QueueWedgeError {
             // Flatten errors of `Self` type.
             crate::Error::SendQueueWedgeError(error) => *error.clone(),
 
+            // Changed for Dirac: kept with its reason, which the user acts on.
+            crate::Error::EncryptionHeld(hold) => QueueWedgeError::EncryptionHeld { hold: *hold },
+
             crate::Error::Http(error) if error.is_rejected_token() => {
                 QueueWedgeError::ExpiredAccessToken
             }

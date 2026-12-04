@@ -33,36 +33,9 @@ pub fn initial_state_turns_encryption_on(event: &Raw<AnyInitialStateEvent>) -> b
 
 /// Changed for Dirac: why nothing goes out in plaintext to a room whose
 /// encryption this client expects but cannot confirm (see
-/// [`Error::EncryptionHeld`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum EncryptionHold {
-    /// What this device keeps of the rooms being made encrypted cannot be
-    /// read now. Tried again by itself.
-    #[error("this device's store cannot be read")]
-    Storage,
-    /// Encryption was being turned on in the room when that was cut off, and
-    /// the homeserver says it is not on: this client is turning it on
-    /// again. Tried again by itself.
-    #[error("encryption is being turned on")]
-    Finishing,
-    /// Encryption was being turned on in the room, or the room created
-    /// encrypted, and the homeserver says it is not on; this client no
-    /// longer knows enough to finish that by itself:
-    /// [`Room::finish_encryption`] does, on the user's word.
-    #[error("encryption was being turned on and is not on")]
-    NotOn,
-    /// Encryption was being turned on in the room, and the homeserver
-    /// refused to turn it on now: a room administrator must.
-    #[error("the homeserver refused to turn encryption on")]
-    Refused,
-}
-
-impl EncryptionHold {
-    /// Whether the send queue tries again by itself.
-    pub fn is_recoverable(self) -> bool {
-        matches!(self, Self::Storage | Self::Finishing)
-    }
-}
+/// [`Error::EncryptionHeld`]); [`EncryptionHold::NotOn`] and
+/// [`EncryptionHold::Refused`] are released by [`Room::finish_encryption`].
+pub use matrix_sdk_base::store::EncryptionHold;
 
 /// What the store keeps of one room.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

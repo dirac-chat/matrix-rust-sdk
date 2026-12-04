@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -230,12 +231,52 @@ pub enum QueueWedgeError {
         mime_type: String,
     },
 
+    /// Changed for Dirac: held back from a room not known as encrypted, for
+    /// this reason, so that what is shown of the request after a restart
+    /// still says why.
+    #[error("Held back until the room is encrypted: {hold}")]
+    EncryptionHeld {
+        /// Why.
+        hold: EncryptionHold,
+    },
+
     /// Other errors.
     #[error("Other unrecoverable error: {msg}")]
     GenericApiError {
         /// Description of the error.
         msg: String,
     },
+}
+
+/// Changed for Dirac: why nothing goes out in plaintext to a room whose
+/// encryption this client expects but cannot confirm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+pub enum EncryptionHold {
+    /// What this device keeps of the rooms being made encrypted cannot be
+    /// read now. Tried again by itself.
+    #[error("this device's store cannot be read")]
+    Storage,
+    /// Encryption was being turned on in the room when that was cut off, and
+    /// the homeserver says it is not on: this client is turning it on
+    /// again. Tried again by itself.
+    #[error("encryption is being turned on")]
+    Finishing,
+    /// Encryption was being turned on in the room, or the room created
+    /// encrypted, and the homeserver says it is not on; this client no
+    /// longer knows enough to finish that by itself: the user's word does.
+    #[error("encryption was being turned on and is not on")]
+    NotOn,
+    /// Encryption was being turned on in the room, and the homeserver
+    /// refused to turn it on now: a room administrator must.
+    #[error("the homeserver refused to turn encryption on")]
+    Refused,
+}
+
+impl EncryptionHold {
+    /// Whether the send queue tries again by itself.
+    pub fn is_recoverable(self) -> bool {
+        matches!(self, Self::Storage | Self::Finishing)
+    }
 }
 
 /// The specific user intent that characterizes a [`DependentQueuedRequest`].

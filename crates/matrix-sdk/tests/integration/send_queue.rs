@@ -822,6 +822,40 @@ async fn test_a_refused_encryption_lookup_is_tried_again() {
     assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$sent") });
 }
 
+// Changed for Dirac: a send held back from a room not known as encrypted, for
+// a reason only the user can act on, keeps that reason in the queue: read
+// again (as after a restart), its local echo still says why.
+#[async_test]
+async fn test_a_held_send_keeps_its_reason_in_the_queue() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    let key = [b"dirac.room_encryption.".as_slice(), room.room_id().as_bytes()].concat();
+    client.state_store().set_custom_value(&key, b"{\"intent\":".to_vec()).await.unwrap();
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$plain")).never().mount().await;
+    let q = room.send_queue();
+    let mut global_watch = client.send_queue().subscribe();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "1" });
+    let error = assert_update!((global_watch, watch) => error { recoverable=false, txn=txn });
+    assert_matches!(*error, matrix_sdk::Error::EncryptionHeld(matrix_sdk::EncryptionHold::NotOn));
+
+    let (local_echoes, _) = q.subscribe().await.unwrap();
+    assert_eq!(local_echoes.len(), 1);
+    assert_matches!(
+        &local_echoes[0].content,
+        LocalEchoContent::Event {
+            send_error: Some(matrix_sdk_base::store::QueueWedgeError::EncryptionHeld {
+                hold: matrix_sdk::EncryptionHold::NotOn
+            }),
+            ..
+        }
+    );
+}
+
 #[async_test]
 async fn test_error_then_locally_reenabling() {
     let mock = MatrixMockServer::new().await;

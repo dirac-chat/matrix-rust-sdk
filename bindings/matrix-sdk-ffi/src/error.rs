@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -345,6 +346,10 @@ impl From<SdkQueueWedgeError> for QueueWedgeError {
             SdkQueueWedgeError::MissingMediaContent => Self::MissingMediaContent,
             SdkQueueWedgeError::InvalidMimeType { mime_type } => {
                 Self::InvalidMimeType { mime_type }
+            }
+            // Changed for Dirac: the bindings tell its reason as text.
+            SdkQueueWedgeError::EncryptionHeld { hold } => {
+                Self::GenericApiError { msg: hold.to_string() }
             }
             SdkQueueWedgeError::GenericApiError { msg } => Self::GenericApiError { msg },
         }
