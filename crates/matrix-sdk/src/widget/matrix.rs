@@ -912,7 +912,11 @@ fn past_deadline(check: RecipientCheck, not_after: u64) -> RecipientCheck {
             std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
         > {
             let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0);
-            if now > not_after { Box::pin(std::future::ready(Ok(Vec::new()))) } else { check(listed) }
+            if now > not_after {
+                Box::pin(std::future::ready(Ok(Vec::new())))
+            } else {
+                check(listed)
+            }
         },
     )
 }
