@@ -35,7 +35,11 @@ use ruma::{
     },
     events::{
         StateEventType,
-        room::{MediaSource, history_visibility::HistoryVisibility, member::MembershipState},
+        room::{
+            MediaSource,
+            history_visibility::HistoryVisibility,
+            member::{MembershipState, RoomMemberEventContent},
+        },
     },
 };
 use serde_json::Value;
@@ -43,9 +47,9 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::{Client, Error, HistoryNotShared, Result, Room, config::RequestConfig};
 
-/// Changed for Dirac: a user's member event in a room as the homeserver
-/// has it now, or `None` when the user has none. `config` bounds the
-/// requests' retries, when given.
+/// Changed for Dirac: a user's whole member event in a room as the homeserver
+/// has it now, or `None` when the user has none or the homeserver does not
+/// say. `config` bounds the requests' retries, when given.
 async fn current_member_event(
     client: &Client,
     room_id: &RoomId,
@@ -58,13 +62,16 @@ async fn current_member_event(
         user_id.to_string(),
     );
     request.format = StateEventFormat::Event;
-    let event: Value = match client.send(request).with_request_config(config).await {
+    let answer: Value = match client.send(request).with_request_config(config).await {
         Ok(response) => serde_json::from_str(response.event_or_content.get())?,
         Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    if event.get("event_id").is_some() {
-        return Ok(Some(event));
+    // A member event's content always has its membership at the top, and a
+    // whole event never does: whatever else the content holds, the two
+    // cannot be mistaken for each other.
+    if answer.get("membership").is_none() && is_member_event_of(&answer, user_id) {
+        return Ok(Some(answer));
     }
     // A homeserver that does not know the format answers with the content
     // alone; the member list has the whole event.
@@ -72,20 +79,40 @@ async fn current_member_event(
         .send(get_member_events::v3::Request::new(room_id.to_owned()))
         .with_request_config(config)
         .await?;
-    let listed = response
+    Ok(response
         .chunk
         .iter()
         .filter_map(|event| serde_json::from_str::<Value>(event.json().get()).ok())
-        .find(|event| event["state_key"] == user_id.as_str());
-    Ok(Some(listed.unwrap_or_else(|| serde_json::json!({ "content": event }))))
+        .find(|event| is_member_event_of(event, user_id)))
+}
+
+/// Changed for Dirac: whether `event` is a whole member event of `user_id`.
+fn is_member_event_of(event: &Value, user_id: &UserId) -> bool {
+    event["type"] == "m.room.member"
+        && event["state_key"] == user_id.as_str()
+        && event["event_id"].is_string()
+        && event.pointer("/content/membership").is_some_and(Value::is_string)
 }
 
 /// Changed for Dirac: a user's membership in the room as the homeserver has
-/// it now.
+/// it now, from the content of their member event, which every homeserver
+/// answers alike, or `None` when they have none.
 async fn current_membership(room: &Room, user_id: &UserId) -> Result<Option<MembershipState>> {
-    Ok(current_member_event(&room.client, room.room_id(), user_id, None).await?.and_then(|event| {
-        event.pointer("/content/membership").and_then(Value::as_str).map(MembershipState::from)
-    }))
+    let mut request = get_state_event_for_key::v3::Request::new(
+        room.room_id().to_owned(),
+        StateEventType::RoomMember,
+        user_id.to_string(),
+    );
+    request.format = StateEventFormat::Content;
+    match room.client.send(request).await {
+        Ok(response) => {
+            let content: RoomMemberEventContent =
+                serde_json::from_str(response.event_or_content.get())?;
+            Ok(Some(content.membership))
+        }
+        Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Changed for Dirac: whether the room's history may go from this account

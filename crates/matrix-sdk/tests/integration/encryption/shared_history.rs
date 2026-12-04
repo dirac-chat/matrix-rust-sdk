@@ -681,16 +681,92 @@ async fn test_join_without_the_homeserver_naming_the_invite_records_no_inviter()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@bob:localhost", "@bob:localhost", "join", "$bob-join"),
-        )
+        .respond_with(as_asked(member_event("@bob:localhost", "@bob:localhost", "join", "$bob-join")))
         .mount()
         .await;
     bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
 
     let details = bob.get_pending_key_bundle_details_for_room(room_id).await.unwrap();
     assert!(details.is_none(), "no inviter should be recorded: {details:?}");
+}
+
+// Changed for Dirac: an answer about the own member event that is a content,
+// as from a homeserver that answers with the content alone, does not pass
+// for a whole event whatever it holds: the member list's whole event says
+// which invite the join replaced.
+#[async_test]
+async fn test_join_reads_the_member_list_when_the_answer_is_a_content() {
+    let room_id = room_id!("!quiet:localhost");
+    let alice_user_id = user_id!("@alice:localhost");
+    let mallory_user_id = user_id!("@mallory:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let bob = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBDEVICE"))
+        .on_builder(|builder| builder.with_enable_share_history_on_invite(true))
+        .build()
+        .await;
+
+    let f = EventFactory::new().room(room_id).sender(alice_user_id);
+    server
+        .mock_sync()
+        .ok_and_run(&bob, |builder| {
+            builder.add_invited_room(
+                InvitedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_user_id).invited(bob_user_id)),
+            );
+        })
+        .await;
+
+    server.mock_room_join(room_id).ok().mock_once().mount().await;
+    // A content that carries fields of an event, naming Mallory's invite.
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            serde_json::json!({
+                "membership": "join",
+                "type": "m.room.member",
+                "state_key": "@bob:localhost",
+                "event_id": "$looks-like-an-event",
+                "content": { "membership": "join" },
+                "unsigned": { "replaces_state": "$mallory-invite" },
+            }),
+        )
+        .mount()
+        .await;
+    let mut join = member_event("@bob:localhost", "@bob:localhost", "join", "$the-join");
+    join["origin_server_ts"] = now_ms().into();
+    join["unsigned"] = serde_json::json!({ "replaces_state": "$bob-invite" });
+    server.mock_get_members().ok(vec![Raw::new(&join).unwrap().cast_unchecked()]).mount().await;
+    for (inviter, invite) in [(alice_user_id, "$bob-invite"), (mallory_user_id, "$mallory-invite")] {
+        let invite = EventFactory::new()
+            .room(room_id)
+            .sender(inviter)
+            .member(inviter)
+            .invited(bob_user_id)
+            .event_id(OwnedEventId::try_from(invite).unwrap())
+            .into_event();
+        server
+            .mock_room_event()
+            .expect_any_access_token()
+            .room(room_id)
+            .match_event_id()
+            .ok(invite)
+            .mount()
+            .await;
+    }
+    bob.get_room(room_id).unwrap().join().await.expect("Bob should be able to join");
+
+    let details = bob
+        .get_pending_key_bundle_details_for_room(room_id)
+        .await
+        .unwrap()
+        .expect("the accepted invite should be remembered");
+    assert_eq!(details.inviter, alice_user_id);
 }
 
 // Changed for Dirac: the join waits for the homeserver's word on the invite
@@ -895,6 +971,11 @@ async fn test_refused_invite_sends_no_history_key() {
     );
 }
 
+/// Changed for Dirac: the time now, in milliseconds since the epoch.
+fn now_ms() -> u64 {
+    ruma::MilliSecondsSinceUnixEpoch::now().get().into()
+}
+
 /// Changed for Dirac: a member event of `user` in the history room, as the
 /// homeserver answers it when asked for the whole event.
 fn member_event(user: &str, sender: &str, membership: &str, event_id: &str) -> serde_json::Value {
@@ -909,6 +990,20 @@ fn member_event(user: &str, sender: &str, membership: &str, event_id: &str) -> s
     })
 }
 
+/// Changed for Dirac: answers a request for a member event as a homeserver
+/// does: with the whole `event` when asked for the event format, with its
+/// content otherwise.
+fn as_asked(event: serde_json::Value) -> impl wiremock::Respond {
+    move |request: &wiremock::Request| {
+        let whole = request.url.query_pairs().any(|(name, value)| name == "format" && value == "event");
+        wiremock::ResponseTemplate::new(200).set_body_json(if whole {
+            event.clone()
+        } else {
+            event["content"].clone()
+        })
+    }
+}
+
 /// Changed for Dirac: the homeserver's answers about Alice, who is in the
 /// room, and about Bob, invited by `invite`, while the guards are kept.
 async fn members_as_the_homeserver_has_them(
@@ -920,10 +1015,7 @@ async fn members_as_the_homeserver_has_them(
         server
             .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
             .expect_any_access_token()
-            .respond_with_code_and_json(
-                200,
-                member_event("@bob:localhost", "@alice:localhost", "invite", invite),
-            )
+            .respond_with(as_asked(member_event("@bob:localhost", "@alice:localhost", "invite", invite)))
             .mount_as_scoped()
             .await,
     ]
@@ -935,10 +1027,7 @@ async fn alice_in_the_room(server: &MatrixMockServer) -> wiremock::MockGuard {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@alice:localhost", "@alice:localhost", "join", "$alice-join"),
-        )
+        .respond_with(as_asked(member_event("@alice:localhost", "@alice:localhost", "join", "$alice-join")))
         .mount_as_scoped()
         .await
 }
@@ -958,7 +1047,7 @@ async fn join_replacing_invite(
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, format!(".*{}.*", user.localpart()))
         .expect_any_access_token()
-        .respond_with_code_and_json(200, join)
+        .respond_with(as_asked(join))
         .mount()
         .await;
     let invite = EventFactory::new()
@@ -1027,10 +1116,7 @@ async fn test_history_is_not_sent_once_the_invite_is_gone() {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@bob:localhost", "@alice:localhost", "leave", "$bob-withdrawn"),
-        )
+        .respond_with(as_asked(member_event("@bob:localhost", "@alice:localhost", "leave", "$bob-withdrawn")))
         .mount()
         .await;
     let _no_key =
@@ -1042,6 +1128,38 @@ async fn test_history_is_not_sent_once_the_invite_is_gone() {
         matrix_sdk::Error::InvitedWithoutHistory(inner)
             if matches!(*inner, matrix_sdk::Error::HistoryRecipientNotInRoom)
     );
+}
+
+// Changed for Dirac: whether someone may get the keys is read from the top
+// of their member event's content. A content that holds fields of an event,
+// as a homeserver that answers with the content alone gives it, does not
+// pass for one: Bob has left, whatever his content carries inside it.
+#[async_test]
+async fn test_a_member_content_that_looks_like_an_event_is_read_as_content() {
+    let (server, _alice, room) = alice_room_with_history().await;
+    let bob_user_id = user_id!("@bob:localhost");
+
+    let _alice_in = alice_in_the_room(&server).await;
+    server
+        .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+        .expect_any_access_token()
+        .respond_with_code_and_json(
+            200,
+            serde_json::json!({
+                "membership": "leave",
+                "type": "m.room.member",
+                "state_key": "@bob:localhost",
+                "event_id": "$looks-like-an-event",
+                "content": { "membership": "invite" },
+            }),
+        )
+        .mount()
+        .await;
+    let _no_key =
+        server.mock_send_to_device().expect_any_access_token().ok().never().mount_as_scoped().await;
+
+    let error = room.share_history_with(bob_user_id).await.unwrap_err();
+    assert!(matches!(error, matrix_sdk::Error::HistoryRecipientNotInRoom), "{error:?}");
 }
 
 // Changed for Dirac: the first share binds to no invite. Bob's invite was
@@ -1058,10 +1176,7 @@ async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@bob:localhost", "@oskar:localhost", "invite", "$oskar-invite"),
-        )
+        .respond_with(as_asked(member_event("@bob:localhost", "@oskar:localhost", "invite", "$oskar-invite")))
         .mount()
         .await;
     let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
@@ -1077,10 +1192,7 @@ async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room()
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*alice.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@alice:localhost", "@alice:localhost", "leave", "$alice-left"),
-        )
+        .respond_with(as_asked(member_event("@alice:localhost", "@alice:localhost", "leave", "$alice-left")))
         .mount()
         .await;
     let _no_key =
@@ -1103,10 +1215,7 @@ async fn test_invite_of_someone_without_devices_says_no_device_could_receive() {
     server
         .mock_get_room_state_event(&StateEventType::RoomMember, ".*carol.*")
         .expect_any_access_token()
-        .respond_with_code_and_json(
-            200,
-            member_event("@carol:localhost", "@alice:localhost", "invite", "$carol-invite"),
-        )
+        .respond_with(as_asked(member_event("@carol:localhost", "@alice:localhost", "invite", "$carol-invite")))
         .mount()
         .await;
     let _no_key =
