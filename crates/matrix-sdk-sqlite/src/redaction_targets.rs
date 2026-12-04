@@ -24,7 +24,7 @@ use matrix_sdk_base::store::redaction_targets::{
     redaction_targets_compaction,
 };
 use ruma::{EventId, OwnedRoomId, RoomId};
-use rusqlite::{OptionalExtension, Transaction};
+use rusqlite::{OptionalExtension, Transaction, types::ValueRef};
 use tracing::warn;
 
 use crate::{
@@ -35,11 +35,20 @@ use crate::{
 
 const TABLE: &str = "redaction_targets";
 
-/// A row as read.
+/// A row as read: a cell that is not what was written is `Err`.
 struct Row {
     seq: u64,
-    room: Option<Vec<u8>>,
-    data: Vec<u8>,
+    room: std::result::Result<Option<Vec<u8>>, ()>,
+    data: std::result::Result<Vec<u8>, ()>,
+}
+
+/// A cell written as a blob or null, read whatever it holds now.
+fn blob_or_null(value: ValueRef<'_>) -> std::result::Result<Option<Vec<u8>>, ()> {
+    match value {
+        ValueRef::Null => Ok(None),
+        ValueRef::Blob(bytes) => Ok(Some(bytes.to_vec())),
+        _ => Err(()),
+    }
 }
 
 /// What a row could be read as.
@@ -82,18 +91,32 @@ impl SqliteStateStore {
 
     fn read_target_row(&self, row: &Row) -> Read {
         let room_id = match &row.room {
-            Some(room) => match self.deserialize_value::<OwnedRoomId>(room) {
+            Ok(Some(room)) => match self.deserialize_value::<OwnedRoomId>(room) {
                 Ok(room_id) => Some(room_id),
                 Err(_) => return Read::Bad,
             },
-            None => None,
+            Ok(None) => None,
+            Err(()) => return Read::Bad,
         };
-        match self.deserialize_value::<StoredRedactionTarget>(&row.data) {
-            Ok(stored) => Read::Good(room_id, stored),
-            Err(_) => match room_id {
-                Some(room_id) => Read::BadOfRoom(room_id),
-                None => Read::Bad,
-            },
+        let stored = row
+            .data
+            .as_ref()
+            .ok()
+            .and_then(|data| self.deserialize_value::<StoredRedactionTarget>(data).ok())
+            // A target of an event or of a room names its room.
+            .filter(|stored| {
+                room_id.is_some()
+                    || !matches!(
+                        stored,
+                        StoredRedactionTarget::Target(
+                            RedactionTargetKind::Event(_) | RedactionTargetKind::Room
+                        )
+                    )
+            });
+        match (stored, room_id) {
+            (Some(stored), room_id) => Read::Good(room_id, stored),
+            (None, Some(room_id)) => Read::BadOfRoom(room_id),
+            (None, None) => Read::Bad,
         }
     }
 
@@ -175,7 +198,7 @@ impl SqliteStateStore {
                 .query_row(
                     "SELECT room FROM redaction_targets WHERE room_key = ? AND intent = 0 LIMIT 1",
                     [&room_key],
-                    |row| row.get(0),
+                    |row| Ok(blob_or_null(row.get_ref(0)?).ok().flatten()),
                 )
                 .optional()?
                 .flatten();
@@ -195,7 +218,12 @@ impl SqliteStateStore {
             .prepare(
                 "SELECT room_key, MIN(room) FROM redaction_targets WHERE intent = 0 GROUP BY room_key",
             )?
-            .query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map((), |row| {
+                Ok((
+                    blob_or_null(row.get_ref(0)?).ok().flatten(),
+                    blob_or_null(row.get_ref(1)?).ok().flatten(),
+                ))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         let mut held = HeldRooms::default();
         for (room_key, room) in rows {
@@ -222,7 +250,11 @@ impl SqliteStateStore {
                 "SELECT seq, room, data FROM redaction_targets WHERE intent = ? ORDER BY seq LIMIT ?",
             )?
             .query_map((intents, limit as i64), |row| {
-                Ok(Row { seq: row.get(0)?, room: row.get(1)?, data: row.get(2)? })
+                Ok(Row {
+                    seq: row.get(0)?,
+                    room: blob_or_null(row.get_ref(1)?),
+                    data: blob_or_null(row.get_ref(2)?).and_then(|data| data.ok_or(())),
+                })
             })?
             .collect::<rusqlite::Result<_>>()?)
     }
@@ -430,6 +462,48 @@ mod tests {
 
         let conn = store.write().await.unwrap();
         conn.execute("UPDATE redaction_targets SET room = x'00', data = x'00'", ()).await.unwrap();
+        drop(conn);
+        let read = targets(
+            store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap(),
+        );
+        assert_eq!(read.len(), 1);
+        assert_eq!(
+            (read[0].room_id.as_ref(), &read[0].kind),
+            (None, &RedactionTargetKind::Everything)
+        );
+    }
+
+    /// A row whose payload is not a blob, or a target of an event that
+    /// names no room, is repaired like any record that cannot be read: the
+    /// others are still read.
+    #[tokio::test]
+    async fn a_malformed_row_is_repaired_and_the_rest_read() {
+        let dir = tempdir().unwrap();
+        let store = SqliteStateStore::open(dir.path(), None).await.unwrap();
+        let room = owned_room_id!("!r:localhost");
+        let other = owned_room_id!("!o:localhost");
+        let mut write = RedactionTargetsWrite::default();
+        write.events.entry(room.clone()).or_default().insert("$a".try_into().unwrap());
+        write.events.entry(other.clone()).or_default().insert("$b".try_into().unwrap());
+        store.redaction_targets(RedactionTargetsRequest::Record(write)).await.unwrap();
+        let conn = store.write().await.unwrap();
+        conn.execute("UPDATE redaction_targets SET data = 'text' WHERE seq = 2", ()).await.unwrap();
+        drop(conn);
+        let read = targets(
+            store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap(),
+        );
+        let read: Vec<_> = read.into_iter().map(|t| (t.room_id, t.kind)).collect();
+        assert_eq!(
+            read,
+            [
+                (Some(other.clone()), RedactionTargetKind::Event("$b".try_into().unwrap())),
+                (Some(room.clone()), RedactionTargetKind::Room),
+            ]
+        );
+
+        // A target of an event whose room is gone names everything.
+        let conn = store.write().await.unwrap();
+        conn.execute("UPDATE redaction_targets SET room = NULL WHERE seq = 1", ()).await.unwrap();
         drop(conn);
         let read = targets(
             store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap(),

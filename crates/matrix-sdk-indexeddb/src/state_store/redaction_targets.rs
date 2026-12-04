@@ -77,25 +77,42 @@ impl IndexeddbStateStore {
         Ok(seq)
     }
 
-    /// Every record, in order, as read: `None` where it cannot be.
-    async fn target_records(&self, tx: &Transaction<'_>) -> Result<Vec<(u64, Option<Record>)>> {
+    /// Every record, in order, with its key and place, as read: `None`
+    /// where it cannot be, its key included, or where a target of an event
+    /// or of a room names no room.
+    async fn target_records(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> Result<Vec<(JsValue, u64, Option<Record>)>> {
         let store = tx.object_store(keys::REDACTION_TARGETS)?;
         let mut records = Vec::new();
         if let Some(mut cursor) = store.open_cursor().await? {
             while let Some(value) = cursor.next_record::<JsValue>().await? {
-                let Some(seq) = cursor.key::<JsValue>()?.and_then(|key| key.as_f64()) else {
+                let Some(key) = cursor.key::<JsValue>()? else {
                     continue;
                 };
-                records.push((seq as u64, self.deserialize_value::<Record>(&value).ok()));
+                let seq = key.as_f64().filter(|seq| seq.fract() == 0.0 && *seq >= 1.0);
+                let record = seq
+                    .and_then(|_| self.deserialize_value::<Record>(&value).ok())
+                    .filter(|record| {
+                        record.room_id.is_some()
+                            || !matches!(
+                                record.stored,
+                                StoredRedactionTarget::Target(
+                                    RedactionTargetKind::Event(_) | RedactionTargetKind::Room
+                                )
+                            )
+                    });
+                records.push((key, seq.unwrap_or_default() as u64, record));
             }
         }
         Ok(records)
     }
 
-    async fn delete_target_records(&self, tx: &Transaction<'_>, seqs: &[u64]) -> Result<()> {
+    async fn delete_target_records(&self, tx: &Transaction<'_>, keys: &[JsValue]) -> Result<()> {
         let store = tx.object_store(keys::REDACTION_TARGETS)?;
-        for seq in seqs {
-            store.delete(&seq_key(*seq)).build()?;
+        for key in keys {
+            store.delete(key).build()?;
         }
         Ok(())
     }
@@ -109,18 +126,18 @@ impl IndexeddbStateStore {
         if rooms.is_empty() && !everything {
             return Ok(());
         }
-        let gone: Vec<u64> = self
+        let gone: Vec<JsValue> = self
             .target_records(tx)
             .await?
             .into_iter()
-            .filter(|(_, record)| match record {
+            .filter(|(_, _, record)| match record {
                 Some(Record { stored: StoredRedactionTarget::Intent { .. }, .. }) => false,
                 Some(Record { room_id: Some(room_id), .. }) => {
                     everything || rooms.contains(room_id)
                 }
                 _ => everything,
             })
-            .map(|(seq, _)| seq)
+            .map(|(key, _, _)| key)
             .collect();
         self.delete_target_records(tx, &gone).await?;
         if everything {
@@ -197,7 +214,7 @@ impl IndexeddbStateStore {
         }
         let mut counts: HashMap<OwnedRoomId, usize> = HashMap::new();
         let mut total = 0;
-        for (_, record) in self.target_records(tx).await? {
+        for (_, _, record) in self.target_records(tx).await? {
             match record {
                 Some(Record { stored: StoredRedactionTarget::Intent { .. }, .. }) => {}
                 Some(Record { room_id: Some(room_id), .. }) => {
@@ -226,7 +243,7 @@ impl IndexeddbStateStore {
 
     async fn held_redaction_rooms(&self, tx: &Transaction<'_>) -> Result<HeldRooms> {
         let mut held = HeldRooms::default();
-        for (_, record) in self.target_records(tx).await? {
+        for (_, _, record) in self.target_records(tx).await? {
             match record {
                 Some(Record { stored: StoredRedactionTarget::Intent { .. }, .. }) => {}
                 Some(Record { room_id: Some(room_id), .. }) => {
@@ -261,13 +278,13 @@ impl IndexeddbStateStore {
             RedactionTargetsRequest::Load { incarnation } => {
                 let mut stale = Vec::new();
                 let mut repair = RedactionTargetsWrite::default();
-                for (seq, record) in self.target_records(tx).await? {
+                for (key, _, record) in self.target_records(tx).await? {
                     match record {
                         Some(Record {
                             stored: StoredRedactionTarget::Intent { incarnation: of, .. },
                             room_id,
                         }) if of != incarnation => {
-                            stale.push(seq);
+                            stale.push(key);
                             match room_id {
                                 Some(room_id) => {
                                     repair.rooms.insert(room_id);
@@ -285,7 +302,7 @@ impl IndexeddbStateStore {
             RedactionTargetsRequest::Read { limit } => {
                 let mut good = Vec::new();
                 let mut bad = Vec::new();
-                for (seq, record) in self.target_records(tx).await? {
+                for (key, seq, record) in self.target_records(tx).await? {
                     match record {
                         Some(Record { stored: StoredRedactionTarget::Target(kind), room_id }) => {
                             if good.len() < limit {
@@ -293,7 +310,7 @@ impl IndexeddbStateStore {
                             }
                         }
                         Some(_) => {}
-                        None => bad.push(seq),
+                        None => bad.push(key),
                     }
                 }
                 if !bad.is_empty() {
@@ -308,7 +325,7 @@ impl IndexeddbStateStore {
                         .target_records(tx)
                         .await?
                         .into_iter()
-                        .filter_map(|(seq, record)| match record {
+                        .filter_map(|(_, seq, record)| match record {
                             Some(Record {
                                 stored: StoredRedactionTarget::Target(kind),
                                 room_id,
@@ -350,5 +367,75 @@ impl IndexeddbStateStore {
         let answer = self.answer_redaction_targets(&tx, request).await?;
         tx.commit().await?;
         Ok(answer)
+    }
+}
+
+#[cfg(all(test, target_family = "wasm"))]
+mod tests {
+    wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
+
+    use indexed_db_futures::{prelude::*, transaction::TransactionMode};
+    use matrix_sdk_base::{
+        StateStore,
+        store::redaction_targets::{
+            RedactionTargetKind, RedactionTargetsAnswer, RedactionTargetsRequest,
+            RedactionTargetsWrite, StoredRedactionTarget,
+        },
+    };
+    use ruma::owned_room_id;
+    use uuid::Uuid;
+    use wasm_bindgen::JsValue;
+
+    use super::{super::keys, IndexeddbStateStore, Record, seq_key};
+
+    /// A record under a key that is no place, or a target of an event that
+    /// names no room, is repaired like a record that cannot be read: it is
+    /// not passed over.
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn a_malformed_record_is_repaired_not_passed_over() {
+        for stray in [false, true] {
+            let name = format!("test-redaction-targets-{}", Uuid::new_v4().as_hyphenated());
+            let store = IndexeddbStateStore::builder().name(name).build().await.unwrap();
+            let room = owned_room_id!("!r:x");
+            let mut write = RedactionTargetsWrite::default();
+            write.events.entry(room.clone()).or_default().insert("$a".try_into().unwrap());
+            store.redaction_targets(RedactionTargetsRequest::Record(write)).await.unwrap();
+
+            let tx = store
+                .inner
+                .transaction([keys::REDACTION_TARGETS])
+                .with_mode(TransactionMode::Readwrite)
+                .build()
+                .unwrap();
+            let records = tx.object_store(keys::REDACTION_TARGETS).unwrap();
+            if stray {
+                records
+                    .put(&JsValue::from_str("junk"))
+                    .with_key(JsValue::from_str("stray"))
+                    .build()
+                    .unwrap();
+            } else {
+                let roomless = Record {
+                    room_id: None,
+                    stored: StoredRedactionTarget::Target(RedactionTargetKind::Event(
+                        "$b".try_into().unwrap(),
+                    )),
+                };
+                records
+                    .put(&store.serialize_value(&roomless).unwrap())
+                    .with_key(seq_key(1000))
+                    .build()
+                    .unwrap();
+            }
+            tx.commit().await.unwrap();
+
+            let RedactionTargetsAnswer::Targets(read) =
+                store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap()
+            else {
+                panic!("a read answers targets");
+            };
+            assert_eq!(read.len(), 1, "stray {stray}: {read:?}");
+            assert_eq!(read[0].kind, RedactionTargetKind::Everything, "stray {stray}");
+        }
     }
 }
