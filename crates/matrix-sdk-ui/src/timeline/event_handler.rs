@@ -30,11 +30,13 @@ use ruma::{
         AnySyncTimelineEvent, MessageLikeEventContent, MessageLikeEventType,
         StateEventContentChange, StateEventType, SyncStateEvent,
         beacon_info::BeaconInfoEventContent,
+        message::TextContentBlock,
         poll::{
-            start::PollStartEventContent,
+            start::{PollContentBlock, PollStartEventContent},
             unstable_start::{
-                NewUnstablePollStartEventContentWithoutRelation, UnstablePollAnswer,
-                UnstablePollAnswers, UnstablePollStartContentBlock, UnstablePollStartEventContent,
+                NewUnstablePollStartEventContent, NewUnstablePollStartEventContentWithoutRelation,
+                UnstablePollAnswer, UnstablePollAnswers, UnstablePollStartContentBlock,
+                UnstablePollStartEventContent,
             },
         },
         receipt::Receipt,
@@ -228,11 +230,13 @@ pub(super) enum TimelineAction {
     },
 }
 
-/// The state of a poll started with the stable event type of MSC3381, as one
-/// started with the unstable one; `None` if its answers are out of bounds.
-fn stable_poll_start(content: &PollStartEventContent) -> Option<PollState> {
-    let answers: Vec<_> = content
-        .poll
+/// A poll started, or edited, with the stable event type of MSC3381, as one
+/// with the unstable one; `None` if its answers are out of bounds.
+pub(in crate::timeline) fn stable_poll_content(
+    poll: &PollContentBlock,
+    text: &TextContentBlock,
+) -> Option<NewUnstablePollStartEventContentWithoutRelation> {
+    let answers: Vec<_> = poll
         .answers
         .iter()
         .map(|answer| {
@@ -240,12 +244,22 @@ fn stable_poll_start(content: &PollStartEventContent) -> Option<PollState> {
         })
         .collect();
     let mut block = UnstablePollStartContentBlock::new(
-        content.poll.question.text.find_plain().unwrap_or_default(),
+        poll.question.text.find_plain().unwrap_or_default(),
         UnstablePollAnswers::try_from(answers).ok()?,
     );
-    block.kind = content.poll.kind.clone();
-    block.max_selections = content.poll.max_selections;
-    Some(PollState::new(block, content.text.find_plain().map(ToOwned::to_owned)))
+    block.kind = poll.kind.clone();
+    block.max_selections = poll.max_selections;
+    let content = match text.find_plain() {
+        Some(text) => NewUnstablePollStartEventContent::plain_text(text, block),
+        None => NewUnstablePollStartEventContent::new(block),
+    };
+    Some(content.into())
+}
+
+/// The state of a poll started with the stable event type of MSC3381.
+fn stable_poll_start(content: &PollStartEventContent) -> Option<PollState> {
+    let content = stable_poll_content(&content.poll, &content.text)?;
+    Some(PollState::new(content.poll_start, content.text))
 }
 
 impl TimelineAction {
@@ -527,6 +541,27 @@ impl TimelineAction {
             AnyMessageLikeEventContent::PollEnd(c) => Self::HandleAggregation {
                 related_event: c.relates_to.event_id,
                 kind: HandleAggregationKind::PollEnd,
+            },
+
+            // An edit of a poll, which stays with the stable event type.
+            AnyMessageLikeEventContent::PollStart(PollStartEventContent {
+                relates_to: Some(Relation::Replacement(re)),
+                ..
+            }) => match stable_poll_content(&re.new_content.poll, &re.new_content.text) {
+                Some(new_content) => Self::HandleAggregation {
+                    related_event: re.event_id.clone(),
+                    kind: HandleAggregationKind::PollEdit {
+                        replacement: Replacement::new(re.event_id, new_content),
+                    },
+                },
+                None => Self::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                    kind: MsgLikeKind::Other(OtherMessageLike {
+                        event_type: MessageLikeEventType::PollStart,
+                    }),
+                    thread_root,
+                    in_reply_to,
+                    thread_summary,
+                })),
             },
 
             AnyMessageLikeEventContent::PollStart(c) => match stable_poll_start(&c) {
@@ -911,6 +946,7 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
             timestamp: self.ctx.timestamp,
             answers,
         });
+        self.take_back_local_echo();
         self.meta.aggregations.add(target.clone(), aggregation.clone());
         find_item_and_apply_aggregation(
             &self.meta.aggregations,
@@ -921,12 +957,22 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         );
     }
 
+    /// The homeserver's echo of our own vote or end takes the place of its
+    /// local echo, which counts by its transaction ID until then.
+    fn take_back_local_echo(&mut self) {
+        if let Flow::Remote { txn_id: Some(txn_id), .. } = &self.ctx.flow {
+            let local = TimelineEventItemId::TransactionId(txn_id.clone());
+            let _ = self.meta.aggregations.try_remove_aggregation(&local, self.items);
+        }
+    }
+
     fn handle_poll_end(&mut self, poll_event_id: OwnedEventId) {
         let target = TimelineEventItemId::EventId(poll_event_id);
         let aggregation = self.new_aggregation(AggregationKind::PollEnd {
             sender: self.ctx.sender.clone(),
             end_date: self.ctx.timestamp,
         });
+        self.take_back_local_echo();
         self.meta.aggregations.add(target.clone(), aggregation.clone());
         find_item_and_apply_aggregation(
             &self.meta.aggregations,

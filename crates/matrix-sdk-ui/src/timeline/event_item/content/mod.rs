@@ -83,7 +83,7 @@ pub use self::{
     message::Message,
     msg_like::{MsgLikeContent, MsgLikeKind, ThreadSummary},
     other::OtherMessageLike,
-    polls::{PollEnding, PollResult, PollState},
+    polls::{PollEnding, PollReferences, PollResult, PollState},
     reply::{EmbeddedEvent, InReplyToDetails},
 };
 use crate::timeline::{

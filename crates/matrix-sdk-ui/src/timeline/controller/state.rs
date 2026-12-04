@@ -175,6 +175,16 @@ impl<P: RoomDataProvider> TimelineState<P> {
         let is_thread_focus = txn.focus.is_thread();
         let (in_reply_to, thread_root) =
             txn.meta.process_content_relations(&content, None, &txn.items, is_thread_focus);
+        // A poll's end shows where its poll is: in the poll's thread.
+        let poll_id = match &content {
+            AnyMessageLikeEventContent::UnstablePollEnd(c) => Some(&c.relates_to.event_id),
+            AnyMessageLikeEventContent::PollEnd(c) => Some(&c.relates_to.event_id),
+            _ => None,
+        };
+        let end_thread_root = poll_id.and_then(|poll_id| {
+            txn.items.all_remote_events().get_by_event_id(poll_id)?.thread_root_id.clone()
+        });
+        let thread_root = thread_root.or(end_thread_root);
 
         // TODO merge with other should_add, one way or another?
         let should_add_new_items = match &txn.focus {
@@ -207,15 +217,14 @@ impl<P: RoomDataProvider> TimelineState<P> {
         // Our poll end also has an item of its own, as the homeserver's echo
         // does: it shows where the poll was ended, and whether the end failed
         // to send.
-        let end_item =
-            matches!(content, AnyMessageLikeEventContent::UnstablePollEnd(_)).then(|| {
-                TimelineAction::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
-                    kind: MsgLikeKind::Other(OtherMessageLike { event_type: content.event_type() }),
-                    thread_root: thread_root.clone(),
-                    in_reply_to: in_reply_to.clone(),
-                    thread_summary: None,
-                }))
-            });
+        let end_item = poll_id.is_some().then(|| {
+            TimelineAction::add_item(TimelineItemContent::MsgLike(MsgLikeContent {
+                kind: MsgLikeKind::Other(OtherMessageLike { event_type: content.event_type() }),
+                thread_root: thread_root.clone(),
+                in_reply_to: in_reply_to.clone(),
+                thread_summary: None,
+            }))
+        });
         let mut timeline_action =
             TimelineAction::from_content(content, in_reply_to, thread_root, None);
         if let TimelineAction::HandleAggregation {

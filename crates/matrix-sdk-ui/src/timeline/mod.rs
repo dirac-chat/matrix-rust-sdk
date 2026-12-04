@@ -17,7 +17,7 @@
 //!
 //! See [`Timeline`] for details.
 
-use std::{fs, iter, path::PathBuf, sync::Arc};
+use std::{fs, iter, path::PathBuf, sync::Arc, time::Duration};
 
 use algorithms::rfind_event_by_item_id;
 use event_item::TimelineItemHandle;
@@ -38,6 +38,7 @@ use matrix_sdk::{
         reply::{EnforceThread, Reply},
     },
     send_queue::{RoomSendQueueError, SendHandle},
+    sleep::sleep,
     task_monitor::BackgroundTaskHandle,
 };
 use mime::Mime;
@@ -96,10 +97,10 @@ pub use self::{
         AnyOtherStateEventContentChange, BeaconInfo, EditRevision, EmbeddedEvent, EncryptedMessage,
         EventItemOrigin, EventSendState, EventTimelineItem, InReplyToDetails, LiveLocationState,
         MediaUploadProgress, MemberProfileChange, MembershipChange, Message, MsgLikeContent,
-        MsgLikeKind, OtherMessageLike, OtherState, PollEnding, PollResult, PollState, Profile,
-        ReactionInfo, ReactionsByKeyBySender, RoomMembershipChange, RoomPinnedEventsChange,
-        Sticker, ThreadSummary, TimelineDetails, TimelineEventItemId, TimelineEventShieldState,
-        TimelineEventShieldStateCode, TimelineItemContent,
+        MsgLikeKind, OtherMessageLike, OtherState, PollEnding, PollReferences, PollResult,
+        PollState, Profile, ReactionInfo, ReactionsByKeyBySender, RoomMembershipChange,
+        RoomPinnedEventsChange, Sticker, ThreadSummary, TimelineDetails, TimelineEventItemId,
+        TimelineEventShieldState, TimelineEventShieldStateCode, TimelineItemContent,
     },
     item::{TimelineItem, TimelineItemKind, TimelineUniqueId},
     latest_event::{LatestEventValue, LatestEventValueLocalState},
@@ -899,47 +900,65 @@ impl Timeline {
         self.controller.fetch_in_reply_to_details(event_id).await
     }
 
-    /// Loads from the homeserver the events that refer to an event
-    /// (`m.reference`), such as a poll's votes and ends, and applies those the
-    /// timeline doesn't have to the event's item: a timeline holds only the
-    /// relations it has loaded.
+    /// Loads from the homeserver the events that refer to a poll
+    /// (`m.reference`), its votes and ends, and applies those the timeline
+    /// doesn't have to the poll's item: a timeline holds only the relations
+    /// it has loaded. Each page counts as it arrives; a page that fails is
+    /// asked for again a few times, then the poll's references are left
+    /// [`PollReferences::Incomplete`].
     ///
-    /// Reads at most `max_pages` pages of 50 events; returns whether it read
-    /// them all.
+    /// Does nothing while they are being loaded, nor once they were unless
+    /// `again`, as when a room key arrives for those that couldn't be
+    /// decrypted. They are loaded again once the timeline is cleared.
     #[instrument(skip(self), fields(room_id = ?self.room().room_id()))]
-    pub async fn load_references(&self, event_id: &EventId, max_pages: usize) -> Result<bool> {
-        let mut events = Vec::new();
+    pub async fn load_poll_references(&self, poll_id: &EventId, again: bool) {
+        let Some(generation) = self.controller.begin_loading_references(poll_id, again).await
+        else {
+            return;
+        };
         let mut from = None;
-        let mut complete = false;
-        for _ in 0..max_pages {
-            let page = self
-                .room()
-                .relations(
-                    event_id.to_owned(),
-                    RelationsOptions {
-                        from: from.take(),
-                        dir: Direction::Backward,
-                        limit: Some(ruma::uint!(50)),
-                        include_relations: IncludeRelations::RelationsOfType(
-                            RelationType::Reference,
-                        ),
-                        recurse: false,
-                    },
-                )
-                .await?;
-            events.extend(page.chunk);
+        let complete = loop {
+            let mut tries = 0;
+            let page = loop {
+                let page = self
+                    .room()
+                    .relations(
+                        poll_id.to_owned(),
+                        RelationsOptions {
+                            from: from.clone(),
+                            dir: Direction::Backward,
+                            limit: Some(ruma::uint!(50)),
+                            include_relations: IncludeRelations::RelationsOfType(
+                                RelationType::Reference,
+                            ),
+                            recurse: false,
+                        },
+                    )
+                    .await;
+                match page {
+                    Ok(page) => break Some(page),
+                    Err(error) if tries < 3 => {
+                        tries += 1;
+                        warn!(%error, tries, "couldn't load a page of a poll's references");
+                        sleep(Duration::from_millis(250 << tries)).await;
+                    }
+                    Err(error) => {
+                        warn!(%error, "couldn't load a poll's references");
+                        break None;
+                    }
+                }
+            };
+            let Some(page) = page else { break false };
+            // Oldest first, as they were sent.
+            let mut events = page.chunk;
+            events.reverse();
+            self.controller.handle_loaded_relations(poll_id, events).await;
             match page.next_batch_token {
                 Some(token) => from = Some(token),
-                None => {
-                    complete = true;
-                    break;
-                }
+                None => break true,
             }
-        }
-        // Oldest first, as they were sent.
-        events.reverse();
-        self.controller.handle_loaded_relations(events).await;
-        Ok(complete)
+        };
+        self.controller.end_loading_references(poll_id, generation, complete).await;
     }
 
     /// Fetch all member events for the room this timeline is displaying.

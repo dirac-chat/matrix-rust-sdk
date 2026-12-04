@@ -23,7 +23,8 @@ use ruma::{
 use strass::assert_let;
 
 use crate::timeline::{
-    EventSendState, EventTimelineItem, MsgLikeContent, MsgLikeKind, PollEnding, TimelineItem,
+    EventSendState, EventTimelineItem, MsgLikeContent, MsgLikeKind, PollEnding, PollReferences,
+    TimelineItem,
     event_item::{PollState, RemoteEventOrigin},
     tests::TestTimeline,
 };
@@ -270,14 +271,14 @@ async fn test_the_end_that_counts_is_told_apart_by_its_event_id() {
             .await;
     }
     let state = timeline.poll_state().await;
-    let ids: Vec<_> = state.endings().iter().map(|ending| ending.event_id.clone()).collect();
+    let ids: Vec<_> = state.endings().map(|ending| ending.event_id.clone()).collect();
     assert_eq!(ids, [Some(event_id!("$z_end").to_owned()), Some(event_id!("$a_end").to_owned())]);
     assert_let!(Some(ending) = state.ending_by(|_| true));
     assert_eq!(ending.event_id.as_deref(), Some(event_id!("$a_end")));
 }
 
 #[async_test]
-async fn test_only_an_earlier_end_of_the_creator_blocks_an_edit() {
+async fn test_an_ended_poll_shows_the_edit_sent_before_its_end() {
     let timeline = TestTimeline::new().await;
     let poll_id = event_id!("$poll");
     let at = |ms: u32| MilliSecondsSinceUnixEpoch(ms.into());
@@ -302,11 +303,11 @@ async fn test_only_an_earlier_end_of_the_creator_blocks_an_edit() {
             poll_a2(&timeline.factory).sender(User::Alice).event_id(poll_id).server_ts(at(1)),
         )
         .await;
-    assert_eq!(timeline.poll_state().await.poll_start.question.text, "Before the end?");
+    assert_eq!(timeline.poll_state().await.results().question, "Before the end?");
 
-    // An edit sent after the creator's end doesn't.
+    // An edit sent after the end doesn't show on the ended poll.
     timeline.handle_live_event(edit("After the end?", 30)).await;
-    assert_eq!(timeline.poll_state().await.poll_start.question.text, "Before the end?");
+    assert_eq!(timeline.poll_state().await.results().question, "Before the end?");
 }
 
 #[async_test]
@@ -693,7 +694,7 @@ async fn test_references_loaded_from_the_homeserver_count_once() {
             f.poll_end("ENDED", &*poll_id).sender(User::Alice).event_id(event_id!("$end")).into(),
         ]
     };
-    timeline.controller.handle_loaded_relations(loaded()).await;
+    timeline.controller.handle_loaded_relations(&poll_id, loaded()).await;
     let state = timeline.poll_state().await;
     assert_eq!(state.response_data.len(), 2);
     assert_let!(Some(ending) = state.ending_by(|_| true));
@@ -705,7 +706,7 @@ async fn test_references_loaded_from_the_homeserver_count_once() {
     assert_eq!(timeline.event_items().await.len(), 1);
 
     // Loading them again changes nothing.
-    timeline.controller.handle_loaded_relations(loaded()).await;
+    timeline.controller.handle_loaded_relations(&poll_id, loaded()).await;
     assert_eq!(timeline.poll_state().await.response_data.len(), 2);
 }
 
@@ -922,6 +923,397 @@ impl TestTimeline {
         );
         self.handle_live_event(self.factory.event(event_content).sender(sender)).await
     }
+}
+
+#[async_test]
+async fn test_a_vote_loaded_then_synced_counts_once_and_its_redaction_takes_it_back() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let f = &timeline.factory;
+    let vote_id = event_id!("$vote");
+    let vote = || f.poll_response(vec!["id_up"], &*poll_id).sender(User::Bob).event_id(vote_id);
+
+    // Loaded from the homeserver first, then received by sync or pagination.
+    timeline.controller.handle_loaded_relations(&poll_id, vec![vote().into()]).await;
+    timeline.handle_live_event(vote()).await;
+    assert_eq!(timeline.poll_state().await.response_data.len(), 1);
+
+    timeline.handle_live_event(f.redaction(vote_id).sender(User::Bob)).await;
+    let state = timeline.poll_state().await;
+    assert!(state.response_data.is_empty());
+    assert!(state.results().votes["id_up"].is_empty());
+}
+
+#[async_test]
+async fn test_two_votes_sent_at_the_same_time_are_told_apart() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let f = &timeline.factory;
+    let at = MilliSecondsSinceUnixEpoch(uint!(5));
+    timeline
+        .handle_live_event(
+            f.poll_response(vec!["id_up"], &*poll_id)
+                .sender(User::Bob)
+                .event_id(event_id!("$first"))
+                .server_ts(at),
+        )
+        .await;
+    timeline
+        .handle_live_event(
+            f.poll_response(vec!["id_down"], &*poll_id)
+                .sender(User::Bob)
+                .event_id(event_id!("$second"))
+                .server_ts(at),
+        )
+        .await;
+
+    // Taking back the first leaves the second.
+    timeline.handle_live_event(f.redaction(event_id!("$first")).sender(User::Bob)).await;
+    let state = timeline.poll_state().await;
+    assert_eq!(state.response_data.len(), 1);
+    assert_eq!(state.response_data[0].answers, vec!["id_down".to_owned()]);
+}
+
+#[async_test]
+async fn test_a_vote_the_event_cache_redacts_in_place_no_longer_counts() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let poll_id = event_id!("$poll");
+    let vote_id = event_id!("$vote");
+    let start: TimelineEvent = poll_a2(f).sender(User::Alice).event_id(poll_id).into();
+    let vote: TimelineEvent =
+        f.poll_response(vec!["0"], poll_id).sender(User::Bob).event_id(vote_id).into();
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Append { values: vector![start, vote] }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    assert_eq!(timeline.poll_state().await.response_data.len(), 1);
+
+    // A vote has no item: its redacted copy still takes it back.
+    let redacted = TimelineEvent::from_plaintext(sync_timeline_event!({
+        "content": {},
+        "event_id": vote_id,
+        "origin_server_ts": 2,
+        "sender": User::Bob,
+        "type": "org.matrix.msc3381.poll.response",
+        "unsigned": {
+            "redacted_because": {
+                "content": {},
+                "event_id": "$redaction",
+                "origin_server_ts": 3,
+                "redacts": vote_id,
+                "sender": User::Bob,
+                "type": "m.room.redaction",
+            },
+        },
+    }));
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Set { index: 1, value: redacted }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    assert!(timeline.poll_state().await.response_data.is_empty());
+}
+
+#[async_test]
+async fn test_references_are_loaded_again_once_the_timeline_is_cleared() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let poll_id = event_id!("$poll");
+    let start = || -> TimelineEvent { poll_a2(f).sender(User::Alice).event_id(poll_id).into() };
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Append { values: vector![start()] }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+
+    let generation = timeline.controller.begin_loading_references(poll_id, false).await.unwrap();
+    assert_eq!(timeline.poll_state().await.references(), PollReferences::Loading);
+    // Only one load at a time.
+    assert_eq!(timeline.controller.begin_loading_references(poll_id, true).await, None);
+    timeline.controller.end_loading_references(poll_id, generation, true).await;
+    assert_eq!(timeline.poll_state().await.references(), PollReferences::Complete);
+
+    // The event cache moves the poll: its item keeps what was loaded.
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Remove { index: 0 }, VectorDiff::Insert { index: 0, value: start() }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    assert_eq!(timeline.poll_state().await.references(), PollReferences::Complete);
+
+    // A clear forgets what was loaded: a load begun before it doesn't
+    // complete the poll's new item.
+    let generation = timeline.controller.begin_loading_references(poll_id, true).await.unwrap();
+    timeline.controller.clear().await;
+    timeline
+        .controller
+        .handle_remote_events_with_diffs(
+            vec![VectorDiff::Append { values: vector![start()] }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    timeline.controller.end_loading_references(poll_id, generation, true).await;
+    assert_eq!(timeline.poll_state().await.references(), PollReferences::NotLoaded);
+}
+
+#[async_test]
+async fn test_a_reference_that_cannot_be_decrypted_is_counted_until_it_can() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let f = &timeline.factory;
+    let vote_id = event_id!("$vote");
+
+    let utd = f
+        .encrypted("ciphertext", "sender_key", "DEVICE", "session")
+        .sender(User::Bob)
+        .event_id(vote_id)
+        .into_utd_sync_timeline_event();
+    timeline.controller.handle_loaded_relations(&poll_id, vec![utd]).await;
+    let state = timeline.poll_state().await;
+    assert_eq!(state.unreadable_count(), 1);
+    assert!(state.response_data.is_empty());
+
+    // Loaded again once its key arrived.
+    let vote: TimelineEvent =
+        f.poll_response(vec!["id_up"], &*poll_id).sender(User::Bob).event_id(vote_id).into();
+    timeline.controller.handle_loaded_relations(&poll_id, vec![vote]).await;
+    let state = timeline.poll_state().await;
+    assert_eq!(state.unreadable_count(), 0);
+    assert_eq!(state.results().votes["id_up"], &[User::Bob]);
+}
+
+#[async_test]
+async fn test_an_ended_poll_shows_its_latest_edit_sent_before_the_end_that_counts() {
+    let at = |ms: u32| MilliSecondsSinceUnixEpoch(ms.into());
+    let poll_id = event_id!("$poll");
+    let moderator_end = event_id!("$moderator_end");
+    let creator_end = event_id!("$creator_end");
+
+    // In either order the edit, the moderator's end and the creator's end
+    // are received.
+    for edit_first in [true, false] {
+        let timeline = TestTimeline::new().await;
+        let f = &timeline.factory;
+        let edit = || {
+            f.poll_edit(poll_id, "After the moderator's end?", vec!["Up", "Down"])
+                .sender(User::Alice)
+                .server_ts(at(20))
+        };
+        let ends = [
+            f.poll_end("ENDED", poll_id)
+                .sender(User::Bob)
+                .event_id(moderator_end)
+                .server_ts(at(10)),
+            f.poll_end("ENDED", poll_id)
+                .sender(User::Alice)
+                .event_id(creator_end)
+                .server_ts(at(30)),
+        ];
+        timeline
+            .handle_live_event(poll_a2(f).sender(User::Alice).event_id(poll_id).server_ts(at(1)))
+            .await;
+        if edit_first {
+            timeline.handle_live_event(edit()).await;
+        }
+        for end in ends {
+            timeline.handle_live_event(end).await;
+        }
+        if !edit_first {
+            timeline.handle_live_event(edit()).await;
+        }
+
+        let state = timeline.poll_state().await;
+        // Bob may end Alice's poll: it ended before the edit.
+        let by_bob = state.ending_by(|_| true).unwrap();
+        assert_eq!(by_bob.event_id.as_deref(), Some(moderator_end));
+        let results = state.results_until(Some(by_bob.timestamp));
+        assert_eq!(results.question, "Up or down?");
+        assert!(!results.has_been_edited);
+
+        // Bob may not: it ended with Alice's end, after the edit.
+        let by_alice = state.ending_by(|ending| ending.sender == User::Alice).unwrap();
+        let results = state.results_until(Some(by_alice.timestamp));
+        assert_eq!(results.question, "After the moderator's end?");
+        assert!(results.has_been_edited);
+    }
+}
+
+#[async_test]
+async fn test_a_poll_edited_with_the_stable_event_type_is_edited_not_shown_twice() {
+    let timeline = TestTimeline::new().await;
+    let poll_id = event_id!("$stable_poll");
+    let poll = |question: &str| {
+        serde_json::json!({
+            "question": { "m.text": [{ "body": question }] },
+            "kind": "m.disclosed",
+            "max_selections": 1,
+            "answers": [
+                { "m.id": "a", "m.text": [{ "body": "A" }] },
+                { "m.id": "b", "m.text": [{ "body": "B" }] },
+            ],
+        })
+    };
+    timeline
+        .handle_live_event(TimelineEvent::from_plaintext(sync_timeline_event!({
+            "content": { "m.text": [{ "body": "Which?" }], "m.poll": poll("Which?") },
+            "event_id": poll_id,
+            "origin_server_ts": 1,
+            "sender": User::Alice,
+            "type": "m.poll.start",
+        })))
+        .await;
+    timeline
+        .handle_live_event(TimelineEvent::from_plaintext(sync_timeline_event!({
+            "content": {
+                "m.text": [{ "body": "* Which one?" }],
+                "m.poll": poll("Which?"),
+                "m.new_content": { "m.text": [{ "body": "Which one?" }], "m.poll": poll("Which one?") },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": poll_id },
+            },
+            "event_id": "$stable_edit",
+            "origin_server_ts": 2,
+            "sender": User::Alice,
+            "type": "m.poll.start",
+        })))
+        .await;
+
+    let polls: Vec<_> = timeline
+        .event_items()
+        .await
+        .into_iter()
+        .filter(|item| item.content().as_poll().is_some())
+        .collect();
+    assert_eq!(polls.len(), 1);
+    let state = polls[0].content().as_poll().unwrap();
+    assert_eq!(state.results().question, "Which one?");
+    assert!(state.is_edit());
+}
+
+#[async_test]
+async fn test_a_poll_end_shows_in_the_thread_of_its_poll() {
+    let timeline = TestTimeline::new().await;
+    let f = &timeline.factory;
+    let root_id = event_id!("$root");
+    let poll_id = event_id!("$poll");
+    timeline.handle_live_event(f.text_msg("Let's vote").sender(User::Bob).event_id(root_id)).await;
+    timeline
+        .handle_live_event(TimelineEvent::from_plaintext(sync_timeline_event!({
+            "content": {
+                "org.matrix.msc3381.poll.start": {
+                    "question": { "org.matrix.msc1767.text": "Up or down?" },
+                    "kind": "org.matrix.msc3381.poll.disclosed",
+                    "max_selections": 1,
+                    "answers": [
+                        { "id": "0", "org.matrix.msc1767.text": "Up" },
+                        { "id": "1", "org.matrix.msc1767.text": "Down" },
+                    ],
+                },
+                "org.matrix.msc1767.text": "Up or down?",
+                "m.relates_to": {
+                    "rel_type": "m.thread",
+                    "event_id": root_id,
+                    "is_falling_back": true,
+                    "m.in_reply_to": { "event_id": root_id },
+                },
+            },
+            "event_id": poll_id,
+            "origin_server_ts": 2,
+            "sender": User::Alice,
+            "type": "org.matrix.msc3381.poll.start",
+        })))
+        .await;
+
+    // Its end refers to the poll only, yet shows in the poll's thread.
+    timeline.handle_live_event(f.poll_end("ENDED", poll_id).sender(User::Alice)).await;
+    let items = timeline.event_items().await;
+    assert_eq!(items[2].content().thread_root().as_deref(), Some(root_id));
+
+    // So does our own, while it is sent.
+    timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id.to_owned()),
+        ))
+        .await;
+    let items = timeline.event_items().await;
+    assert_eq!(items.last().unwrap().content().thread_root().as_deref(), Some(root_id));
+}
+
+#[async_test]
+async fn test_a_late_decrypted_end_is_found_by_its_id_when_the_cache_index_names_another_item() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let end_id = event_id!("$end");
+    timeline
+        .handle_live_event(
+            timeline
+                .factory
+                .encrypted("ciphertext", "sender_key", "DEVICE", "session")
+                .sender(User::Alice)
+                .event_id(end_id)
+                .into_utd_sync_timeline_event(),
+        )
+        .await;
+
+    // The event cache's index 0 is the poll, not the end.
+    let decrypted: TimelineEvent =
+        timeline.factory.poll_end("ENDED", &poll_id).sender(User::Alice).event_id(end_id).into();
+    timeline
+        .controller
+        .handle_remote_aggregations(
+            vec![VectorDiff::Set { index: 0, value: decrypted }],
+            RemoteEventOrigin::Sync,
+        )
+        .await;
+    let items = timeline.event_items().await;
+    assert!(items[0].content().as_poll().is_some());
+    assert!(!items[1].content().is_unable_to_decrypt());
+    assert!(timeline.poll_state().await.ending_by(|_| true).is_some());
+}
+
+#[async_test]
+async fn test_our_poll_end_echoed_before_it_was_acknowledged_is_taken_back_by_its_redaction() {
+    let timeline = TestTimeline::new().await;
+    timeline.send_poll_start(User::Alice, fakes::poll_a()).await;
+    let poll_id = timeline.poll_event().await.event_id().unwrap().to_owned();
+    let f = &timeline.factory;
+
+    let txn_id = timeline
+        .handle_local_event(AnyMessageLikeEventContent::UnstablePollEnd(
+            UnstablePollEndEventContent::new("ENDED", poll_id.clone()),
+        ))
+        .await;
+    let end_id = event_id!("$our_end");
+    // The homeserver's echo comes before the answer to the send.
+    timeline
+        .handle_live_event(
+            f.poll_end("ENDED", &*poll_id)
+                .sender(User::Alice)
+                .event_id(end_id)
+                .unsigned_transaction_id(&txn_id),
+        )
+        .await;
+    timeline
+        .controller
+        .update_event_send_state(&txn_id, EventSendState::Sent { event_id: end_id.to_owned() })
+        .await;
+    assert_eq!(timeline.poll_state().await.endings().count(), 1);
+
+    timeline.handle_live_event(f.redaction(end_id).sender(User::Alice)).await;
+    assert_eq!(timeline.poll_state().await.ending_by(|_| true), None);
 }
 
 fn assert_poll_start_eq(a: &UnstablePollStartContentBlock, b: &UnstablePollStartContentBlock) {

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -20,9 +21,12 @@ use ruma::{
     OwnedEventId,
     events::{
         AnySyncMessageLikeEvent, AnySyncTimelineEvent, BundledMessageLikeRelations, Mentions,
-        poll::unstable_start::{
-            NewUnstablePollStartEventContentWithoutRelation, SyncUnstablePollStartEvent,
-            UnstablePollStartEventContent,
+        poll::{
+            start::SyncPollStartEvent,
+            unstable_start::{
+                NewUnstablePollStartEventContentWithoutRelation, SyncUnstablePollStartEvent,
+                UnstablePollStartEventContent,
+            },
         },
         room::message::{
             MessageType, Relation, RoomMessageEventContentWithoutRelation, SyncRoomMessageEvent,
@@ -158,6 +162,26 @@ pub(crate) fn extract_poll_edit_content(
         }
 
         AnySyncMessageLikeEvent::UnstablePollStart(SyncUnstablePollStartEvent::Redacted(_)) => None,
+
+        // An edit of a poll with the stable event type of MSC3381.
+        AnySyncMessageLikeEvent::PollStart(SyncPollStartEvent::Original(ev)) => {
+            match ev.content.relates_to {
+                Some(Relation::Replacement(re)) => {
+                    trace!("found a bundled edit event in a poll");
+                    let new_content = crate::timeline::event_handler::stable_poll_content(
+                        &re.new_content.poll,
+                        &re.new_content.text,
+                    )?;
+                    Some((ev.event_id, new_content))
+                }
+                _ => {
+                    error!("got new poll start event in a bundled edit");
+                    None
+                }
+            }
+        }
+
+        AnySyncMessageLikeEvent::PollStart(SyncPollStartEvent::Redacted(_)) => None,
 
         _ => {
             error!("got poll edit event with an edit of a different event type");

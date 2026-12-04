@@ -28,7 +28,7 @@ use futures_core::Stream;
 use futures_util::future::try_join_all;
 use imbl::{HashSet, Vector};
 use matrix_sdk::{
-    deserialized_responses::{ThreadSummary, TimelineEvent},
+    deserialized_responses::{ThreadSummary, TimelineEvent, TimelineEventKind},
     event_cache::{
         DecryptionRetryRequest, EventCache, EventFocusedCache, PaginationStatus, PinnedEventsCache,
         RoomEventCache, Subscriber as EventCacheSubscriber, ThreadEventCache,
@@ -78,7 +78,7 @@ use super::{
 };
 use crate::{
     timeline::{
-        MsgLikeContent, MsgLikeKind, Room, SendTarget, TimelineEventFilterFn,
+        MsgLikeContent, MsgLikeKind, PollReferences, Room, SendTarget, TimelineEventFilterFn,
         TimelineEventFocusThreadMode,
         algorithms::rfind_event_by_item_id,
         controller::decryption_retry_task::compute_redecryption_candidates,
@@ -1012,6 +1012,15 @@ impl<P: RoomDataProvider> TimelineController<P> {
                 adjuster.run(&mut txn.items, &mut txn.meta);
             }
 
+            // A poll end is also an aggregation on its poll: the remote echo's
+            // takes the place of the local one there too.
+            txn.meta.aggregations.update_send_state(
+                txn_id.to_owned(),
+                send_state,
+                &mut txn.items,
+                &txn.meta.room_version_rules,
+            );
+
             txn.commit();
             return;
         }
@@ -1075,30 +1084,109 @@ impl<P: RoomDataProvider> TimelineController<P> {
         txn.commit();
     }
 
-    /// Applies relations loaded from the homeserver, as aggregations only,
-    /// leaving out those the timeline has already.
-    pub(super) async fn handle_loaded_relations(&self, events: Vec<TimelineEvent>) {
+    /// Begins loading a poll's references: returns the generation of the
+    /// aggregations they are loaded for, or `None` if they are being loaded,
+    /// or were loaded and `again` is false.
+    pub(super) async fn begin_loading_references(
+        &self,
+        poll_id: &EventId,
+        again: bool,
+    ) -> Option<u64> {
+        let mut state = self.state.write().await;
+        let mut txn = state.transaction();
+        let load = txn.meta.aggregations.poll_load(poll_id);
+        match load.references {
+            PollReferences::Loading => return None,
+            PollReferences::Complete | PollReferences::Incomplete if !again => return None,
+            PollReferences::NotLoaded | PollReferences::Complete | PollReferences::Incomplete => {}
+        }
+        let generation = txn.meta.aggregations.generation();
+        txn.meta.aggregations.set_poll_load(
+            poll_id,
+            PollLoad { references: PollReferences::Loading, ..load },
+            &mut txn.items,
+        );
+        txn.commit();
+        Some(generation)
+    }
+
+    /// Applies a page of a poll's references loaded from the homeserver, as
+    /// aggregations only, leaving out those the timeline has already. Those
+    /// that couldn't be decrypted are kept apart, to be loaded again.
+    pub(super) async fn handle_loaded_relations(
+        &self,
+        poll_id: &EventId,
+        events: Vec<TimelineEvent>,
+    ) {
+        let mut state = self.state.write().await;
         let events: Vector<TimelineEvent> = {
-            let state = self.state.read().await;
-            events
+            let mut txn = state.transaction();
+            let mut load = txn.meta.aggregations.poll_load(poll_id);
+            let before = load.unreadable.clone();
+            for event in &events {
+                let Some(event_id) = event.event_id() else { continue };
+                match &event.kind {
+                    TimelineEventKind::UnableToDecrypt { utd_info, .. } => {
+                        load.unreadable.insert(event_id.to_owned(), utd_info.session_id.clone());
+                    }
+                    _ => {
+                        load.unreadable.remove(event_id);
+                    }
+                }
+            }
+            if load.unreadable != before {
+                txn.meta.aggregations.set_poll_load(poll_id, load, &mut txn.items);
+            }
+            let events = events
                 .into_iter()
                 .filter(|event| {
-                    event.event_id().is_none_or(|event_id| {
-                        !state
-                            .meta
-                            .aggregations
-                            .knows(&TimelineEventItemId::EventId(event_id.to_owned()))
-                    })
+                    !event.kind.is_utd()
+                        && event.event_id().is_none_or(|event_id| {
+                            !txn.meta
+                                .aggregations
+                                .knows(&TimelineEventItemId::EventId(event_id.to_owned()))
+                        })
                 })
-                .collect()
+                .collect();
+            txn.commit();
+            events
         };
         if !events.is_empty() {
-            self.handle_remote_aggregations(
-                vec![VectorDiff::Append { values: events }],
-                RemoteEventOrigin::Pagination,
-            )
-            .await;
+            state
+                .handle_remote_aggregations(
+                    vec![VectorDiff::Append { values: events }],
+                    RemoteEventOrigin::Pagination,
+                    &self.room_data_provider,
+                    &self.settings,
+                )
+                .await;
         }
+    }
+
+    /// Ends loading a poll's references, begun for the aggregations of this
+    /// generation: unless they were cleared since, they are complete or not.
+    pub(super) async fn end_loading_references(
+        &self,
+        poll_id: &EventId,
+        generation: u64,
+        complete: bool,
+    ) {
+        let mut state = self.state.write().await;
+        let mut txn = state.transaction();
+        let load = txn.meta.aggregations.poll_load(poll_id);
+        // Cleared since: the references are loaded again for the poll's new
+        // item.
+        if txn.meta.aggregations.generation() != generation {
+            return;
+        }
+        let references =
+            if complete { PollReferences::Complete } else { PollReferences::Incomplete };
+        txn.meta.aggregations.set_poll_load(
+            poll_id,
+            PollLoad { references, ..load },
+            &mut txn.items,
+        );
+        txn.commit();
     }
 
     pub(super) async fn discard_local_echo(&self, txn_id: &TransactionId) -> bool {

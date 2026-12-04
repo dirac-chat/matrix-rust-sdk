@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -460,6 +461,44 @@ impl TimelineMetadata {
                 // Record the bundled edit in the aggregations set, if any.
                 if let Some(ctx) = remote_ctx {
                     // Extract a potentially bundled edit.
+                    if let Some((edit_event_id, new_content)) =
+                        extract_poll_edit_content(ctx.relations)
+                    {
+                        let edit_json = extract_bundled_edit_event_json(ctx.raw_event);
+                        let aggregation = Aggregation::new(
+                            TimelineEventItemId::EventId(edit_event_id),
+                            AggregationKind::Edit(PendingEdit {
+                                kind: PendingEditKind::Poll(Replacement::new(
+                                    ctx.event_id.to_owned(),
+                                    new_content,
+                                )),
+                                edit_json,
+                                encryption_info: ctx.bundled_edit_encryption_info,
+                                bundled_item_owner: Some(ctx.event_id.to_owned()),
+                            }),
+                        );
+                        self.aggregations.add(
+                            TimelineEventItemId::EventId(ctx.event_id.to_owned()),
+                            aggregation,
+                        );
+                    }
+
+                    self.mark_response(ctx.event_id, in_reply_to.as_ref());
+                }
+
+                (in_reply_to, thread_root)
+            }
+
+            // A poll with the stable event type of MSC3381; an edit of one
+            // has no reply or thread of its own.
+            AnyMessageLikeEventContent::PollStart(c) => {
+                let (in_reply_to, thread_root) = Self::extract_reply_and_thread_root(
+                    c.relates_to.clone().and_then(|rel| rel.try_into().ok()),
+                    timeline_items,
+                    is_thread_focus,
+                );
+
+                if let Some(ctx) = remote_ctx {
                     if let Some((edit_event_id, new_content)) =
                         extract_poll_edit_content(ctx.relations)
                     {

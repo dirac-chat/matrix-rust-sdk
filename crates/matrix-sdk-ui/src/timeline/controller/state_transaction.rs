@@ -22,7 +22,9 @@ use matrix_sdk::deserialized_responses::{
 };
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId, UserId,
-    events::AnySyncTimelineEvent, push::Action, serde::Raw,
+    events::{AnyMessageLikeEventContent, AnySyncTimelineEvent},
+    push::Action,
+    serde::Raw,
 };
 use tracing::{debug, instrument, trace, warn};
 
@@ -39,7 +41,7 @@ use super::{
     metadata::EventMeta,
 };
 use crate::timeline::{
-    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineUniqueId,
+    EmbeddedEvent, Profile, ThreadSummary, TimelineDetails, TimelineEventItemId, TimelineUniqueId,
     controller::TimelineFocusKind,
     event_handler::{FailedToParseEvent, RemovedItem, TimelineAction},
 };
@@ -188,6 +190,16 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                             None,
                         )
                         .await;
+                    } else if let Some(event_id) = event.event_id()
+                        && redacted_in_place(&event)
+                    {
+                        // An event without an item of its own, such as a
+                        // poll's vote, redacted in place: it no longer
+                        // aggregates on another.
+                        let _ = self.meta.aggregations.try_remove_aggregation(
+                            &TimelineEventItemId::EventId(event_id.to_owned()),
+                            &mut self.items,
+                        );
                     } else {
                         warn!(
                             event_index,
@@ -362,10 +374,13 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                 }
 
                 VectorDiff::Set { index: event_index, value: event } => {
+                    // The index is the event cache's: in a focused timeline,
+                    // it may name another event.
                     if let Some(timeline_item_index) = self
                         .items
                         .all_remote_events()
                         .get(event_index)
+                        .filter(|meta| event.event_id() == Some(&*meta.event_id))
                         .and_then(|meta| meta.timeline_item_index)
                     {
                         self.handle_remote_aggregation(
@@ -412,6 +427,13 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                             &mut date_divider_adjuster,
                         )
                         .await;
+                    } else if let Some(event_id) = event.event_id()
+                        && redacted_in_place(&event)
+                    {
+                        let _ = self.meta.aggregations.try_remove_aggregation(
+                            &TimelineEventItemId::EventId(event_id.to_owned()),
+                            &mut self.items,
+                        );
                     } else {
                         warn!(
                             event_index,
@@ -880,6 +902,11 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
                     &self.items,
                     self.focus.is_thread(),
                 );
+                // A poll's end shows where its poll is: in the poll's thread.
+                let thread_root = thread_root.or_else(|| {
+                    let poll_id = poll_end_target(&event)?;
+                    self.items.all_remote_events().get_by_event_id(&poll_id)?.thread_root_id.clone()
+                });
 
                 let should_add = self.should_add_event_item(
                     room_data_provider,
@@ -1470,4 +1497,24 @@ fn related_event_id(raw: &Raw<AnySyncTimelineEvent>) -> Option<OwnedEventId> {
     }
     let relation = raw.get_field::<Content>("content").ok()??.relates_to?;
     (relation.rel_type.as_deref() != Some("m.thread")).then_some(relation.event_id).flatten()
+}
+
+/// Whether the event cache gave this event redacted.
+fn redacted_in_place(event: &TimelineEvent) -> bool {
+    event
+        .raw()
+        .get_field::<serde_json::Value>("unsigned")
+        .ok()
+        .flatten()
+        .is_some_and(|unsigned| unsigned.get("redacted_because").is_some())
+}
+
+/// The poll a poll's end ends.
+pub(in crate::timeline) fn poll_end_target(event: &AnySyncTimelineEvent) -> Option<OwnedEventId> {
+    let AnySyncTimelineEvent::MessageLike(event) = event else { return None };
+    match event.original_content()? {
+        AnyMessageLikeEventContent::UnstablePollEnd(c) => Some(c.relates_to.event_id),
+        AnyMessageLikeEventContent::PollEnd(c) => Some(c.relates_to.event_id),
+        _ => None,
+    }
 }

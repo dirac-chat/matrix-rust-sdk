@@ -15,7 +15,7 @@
 
 //! This module handles rendering of MSC3381 polls in the timeline.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UserId,
@@ -29,6 +29,8 @@ use ruma::{
     },
 };
 
+use crate::timeline::TimelineEventItemId;
+
 /// Holds the state of a poll.
 ///
 /// This struct should be created for each poll start event handled and then
@@ -39,13 +41,48 @@ pub struct PollState {
     /// Text representation of the message, for clients that don't support
     /// polls.
     pub(in crate::timeline) fallback_text: Option<String>,
-    /// The poll content of the message.
+    /// The poll content of the message: its latest edit.
     pub(in crate::timeline) poll_start: UnstablePollStartContentBlock,
+    /// The responses, one for each response event: a response received again
+    /// replaces the one with the same ID.
     pub(in crate::timeline) response_data: Vec<ResponseData>,
-    pub(in crate::timeline) end_event_timestamp: Option<MilliSecondsSinceUnixEpoch>,
-    /// Every end the poll received and that was not taken back.
-    pub(in crate::timeline) endings: Vec<PollEnding>,
+    /// Every end the poll received and that was not taken back, by the ID of
+    /// its event.
+    pub(in crate::timeline) endings: Vec<(TimelineEventItemId, PollEnding)>,
     pub(in crate::timeline) has_been_edited: bool,
+    /// The poll as it was sent, and every edit it received: an ended poll
+    /// shows the latest edit sent before the end that counts.
+    pub(in crate::timeline) revisions: PollRevisions,
+    /// How far the poll's references were loaded from the homeserver.
+    pub(in crate::timeline) references: PollReferences,
+    /// Events referring to the poll that could not be decrypted, and the
+    /// session that would decrypt each.
+    pub(in crate::timeline) unreadable: BTreeMap<OwnedEventId, Option<String>>,
+}
+
+/// The poll as it was sent, and the edits it received.
+#[derive(Clone, Debug, Default)]
+pub(in crate::timeline) struct PollRevisions {
+    pub original: Option<Box<(UnstablePollStartContentBlock, Option<String>)>>,
+    /// The edits, with the time each was sent; `None` for our own edit the
+    /// homeserver hasn't echoed.
+    pub edits:
+        Vec<(Option<MilliSecondsSinceUnixEpoch>, UnstablePollStartContentBlock, Option<String>)>,
+}
+
+/// How far a poll's references (its votes and ends) were loaded from the
+/// homeserver, beyond those the timeline has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PollReferences {
+    /// Not loaded yet, or to be loaded again.
+    #[default]
+    NotLoaded,
+    /// Being loaded.
+    Loading,
+    /// All of them were loaded.
+    Complete,
+    /// Loading them failed: those received so far count.
+    Incomplete,
 }
 
 /// An end a poll received: which event, who sent it, and when.
@@ -68,6 +105,7 @@ pub struct PollEnding {
 
 #[derive(Clone, Debug)]
 pub(in crate::timeline) struct ResponseData {
+    pub id: TimelineEventItemId,
     pub sender: OwnedUserId,
     pub timestamp: MilliSecondsSinceUnixEpoch,
     pub answers: Vec<String>,
@@ -79,41 +117,41 @@ impl PollState {
         fallback_text: Option<String>,
     ) -> Self {
         Self {
+            revisions: PollRevisions {
+                original: Some(Box::new((poll_start.clone(), fallback_text.clone()))),
+                edits: vec![],
+            },
             fallback_text,
             poll_start,
             response_data: vec![],
-            end_event_timestamp: None,
             endings: vec![],
             has_been_edited: false,
+            references: PollReferences::NotLoaded,
+            unreadable: BTreeMap::new(),
         }
     }
 
-    /// Applies an edit to a poll, returns `None` if the poll's creator ended
-    /// it before the edit was sent.
+    /// Applies an edit to a poll, the latest one; `edits` are all the edits
+    /// the poll received, with the time each was sent.
     ///
-    /// Only the creator's own ends are sure to count (see
-    /// [`Self::ending_by`]), so an end anyone else sent never blocks an edit,
-    /// and an edit sent before the end applies in whichever order the two
-    /// are received. An edit without a timestamp, our own local echo, is
-    /// blocked by any end of the creator.
+    /// Whether an edit counts depends on the end that counts, which only the
+    /// caller can tell (see [`Self::ending_by`]): every edit is kept, and
+    /// [`Self::results_until`] shows the latest one sent before the end.
     pub(crate) fn edit(
         &self,
         replacement: NewUnstablePollStartEventContentWithoutRelation,
-        creator: &UserId,
-        sent_at: Option<MilliSecondsSinceUnixEpoch>,
-    ) -> Option<Self> {
-        let ended_before = self.endings.iter().any(|ending| {
-            ending.sender == creator && sent_at.is_none_or(|sent_at| ending.timestamp < sent_at)
-        });
-        if !ended_before {
-            let mut clone = self.clone();
-            clone.poll_start = replacement.poll_start;
-            clone.fallback_text = replacement.text;
-            clone.has_been_edited = true;
-            Some(clone)
-        } else {
-            None
-        }
+        edits: Vec<(
+            Option<MilliSecondsSinceUnixEpoch>,
+            UnstablePollStartContentBlock,
+            Option<String>,
+        )>,
+    ) -> Self {
+        let mut clone = self.clone();
+        clone.poll_start = replacement.poll_start;
+        clone.fallback_text = replacement.text;
+        clone.has_been_edited = true;
+        clone.revisions.edits = edits;
+        clone
     }
 
     /// Reverts an edit applied with [`Self::edit`], by restoring the fields it
@@ -126,89 +164,76 @@ impl PollState {
         clone.poll_start = unedited.poll_start.clone();
         clone.fallback_text = unedited.fallback_text.clone();
         clone.has_been_edited = unedited.has_been_edited;
+        clone.revisions = unedited.revisions.clone();
         clone
     }
 
-    /// Add a response to a poll.
+    /// Adds the response with this ID to a poll, replacing the one with the
+    /// same ID if it had it already.
     pub(crate) fn add_response(
         &mut self,
+        id: TimelineEventItemId,
         sender: OwnedUserId,
         timestamp: MilliSecondsSinceUnixEpoch,
         answers: Vec<String>,
     ) {
-        self.response_data.push(ResponseData { sender, timestamp, answers });
+        self.response_data.retain(|response| response.id != id);
+        self.response_data.push(ResponseData { id, sender, timestamp, answers });
     }
 
-    /// Remove a response from the poll, as identified by its sender and
-    /// timestamp values.
-    pub(crate) fn remove_response(
-        &mut self,
-        sender: &UserId,
-        timestamp: MilliSecondsSinceUnixEpoch,
-    ) {
-        if let Some(idx) = self
-            .response_data
-            .iter()
-            .position(|resp| resp.sender == sender && resp.timestamp == timestamp)
-        {
-            self.response_data.remove(idx);
-        }
+    /// Removes the response with this ID from the poll.
+    pub(crate) fn remove_response(&mut self, id: &TimelineEventItemId) {
+        self.response_data.retain(|response| response.id != *id);
     }
 
-    /// Marks the poll as ended by `sender`.
+    /// Marks the poll as ended by the end with this ID, sent by `sender`.
     ///
-    /// The first end decides [`Self::results`]; every end is kept for
-    /// [`Self::ending_by`]. The homeserver's echo of an end of our own
-    /// replaces its local echo, timed by this device's clock. Returns false if
-    /// nothing changed.
+    /// Every end is kept for [`Self::ending_by`]; an end received again
+    /// replaces the one with the same ID: the homeserver's echo of our own
+    /// end replaces its local echo, timed by this device's clock. Returns
+    /// false if nothing changed.
     pub(crate) fn end(
         &mut self,
+        id: TimelineEventItemId,
         sender: &UserId,
         timestamp: MilliSecondsSinceUnixEpoch,
-        event_id: Option<OwnedEventId>,
         local: bool,
     ) -> bool {
-        if self.endings.iter().any(|ending| {
-            ending.sender == sender
-                && ending.timestamp == timestamp
-                && ending.local == local
-                && ending.event_id == event_id
-        }) {
+        let event_id = match &id {
+            TimelineEventItemId::EventId(event_id) => Some(event_id.clone()),
+            TimelineEventItemId::TransactionId(_) => None,
+        };
+        let ending = PollEnding { sender: sender.to_owned(), timestamp, event_id, local };
+        if self.endings.iter().any(|(known, known_ending)| *known == id && *known_ending == ending)
+        {
             return false;
         }
-        if !local {
-            let replaced: Vec<_> = self
-                .endings
-                .iter()
-                .filter(|ending| ending.local && ending.sender == sender)
-                .map(|ending| ending.timestamp)
-                .collect();
-            self.endings.retain(|ending| !(ending.local && ending.sender == sender));
-            if self.end_event_timestamp.is_some_and(|first| replaced.contains(&first)) {
-                self.end_event_timestamp = Some(timestamp);
-            }
-        }
-        self.endings.push(PollEnding { sender: sender.to_owned(), timestamp, event_id, local });
-        if self.end_event_timestamp.is_none() {
-            self.end_event_timestamp = Some(timestamp);
-        }
+        self.endings.retain(|(known, _)| *known != id);
+        self.endings.push((id, ending));
         true
     }
 
-    /// Takes back every end `sender` sent, because one was redacted or its
-    /// local echo was dropped; the caller ends the poll again with those of
-    /// the sender's ends that remain. The poll is open again once no end is
-    /// left.
-    pub(crate) fn unend(&mut self, sender: &UserId) {
-        let removed: Vec<_> = self
-            .endings
-            .iter()
-            .filter(|ending| ending.sender == sender)
-            .map(|ending| ending.timestamp)
-            .collect();
-        self.endings.retain(|ending| ending.sender != sender);
-        if self.end_event_timestamp.is_some_and(|first| removed.contains(&first)) {
-            self.end_event_timestamp = self.endings.iter().map(|ending| ending.timestamp).min();
+    /// Takes back the end with this ID, because it was redacted or its local
+    /// echo was dropped. The poll is open again once no end is left.
+    pub(crate) fn unend(&mut self, id: &TimelineEventItemId) {
+        self.endings.retain(|(known, _)| known != id);
+    }
+
+    /// Our own vote or end, known by its transaction ID, was sent and is known
+    /// by its event ID from now on.
+    pub(crate) fn mark_as_sent(&mut self, from: &TimelineEventItemId, to: &TimelineEventItemId) {
+        for response in &mut self.response_data {
+            if response.id == *from {
+                response.id = to.clone();
+            }
+        }
+        for (id, ending) in &mut self.endings {
+            if id == from {
+                *id = to.clone();
+                if let TimelineEventItemId::EventId(event_id) = to {
+                    ending.event_id = Some(event_id.clone());
+                }
+            }
         }
     }
 
@@ -220,14 +245,31 @@ impl PollState {
     pub fn ending_by(&self, may_end: impl Fn(&PollEnding) -> bool) -> Option<PollEnding> {
         self.endings
             .iter()
+            .map(|(_, ending)| ending)
             .filter(|ending| may_end(ending))
             .min_by(|a, b| (a.timestamp, &a.event_id).cmp(&(b.timestamp, &b.event_id)))
             .cloned()
     }
 
     /// Every end the poll received and that was not taken back.
-    pub fn endings(&self) -> &[PollEnding] {
-        &self.endings
+    pub fn endings(&self) -> impl Iterator<Item = &PollEnding> {
+        self.endings.iter().map(|(_, ending)| ending)
+    }
+
+    /// How far the poll's references were loaded from the homeserver.
+    pub fn references(&self) -> PollReferences {
+        self.references
+    }
+
+    /// How many events referring to the poll, votes perhaps, could not be
+    /// decrypted.
+    pub fn unreadable_count(&self) -> usize {
+        self.unreadable.len()
+    }
+
+    /// Whether anyone responded to the poll, an empty response included.
+    pub fn has_responses(&self) -> bool {
+        !self.response_data.is_empty()
     }
 
     /// Get the text representation of the poll, for clients that don't support
@@ -236,16 +278,33 @@ impl PollState {
         self.fallback_text.clone()
     }
 
-    /// Compute the current results of the poll.
+    /// Compute the current results of the poll, ended by any end.
     pub fn results(&self) -> PollResult {
-        self.results_until(self.end_event_timestamp)
+        self.results_until(self.ending_by(|_| true).map(|ending| ending.timestamp))
     }
 
     /// Compute the results of the poll as ended at `end` (see
-    /// [`Self::ending_by`]), or as still open without one.
+    /// [`Self::ending_by`]), or as still open without one. An ended poll
+    /// shows its latest edit sent before the end.
     pub fn results_until(&self, end: Option<MilliSecondsSinceUnixEpoch>) -> PollResult {
+        let (poll_start, has_been_edited) = match end {
+            None => (&self.poll_start, self.has_been_edited),
+            Some(end) => {
+                let edit = self
+                    .revisions
+                    .edits
+                    .iter()
+                    .filter(|(sent_at, _, _)| sent_at.is_some_and(|sent_at| sent_at < end))
+                    .max_by_key(|(sent_at, _, _)| *sent_at);
+                match (edit, &self.revisions.original) {
+                    (Some((_, block, _)), _) => (block, true),
+                    (None, Some(original)) => (&original.0, false),
+                    (None, None) => (&self.poll_start, self.has_been_edited),
+                }
+            }
+        };
         let results = compile_unstable_poll_results(
-            &self.poll_start,
+            poll_start,
             self.response_data.iter().map(|response_data| PollResponseData {
                 sender: &response_data.sender,
                 origin_server_ts: response_data.timestamp,
@@ -255,11 +314,10 @@ impl PollState {
         );
 
         PollResult {
-            question: self.poll_start.question.text.clone(),
-            kind: self.poll_start.kind.clone(),
-            max_selections: self.poll_start.max_selections.into(),
-            answers: self
-                .poll_start
+            question: poll_start.question.text.clone(),
+            kind: poll_start.kind.clone(),
+            max_selections: poll_start.max_selections.into(),
+            answers: poll_start
                 .answers
                 .iter()
                 .map(|i| PollResultAnswer { id: i.id.clone(), text: i.text.clone() })
@@ -271,7 +329,7 @@ impl PollState {
                 })
                 .collect(),
             end_time: end,
-            has_been_edited: self.has_been_edited,
+            has_been_edited,
         }
     }
 

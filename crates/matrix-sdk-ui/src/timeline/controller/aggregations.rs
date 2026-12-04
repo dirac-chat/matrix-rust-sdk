@@ -38,7 +38,11 @@
 //! to cater for the first use case, and to never lose any aggregations in the
 //! second use case.
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use as_variant::as_variant;
 use matrix_sdk::{
@@ -46,12 +50,16 @@ use matrix_sdk::{
     send_queue::SendHandle,
 };
 use ruma::{
-    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId, TransactionId,
-    UserId,
+    EventId, MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
+    TransactionId, UserId,
     events::{
-        AnySyncTimelineEvent, beacon_info::BeaconInfoEventContent,
-        poll::unstable_start::NewUnstablePollStartEventContentWithoutRelation,
-        relation::Replacement, room::message::RoomMessageEventContentWithoutRelation,
+        AnySyncTimelineEvent,
+        beacon_info::BeaconInfoEventContent,
+        poll::unstable_start::{
+            NewUnstablePollStartEventContentWithoutRelation, UnstablePollStartContentBlock,
+        },
+        relation::Replacement,
+        room::message::RoomMessageEventContentWithoutRelation,
     },
     room_version_rules::RoomVersionRules,
     serde::Raw,
@@ -61,8 +69,8 @@ use tracing::{error, info, trace, warn};
 use super::{ObservableItemsTransaction, rfind_event_by_item_id};
 use crate::timeline::{
     BeaconInfo, EventSendState, EventTimelineItem, LiveLocationState, MsgLikeContent, MsgLikeKind,
-    PollState, ReactionInfo, TimelineEventItemId, TimelineItem, TimelineItemContent,
-    event_item::beacon_info_matches,
+    PollReferences, PollState, ReactionInfo, TimelineEventItemId, TimelineItem,
+    TimelineItemContent, event_item::beacon_info_matches,
 };
 
 #[derive(Clone)]
@@ -288,7 +296,12 @@ impl Aggregation {
             AggregationKind::PollResponse { sender, timestamp, answers } => {
                 match poll_state_from_item(event) {
                     Ok(state) => {
-                        state.add_response(sender.clone(), *timestamp, answers.clone());
+                        state.add_response(
+                            self.own_id.clone(),
+                            sender.clone(),
+                            *timestamp,
+                            answers.clone(),
+                        );
                         ApplyAggregationResult::UpdatedItem
                     }
                     Err(err) => ApplyAggregationResult::Error(err),
@@ -324,8 +337,8 @@ impl Aggregation {
                     // Until the homeserver's echo, even once sent, our end
                     // is timed by this device's clock.
                     let echoed = self.send_state.is_none();
-                    if !state.end(sender, *end_date, end_event_id(&self.own_id), !echoed) {
-                        return ApplyAggregationResult::Error(AggregationError::PollAlreadyEnded);
+                    if !state.end(self.own_id.clone(), sender, *end_date, !echoed) {
+                        return ApplyAggregationResult::LeftItemIntact;
                     }
                     ApplyAggregationResult::UpdatedItem
                 }
@@ -407,21 +420,21 @@ impl Aggregation {
     /// couldn't be unapplied.
     fn unapply(&self, event: &mut Cow<'_, EventTimelineItem>) -> ApplyAggregationResult {
         match &self.kind {
-            AggregationKind::PollResponse { sender, timestamp, .. } => {
+            AggregationKind::PollResponse { .. } => {
                 let state = match poll_state_from_item(event) {
                     Ok(state) => state,
                     Err(err) => return ApplyAggregationResult::Error(err),
                 };
-                state.remove_response(sender, *timestamp);
+                state.remove_response(&self.own_id);
                 ApplyAggregationResult::UpdatedItem
             }
 
-            AggregationKind::PollEnd { sender, .. } => {
+            AggregationKind::PollEnd { .. } => {
                 let state = match poll_state_from_item(event) {
                     Ok(state) => state,
                     Err(err) => return ApplyAggregationResult::Error(err),
                 };
-                state.unend(sender);
+                state.unend(&self.own_id);
                 ApplyAggregationResult::UpdatedItem
             }
 
@@ -552,6 +565,23 @@ pub(crate) struct Aggregations {
     /// promote it into [`Self::related_events`] so that [`Self::apply_all`] can
     /// apply it immediately.
     pending_beacon_stops: HashMap<OwnedUserId, Aggregation>,
+
+    /// How far each poll's references were loaded from the homeserver, which
+    /// holds as long as the aggregations they gave are known.
+    poll_loads: HashMap<OwnedEventId, PollLoad>,
+
+    /// How many times the aggregations were cleared: a load of a poll's
+    /// references begun before a clear didn't complete those known now.
+    generation: u64,
+}
+
+/// How far a poll's references were loaded from the homeserver.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PollLoad {
+    pub references: PollReferences,
+    /// The references that couldn't be decrypted, with the session that
+    /// would decrypt each.
+    pub unreadable: BTreeMap<OwnedEventId, Option<String>>,
 }
 
 impl Aggregations {
@@ -560,6 +590,41 @@ impl Aggregations {
         self.related_events.clear();
         self.inverted_map.clear();
         self.pending_beacon_stops.clear();
+        self.poll_loads.clear();
+        self.generation += 1;
+    }
+
+    /// How many times the aggregations were cleared.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// How far a poll's references were loaded.
+    pub fn poll_load(&self, poll_id: &EventId) -> PollLoad {
+        self.poll_loads.get(poll_id).cloned().unwrap_or_default()
+    }
+
+    /// Records how far a poll's references were loaded, and shows it on the
+    /// poll's item.
+    pub fn set_poll_load(
+        &mut self,
+        poll_id: &EventId,
+        load: PollLoad,
+        items: &mut ObservableItemsTransaction<'_>,
+    ) {
+        self.poll_loads.insert(poll_id.to_owned(), load.clone());
+        let target = TimelineEventItemId::EventId(poll_id.to_owned());
+        if let Some((idx, item)) = rfind_event_by_item_id(items, &target) {
+            let mut cowed = Cow::Borrowed(&*item);
+            if let Ok(state) = poll_state_from_item(&mut cowed)
+                && (state.references != load.references || state.unreadable != load.unreadable)
+            {
+                state.references = load.references;
+                state.unreadable = load.unreadable;
+                let new_item = TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
+                items.replace(idx, new_item);
+            }
+        }
     }
 
     /// Stash a [`AggregationKind::BeaconStop`] that arrived before its target
@@ -731,26 +796,6 @@ impl Aggregations {
                         );
                     }
 
-                    // The poll ends the sender sent that remain end it again.
-                    if let AggregationKind::PollEnd { sender, .. } = &aggregation.kind
-                        && let Some(remaining) = self.related_events.get(found)
-                        && let Ok(state) = poll_state_from_item(&mut cowed)
-                    {
-                        for other in remaining {
-                            if let AggregationKind::PollEnd { sender: other_sender, end_date } =
-                                &other.kind
-                                && other_sender == sender
-                            {
-                                state.end(
-                                    sender,
-                                    *end_date,
-                                    end_event_id(&other.own_id),
-                                    other.send_state.is_some(),
-                                );
-                            }
-                        }
-                    }
-
                     items.replace(
                         item_pos,
                         TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned()),
@@ -836,6 +881,16 @@ impl Aggregations {
             self.promote_pending_beacon_stop(sender, event_id.clone(), &live_location.beacon_info);
         }
 
+        // A poll's item built again keeps what was loaded of its references.
+        if let TimelineEventItemId::EventId(event_id) = item_id
+            && let Some(load) = self.poll_loads.get(event_id)
+            && event.content().as_poll().is_some()
+            && let Ok(state) = poll_state_from_item(event)
+        {
+            state.references = load.references;
+            state.unreadable = load.unreadable.clone();
+        }
+
         let Some(aggregations) = self.related_events.get(item_id) else {
             return Ok(());
         };
@@ -915,11 +970,34 @@ impl Aggregations {
             if remote_echo_received {
                 // The remote echo got there first: forget the local echo and
                 // let the remote one settle the item.
-                let remote = self.related_events.get_mut(&target).and_then(|aggs| {
-                    aggs.retain(|agg| agg.own_id != from);
-                    aggs.iter().find(|agg| agg.own_id == to).cloned()
-                });
+                let (local, remote) = self
+                    .related_events
+                    .get_mut(&target)
+                    .map(|aggs| {
+                        let local = aggs
+                            .iter()
+                            .position(|agg| agg.own_id == from)
+                            .map(|pos| aggs.remove(pos));
+                        (local, aggs.iter().find(|agg| agg.own_id == to).cloned())
+                    })
+                    .unwrap_or_default();
                 self.inverted_map.remove(&from);
+                // A vote or an end of a poll is applied by its ID: the local
+                // echo's is taken back.
+                if let Some(local) = local.filter(|local| {
+                    matches!(
+                        local.kind,
+                        AggregationKind::PollResponse { .. } | AggregationKind::PollEnd { .. }
+                    )
+                }) && let Some((idx, item)) = rfind_event_by_item_id(items, &target)
+                {
+                    let mut cowed = Cow::Borrowed(&*item);
+                    if let ApplyAggregationResult::UpdatedItem = local.unapply(&mut cowed) {
+                        let new_item =
+                            TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
+                        items.replace(idx, new_item);
+                    }
+                }
                 if let Some(remote) = remote {
                     find_item_and_apply_aggregation(self, items, &target, remote, rules);
                 }
@@ -952,9 +1030,25 @@ impl Aggregations {
         let sent_redaction = matches!(updated.kind, AggregationKind::Redaction { .. })
             && matches!(updated.send_state, Some(EventSendState::Sent { .. }));
 
+        let poll_part = matches!(
+            updated.kind,
+            AggregationKind::PollResponse { .. } | AggregationKind::PollEnd { .. }
+        );
+
         if sent_redaction {
             // A sent redaction becomes irreversible: reapply it.
             find_item_and_apply_aggregation(self, items, &target, updated, rules);
+        } else if poll_part {
+            // A poll's vote or end is known by its event ID from now on.
+            if let Some((idx, item)) = rfind_event_by_item_id(items, &target) {
+                let mut cowed = Cow::Borrowed(&*item);
+                if let Ok(state) = poll_state_from_item(&mut cowed) {
+                    state.mark_as_sent(&from, &updated.own_id);
+                    let new_item =
+                        TimelineItem::new(cowed.into_owned(), item.internal_id.to_owned());
+                    items.replace(idx, new_item);
+                }
+            }
         } else if let Some((idx, item)) = rfind_event_by_item_id(items, &target) {
             let siblings = self.related_events.get(&target).map(Vec::as_slice).unwrap_or(&[]);
             let mut cowed = Cow::Borrowed(&*item);
@@ -1129,7 +1223,8 @@ fn resolve_edits(
     }
 
     if let Some((edit, is_local_echo)) = best_edit {
-        if edit_item(event, edit, is_local_echo) {
+        let poll_edits = poll_revisions(aggregations, event);
+        if edit_item(event, edit, is_local_echo, poll_edits) {
             let send_state = edit_send_state(aggregations);
             let item = event.to_mut();
             if send_state.is_none() {
@@ -1150,18 +1245,61 @@ fn resolve_edits(
 ///
 /// Returns true if the edit was applied, false otherwise (because the edit and
 /// original timeline item types didn't match, for instance).
-/// The event ID of a poll end, once the homeserver acknowledged it.
-fn end_event_id(own_id: &TimelineEventItemId) -> Option<OwnedEventId> {
-    match own_id {
-        TimelineEventItemId::EventId(event_id) => Some(event_id.clone()),
-        TimelineEventItemId::TransactionId(_) => None,
+/// Every edit a poll received, with the time each was sent: `None` for our
+/// own edit the homeserver hasn't echoed. Edits that aren't valid
+/// replacements of the poll are left out.
+fn poll_revisions(
+    aggregations: &[Aggregation],
+    item: &EventTimelineItem,
+) -> Vec<(Option<MilliSecondsSinceUnixEpoch>, UnstablePollStartContentBlock, Option<String>)> {
+    if item.content().as_poll().is_none() {
+        return Vec::new();
     }
+    aggregations
+        .iter()
+        .filter_map(|a| {
+            let AggregationKind::Edit(PendingEdit {
+                kind: PendingEditKind::Poll(replacement),
+                edit_json,
+                encryption_info,
+                ..
+            }) = &a.kind
+            else {
+                return None;
+            };
+            let local =
+                a.send_state.is_some() || matches!(a.own_id, TimelineEventItemId::TransactionId(_));
+            let sent_at = if local {
+                None
+            } else {
+                let edit_json = edit_json.as_ref()?;
+                check_validity_of_replacement_events(
+                    item.original_json()?,
+                    item.encryption_info(),
+                    edit_json,
+                    encryption_info.as_deref(),
+                )
+                .ok()?;
+                edit_json.get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts").ok().flatten()
+            };
+            Some((
+                sent_at,
+                replacement.new_content.poll_start.clone(),
+                replacement.new_content.text.clone(),
+            ))
+        })
+        .collect()
 }
 
 fn edit_item(
     item: &mut Cow<'_, EventTimelineItem>,
     edit: PendingEdit,
     is_local_echo: bool,
+    poll_edits: Vec<(
+        Option<MilliSecondsSinceUnixEpoch>,
+        UnstablePollStartContentBlock,
+        Option<String>,
+    )>,
 ) -> bool {
     // We can receive edits from a local echo, i.e. the edit wasn't yet received
     // from the homeserver.
@@ -1228,27 +1366,18 @@ fn edit_item(
             PendingEditKind::Poll(replacement),
             MsgLikeContent { kind: MsgLikeKind::Poll(poll_state), .. },
         ) => {
-            // Second combination: it's a poll edit for a poll. Good.
-            let sent_at = edit_json.as_ref().and_then(|json| {
-                json.get_field::<MilliSecondsSinceUnixEpoch>("origin_server_ts").ok().flatten()
-            });
-            if let Some(new_poll_state) =
-                poll_state.edit(replacement.new_content, item.sender(), sent_at)
-            {
-                let mut new_item = item.with_content_and_latest_edit(
-                    TimelineItemContent::MsgLike(
-                        content.with_kind(MsgLikeKind::Poll(new_poll_state)),
-                    ),
-                    edit_json,
-                );
-                if is_local_echo && item.edit_send_state.is_none() {
-                    new_item.unedited_kind = Some(Box::new(MsgLikeKind::Poll(poll_state.clone())));
-                }
-                *item = Cow::Owned(new_item);
-            } else {
-                // Its creator ended the poll before the edit.
-                return false;
+            // Second combination: it's a poll edit for a poll. Good. Which
+            // edit an ended poll shows depends on its end: see
+            // `PollState::results_until`.
+            let new_poll_state = poll_state.edit(replacement.new_content, poll_edits);
+            let mut new_item = item.with_content_and_latest_edit(
+                TimelineItemContent::MsgLike(content.with_kind(MsgLikeKind::Poll(new_poll_state))),
+                edit_json,
+            );
+            if is_local_echo && item.edit_send_state.is_none() {
+                new_item.unedited_kind = Some(Box::new(MsgLikeKind::Poll(poll_state.clone())));
             }
+            *item = Cow::Owned(new_item);
         }
 
         (edit_kind, _) => {
@@ -1364,9 +1493,6 @@ enum ApplyAggregationResult {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AggregationError {
-    #[error("trying to end a poll twice")]
-    PollAlreadyEnded,
-
     #[error("a redaction can't be unapplied")]
     CantUndoRedaction,
 

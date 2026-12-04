@@ -46,9 +46,9 @@ pub use self::{
     content::{
         AnyOtherStateEventContentChange, BeaconInfo, EmbeddedEvent, EncryptedMessage,
         InReplyToDetails, LiveLocationState, MemberProfileChange, MembershipChange, Message,
-        MsgLikeContent, MsgLikeKind, OtherMessageLike, OtherState, PollEnding, PollResult,
-        PollState, RoomMembershipChange, RoomPinnedEventsChange, Sticker, ThreadSummary,
-        TimelineItemContent,
+        MsgLikeContent, MsgLikeKind, OtherMessageLike, OtherState, PollEnding, PollReferences,
+        PollResult, PollState, RoomMembershipChange, RoomPinnedEventsChange, Sticker,
+        ThreadSummary, TimelineItemContent,
     },
     local::{EventSendState, MediaUploadProgress},
 };
@@ -412,9 +412,7 @@ impl EventTimelineItem {
                     MessageType::Gallery(_) => true,
                     _ => false,
                 },
-                MsgLikeKind::Poll(poll) => {
-                    poll.response_data.is_empty() && poll.end_event_timestamp.is_none()
-                }
+                MsgLikeKind::Poll(poll) => poll.response_data.is_empty() && poll.endings.is_empty(),
                 // Other MsgLike timeline items can't be edited at the moment.
                 _ => false,
             },
