@@ -227,9 +227,9 @@ impl PendingRooms {
 
 #[derive(Default)]
 struct Mirror {
-    /// Counts publications.
+    /// Counts publications and landings.
     generation: u64,
-    /// Each room published, with its last publication.
+    /// Each room published, with its last publication or landing.
     held: HashMap<OwnedRoomId, u64>,
     everything: Option<u64>,
     /// Rooms whose write failed: held for this run.
@@ -395,9 +395,15 @@ impl RedactionTargets {
         }
     }
 
-    /// A write that published these rooms is done, written or not.
+    /// A write that published these rooms is done, written or not. Its
+    /// rooms take the landing's generation: an answer of the store asked
+    /// before it may not have seen the write, and releases none of them.
+    /// Readers are woken: one woken by the publication may have read
+    /// before the write.
     fn landed<'a>(&self, rooms: impl IntoIterator<Item = &'a OwnedRoomId>, everything: bool) {
         let mut mirror = self.inner.mirror.lock().unwrap();
+        mirror.generation += 1;
+        let generation = mirror.generation;
         for room_id in rooms {
             if let Some(count) = mirror.writing.get_mut(room_id) {
                 *count -= 1;
@@ -405,10 +411,18 @@ impl RedactionTargets {
                     mirror.writing.remove(room_id);
                 }
             }
+            if let Some(at) = mirror.held.get_mut(room_id) {
+                *at = generation;
+            }
         }
         if everything {
             mirror.writing_everything = mirror.writing_everything.saturating_sub(1);
+            if let Some(at) = mirror.everything.as_mut() {
+                *at = generation;
+            }
         }
+        drop(mirror);
+        self.inner.changed.send_modify(|n| *n += 1);
     }
 
     /// Releases what the store no longer holds, once a write landed: one
@@ -835,6 +849,48 @@ mod tests {
         targets.landed([&room], false);
         targets.settle().await;
         assert!(!targets.pending().unwrap().holds(&room));
+    }
+
+    /// A reader woken by a publication may read before the write lands,
+    /// and find nothing: the landing wakes it again.
+    #[matrix_sdk_test::async_test]
+    async fn test_a_write_wakes_its_readers_once_it_landed() {
+        use crate::store::{IntoStateStore, MemoryStore};
+
+        let targets = RedactionTargets::new(MemoryStore::new().into_state_store());
+        targets.load().await.unwrap();
+        let room = owned_room_id!("!r:x");
+        let events =
+            BTreeMap::from([(room.clone(), BTreeSet::from([ruma::owned_event_id!("$gone")]))]);
+        let mut woken = targets.subscribe();
+        targets.publish_changes(&events);
+        assert!(woken.has_changed().unwrap());
+        woken.borrow_and_update();
+        assert!(targets.read(10).await.unwrap().is_empty(), "the write has not landed");
+
+        let write = RedactionTargetsWrite { events: events.clone(), ..Default::default() };
+        targets.ask(RedactionTargetsRequest::Record(write)).await.unwrap();
+        targets.changes_landed(&events, true).await;
+        assert!(woken.has_changed().unwrap(), "the landing woke nobody");
+        assert_eq!(targets.read(10).await.unwrap().len(), 1);
+    }
+
+    /// An answer of the store asked after a room was published, but read
+    /// before its write landed, does not release the room once the write
+    /// landed.
+    #[test]
+    fn an_answer_read_before_a_write_landed_releases_none_of_its_rooms() {
+        use crate::store::{IntoStateStore, MemoryStore};
+
+        let targets = RedactionTargets::new(MemoryStore::new().into_state_store());
+        let room = owned_room_id!("!r:x");
+        targets.publish([&room], false);
+        let since = targets.inner.mirror.lock().unwrap().generation;
+        let read_before = HeldRooms::default();
+        targets.landed([&room], false);
+        let (_, unsure) = targets.inner.mirror.lock().unwrap().reconcile(since, &read_before);
+        assert!(targets.inner.mirror.lock().unwrap().held.contains_key(&room));
+        assert!(unsure, "the store is to be asked again");
     }
 
     #[test]
