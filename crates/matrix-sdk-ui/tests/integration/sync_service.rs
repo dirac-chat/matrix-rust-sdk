@@ -493,3 +493,182 @@ async fn test_sync_service_stop_right_after_start() {
     assert!(!sync_service.is_supervisor_running().await);
     assert!(sync_service.try_get_encryption_sync_permit().is_some());
 }
+
+/// One sync request the mock homeserver received from the encryption sync.
+#[derive(Clone, Debug)]
+struct EncryptionRequest {
+    pos: Option<String>,
+    to_device_since: Option<String>,
+}
+
+/// Mounts a room list sync that always answers, and an encryption sync that
+/// `respond` answers, with every encryption request kept in the returned list.
+async fn mock_encryption_sync(
+    server: &MatrixMockServer,
+    respond: impl Fn(&EncryptionRequest, &[EncryptionRequest]) -> ResponseTemplate
+    + Send
+    + Sync
+    + 'static,
+) -> Arc<Mutex<Vec<EncryptionRequest>>> {
+    let requests = Arc::new(Mutex::new(Vec::<EncryptionRequest>::new()));
+    let room_list_pos = Mutex::new(0);
+    let seen = requests.clone();
+
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            match body["conn_id"].as_str() {
+                Some("room-list") => {
+                    let mut pos = room_list_pos.lock().unwrap();
+                    *pos += 1;
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({ "pos": pos.to_string() }))
+                        .set_delay(Duration::from_millis(50))
+                }
+                Some("encryption") => {
+                    let this = EncryptionRequest {
+                        pos: request
+                            .url
+                            .query_pairs()
+                            .find(|(key, _)| key == "pos")
+                            .map(|(_, value)| value.into_owned()),
+                        to_device_since: body["extensions"]["to_device"]["since"]
+                            .as_str()
+                            .map(ToOwned::to_owned),
+                    };
+                    let mut requests = seen.lock().unwrap();
+                    let response = respond(&this, &requests);
+                    requests.push(this);
+                    response
+                }
+                other => panic!("unexpected conn id {other:?}"),
+            }
+        })
+        .mount(server.server())
+        .await;
+
+    server.mock_versions().ok().mount().await;
+
+    requests
+}
+
+fn server_error() -> ResponseTemplate {
+    ResponseTemplate::new(500)
+        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" }))
+}
+
+fn encryption_response(pos: &str, to_device: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_json(json!({
+            "pos": pos,
+            "extensions": { "to_device": { "next_batch": to_device, "events": [] } },
+        }))
+        .set_delay(Duration::from_millis(50))
+}
+
+/// Waits until `check` holds for the requests seen, for up to 30 seconds.
+async fn requests_until(
+    requests: &Mutex<Vec<EncryptionRequest>>,
+    check: impl Fn(&[EncryptionRequest]) -> bool,
+) -> Vec<EncryptionRequest> {
+    for _ in 0..300 {
+        {
+            let requests = requests.lock().unwrap();
+            if check(&requests) {
+                return requests.clone();
+            }
+        }
+        matrix_sdk::sleep::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the requests never got there: {:?}", requests.lock().unwrap());
+}
+
+// Changed for Dirac: a homeserver that fails every request at one position
+// (Continuwuity's sliding sync, at a position right after a room's creation
+// in a room the user joined since) held the encryption sync there for good,
+// and with it every room key sent to the device since.
+#[async_test]
+async fn test_sync_service_encryption_sync_leaves_a_position_the_server_keeps_failing() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let requests = mock_encryption_sync(&server, |request, before| {
+        let stuck = before.iter().any(|r| r.pos.as_deref() == Some("stuck"));
+        match request.pos.as_deref() {
+            None if !stuck => encryption_response("stuck", "td-1"),
+            Some("stuck") => server_error(),
+            None => encryption_response("fresh", "td-2"),
+            Some(_) => encryption_response("fresh", "td-2"),
+        }
+    })
+    .await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+
+    // The encryption sync starts over without the position, once.
+    let seen = requests_until(&requests, |requests| {
+        requests.iter().skip_while(|r| r.pos.as_deref() != Some("stuck")).any(|r| r.pos.is_none())
+    })
+    .await;
+    let failed = seen.iter().filter(|r| r.pos.as_deref() == Some("stuck")).count();
+    // Three failed syncs; each one is up to three requests on platforms that
+    // retry a server error.
+    assert!((3..=9).contains(&failed), "{failed} requests at the failing position: {seen:?}");
+
+    // The to-device token was kept: nothing the position held back is lost.
+    let fresh =
+        seen.iter().skip_while(|r| r.pos.as_deref() != Some("stuck")).find(|r| r.pos.is_none());
+    assert_eq!(fresh.unwrap().to_device_since.as_deref(), Some("td-1"));
+
+    // And it syncs on from there.
+    requests_until(&requests, |requests| {
+        requests.iter().any(|r| r.pos.as_deref() == Some("fresh"))
+    })
+    .await;
+    assert_eq!(
+        requests.lock().unwrap().iter().filter(|r| r.pos.as_deref() == Some("stuck")).count(),
+        failed
+    );
+    assert_matches!(sync_service.state().get(), State::Running);
+
+    sync_service.stop().await;
+}
+
+// Changed for Dirac: server errors that each come at a new position are not
+// a position the homeserver keeps failing at.
+#[async_test]
+async fn test_sync_service_encryption_sync_keeps_positions_that_move_on() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    // Each position fails a sync's worth of requests (three, on platforms
+    // that retry), then answers with the next position.
+    let requests = mock_encryption_sync(&server, |request, before| {
+        let Some(pos) = request.pos.as_deref() else {
+            return encryption_response("1", "td-1");
+        };
+        let at_pos = before.iter().filter(|r| r.pos.as_deref() == Some(pos)).count();
+        let retries = if cfg!(target_family = "wasm") { 1 } else { 3 };
+        let n: u32 = pos.parse().unwrap();
+        if n <= 4 && at_pos < retries {
+            server_error()
+        } else {
+            encryption_response(&(n + 1).to_string(), "td-1")
+        }
+    })
+    .await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+
+    let seen = requests_until(&requests, |requests| {
+        requests.iter().any(|r| r.pos.as_deref() == Some("6"))
+    })
+    .await;
+
+    // Only the first request went without a position.
+    assert_eq!(seen.iter().filter(|r| r.pos.is_none()).count(), 1, "{seen:?}");
+
+    sync_service.stop().await;
+}

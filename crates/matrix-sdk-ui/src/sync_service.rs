@@ -25,7 +25,14 @@
 //! sync, if that is not desirable, the offline support for the [`SyncService`]
 //! may be enabled using the [`SyncServiceBuilder::with_offline_mode`] setting.
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{
+    pin::pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use eyeball::{SharedObservable, Subscriber};
 use futures_util::{
@@ -54,6 +61,109 @@ use crate::{
 };
 
 const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_secs(1);
+
+/// Changed for Dirac: how many server errors in a row the encryption sync may
+/// meet at one position before it leaves that position for a new one.
+const ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION: u32 = 3;
+
+/// Changed for Dirac: the first wait before a sync that failed again without
+/// a response in between is restarted; it doubles with each further failure.
+const RESTART_BACKOFF_START: Duration = Duration::from_millis(500);
+
+/// Changed for Dirac: the longest wait before a sync that keeps failing is
+/// restarted.
+const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Changed for Dirac: what the supervisor keeps of the failures of the syncs
+/// in a row, across their restarts.
+///
+/// A sync that fails is restarted at once the first time, and after a wait
+/// that grows with each further failure that came with no response in
+/// between, so that a homeserver that answers every request with an error
+/// is not sent a new request each time the last one comes back.
+///
+/// A sync's position only moves with a response it takes in, so server
+/// errors of the encryption sync in a row, with no response in between, all
+/// came at one position. A homeserver can fail every request at a position
+/// for good (Continuwuity's sliding sync, at a position right after a room's
+/// creation event, in a room the user joined since); the encryption sync then
+/// leaves that position, once, for a new connection, which keeps the
+/// to-device token: the to-device events and the device list changes that
+/// position held back would otherwise never come.
+#[derive(Default)]
+struct Restarts {
+    /// Set by the room list sync for each response it took in.
+    room_list_progress: Arc<AtomicBool>,
+    /// Set by the encryption sync for each response it took in.
+    encryption_progress: Arc<AtomicBool>,
+    /// Failures in a row of the syncs, each with no response in between from
+    /// the sync that failed.
+    failures: u32,
+    /// Server errors in a row of the encryption sync, at its current position.
+    encryption_server_errors: u32,
+    /// Whether the encryption sync has left a position since its last
+    /// response.
+    left_position: bool,
+}
+
+impl Restarts {
+    /// Takes in how the syncs ended: whether each took a response in since
+    /// they were started, which one stopped them, whether because of an
+    /// error, and whether the homeserver answered with that error.
+    fn ended(&mut self, origin: &TerminationOrigin, failed: bool, server_error: bool) {
+        let room_list_progress = self.room_list_progress.swap(false, Ordering::SeqCst);
+        let encryption_progress = self.encryption_progress.swap(false, Ordering::SeqCst);
+
+        if encryption_progress {
+            self.encryption_server_errors = 0;
+            self.left_position = false;
+        }
+
+        if !failed {
+            self.failures = 0;
+            return;
+        }
+
+        let progress = match origin {
+            TerminationOrigin::EncryptionSync => {
+                if server_error {
+                    self.encryption_server_errors += 1;
+                } else {
+                    self.encryption_server_errors = 0;
+                }
+                encryption_progress
+            }
+            TerminationOrigin::RoomList => room_list_progress,
+            TerminationOrigin::Supervisor => false,
+        };
+
+        self.failures = if progress { 1 } else { self.failures.saturating_add(1) };
+    }
+
+    /// Whether the encryption sync must leave its position before it is
+    /// restarted. Says so once for each position.
+    fn must_leave_encryption_position(&mut self) -> bool {
+        if self.left_position
+            || self.encryption_server_errors < ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION
+        {
+            return false;
+        }
+
+        self.left_position = true;
+        self.encryption_server_errors = 0;
+        true
+    }
+
+    /// How long to wait before the syncs are restarted.
+    fn delay(&self) -> Duration {
+        match self.failures {
+            0 | 1 => Duration::ZERO,
+            n => {
+                RESTART_BACKOFF_START.saturating_mul(1 << (n - 2).min(16)).min(RESTART_BACKOFF_MAX)
+            }
+        }
+    }
+}
 
 /// Current state of the application.
 ///
@@ -164,28 +274,7 @@ impl SyncTaskSupervisor {
     ) -> Option<TerminationReport> {
         info!("Entering the offline mode");
 
-        let wait_for_termination_report = async {
-            loop {
-                // Since we didn't empty the channel when entering the offline
-                // mode in fear that we might miss a report with the
-                // `TerminationOrigin::Supervisor` origin and the channel might
-                // contain stale reports from one of the sync services, in case
-                // both of them have sent a report, let's ignore all reports we
-                // receive from the sync services.
-                let report =
-                    receiver.recv().await.unwrap_or_else(TerminationReport::supervisor_error);
-
-                match report.origin {
-                    TerminationOrigin::EncryptionSync | TerminationOrigin::RoomList => {}
-                    // Since the sync service aren't running anymore, we can
-                    // only receive a report from the supervisor. It would have
-                    // probably made sense to have separate channels for reports
-                    // the sync services send and the user can send using the
-                    // `SyncService::stop()` method.
-                    TerminationOrigin::Supervisor => break report,
-                }
-            }
-        };
+        let wait_for_termination_report = Self::supervisor_report(receiver);
 
         let wait_to_be_online = async move {
             loop {
@@ -232,6 +321,51 @@ impl SyncTaskSupervisor {
         report
     }
 
+    /// Waits for a termination report from the supervisor, while the syncs
+    /// are not running.
+    async fn supervisor_report(receiver: &mut Receiver<TerminationReport>) -> TerminationReport {
+        loop {
+            // Since we didn't empty the channel when entering the offline
+            // mode in fear that we might miss a report with the
+            // `TerminationOrigin::Supervisor` origin and the channel might
+            // contain stale reports from one of the sync services, in case
+            // both of them have sent a report, let's ignore all reports we
+            // receive from the sync services.
+            let report = receiver.recv().await.unwrap_or_else(TerminationReport::supervisor_error);
+
+            match report.origin {
+                TerminationOrigin::EncryptionSync | TerminationOrigin::RoomList => {}
+                // Since the sync service aren't running anymore, we can
+                // only receive a report from the supervisor. It would have
+                // probably made sense to have separate channels for reports
+                // the sync services send and the user can send using the
+                // `SyncService::stop()` method.
+                TerminationOrigin::Supervisor => break report,
+            }
+        }
+    }
+
+    /// Changed for Dirac: waits `delay` before the syncs are restarted, or
+    /// until a termination report from the supervisor, which it returns.
+    async fn wait_before_restart(
+        delay: Duration,
+        receiver: &mut Receiver<TerminationReport>,
+    ) -> Option<TerminationReport> {
+        if delay.is_zero() {
+            return None;
+        }
+
+        info!(?delay, "Waiting before the syncs are restarted");
+
+        let report = pin!(Self::supervisor_report(receiver));
+        let wait = pin!(sleep(delay));
+
+        match select(report, wait).await {
+            Either::Left((report, _)) => Some(report),
+            Either::Right(_) => None,
+        }
+    }
+
     /// The role of the supervisor task is to wait for a termination message
     /// ([`TerminationReport`]), sent either because we wanted to stop both
     /// syncs, or because one of the syncs failed (in which case we'll stop the
@@ -262,6 +396,8 @@ impl SyncTaskSupervisor {
         let parent_span = inner.parent_span.clone();
 
         let future = async move {
+            let mut restarts = Restarts::default();
+
             loop {
                 let (room_list_task, encryption_sync_task) = Self::spawn_child_tasks(
                     room_list_service.clone(),
@@ -269,6 +405,7 @@ impl SyncTaskSupervisor {
                     sync_permit_guard,
                     sender.clone(),
                     parent_span.clone(),
+                    &restarts,
                 )
                 .await;
 
@@ -324,6 +461,18 @@ impl SyncTaskSupervisor {
                     error!("when awaiting encryption sync: {err:#}");
                 }
 
+                restarts.ended(&report.origin, report.error.is_some(), report.is_server_error());
+
+                // Both syncs are stopped: the encryption sync can leave its
+                // position.
+                if restarts.must_leave_encryption_position() {
+                    warn!(
+                        "The encryption sync keeps meeting server errors at one position; \
+                         leaving it for a new one"
+                    );
+                    encryption_sync.expire_sync_session().await;
+                }
+
                 let has_unknown_token = report.has_unknown_token();
 
                 if let Some(error) = report.error {
@@ -332,7 +481,17 @@ impl SyncTaskSupervisor {
 
                         let client = room_list_service.client();
 
-                        if let Some(report) = Self::offline_check(client, &mut receiver).await {
+                        let stopped = match Self::wait_before_restart(
+                            restarts.delay(),
+                            &mut receiver,
+                        )
+                        .await
+                        {
+                            Some(report) => Some(report),
+                            None => Self::offline_check(client, &mut receiver).await,
+                        };
+
+                        if let Some(report) = stopped {
                             if let Some(error) = report.error {
                                 state.set(State::Error(Arc::new(error)));
                             } else {
@@ -368,12 +527,18 @@ impl SyncTaskSupervisor {
         sync_permit_guard: MaybeAcquiredPermit,
         sender: Sender<TerminationReport>,
         parent_span: Span,
+        restarts: &Restarts,
     ) -> (JoinHandle<()>, JoinHandle<()>) {
         // First, take care of the room list.
         let (room_list_listens, room_list_listening) = oneshot::channel();
         let room_list_task = spawn(
-            Self::room_list_sync_task(room_list_service, sender.clone(), room_list_listens)
-                .instrument(parent_span.clone()),
+            Self::room_list_sync_task(
+                room_list_service,
+                sender.clone(),
+                room_list_listens,
+                restarts.room_list_progress.clone(),
+            )
+            .instrument(parent_span.clone()),
         );
 
         // Then, take care of the encryption sync.
@@ -384,6 +549,7 @@ impl SyncTaskSupervisor {
                 sender.clone(),
                 sync_permit_guard.acquire().await,
                 encryption_sync_listens,
+                restarts.encryption_progress.clone(),
             )
             .instrument(parent_span),
         );
@@ -403,6 +569,7 @@ impl SyncTaskSupervisor {
         sender: Sender<TerminationReport>,
         sync_permit_guard: OwnedMutexGuard<EncryptionSyncPermit>,
         listening: oneshot::Sender<()>,
+        progress: Arc<AtomicBool>,
     ) {
         let encryption_sync_stream = encryption_sync.sync(sync_permit_guard);
         let _ = listening.send(());
@@ -412,6 +579,7 @@ impl SyncTaskSupervisor {
             match encryption_sync_stream.next().await {
                 Some(Ok(())) => {
                     // Carry on.
+                    progress.store(true, Ordering::SeqCst);
                 }
                 Some(Err(error)) => {
                     let termination_report = TerminationReport::encryption_sync(Some(error));
@@ -441,6 +609,7 @@ impl SyncTaskSupervisor {
         room_list_service: Arc<RoomListService>,
         sender: Sender<TerminationReport>,
         listening: oneshot::Sender<()>,
+        progress: Arc<AtomicBool>,
     ) {
         let room_list_stream = room_list_service.sync();
         let _ = listening.send(());
@@ -450,6 +619,7 @@ impl SyncTaskSupervisor {
             match room_list_stream.next().await {
                 Some(Ok(())) => {
                     // Carry on.
+                    progress.store(true, Ordering::SeqCst);
                 }
                 Some(Err(error)) => {
                     let termination_report = TerminationReport::room_list(Some(error));
@@ -783,6 +953,19 @@ impl TerminationReport {
         }
     }
 
+    /// Changed for Dirac: whether the termination is due to an error the
+    /// homeserver answered a sync request with (a 5xx status).
+    fn is_server_error(&self) -> bool {
+        let (Some(Error::RoomList(room_list_service::Error::SlidingSync(error)))
+        | Some(Error::EncryptionSync(encryption_sync_service::Error::SlidingSync(error)))) =
+            &self.error
+        else {
+            return false;
+        };
+
+        error.as_client_api_error().is_some_and(|error| error.status_code.is_server_error())
+    }
+
     /// Check whether the termination is due to an unknown access token without
     /// a soft logout.
     fn has_unknown_token(&self) -> bool {
@@ -949,4 +1132,112 @@ pub enum Error {
     /// An error had occurred in the sync task supervisor, likely due to a bug.
     #[error("the supervisor channel has run into an unexpected error")]
     Supervisor,
+}
+
+// Changed for Dirac.
+#[cfg(test)]
+mod restarts_tests {
+    use std::{sync::atomic::Ordering, time::Duration};
+
+    use super::{Restarts, TerminationOrigin};
+
+    const ENCRYPTION: TerminationOrigin = TerminationOrigin::EncryptionSync;
+    const ROOM_LIST: TerminationOrigin = TerminationOrigin::RoomList;
+
+    #[test]
+    fn a_failing_sync_is_restarted_at_once_then_ever_more_slowly() {
+        let mut restarts = Restarts::default();
+        let mut delays = Vec::new();
+
+        for _ in 0..10 {
+            restarts.ended(&ROOM_LIST, true, true);
+            delays.push(restarts.delay().as_millis());
+        }
+
+        assert_eq!(delays, [0, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+
+        // Many more failures stay at the longest wait.
+        for _ in 0..100 {
+            restarts.ended(&ROOM_LIST, true, true);
+        }
+        assert_eq!(restarts.delay(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_response_in_between_makes_the_next_restart_immediate_again() {
+        let mut restarts = Restarts::default();
+
+        restarts.ended(&ENCRYPTION, true, true);
+        restarts.ended(&ENCRYPTION, true, true);
+        assert_eq!(restarts.delay(), Duration::from_millis(500));
+
+        restarts.encryption_progress.store(true, Ordering::SeqCst);
+        restarts.ended(&ENCRYPTION, true, true);
+        assert_eq!(restarts.delay(), Duration::ZERO);
+
+        // The progress of the other sync does not count.
+        restarts.encryption_progress.store(false, Ordering::SeqCst);
+        restarts.room_list_progress.store(true, Ordering::SeqCst);
+        restarts.ended(&ENCRYPTION, true, true);
+        assert_eq!(restarts.delay(), Duration::from_millis(500));
+
+        // A stop without an error starts over.
+        restarts.ended(&TerminationOrigin::Supervisor, false, false);
+        assert_eq!(restarts.delay(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_encryption_sync_leaves_a_position_after_three_server_errors_once() {
+        let mut restarts = Restarts::default();
+
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(!restarts.must_leave_encryption_position());
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(!restarts.must_leave_encryption_position());
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(restarts.must_leave_encryption_position());
+
+        // The new position fails as well: it is not left again until the
+        // encryption sync took a response in.
+        for _ in 0..10 {
+            restarts.ended(&ENCRYPTION, true, true);
+            assert!(!restarts.must_leave_encryption_position());
+        }
+
+        restarts.encryption_progress.store(true, Ordering::SeqCst);
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(!restarts.must_leave_encryption_position());
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(!restarts.must_leave_encryption_position());
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(restarts.must_leave_encryption_position());
+    }
+
+    #[test]
+    fn only_server_errors_at_one_position_make_the_encryption_sync_leave_it() {
+        let mut restarts = Restarts::default();
+
+        // A response in between each: they were at different positions.
+        for _ in 0..5 {
+            restarts.encryption_progress.store(true, Ordering::SeqCst);
+            restarts.ended(&ENCRYPTION, true, true);
+            assert!(!restarts.must_leave_encryption_position());
+        }
+
+        // Errors that are not the homeserver's (the network, a refused
+        // token) start the count over.
+        let mut restarts = Restarts::default();
+        restarts.ended(&ENCRYPTION, true, true);
+        restarts.ended(&ENCRYPTION, true, true);
+        restarts.ended(&ENCRYPTION, true, false);
+        restarts.ended(&ENCRYPTION, true, true);
+        assert!(!restarts.must_leave_encryption_position());
+
+        // The room list's server errors do not count.
+        let mut restarts = Restarts::default();
+        for _ in 0..5 {
+            restarts.ended(&ROOM_LIST, true, true);
+            assert!(!restarts.must_leave_encryption_position());
+        }
+    }
 }
