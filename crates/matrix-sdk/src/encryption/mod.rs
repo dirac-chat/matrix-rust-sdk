@@ -1970,7 +1970,7 @@ impl Encryption {
     /// the user's own name, with how it was encrypted, `encryption_info`:
     /// one that another device of the user sent ends the request it answers
     /// here, as when the sync brings it, see
-    /// [`matrix_sdk_base::crypto::own_sending_device()`]. The application
+    /// [`matrix_sdk_base::crypto::sending_device()`]. The application
     /// can read a request's answers from the homeserver's relations of its
     /// event, for instance once a room key came, and hand them over, oldest
     /// first.
@@ -2049,7 +2049,7 @@ impl Encryption {
     ///
     /// `encryption_info` says how the event was encrypted, if it was, and
     /// `plaintext_room` whether its room is known not to be encrypted, see
-    /// [`matrix_sdk_base::crypto::own_sending_device()`].
+    /// [`matrix_sdk_base::crypto::sending_device()`].
     pub(crate) async fn receive_late_verification_event(
         &self,
         event: &AnyMessageLikeEvent,
@@ -2089,14 +2089,13 @@ impl Encryption {
                 }
                 _ => None,
             };
-            let own_device = matrix_sdk_base::crypto::own_sending_device(
-                olm.user_id(),
+            let sending_device = matrix_sdk_base::crypto::sending_device(
                 event.sender(),
                 encryption_info,
                 plaintext_room,
                 named,
             );
-            olm.receive_verification_event_from(event, own_device).await?;
+            olm.receive_verification_event_from(event, sending_device).await?;
         }
         // No sync response carries what the verification answers to it (the
         // next step, or the signatures of what it verified), so it would wait

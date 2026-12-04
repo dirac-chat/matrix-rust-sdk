@@ -754,19 +754,23 @@ impl VerificationMachine {
     }
 
     /// Changed for Dirac: as [`VerificationMachine::receive_any_event()`],
-    /// for a room event in our own name that the caller tied to `own_device`,
-    /// a device of ours: it was decrypted with a room key of that device, or
-    /// it is a plaintext event in a room known not to be encrypted, naming
-    /// it. When it is another device of ours that answered, cancelled or
-    /// finished a request from another user, the request ends here, in the
-    /// order the events come, see `VerificationRequest::end_elsewhere()`; when
-    /// it is this device's own answer coming back first, a later answer from
-    /// another device is the spare one.
+    /// for a room event that the caller tied to `sending_device`, the device
+    /// of its sender that sent it: it was decrypted with a room key of that
+    /// device, or it is a plaintext event in a room known not to be
+    /// encrypted, naming it. When it is another device of ours that answered,
+    /// cancelled or finished a request from another user, the request ends
+    /// here, in the order the events come, see
+    /// `VerificationRequest::end_elsewhere()`; when it is this device's own
+    /// answer coming back first, a later answer from another device is the
+    /// spare one. When one device of another user answered our request, the
+    /// events their other devices send for it are not taken: a device that
+    /// answered too, before it could read the first answer, goes on with a
+    /// verification of its own, and its key, MAC or cancel would end ours.
     #[instrument(skip_all, fields(flow_id))]
     pub async fn receive_any_event_from(
         &self,
         event: impl Into<AnyEvent<'_>>,
-        own_device: Option<&DeviceId>,
+        sending_device: Option<&DeviceId>,
     ) -> Result<(), CryptoStoreError> {
         let event = event.into();
 
@@ -807,10 +811,27 @@ impl VerificationMachine {
         };
         if event.is_room_event()
             && event.sender() == self.own_user_id()
-            && let Some(own_device) = own_device
+            && let Some(own_device) = sending_device
             && let Some(action) = elsewhere
         {
             self.own_device_answered(&flow_id, own_device, action).await?;
+        }
+
+        // Changed for Dirac: see above.
+        if event.is_room_event()
+            && event.sender() != self.own_user_id()
+            && let Some(device) = sending_device
+            && !matches!(content, AnyVerificationContent::Request(_))
+            && let Some(request) = self.get_request(event.sender(), flow_id.as_str())
+            && request.we_started()
+            && request.other_device_id().is_some_and(|answered| answered != device)
+        {
+            debug!(
+                ?device,
+                "Another device of the user who answered our request sent an event for it, \
+                 ignoring it"
+            );
+            return Ok(());
         }
 
         match &content {
@@ -2176,6 +2197,51 @@ mod tests {
 
         assert!(machine.get_request(bob_id(), "$a").is_none());
         assert!(sent_by(&machine).is_empty());
+    }
+
+    /// Changed for Dirac: Alice asks Bob in a room, and his device answers.
+    /// Another device of his that answered too, before it could read that
+    /// answer, cancels: its cancel does not end the request, which goes on
+    /// with the device that answered. A cancel no device can be tied to, as
+    /// upstream, and one of the device that answered, do.
+    #[async_test]
+    async fn test_another_device_of_the_user_who_answered_ends_nothing() {
+        for tied in [true, false] {
+            let (machine, _) = verification_machine().await;
+            let request = VerificationRequest::new(
+                machine.verifications.clone(),
+                machine.store.clone(),
+                FlowId::InRoom(
+                    room_id!("!test:localhost").to_owned(),
+                    event_id!("$ours").to_owned(),
+                ),
+                bob_id(),
+                vec![],
+                None,
+            );
+            machine.insert_own_request(request.clone());
+            let ready = step_of(
+                bob_id(),
+                "m.key.verification.ready",
+                "$ours",
+                serde_json::json!({ "from_device": bob_device_id(), "methods": ["m.sas.v1"] }),
+            );
+            machine.receive_any_event_from(&ready, Some(bob_device_id())).await.unwrap();
+            assert!(request.is_ready());
+
+            let cancel = step_of(
+                bob_id(),
+                "m.key.verification.cancel",
+                "$ours",
+                serde_json::json!({ "code": "m.mismatched_sas", "reason": "Mismatched" }),
+            );
+            machine.receive_any_event_from(&cancel, Some(device_id!("BOBOTHER"))).await.unwrap();
+            assert!(request.is_ready(), "another device of Bob's ended the request");
+
+            let from = if tied { Some(bob_device_id()) } else { None };
+            machine.receive_any_event_from(&cancel, from).await.unwrap();
+            assert!(request.is_cancelled());
+        }
     }
 
     /// Changed for Dirac: this device's own answer comes back in the room

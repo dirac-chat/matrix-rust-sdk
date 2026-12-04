@@ -359,24 +359,20 @@ impl Verification {
     }
 }
 
-/// Changed for Dirac: the device of ours that sent a room event of a
-/// verification in our own name, `own_user`, as far as it can be told: the
-/// event was decrypted with a room key that device sent us, naming that
-/// device if it names one (`named`, as a ready or a start does), and its
-/// sender checks out; or it is a plaintext event in a room known not to be
-/// encrypted (`plaintext_room`) that names the device. The homeserver could
-/// make up a plaintext event in our name in an encrypted room: that one
-/// counts for nothing. See `VerificationMachine::receive_any_event_from()`.
-pub fn own_sending_device<'a>(
-    own_user: &UserId,
+/// Changed for Dirac: the device of `sender` that sent a room event of a
+/// verification, as far as it can be told: the event was decrypted with a
+/// room key that device sent us, naming that device if it names one
+/// (`named`, as a ready or a start does), and its sender checks out; or it
+/// is a plaintext event in a room known not to be encrypted
+/// (`plaintext_room`) that names the device. The homeserver could make up a
+/// plaintext event in an encrypted room: that one counts for nothing. See
+/// `VerificationMachine::receive_any_event_from()`.
+pub fn sending_device<'a>(
     sender: &UserId,
     encryption_info: Option<&'a EncryptionInfo>,
     plaintext_room: bool,
     named: Option<&'a DeviceId>,
 ) -> Option<&'a DeviceId> {
-    if sender != own_user {
-        return None;
-    }
     let Some(info) = encryption_info else {
         return named.filter(|_| plaintext_room);
     };

@@ -125,7 +125,7 @@ pub use store::{
 pub use verification::{
     AcceptSettings, AcceptedProtocols, CancelInfo, ElsewhereAction, Emoji, EmojiShortAuthString,
     EndedElsewhere, Sas, SasState, Verification, VerificationRequest, VerificationRequestState,
-    format_emojis, own_sending_device,
+    format_emojis, sending_device,
 };
 #[cfg(feature = "qrcode")]
 pub use verification::{QrVerification, QrVerificationState, ScanError};

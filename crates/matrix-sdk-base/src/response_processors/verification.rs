@@ -39,8 +39,8 @@ use crate::Result;
 ///
 /// Changed for Dirac: `encryption_info` says how the event was encrypted, if
 /// it was, and `plaintext_room` whether the room is known not to be
-/// encrypted, so that an event in our own name can be tied to the device of
-/// ours that sent it, see [`matrix_sdk_crypto::own_sending_device()`].
+/// encrypted, so that an event can be tied to the device that sent it, see
+/// [`matrix_sdk_crypto::sending_device()`].
 pub async fn process_if_relevant(
     event: &AnySyncTimelineEvent,
     e2ee: &E2EE<'_>,
@@ -81,8 +81,8 @@ pub async fn process_if_relevant(
         }
     }
 
-    // Changed for Dirac: the device of ours that sent an event in our own
-    // name, as far as it can be told.
+    // Changed for Dirac: the device that sent the event, as far as it can be
+    // told.
     let named = match event {
         AnySyncMessageLikeEvent::KeyVerificationReady(SyncMessageLikeEvent::Original(e)) => {
             Some(&*e.content.from_device)
@@ -92,18 +92,13 @@ pub async fn process_if_relevant(
         }
         _ => None,
     };
-    let own_device = matrix_sdk_crypto::own_sending_device(
-        olm.user_id(),
-        event.sender(),
-        encryption_info,
-        plaintext_room,
-        named,
-    );
+    let sending_device =
+        matrix_sdk_crypto::sending_device(event.sender(), encryption_info, plaintext_room, named);
 
     Ok(olm
         .receive_verification_event_from(
             &event.clone().into_full_event(room_id.to_owned()),
-            own_device,
+            sending_device,
         )
         .await?)
 }

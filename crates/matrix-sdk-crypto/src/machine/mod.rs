@@ -1791,19 +1791,21 @@ impl OlmMachine {
     }
 
     /// Changed for Dirac: as [`OlmMachine::receive_verification_event()`],
-    /// for a room event in our own name that the caller tied to a device of
-    /// ours, see [`own_sending_device()`]: another device's answer, cancel or
-    /// done ends a request from another user here, in the order the events
+    /// for a room event that the caller tied to the device that sent it, see
+    /// [`sending_device()`]: in our own name, another device's answer, cancel
+    /// or done ends a request from another user here, in the order the events
     /// come, and this device's own answer coming back makes a later one from
-    /// another device the spare one.
+    /// another device the spare one; in another user's name, once one of
+    /// their devices answered our request, their other devices' events are
+    /// not taken for it.
     ///
-    /// [`own_sending_device()`]: crate::verification::own_sending_device
+    /// [`sending_device()`]: crate::verification::sending_device
     pub async fn receive_verification_event_from(
         &self,
         event: &AnyMessageLikeEvent,
-        own_device: Option<&DeviceId>,
+        sending_device: Option<&DeviceId>,
     ) -> StoreResult<()> {
-        self.inner.verification_machine.receive_any_event_from(event, own_device).await?;
+        self.inner.verification_machine.receive_any_event_from(event, sending_device).await?;
 
         // Changed for Dirac: a request from a device whose keys we don't have
         // waits for them; ask for them.
