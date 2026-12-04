@@ -80,6 +80,17 @@ pub use self::{
     },
 };
 
+/// Changed for Dirac: how long a request of the widget may take to be
+/// answered once the driver takes it up, the host's check included: under the
+/// time the driver keeps it waiting for its answer, and under the widget's own
+/// patience (ten seconds in the widget API), so that the widget always hears
+/// what became of it. An action cut short there may still have reached the
+/// homeserver.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(9);
+/// Changed for Dirac: the answer to a request that ran past its deadline.
+pub(crate) const TOO_LATE: &str =
+    "the request took too long and was given up; it may still have been applied";
+
 /// An object that handles all interactions of a widget living inside a webview
 /// or iframe with the Matrix world.
 pub struct WidgetDriver {
@@ -282,6 +293,120 @@ impl WidgetDriver {
         Ok(())
     }
 
+    /// Changed for Dirac: runs a request of the widget for the driver,
+    /// after the host decided on it as it is about to run, not only when the
+    /// widget asked for it ([`Self::with_action_check`]).
+    async fn run_request(
+        matrix_driver: &MatrixDriver,
+        capabilities_provider: &impl CapabilitiesProvider,
+        actions: Option<&ActionCheck>,
+        data: MatrixDriverRequestData,
+    ) -> Result<MatrixDriverResponse> {
+        let refused = match (actions, machine::decode::queued(&data)) {
+            (Some(check), Some(queued)) => check(queued).await.err(),
+            _ => None,
+        };
+        if let Some(reason) = refused {
+            return Err(crate::Error::UnknownError(reason.into()));
+        }
+        match data {
+            MatrixDriverRequestData::AcquireCapabilities(cmd) => {
+                let obtained = capabilities_provider
+                    .acquire_capabilities(cmd.desired_capabilities)
+                    .await;
+                Ok(MatrixDriverResponse::CapabilitiesAcquired(obtained))
+            }
+
+            MatrixDriverRequestData::GetOpenId => {
+                matrix_driver.get_open_id().await.map(MatrixDriverResponse::OpenIdReceived)
+            }
+
+            MatrixDriverRequestData::ReadEvents(cmd) => matrix_driver
+                .read_events(cmd.event_type.into(), cmd.state_key, cmd.limit)
+                .await
+                .map(MatrixDriverResponse::EventsRead),
+
+            MatrixDriverRequestData::ReadState(cmd) => matrix_driver
+                .read_state(cmd.event_type.into(), &cmd.state_key)
+                .await
+                .map(MatrixDriverResponse::StateRead),
+
+            #[cfg(feature = "unstable-msc4354")]
+            MatrixDriverRequestData::ReadStickyEvents => {
+                Ok(MatrixDriverResponse::EventsRead(matrix_driver.read_sticky_events()))
+            }
+
+            MatrixDriverRequestData::SendEvent(req) => {
+                let SendEventRequest {
+                    event_type,
+                    state_key,
+                    content,
+                    delay,
+                    #[cfg(feature = "unstable-msc4354")]
+                    sticky_duration_ms,
+                    names_parent_delay: _,
+                } = req;
+                // The widget api action does not use the unstable
+                // prefix: `org.matrix.msc4140.delay` so we cannot use
+                // the `DelayParameters` here and need to convert
+                // manually.
+                let delay_event_parameter = delay.map(|d| DelayParameters::Timeout {
+                    timeout: Duration::from_millis(d),
+                });
+                matrix_driver
+                    .send(
+                        event_type.into(),
+                        state_key,
+                        content,
+                        delay_event_parameter,
+                        #[cfg(feature = "unstable-msc4354")]
+                        sticky_duration_ms.map(Duration::from_millis),
+                    )
+                    .await
+                    .map(MatrixDriverResponse::EventSent)
+            }
+
+            MatrixDriverRequestData::UpdateDelayedEvent(req) => matrix_driver
+                .update_delayed_event(req.delay_id, req.action)
+                .await
+                .map(MatrixDriverResponse::DelayedEventUpdated),
+
+            MatrixDriverRequestData::SendToDeviceEvent(send_to_device_request) => {
+                matrix_driver
+                    .send_to_device(
+                        send_to_device_request.event_type.into(),
+                        send_to_device_request.messages,
+                        send_to_device_request.encrypted,
+                    )
+                    .await
+                    .map(MatrixDriverResponse::ToDeviceSent)
+            }
+            MatrixDriverRequestData::DownloadFile(req) => matrix_driver
+                .download_attachment(req.content_uri)
+                .await
+                .map(|file_data_base64| {
+                    MatrixDriverResponse::FileDownloaded(DownloadFileResponse {
+                        file_data_base64,
+                    })
+                }),
+
+            MatrixDriverRequestData::GetRtcTransports => matrix_driver
+                .get_rtc_transports()
+                .await
+                .map(MatrixDriverResponse::RtcTransportsReceived),
+
+            MatrixDriverRequestData::RtcLivekitGetToken(req) => matrix_driver
+                .get_rtc_livekit_token(req)
+                .await
+                .map(MatrixDriverResponse::RtcLivekitTokenReceived),
+
+            MatrixDriverRequestData::RtcLivekitDelegateDelayedLeave(req) => matrix_driver
+                .delegate_rtc_livekit_delayed_leave(req)
+                .await
+                .map(MatrixDriverResponse::RtcLivekitDelayedLeaveDelegated),
+        }
+    }
+
     /// Process a single [`Action`].
     async fn process_action(
         to_widget_tx: &UnboundedSender<String>,
@@ -298,116 +423,16 @@ impl WidgetDriver {
             }
 
             Action::MatrixDriverRequest { request_id, data } => {
-                // Changed for Dirac: the host decides on the action now, as
-                // it is about to run, not only when the widget asked for it.
-                let refused = match (actions, machine::decode::queued(&data)) {
-                    (Some(check), Some(queued)) => check(queued).await.err(),
-                    _ => None,
-                };
-                if let Some(reason) = refused {
-                    incoming_msg_tx
-                        .send(IncomingMessage::MatrixDriverResponse {
-                            request_id,
-                            response: Err(crate::Error::UnknownError(reason.into())),
-                        })
-                        .map_err(|_| ())?;
-                    return Ok(());
-                }
-                let response = match data {
-                    MatrixDriverRequestData::AcquireCapabilities(cmd) => {
-                        let obtained = capabilities_provider
-                            .acquire_capabilities(cmd.desired_capabilities)
-                            .await;
-                        Ok(MatrixDriverResponse::CapabilitiesAcquired(obtained))
-                    }
-
-                    MatrixDriverRequestData::GetOpenId => {
-                        matrix_driver.get_open_id().await.map(MatrixDriverResponse::OpenIdReceived)
-                    }
-
-                    MatrixDriverRequestData::ReadEvents(cmd) => matrix_driver
-                        .read_events(cmd.event_type.into(), cmd.state_key, cmd.limit)
+                // Changed for Dirac: answered by its deadline, whatever the
+                // action does. Capabilities wait for whoever grants them.
+                let bounded = !matches!(data, MatrixDriverRequestData::AcquireCapabilities(_));
+                let run = Self::run_request(matrix_driver, capabilities_provider, actions, data);
+                let response = if bounded {
+                    matrix_sdk_common::timeout::timeout(run, REQUEST_DEADLINE)
                         .await
-                        .map(MatrixDriverResponse::EventsRead),
-
-                    MatrixDriverRequestData::ReadState(cmd) => matrix_driver
-                        .read_state(cmd.event_type.into(), &cmd.state_key)
-                        .await
-                        .map(MatrixDriverResponse::StateRead),
-
-                    #[cfg(feature = "unstable-msc4354")]
-                    MatrixDriverRequestData::ReadStickyEvents => {
-                        Ok(MatrixDriverResponse::EventsRead(matrix_driver.read_sticky_events()))
-                    }
-
-                    MatrixDriverRequestData::SendEvent(req) => {
-                        let SendEventRequest {
-                            event_type,
-                            state_key,
-                            content,
-                            delay,
-                            #[cfg(feature = "unstable-msc4354")]
-                            sticky_duration_ms,
-                            names_parent_delay: _,
-                        } = req;
-                        // The widget api action does not use the unstable
-                        // prefix: `org.matrix.msc4140.delay` so we cannot use
-                        // the `DelayParameters` here and need to convert
-                        // manually.
-                        let delay_event_parameter = delay.map(|d| DelayParameters::Timeout {
-                            timeout: Duration::from_millis(d),
-                        });
-                        matrix_driver
-                            .send(
-                                event_type.into(),
-                                state_key,
-                                content,
-                                delay_event_parameter,
-                                #[cfg(feature = "unstable-msc4354")]
-                                sticky_duration_ms.map(Duration::from_millis),
-                            )
-                            .await
-                            .map(MatrixDriverResponse::EventSent)
-                    }
-
-                    MatrixDriverRequestData::UpdateDelayedEvent(req) => matrix_driver
-                        .update_delayed_event(req.delay_id, req.action)
-                        .await
-                        .map(MatrixDriverResponse::DelayedEventUpdated),
-
-                    MatrixDriverRequestData::SendToDeviceEvent(send_to_device_request) => {
-                        matrix_driver
-                            .send_to_device(
-                                send_to_device_request.event_type.into(),
-                                send_to_device_request.messages,
-                                send_to_device_request.encrypted,
-                            )
-                            .await
-                            .map(MatrixDriverResponse::ToDeviceSent)
-                    }
-                    MatrixDriverRequestData::DownloadFile(req) => matrix_driver
-                        .download_attachment(req.content_uri)
-                        .await
-                        .map(|file_data_base64| {
-                            MatrixDriverResponse::FileDownloaded(DownloadFileResponse {
-                                file_data_base64,
-                            })
-                        }),
-
-                    MatrixDriverRequestData::GetRtcTransports => matrix_driver
-                        .get_rtc_transports()
-                        .await
-                        .map(MatrixDriverResponse::RtcTransportsReceived),
-
-                    MatrixDriverRequestData::RtcLivekitGetToken(req) => matrix_driver
-                        .get_rtc_livekit_token(req)
-                        .await
-                        .map(MatrixDriverResponse::RtcLivekitTokenReceived),
-
-                    MatrixDriverRequestData::RtcLivekitDelegateDelayedLeave(req) => matrix_driver
-                        .delegate_rtc_livekit_delayed_leave(req)
-                        .await
-                        .map(MatrixDriverResponse::RtcLivekitDelayedLeaveDelegated),
+                        .unwrap_or_else(|_| Err(crate::Error::UnknownError(TOO_LATE.into())))
+                } else {
+                    run.await
                 };
 
                 // Forward the Matrix driver response to the incoming message

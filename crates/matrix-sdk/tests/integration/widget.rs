@@ -3192,3 +3192,58 @@ async fn test_unanswered_notifications_never_drop_a_state_update() {
     assert_eq!(update["action"], "update_state");
     assert_eq!(update["data"]["state"][0]["content"]["name"], "a new name");
 }
+
+/// Changed for Dirac: an action check and a homeserver that both take their
+/// time, `check` and `put` each.
+async fn slow_state_send(check: Duration, put: Duration) -> (JsonObject, Duration) {
+    let actions: ActionCheck = Arc::new(move |_| {
+        Box::pin(async move {
+            matrix_sdk::sleep::sleep(check).await;
+            Ok(())
+        })
+    });
+    let (_, mock_server, driver_handle) =
+        run_test_driver_with_actions(false, false, Some(actions)).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#key"]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/state/org\.matrix\.msc3401\.call\.member/key$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$sent" })).set_delay(put),
+        )
+        .mount(mock_server.server())
+        .await;
+    let started = std::time::Instant::now();
+    send_request(
+        &driver_handle,
+        "join",
+        "send_event",
+        json!({
+            "type": "org.matrix.msc3401.call.member",
+            "state_key": "key",
+            "content": { "device_id": "D" },
+        }),
+    );
+    let answer = recv_message(&driver_handle).await;
+    (answer, started.elapsed())
+}
+
+/// Changed for Dirac: a request whose check and send take their time is
+/// answered with what the homeserver said when they fit the deadline, and
+/// with an error by the deadline when they do not, before the widget's own
+/// ten seconds are over.
+#[async_test]
+async fn test_a_request_is_answered_by_its_deadline() {
+    let (answer, _) = slow_state_send(Duration::from_secs(3), Duration::from_secs(3)).await;
+    assert_eq!(answer["response"]["event_id"], "$sent", "{answer:?}");
+
+    let (answer, took) = slow_state_send(Duration::from_secs(6), Duration::from_secs(6)).await;
+    assert!(
+        answer["response"]["error"]["message"].as_str().is_some_and(|m| m.contains("took too long")),
+        "{answer:?}"
+    );
+    assert!(took < Duration::from_millis(9_800), "answered after {took:?}");
+}
