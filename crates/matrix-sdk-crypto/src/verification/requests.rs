@@ -182,7 +182,7 @@ use super::{
     event_enums::{CancelContent, OutgoingContent, ReadyContent, RequestContent, StartContent},
 };
 use crate::{
-    CryptoStoreError, DeviceData, Sas,
+    CryptoStoreError, DeviceData, Sas, SasState,
     olm::StaticAccountData,
     types::requests::{OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest},
 };
@@ -1262,16 +1262,28 @@ impl VerificationRequest {
                         self.cancel_method_here(&mut guard, &old, CancelCode::UnexpectedMessage);
                         Vec::new()
                     }
-                    Some(Verification::SasV1(_)) => {
+                    Some(Verification::SasV1(old)) => {
                         // If there is already a SAS verification, i.e. we
                         // already started one before the other side tried to
                         // do the same; ignore it if we did and we're the
                         // lexicographically smaller user ID (or device ID if
                         // equal).
+                        //
+                        // This only applies if both sides sent a start event
+                        // and neither of them has been accepted yet. A start
+                        // event for a SAS verification that has already
+                        // progressed further is unexpected and must not
+                        // replace it.
                         use std::cmp::Ordering;
                         let own_user_id = &self.account.user_id;
                         let own_device_id = &self.account.device_id;
-                        if !matches!(
+                        if !matches!(old.state(), SasState::Created { .. }) {
+                            warn!(
+                                state = ?old.state(),
+                                "Ignoring a verification start event for an already started SAS verification"
+                            );
+                            Vec::new()
+                        } else if !matches!(
                             (
                                 sender.cmp(own_user_id),
                                 other_device_data.device_id().cmp(own_device_id)
