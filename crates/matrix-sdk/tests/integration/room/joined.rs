@@ -1391,30 +1391,36 @@ async fn test_not_found_with_another_status_is_no_answer() {
     assert!(!room.encryption_state_confirmed());
 }
 
-// Changed for Dirac: an answer that the room has an encryption event, even
-// one whose content cannot be read, drops the homeserver's earlier "not
-// encrypted": the next send asks again instead of going in plaintext.
+// Changed for Dirac: asking the homeserver again drops its earlier "not
+// encrypted" before the answer arrives; only a valid "not found" gives it
+// back. An answer that fails on its way (a body that is not JSON, which the
+// transport rejects before the room sees it) or an encryption event whose
+// content cannot be read leaves the next send asking, never in plaintext.
 #[async_test]
 async fn test_an_unreadable_encryption_event_drops_an_earlier_plain_answer() {
     let mock = MatrixMockServer::new().await;
     let client = mock.client_builder().build().await;
     let room = mock.sync_default_joined_room(&client).await;
-    {
-        let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-    }
-    {
-        let _unreadable = mock
-            .mock_room_state_encryption()
-            .respond_with_code_and_json(200, json!({ "algorithm": 42 }))
-            .mount_as_scoped()
-            .await;
-        room.confirm_encryption_state().await.unwrap_err();
-    }
-    let _failing = mock.mock_room_state_encryption().error500().mount_as_scoped().await;
     mock.mock_room_send().ok(event_id!("$plain:example.com")).never().mount().await;
-    let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
-    assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+    let unreadable = [
+        wiremock::ResponseTemplate::new(200)
+            .set_body_raw(b"{\"algorithm\":".to_vec(), "application/json"),
+        wiremock::ResponseTemplate::new(200).set_body_json(json!({ "algorithm": 42 })),
+    ];
+    for answer in unreadable {
+        {
+            let _plain = mock.mock_room_state_encryption().plain().mount_as_scoped().await;
+            assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        }
+        {
+            let _unreadable =
+                mock.mock_room_state_encryption().respond_with(answer).mount_as_scoped().await;
+            room.confirm_encryption_state().await.unwrap_err();
+        }
+        let _failing = mock.mock_room_state_encryption().error500().mount_as_scoped().await;
+        let error = room.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap_err();
+        assert_matches!(error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+    }
 }
 
 #[async_test]

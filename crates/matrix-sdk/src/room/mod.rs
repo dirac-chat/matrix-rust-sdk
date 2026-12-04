@@ -1312,8 +1312,12 @@ impl Room {
     /// and saves it. "Not found" means unencrypted; any other failure is
     /// returned, and nothing is saved.
     async fn fetch_encryption_event(&self, request_config: Option<RequestConfig>) -> Result<()> {
-        // Changed for Dirac: the answer is about the room as it was when it
-        // was asked, not when it arrives.
+        // Changed for Dirac: an earlier "not encrypted" no longer counts once
+        // the homeserver is asked again: only a valid answer to this question
+        // gives it back, never one that fails on its way, as a body that is
+        // not JSON does before it gets here. The answer is about the room as
+        // it was when it was asked, not when it arrives.
+        self.client.drop_encryption_confirmation(self.room_id());
         let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
         let request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
@@ -1325,17 +1329,11 @@ impl Room {
             send = send.with_request_config(request_config);
         }
         let response = match send.await {
-            Ok(response) => {
-                // Changed for Dirac: the room has an encryption event. An
-                // earlier "not encrypted" no longer counts from now on, also
-                // if the event cannot be read or saving it fails.
-                self.client.drop_encryption_confirmation(self.room_id());
-                Some(
-                    response
-                        .into_content()
-                        .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
-                )
-            }
+            Ok(response) => Some(
+                response
+                    .into_content()
+                    .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
+            ),
             // Changed for Dirac: "not encrypted" only from a 404 that says
             // the event is not found, not from an error code alone.
             Err(err)
