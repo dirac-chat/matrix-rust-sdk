@@ -1325,19 +1325,29 @@ impl Room {
             send = send.with_request_config(request_config);
         }
         let response = match send.await {
-            Ok(response) => Some(
-                response
-                    .into_content()
-                    .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
-            ),
-            Err(err) if err.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+            Ok(response) => {
+                // Changed for Dirac: the room has an encryption event. An
+                // earlier "not encrypted" no longer counts from now on, also
+                // if the event cannot be read or saving it fails.
+                self.client.drop_encryption_confirmation(self.room_id());
+                Some(
+                    response
+                        .into_content()
+                        .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
+                )
+            }
+            // Changed for Dirac: "not encrypted" only from a 404 that says
+            // the event is not found, not from an error code alone.
+            Err(err)
+                if err.client_api_error_kind() == Some(&ErrorKind::NotFound)
+                    && err
+                        .as_client_api_error()
+                        .is_some_and(|error| error.status_code == StatusCode::NOT_FOUND) =>
+            {
+                None
+            }
             Err(err) => return Err(err.into()),
         };
-        // Changed for Dirac: the room is encrypted. Until that is saved, an
-        // earlier "not encrypted" no longer counts, also if saving fails.
-        if response.is_some() {
-            self.client.drop_encryption_confirmation(self.room_id());
-        }
         // Persist the event and the fact that we requested it from the
         // server in `RoomInfo`. An answer that there is none never clears an
         // event sync brought meanwhile (see `RoomInfo::set_encryption_event`).
