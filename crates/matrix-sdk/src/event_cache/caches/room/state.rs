@@ -825,13 +825,27 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         )
         .await;
 
-        if prev_read_receipts != read_receipts {
+        // Changed for Dirac: where the read position is on one of the
+        // account's own receipts, the room is read up to it. An event of the
+        // account's own, where the position can be too, moves nothing there.
+        let read_up_to = read_receipts
+            .latest_active
+            .as_ref()
+            .map(|active| &active.event_id)
+            .filter(|event_id| room.own_read_at().is_at(event_id))
+            .filter(|event_id| room.own_read_up_to().as_ref() != Some(*event_id))
+            .cloned();
+
+        if prev_read_receipts != read_receipts || read_up_to.is_some() {
             // The read receipt has changed! Do a little dance to update the
             // `RoomInfo` in the state store, and then in the room itself, so
             // that observers can be notified of the change.
             let result = room
                 .update_and_save_room_info(|mut room_info| {
                     room_info.set_read_receipts(read_receipts);
+                    if let Some(read_up_to) = read_up_to {
+                        room_info.set_own_read_up_to(read_up_to);
+                    }
                     (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
                 })
                 .await;

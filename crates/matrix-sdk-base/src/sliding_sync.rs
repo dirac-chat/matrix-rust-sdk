@@ -600,7 +600,7 @@ mod tests {
     #[async_test]
     async fn test_given_notification_counts_carry_the_read_position_they_describe() {
         use crate::{
-            read_receipts::{LatestReadReceipt, ReadReceipts},
+            read_receipts::ReadReceipts,
             sync::{GivenNotificationCounts, ReadAt},
         };
 
@@ -691,82 +691,58 @@ mod tests {
         let counts = respond(Some((0, 0)), Some(("$four", Some("main")))).await;
         assert_eq!(counts, given((0, 0), at(Some("$three"), Some("$four"))));
 
-        // An event of the account's own, where the SDK's position can be,
-        // moves nothing: the homeserver counts from receipts.
-        let mine = ReadReceipts {
-            latest_active: Some(LatestReadReceipt { event_id: "$mine".try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        let now = room.own_read_at();
-        assert_eq!(now, at(Some("$three"), Some("$four")));
-        assert!(!counts.notification_read_at.passed_by(&mine, &now));
+        // Read up to where they were given: current.
+        let receipts = ReadReceipts::default();
+        assert_eq!(room.own_read_at(), at(Some("$three"), Some("$four")));
+        let four = event_id!("$four");
+        assert!(!counts.notification_read_at.passed_by(&receipts, Some(four)));
 
-        // Read on another device: the receipt comes alone, and once the SDK's
-        // position is on it, the counts given before are past.
+        // Read on another device: the receipt comes alone, and once the room
+        // is read up to it, the counts given before are past.
         let kept = respond(None, Some(("$five", None))).await;
         assert_eq!(kept, counts);
-        let now = room.own_read_at();
-        assert_eq!(now, at(Some("$five"), Some("$four")));
-        let read = ReadReceipts {
-            latest_active: Some(LatestReadReceipt { event_id: "$five".try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        assert!(kept.notification_read_at.passed_by(&read, &now));
-        assert!(kept.highlight_read_at.passed_by(&read, &now));
+        assert_eq!(room.own_read_at(), at(Some("$five"), Some("$four")));
+        let five = event_id!("$five");
+        assert!(kept.notification_read_at.passed_by(&receipts, Some(five)));
+        assert!(kept.highlight_read_at.passed_by(&receipts, Some(five)));
         // Counted again from there: current.
         let counts = respond(Some((0, 4)), None).await;
-        assert!(!counts.notification_read_at.passed_by(&read, &now));
-        assert!(!counts.highlight_read_at.passed_by(&read, &now));
+        assert!(!counts.notification_read_at.passed_by(&receipts, Some(five)));
+        assert!(!counts.highlight_read_at.passed_by(&receipts, Some(five)));
     }
 
-    /// Changed for Dirac: a count is past once the SDK's read position is on
-    /// one of the account's receipts now and on none of the receipts it was
-    /// given at: a public receipt behind a private one moves nothing, an event
-    /// of the account's own moves nothing, and while the SDK waits for one of
-    /// their events nothing can be told.
+    /// Changed for Dirac: a count is past once the room is read up to an
+    /// event by one of the account's receipts that is none of the receipts it
+    /// was given at: a public receipt behind a private one moves nothing, and
+    /// while the SDK waits for one of their events nothing can be told.
     #[test]
-    fn test_read_at_passed_by_goes_by_the_sdks_read_position() {
-        use crate::{
-            read_receipts::{LatestReadReceipt, ReadReceipts},
-            sync::ReadAt,
-        };
+    fn test_read_at_passed_by_goes_by_where_the_room_is_read_up_to() {
+        use crate::{read_receipts::ReadReceipts, sync::ReadAt};
 
         let at = ReadAt {
             public: Some("$public".try_into().unwrap()),
             private: Some("$private".try_into().unwrap()),
             ..ReadAt::default()
         };
-        let on = |event_id: Option<&str>| ReadReceipts {
-            latest_active: event_id
-                .map(|id| LatestReadReceipt { event_id: id.try_into().unwrap() }),
-            ..ReadReceipts::default()
-        };
-        let now = at.clone();
-        // No position known: nothing moved.
-        assert!(!at.passed_by(&on(None), &now));
-        // The private receipt is ahead and the position is on it; a public
+        let receipts = ReadReceipts::default();
+        let id = |id: &str| ruma::EventId::parse(id).unwrap();
+        // Read up to nothing known: nothing moved.
+        assert!(!at.passed_by(&receipts, None));
+        // The private receipt is ahead and the room is read up to it; a public
         // receipt that moves but stays behind leaves it there.
-        assert!(!at.passed_by(&on(Some("$private")), &now));
-        assert!(!at.passed_by(&on(Some("$public")), &now));
-        // The account's own message, newer than both: no receipt moved.
-        assert!(!at.passed_by(&on(Some("$mine")), &now));
+        assert!(!at.passed_by(&receipts, Some(&id("$private"))));
+        assert!(!at.passed_by(&receipts, Some(&id("$public"))));
         // The private receipt moves past both.
-        let later = ReadAt { private: Some("$later".try_into().unwrap()), ..at.clone() };
-        assert!(at.passed_by(&on(Some("$later")), &later));
+        assert!(at.passed_by(&receipts, Some(&id("$later"))));
         // Past both, unless the SDK still waits for one of their events.
-        let mut waiting = on(Some("$later"));
+        let mut waiting = ReadReceipts::default();
         waiting.pending.push("$private".try_into().unwrap());
-        assert!(!at.passed_by(&waiting, &later));
+        assert!(!at.passed_by(&waiting, Some(&id("$later"))));
 
-        // Given before any receipt: nothing to go by, and the account's own
-        // join, where the position is, is no receipt.
+        // Given before any receipt: past once the room is read up to one.
         let none = ReadAt::default();
-        assert!(!none.passed_by(&on(None), &none));
-        assert!(!none.passed_by(&on(Some("$my-join")), &none));
-        // A receipt comes, and the position is on it.
-        let read = ReadAt { public: Some("$read".try_into().unwrap()), ..ReadAt::default() };
-        assert!(!none.passed_by(&on(Some("$my-join")), &read));
-        assert!(none.passed_by(&on(Some("$read")), &read));
+        assert!(!none.passed_by(&receipts, None));
+        assert!(none.passed_by(&receipts, Some(&id("$read"))));
     }
 
     #[async_test]

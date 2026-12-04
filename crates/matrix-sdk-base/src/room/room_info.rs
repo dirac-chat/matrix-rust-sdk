@@ -633,6 +633,12 @@ pub struct RoomInfo {
     #[serde(default, skip_serializing_if = "crate::sync::ReadAt::is_none")]
     pub(crate) own_read_at: crate::sync::ReadAt,
 
+    /// Changed for Dirac: the event the room is read up to by one of the
+    /// account's own receipts: where the SDK's read position last moved onto
+    /// one of them; see [`crate::sync::ReadAt::passed_by`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) own_read_up_to: Option<OwnedEventId>,
+
     /// The summary of this room.
     pub(crate) summary: RoomSummary,
 
@@ -721,6 +727,7 @@ impl RoomInfo {
             notification_counts: Default::default(),
             given_notification_counts: Default::default(),
             own_read_at: Default::default(),
+            own_read_up_to: None,
             summary: Default::default(),
             members_synced: false,
             last_prev_batch: None,
@@ -1055,6 +1062,12 @@ impl RoomInfo {
     /// response tells of them.
     pub fn set_own_read_at(&mut self, at: crate::sync::ReadAt) {
         self.own_read_at = at;
+    }
+
+    /// Changed for Dirac: the event the room is read up to by one of the
+    /// account's own receipts.
+    pub fn set_own_read_up_to(&mut self, event_id: OwnedEventId) {
+        self.own_read_up_to = Some(event_id);
     }
 
     /// Update the RoomSummary from a Ruma `RoomSummary`.
@@ -1682,6 +1695,7 @@ mod tests {
             },
             given_notification_counts: Default::default(),
             own_read_at: Default::default(),
+            own_read_up_to: None,
             summary: RoomSummary {
                 room_heroes: vec![RoomHero {
                     user_id: owned_user_id!("@somebody:example.org"),

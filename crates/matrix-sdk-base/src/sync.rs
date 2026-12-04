@@ -292,30 +292,36 @@ impl ReadAt {
         [&self.public, &self.private, &self.main_public, &self.main_private]
     }
 
-    /// Whether the room's read position has moved past this one: the
-    /// position the SDK counts from
-    /// ([`crate::read_receipts::ReadReceipts::latest_active`], which only
-    /// moves forward over the events it holds) is on one of the receipts the
-    /// account has `now` ([`crate::Room::own_read_at`]), and on none of these.
-    /// A receipt that goes back, or one behind another (a public receipt
-    /// behind a private one), leaves the position where it was and moves
-    /// nothing. While the SDK still waits for the event of one of these
-    /// receipts ([`crate::read_receipts::ReadReceipts::pending`]), nothing can
-    /// be told, and nothing counts as moved; without a position, nothing has
-    /// moved either.
+    /// Whether the room's read position has moved past this one: the room is
+    /// read up to an event by one of the account's own receipts
+    /// (`read_up_to`, [`crate::Room::own_read_up_to`]: where the SDK's
+    /// position, [`crate::read_receipts::ReadReceipts::latest_active`], which
+    /// only moves forward over the events it holds, last moved onto one of
+    /// them), and that event is none of these receipts'. A receipt that goes
+    /// back, or one behind another (a public receipt behind a private one),
+    /// leaves the position where it was and moves nothing. While the SDK still
+    /// waits for the event of one of these receipts
+    /// ([`crate::read_receipts::ReadReceipts::pending`]), nothing can be told,
+    /// and nothing counts as moved; without a position, nothing has moved
+    /// either.
     ///
     /// The account's own latest event, where the SDK's position can be too,
-    /// moves nothing here: the SDK finds it as history comes in, long after
-    /// it was written, and the homeserver counts from receipts only, giving
-    /// new counts when the room changes.
-    pub fn passed_by(&self, receipts: &crate::read_receipts::ReadReceipts, now: &ReadAt) -> bool {
-        let Some(effective) = &receipts.latest_active else {
+    /// moves nothing here, and does not bring back a count a receipt retired:
+    /// the SDK finds it as history comes in, long after it was written, and the
+    /// homeserver counts from receipts only, giving new counts when the room
+    /// changes.
+    pub fn passed_by(
+        &self,
+        receipts: &crate::read_receipts::ReadReceipts,
+        read_up_to: Option<&ruma::EventId>,
+    ) -> bool {
+        let Some(read_up_to) = read_up_to else {
             return false;
         };
         if receipts.pending.iter().any(|pending| self.is_at(pending)) {
             return false;
         }
-        now.is_at(&effective.event_id) && !self.is_at(&effective.event_id)
+        !self.is_at(read_up_to)
     }
 
     /// Whether `content` holds a receipt of `user_id`'s that is one of these.

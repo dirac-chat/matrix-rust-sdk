@@ -229,6 +229,12 @@ impl Room {
         self.info.read().own_read_at.clone()
     }
 
+    /// Changed for Dirac: the event the room is read up to by one of the
+    /// account's own receipts, for [`crate::sync::ReadAt::passed_by`].
+    pub fn own_read_up_to(&self) -> Option<OwnedEventId> {
+        self.info.read().own_read_up_to.clone()
+    }
+
     /// Get the number of unread messages (computed client-side).
     ///
     /// This might be more precise than [`Self::unread_notification_counts`] for
