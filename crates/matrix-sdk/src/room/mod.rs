@@ -3492,18 +3492,15 @@ impl Room {
         let members =
             self.client.state_store().get_user_ids(self.room_id(), RoomMemberships::ACTIVE).await?;
 
-        let tracked: HashMap<_, _> = olm
-            .store()
-            .load_tracked_users()
-            .await?
-            .into_iter()
-            .map(|tracked| (tracked.user_id, tracked.dirty))
-            .collect();
+        // Changed for Dirac: from memory, see
+        // `OlmMachine::tracked_and_outdated_users()`.
+        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
 
         // A member has no unknown devices iff it was tracked _and_ the tracking
         // is not considered dirty.
-        let members_with_unknown_devices =
-            members.iter().filter(|member| tracked.get(*member).is_none_or(|dirty| *dirty));
+        let members_with_unknown_devices = members
+            .iter()
+            .filter(|member| !tracked.contains(*member) || outdated.contains(*member));
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.

@@ -602,6 +602,19 @@ impl OlmMachine {
         Ok(self.inner.identity_manager.key_query_manager.synced(&cache).await?.tracked_users())
     }
 
+    /// Changed for Dirac: the tracked users, and those of them whose list of
+    /// devices is out of date, from what is kept in memory: reading each
+    /// tracked user from the store before every message took a noticeable
+    /// part of sending one on the web.
+    pub async fn tracked_and_outdated_users(
+        &self,
+    ) -> StoreResult<(HashSet<OwnedUserId>, HashSet<OwnedUserId>)> {
+        let cache = self.store().cache().await?;
+        let manager = self.inner.identity_manager.key_query_manager.synced(&cache).await?;
+        let (outdated, _) = manager.users_for_key_query().await;
+        Ok((manager.tracked_users(), outdated))
+    }
+
     /// Enable or disable room key requests.
     ///
     /// Room key requests allow the device to request room keys that it might
