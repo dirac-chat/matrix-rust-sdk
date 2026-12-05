@@ -1653,6 +1653,19 @@ impl_state_store!({
             .transpose()
     }
 
+    async fn get_account_data_events(&self) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>> {
+        self.inner
+            .transaction(keys::ACCOUNT_DATA)
+            .with_mode(TransactionMode::Readonly)
+            .build()?
+            .object_store(keys::ACCOUNT_DATA)?
+            .get_all()
+            .await?
+            .filter_map(Result::ok)
+            .map(|value| self.deserialize_value(&value))
+            .collect()
+    }
+
     async fn get_room_account_data_event(
         &self,
         room_id: &RoomId,

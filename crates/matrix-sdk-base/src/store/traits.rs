@@ -269,6 +269,14 @@ pub trait StateStore: AsyncTraitDeps {
         event_type: GlobalAccountDataEventType,
     ) -> Result<Option<Raw<AnyGlobalAccountDataEvent>>, Self::Error>;
 
+    /// Dirac: every event of the account data store, in no particular order.
+    ///
+    /// For a reader that knows the events it wants by a prefix of their type
+    /// alone, which [`Self::get_account_data_event`] cannot look up.
+    async fn get_account_data_events(
+        &self,
+    ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error>;
+
     /// Get an event out of the room account data store.
     ///
     /// # Arguments
@@ -725,6 +733,12 @@ impl<T: StateStore> StateStore for &T {
         (*self).get_account_data_event(event_type).await
     }
 
+    async fn get_account_data_events(
+        &self,
+    ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
+        (*self).get_account_data_events().await
+    }
+
     async fn get_room_account_data_event(
         &self,
         room_id: &RoomId,
@@ -1063,6 +1077,12 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         event_type: GlobalAccountDataEventType,
     ) -> Result<Option<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.deref().get_account_data_event(event_type).await
+    }
+
+    async fn get_account_data_events(
+        &self,
+    ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
+        self.deref().get_account_data_events().await
     }
 
     async fn get_room_account_data_event(
@@ -1417,6 +1437,12 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
         event_type: GlobalAccountDataEventType,
     ) -> Result<Option<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.0.get_account_data_event(event_type).await.map_err(Into::into)
+    }
+
+    async fn get_account_data_events(
+        &self,
+    ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
+        self.0.get_account_data_events().await.map_err(Into::into)
     }
 
     async fn get_room_account_data_event(
@@ -1839,6 +1865,12 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
         event_type: GlobalAccountDataEventType,
     ) -> Result<Option<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.store.get_account_data_event(event_type).await
+    }
+
+    async fn get_account_data_events(
+        &self,
+    ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
+        self.store.get_account_data_events().await
     }
 
     async fn get_room_account_data_event(

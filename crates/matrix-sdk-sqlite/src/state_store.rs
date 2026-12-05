@@ -1194,6 +1194,14 @@ trait SqliteObjectStateStoreExt: SqliteAsyncConnExt {
             .optional()?)
     }
 
+    async fn get_global_account_data_all(&self) -> Result<Vec<Vec<u8>>> {
+        Ok(self
+            .prepare("SELECT data FROM global_account_data", |mut stmt| {
+                stmt.query_map((), |row| row.get(0))?.collect()
+            })
+            .await?)
+    }
+
     async fn get_room_account_data(
         &self,
         room_id: Key,
@@ -2165,6 +2173,16 @@ impl StateStore for SqliteStateStore {
             .await?
             .map(|value| self.deserialize_json(&value))
             .transpose()
+    }
+
+    async fn get_account_data_events(&self) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>> {
+        self.read()
+            .await?
+            .get_global_account_data_all()
+            .await?
+            .iter()
+            .map(|value| self.deserialize_json(value))
+            .collect()
     }
 
     async fn get_room_account_data_event(

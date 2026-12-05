@@ -99,6 +99,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_receipts_saving(&self) -> TestResult;
     /// Test custom storage.
     async fn test_custom_storage(&self) -> TestResult;
+    /// Test that every global account data event is read back at once.
+    async fn test_every_account_data_event(&self) -> TestResult;
     /// Test whether the store says it holds something of a room.
     async fn test_holds_room_state(&self) -> TestResult;
     /// Test stripped and non-stripped room member saving.
@@ -1176,6 +1178,53 @@ impl StateStoreIntegrationTests for DynStateStore {
         let read = self.get_custom_value(key.as_bytes()).await?;
 
         assert_eq!(Some(value.as_ref()), read.as_deref());
+
+        Ok(())
+    }
+
+    async fn test_every_account_data_event(&self) -> TestResult {
+        let event = |event_type: &str, content: serde_json::Value| {
+            Raw::<AnyGlobalAccountDataEvent>::from_json_string(
+                json!({ "type": event_type, "content": content }).to_string(),
+            )
+            .unwrap()
+        };
+        let types = |events: Vec<Raw<AnyGlobalAccountDataEvent>>| {
+            let mut found: Vec<(String, serde_json::Value)> = events
+                .iter()
+                .map(|raw| {
+                    let value: serde_json::Value = raw.deserialize_as_unchecked().unwrap();
+                    (value["type"].as_str().unwrap().to_owned(), value["content"].clone())
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found
+        };
+
+        assert!(self.get_account_data_events().await?.is_empty());
+
+        let mut changes = StateChanges::default();
+        for (event_type, content) in
+            [("org.example.first", json!({ "n": 1 })), ("org.example.second", json!({ "n": 2 }))]
+        {
+            changes.account_data.insert(event_type.into(), event(event_type, content));
+        }
+        self.save_changes(&changes).await?;
+
+        // A later save replaces an event of the same type and keeps the rest.
+        let mut changes = StateChanges::default();
+        changes
+            .account_data
+            .insert("org.example.second".into(), event("org.example.second", json!({ "n": 3 })));
+        self.save_changes(&changes).await?;
+
+        assert_eq!(
+            types(self.get_account_data_events().await?),
+            vec![
+                ("org.example.first".to_owned(), json!({ "n": 1 })),
+                ("org.example.second".to_owned(), json!({ "n": 3 })),
+            ]
+        );
 
         Ok(())
     }
@@ -3027,6 +3076,12 @@ macro_rules! statestore_integration_tests {
             async fn test_custom_storage() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_custom_storage().await
+            }
+
+            #[async_test]
+            async fn test_every_account_data_event() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_every_account_data_event().await
             }
 
             #[async_test]
