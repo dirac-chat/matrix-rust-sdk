@@ -40,6 +40,8 @@ pub struct Enable<'a> {
     pub(super) progress: ChannelObservable<EnableProgress>,
     pub(super) wait_for_backups_upload: bool,
     pub(super) key: KeyOrPassphrase<'a>,
+    /// Changed for Dirac: see [`Enable::for_identity()`].
+    identity: Option<&'a str>,
     tracing_span: Span,
 }
 
@@ -50,8 +52,17 @@ impl<'a> Enable<'a> {
             progress: Default::default(),
             wait_for_backups_upload: false,
             key: KeyOrPassphrase::None,
+            identity: None,
             tracing_span: Span::current(),
         }
+    }
+
+    /// Changed for Dirac: the recovery holds the cross-signing keys of the
+    /// identity with the master key `master`, unpadded base64, or nothing is
+    /// published: one put in use meanwhile is not stored in its place.
+    pub fn for_identity(mut self, master: &'a str) -> Self {
+        self.identity = Some(master);
+        self
     }
 
     /// Subscribe to updates to the recovery enabling progress.
@@ -96,7 +107,8 @@ impl<'a> IntoFuture for Enable<'a> {
     boxed_into_future!(extra_bounds: 'a);
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { recovery, progress, wait_for_backups_upload, key, tracing_span } = self;
+        let Self { recovery, progress, wait_for_backups_upload, key, identity, tracing_span } =
+            self;
 
         let future = async move {
             if !recovery.client.encryption().backups().are_enabled().await {
@@ -118,6 +130,10 @@ impl<'a> IntoFuture for Enable<'a> {
                 KeyOrPassphrase::Passphrase(p) => {
                     secret_storage.create_secret_store().with_passphrase(p)
                 }
+            };
+            let create_store = match identity {
+                Some(identity) => create_store.for_identity(identity),
+                None => create_store,
             };
 
             let store: SecretStore = create_store.await?;
@@ -159,7 +175,11 @@ impl<'a> IntoFuture for Enable<'a> {
             let key = store.secret_storage_key();
 
             progress.set(EnableProgress::Done { recovery_key: key });
-            recovery.update_recovery_state().await?;
+            // Changed for Dirac: the key is the account's now; whatever fails
+            // after it was published, the caller gets it.
+            if let Err(error) = recovery.update_recovery_state().await {
+                warn!("Couldn't read the recovery state after enabling it: {error:?}");
+            }
 
             Ok(store.secret_storage_key())
         };
@@ -173,12 +193,20 @@ impl<'a> IntoFuture for Enable<'a> {
 pub struct Reset<'a> {
     pub(super) recovery: &'a Recovery,
     pub(super) key: KeyOrPassphrase<'a>,
+    /// Changed for Dirac: see [`Reset::for_identity()`].
+    identity: Option<&'a str>,
     tracing_span: Span,
 }
 
 impl<'a> Reset<'a> {
     pub(super) fn new(recovery: &'a Recovery) -> Self {
-        Self { recovery, key: KeyOrPassphrase::None, tracing_span: Span::current() }
+        Self { recovery, key: KeyOrPassphrase::None, identity: None, tracing_span: Span::current() }
+    }
+
+    /// Changed for Dirac: as [`Enable::for_identity()`].
+    pub fn for_identity(mut self, master: &'a str) -> Self {
+        self.identity = Some(master);
+        self
     }
 
     /// In addition to the recovery key the [`Recovery::reset_key()`] method
@@ -203,7 +231,7 @@ impl<'a> IntoFuture for Reset<'a> {
     boxed_into_future!(extra_bounds: 'a);
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { recovery, key, tracing_span } = self;
+        let Self { recovery, key, identity, tracing_span } = self;
 
         let future = async move {
             let secret_storage = recovery.client.encryption().secret_storage();
@@ -215,9 +243,16 @@ impl<'a> IntoFuture for Reset<'a> {
                     secret_storage.create_secret_store().with_passphrase(p)
                 }
             };
+            let create_store = match identity {
+                Some(identity) => create_store.for_identity(identity),
+                None => create_store,
+            };
 
             let store: SecretStore = create_store.await?;
-            recovery.update_recovery_state().await?;
+            // Changed for Dirac: see `Enable`.
+            if let Err(error) = recovery.update_recovery_state().await {
+                warn!("Couldn't read the recovery state after resetting its key: {error:?}");
+            }
 
             Ok(store.secret_storage_key())
         };

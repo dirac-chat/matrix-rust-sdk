@@ -2227,6 +2227,19 @@ async fn test_a_backup_being_deleted_gets_no_more_keys() {
     assert!(!backups.are_enabled().await, "not taken up again");
 }
 
+/// Changed for Dirac: a recovery key made for one identity, while another
+/// one is in use, is not published: the account's default key stays, and the
+/// secrets of the identity in use are not stored under a key the caller
+/// would not show.
+#[async_test]
+async fn test_a_recovery_for_another_identity_publishes_nothing() {
+    let (client, _server, account_data, old_id, _old_key) = recovery_with_a_first_key().await;
+    let recovery = client.encryption().recovery();
+
+    recovery.reset_key().for_identity("not the identity in use").await.unwrap_err();
+    assert_eq!(account_data.default_key(), old_id);
+}
+
 /// Changed for Dirac: the server has no key backup.
 async fn mock_no_backup(server: &wiremock::MockServer) {
     Mock::given(method("GET"))

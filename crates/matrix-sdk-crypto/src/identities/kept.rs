@@ -521,13 +521,18 @@ async fn upsert(
 
 /// Makes the identity with the master key `master` the active one: each of
 /// its entries is active and in use now, and every other active entry is
-/// retired `by`. An open attempt for it is established.
+/// retired `by`. An open attempt for it is established; with `served_tuple`,
+/// as when an answer served exactly an attempt's keys (`decide()`), also an
+/// attempt closed without anything newer showing, whose debt the caller
+/// writes in the same save. An attempt that ended for other keys is
+/// disqualified: an identity came after it.
 fn activate(
     db: &CryptoStoreWrapper,
     archive: &mut Archive,
     all: &[Parts],
     master: &str,
     by: RetiredBy,
+    served_tuple: bool,
 ) {
     let now = now(db);
     for (entry, parts) in archive.entries.iter_mut().zip(all) {
@@ -539,11 +544,31 @@ fn activate(
         }
     }
     if let Some(attempt) = archive.attempt.as_mut()
-        && put_in_use_when_served(attempt.state)
         && attempt.expected.master() == Some(master)
+        && (attempt.state == AttemptState::Dispatched
+            || (served_tuple && put_in_use_when_served(attempt.state)))
     {
         info!(generation = attempt.generation, "The reset's identity is established");
         attempt.state = AttemptState::Activated;
+    }
+    disqualify_ended(archive, Some(master));
+}
+
+/// An identity other than an ended attempt's, with the master key
+/// `established`, was established after it (served while in use, imported,
+/// recovered or verified): the attempt is closed for good, as in conflict,
+/// so that an answer serving its keys later, probably outdated, does not put
+/// them back in use. Only a verification does. An open attempt stays as it
+/// is: its upload may still reach the homeserver after an answer that
+/// serves what was there before.
+fn disqualify_ended(archive: &mut Archive, established: Option<&str>) {
+    if let Some(attempt) = archive.attempt.as_mut()
+        && attempt.state != AttemptState::Dispatched
+        && put_in_use_when_served(attempt.state)
+        && attempt.expected.master() != established
+    {
+        info!(generation = attempt.generation, "Another identity came after the ended attempt");
+        attempt.state = AttemptState::Ended { why: Ended::Conflict };
     }
 }
 
@@ -737,7 +762,7 @@ pub(crate) async fn complete(
             let retired = Some(Status::Retired { by: RetiredBy::OwnReset });
             upsert(&wrapper, &mut archive, &mut all, installed, Origin::Installed, retired).await;
         }
-        activate(&wrapper, &mut archive, &all, master, RetiredBy::OwnReset);
+        activate(&wrapper, &mut archive, &all, master, RetiredBy::OwnReset, false);
         // This device's signature by it is owed from the same write on.
         if !archive.owed.iter().any(|owed| owed == master) {
             archive.owed.push(master.to_owned());
@@ -818,7 +843,7 @@ pub(crate) async fn imported(
     let mut all = parts_of(&archive).await;
     let active = Some(Status::Active);
     upsert(&wrapper, &mut archive, &mut all, identity, Origin::Installed, active).await;
-    activate(&wrapper, &mut archive, &all, &master, RetiredBy::Import);
+    activate(&wrapper, &mut archive, &all, &master, RetiredBy::Import, false);
     save(&wrapper, &archive).await
 }
 
@@ -838,7 +863,7 @@ pub(crate) async fn reactivate(
     let Some(best) = best(&archive, &all, &served, |_| true) else { return Ok(None) };
     let Some(identity) = read(&archive.entries[best]) else { return Ok(None) };
     info!(master_key = master, "A verification vouched for archived keys, putting them in use");
-    activate(wrapper, &mut archive, &all, &master, RetiredBy::OtherIdentity);
+    activate(wrapper, &mut archive, &all, &master, RetiredBy::OtherIdentity, false);
     save(wrapper, &archive).await?;
     Ok(Some(identity))
 }
@@ -907,7 +932,9 @@ pub(crate) async fn decide(
             None if a_serves => Decision::Keep,
             None => Decision::Clear,
         };
-        activate(&wrapper, &mut archive, &all, &master, RetiredBy::OwnReset);
+        // The served tuple and its debt, in this one save.
+        let served_tuple = matches!(decision, Decision::Install { .. });
+        activate(&wrapper, &mut archive, &all, &master, RetiredBy::OwnReset, served_tuple);
         save(&wrapper, &archive).await?;
         return Ok(decision);
     }
@@ -939,6 +966,11 @@ pub(crate) async fn decide(
             if parts.master() == a.master() && entry.status == Status::Active {
                 entry.last_active = Some(now);
             }
+        }
+        // The identity this device's own reset replaced, served again, says
+        // nothing of the attempt's outcome; another one established does.
+        if !served.master().is_some_and(|master| archive.superseded.iter().any(|s| s == master)) {
+            disqualify_ended(&mut archive, served.master());
         }
         save(&wrapper, &archive).await?;
         return Ok(match fuller {
@@ -993,6 +1025,7 @@ pub(crate) async fn decide(
         }
     }
     close(&mut archive, Ended::Conflict);
+    disqualify_ended(&mut archive, served.master());
     save(&wrapper, &archive).await?;
     Ok(Decision::Clear)
 }
@@ -1459,6 +1492,64 @@ mod tests {
         super::end_attempt(store, &master(&new).await, super::Ended::Conflict).await.unwrap();
         let served = new.to_public_identity().await.unwrap();
         assert!(!matches!(decide(store, &served, &empty).await.unwrap(), Decision::Install { .. }));
+    }
+
+    /// An attempt that ended (cancelled here) while another identity was
+    /// then established, served and in use or imported, is no longer put in
+    /// use by an answer that serves its keys later: such an answer is
+    /// probably outdated, and only a verification puts them in use. The
+    /// identity this device's own reset replaced, served again, changes
+    /// nothing of that attempt.
+    #[async_test]
+    async fn test_an_identity_after_an_ended_attempt_disqualifies_it() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let empty = PrivateCrossSigningIdentity::empty(machine.user_id());
+        let old = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        imported(store, &old).await.unwrap();
+
+        // Served and in use: the predecessor served again changes nothing,
+        // another identity established does.
+        let x = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        begin_attempt(store, &x, Some(master(&old).await), None, None).await.unwrap();
+        super::cancel_attempt(store, None, super::Ended::Cancelled).await.unwrap();
+        let served_old = old.to_public_identity().await.unwrap();
+        assert!(matches!(decide(store, &served_old, &old).await.unwrap(), Decision::Keep));
+        let cancelled = Some(super::AttemptState::Ended { why: super::Ended::Cancelled });
+        assert_eq!(super::state(store).await.unwrap().attempt, cancelled);
+        let y = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        imported(store, &y).await.unwrap();
+        let served_x = x.to_public_identity().await.unwrap();
+        assert!(!matches!(decide(store, &served_x, &y).await.unwrap(), Decision::Install { .. }));
+
+        // An identity of another device served while ours was in use.
+        let z = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        begin_attempt(store, &z, None, None, None).await.unwrap();
+        super::cancel_attempt(store, None, super::Ended::Cancelled).await.unwrap();
+        let other = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        let served_other = other.to_public_identity().await.unwrap();
+        decide(store, &served_other, &y).await.unwrap();
+        let served_z = z.to_public_identity().await.unwrap();
+        assert!(!matches!(decide(store, &served_z, &empty).await.unwrap(), Decision::Install { .. }));
+    }
+
+    /// Keys of a closed attempt imported, as from recovery or another device,
+    /// put the identity in use as an import does, but do not mark the attempt
+    /// as established by the homeserver: only an answer that serves exactly
+    /// its keys does, with this device's signature owed in the same write.
+    #[async_test]
+    async fn test_an_import_does_not_establish_a_closed_attempt() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let x = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        begin_attempt(store, &x, None, None, None).await.unwrap();
+        super::cancel_attempt(store, None, super::Ended::Cancelled).await.unwrap();
+        imported(store, &x).await.unwrap();
+        assert_eq!(
+            super::state(store).await.unwrap().attempt,
+            Some(super::AttemptState::Ended { why: super::Ended::Cancelled })
+        );
+        assert!(super::owed(store).await.unwrap().is_empty());
     }
 
     /// The keys of an open attempt go out again only as that attempt: one

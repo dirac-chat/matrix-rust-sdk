@@ -2686,9 +2686,21 @@ impl Encryption {
         if let Err(error) = uploaded {
             if let Some(handle) = &handle
                 && error.as_uiaa_response().is_none()
-                && is_refusal(&error)
             {
-                handle.end(AttemptEnded::Refused).await?;
+                if is_refusal(&error) {
+                    handle.end(AttemptEnded::Refused).await?;
+                } else {
+                    // Changed for Dirac: the homeserver may have taken the
+                    // keys and the answer was lost. Now that the upload's turn
+                    // ended, it is asked once: if it serves exactly these keys,
+                    // the answer put them in use, with this device's signature
+                    // owed, and the setup is done.
+                    let expected = handle.master_key().map(|key| key.to_base64());
+                    self.query_own_keys(olm).await;
+                    if expected.is_some() && olm.installed_master_key().await == expected {
+                        return Ok(());
+                    }
+                }
             }
             return Err(error.into());
         }
@@ -2753,7 +2765,21 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn reset_cross_signing(&self) -> Result<Option<CrossSigningResetHandle>> {
-        self.reset_cross_signing_with(None).await
+        Ok(self.reset_cross_signing_with(None, false).await?.flatten())
+    }
+
+    /// Changed for Dirac: the account's first identity, set up by the user:
+    /// [`Encryption::reset_cross_signing_tagged()`], but only if the
+    /// homeserver's answer to a query of the account's keys, asked in the
+    /// same turn right before any key is made, says that the account has no
+    /// identity (`serves_no_identity_of`). `None` when it serves keys of the
+    /// account or cannot say: nothing is made or uploaded then. An error of
+    /// that query is returned as it is, and nothing is uploaded either.
+    pub async fn set_up_cross_signing_tagged(
+        &self,
+        tag: u64,
+    ) -> Result<Option<Option<CrossSigningResetHandle>>> {
+        self.reset_cross_signing_with(Some(tag), true).await
     }
 
     /// Changed for Dirac: [`Encryption::reset_cross_signing()`], with its
@@ -2764,13 +2790,37 @@ impl Encryption {
         &self,
         tag: u64,
     ) -> Result<Option<CrossSigningResetHandle>> {
-        self.reset_cross_signing_with(Some(tag)).await
+        Ok(self.reset_cross_signing_with(Some(tag), false).await?.flatten())
     }
 
+    /// The reset, or with `first_setup` the first setup, see
+    /// [`Encryption::set_up_cross_signing_tagged()`]: `None` when a first
+    /// setup is refused.
     async fn reset_cross_signing_with(
         &self,
         tag: Option<u64>,
-    ) -> Result<Option<CrossSigningResetHandle>> {
+        first_setup: bool,
+    ) -> Result<Option<Option<CrossSigningResetHandle>>> {
+        // Changed for Dirac: a first setup asks the homeserver in the turn
+        // the keys are then made in, with the machine let go meanwhile.
+        let activity = self.client.inner.e2ee.reset_activity.clone();
+        let turn = activity.take_turn().await;
+        if first_setup {
+            let user_id = self.own_user_id().await?;
+            let (request_id, request) = {
+                let olm = self.client.olm_machine().await;
+                let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+                olm.query_keys_for_users([&*user_id])
+            };
+            let response = self.client.keys_query(&request_id, request.device_keys).await?;
+            if !serves_no_identity_of(&response, &user_id)
+                || self.get_user_identity(&user_id).await?.is_some()
+            {
+                info!("The homeserver serves an identity of ours, or can't say: no first setup");
+                return Ok(None);
+            }
+        }
+
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -2781,8 +2831,7 @@ impl Encryption {
         // its keys go out, so that it isn't lost if the homeserver accepts
         // them and we never hear of it: the first answer that serves it puts
         // its keys in use, see `matrix_sdk_base::crypto::identities::kept`.
-        let activity = self.client.inner.e2ee.reset_activity.clone();
-        let _turn = activity.take_turn().await;
+        let _turn = turn;
         let generation = activity.next_generation();
         let handle = olm.reset_cross_signing().await?;
         if let Some(tag) = tag {
@@ -2808,12 +2857,14 @@ impl Encryption {
         match uploaded {
             Ok(_) => {
                 self.commit_reset(olm, handle).await?;
-                Ok(None)
+                Ok(Some(None))
             }
             Err(error) => {
                 if let Ok(Some(auth_type)) = CrossSigningResetAuthType::new(&error) {
                     let client = self.client.clone();
-                    Ok(Some(CrossSigningResetHandle::new(client, handle, auth_type, generation)))
+                    Ok(Some(Some(CrossSigningResetHandle::new(
+                        client, handle, auth_type, generation,
+                    ))))
                 } else if is_refusal(&error) {
                     handle.end(AttemptEnded::Refused).await?;
                     Err(error.into())
@@ -2825,7 +2876,7 @@ impl Encryption {
                     self.query_own_keys(olm).await;
 
                     if expected.is_some() && olm.installed_master_key().await == expected {
-                        Ok(None)
+                        Ok(Some(None))
                     } else {
                         Err(error.into())
                     }
@@ -2847,11 +2898,12 @@ impl Encryption {
     /// reaches the homeserver later doesn't put them in use, only a
     /// verification does, see [`identity_archive`].
     pub async fn cancel_identity_attempt(&self) -> Result<()> {
-        // Waits for an upload between its last check and its answer, see
+        // The machine first, then the dispatch, as every sender takes them:
+        // waits for an upload between its last check and its answer, see
         // `ResetActivity::dispatch`.
-        let _dispatch = self.client.inner.e2ee.reset_activity.dispatch_turn().await;
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let _dispatch = self.client.inner.e2ee.reset_activity.dispatch_turn().await;
         Ok(olm.cancel_identity_attempt().await?)
     }
 
@@ -2862,9 +2914,10 @@ impl Encryption {
     /// them in use; superseded, as when the user recovered another identity,
     /// it does not, see [`identity_archive`].
     pub async fn close_identity_attempt_tagged(&self, tag: u64, why: AttemptEnded) -> Result<()> {
-        let _dispatch = self.client.inner.e2ee.reset_activity.dispatch_turn().await;
+        // See `Encryption::cancel_identity_attempt()` for the order.
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        let _dispatch = self.client.inner.e2ee.reset_activity.dispatch_turn().await;
         Ok(olm.cancel_identity_attempt_tagged(tag, why).await?)
     }
 
