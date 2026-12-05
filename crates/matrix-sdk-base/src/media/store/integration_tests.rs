@@ -1087,6 +1087,9 @@ pub trait MediaStoreIntegrationTests {
 
     /// Test removing the media that ignore the retention policy.
     async fn test_remove_pinned_media_content(&self);
+
+    /// Test removing the media kept under the retention policy.
+    async fn test_remove_unpinned_media_content(&self);
 }
 
 impl<Store> MediaStoreIntegrationTests for Store
@@ -1293,6 +1296,49 @@ where
         assert!(self.get_media_content(&cached).await.unwrap().is_some());
     }
 
+    async fn test_remove_unpinned_media_content(&self) {
+        let file = |uri: &str| MediaRequestParameters {
+            source: MediaSource::Plain(ruma::OwnedMxcUri::from(uri)),
+            format: MediaFormat::File,
+        };
+        let queued = file("mxc://send-queue.localhost/queued");
+        let cached = file("mxc://localhost/cached");
+        let cached_thumbnail = MediaRequestParameters {
+            source: cached.source.clone(),
+            format: MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+                Method::Scale,
+                uint!(10),
+                uint!(10),
+            )),
+        };
+        let pinned_later = file("mxc://localhost/pinned-later");
+
+        for (request, ignore_policy) in [
+            (&queued, IgnoreMediaRetentionPolicy::Yes),
+            (&cached, IgnoreMediaRetentionPolicy::No),
+            (&cached_thumbnail, IgnoreMediaRetentionPolicy::No),
+            (&pinned_later, IgnoreMediaRetentionPolicy::No),
+        ] {
+            self.add_media_content(request, b"plaintext".to_vec(), ignore_policy)
+                .await
+                .expect("adding media failed");
+        }
+        self.set_ignore_media_retention_policy(&pinned_later, IgnoreMediaRetentionPolicy::Yes)
+            .await
+            .expect("pinning media failed");
+
+        self.remove_unpinned_media_content().await.expect("removing unpinned media failed");
+
+        assert!(self.get_media_content(&queued).await.unwrap().is_some());
+        assert!(self.get_media_content(&pinned_later).await.unwrap().is_some());
+        assert!(self.get_media_content(&cached).await.unwrap().is_none());
+        assert!(self.get_media_content(&cached_thumbnail).await.unwrap().is_none());
+
+        // Nothing left to remove is fine.
+        self.remove_unpinned_media_content().await.expect("removing unpinned media failed");
+        assert!(self.get_media_content(&queued).await.unwrap().is_some());
+    }
+
     async fn test_media_sizes(&self) {
         let uri = mxc_uri!("mxc://localhost/media");
         let other_uri = mxc_uri!("mxc://localhost/media-other");
@@ -1424,6 +1470,12 @@ macro_rules! media_store_integration_tests {
             async fn test_remove_pinned_media_content() {
                 let media_store = get_media_store().await.unwrap();
                 media_store.test_remove_pinned_media_content().await;
+            }
+
+            #[async_test]
+            async fn test_remove_unpinned_media_content() {
+                let media_store = get_media_store().await.unwrap();
+                media_store.test_remove_unpinned_media_content().await;
             }
         }
     };

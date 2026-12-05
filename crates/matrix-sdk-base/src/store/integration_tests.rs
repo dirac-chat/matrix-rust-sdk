@@ -113,6 +113,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_room_info_only_save_keeps_room_data(&self) -> TestResult;
     /// Test room removal.
     async fn test_room_removal(&self) -> TestResult;
+    /// Test removing several rooms at once.
+    async fn test_rooms_removal(&self) -> TestResult;
     /// Test profile removal.
     async fn test_profile_removal(&self) -> TestResult;
     /// Test presence saving.
@@ -1561,6 +1563,32 @@ impl StateStoreIntegrationTests for DynStateStore {
             self.get_room_infos(&RoomLoadSettings::default()).await?.is_empty(),
             "still room info found"
         );
+        Ok(())
+    }
+
+    async fn test_rooms_removal(&self) -> TestResult {
+        let room_id = room_id();
+        let user_id = user_id();
+        let stripped_room_id = stripped_room_id();
+
+        self.populate().await?;
+        self.set_custom_value(b"kept", b"value".to_vec()).await?;
+
+        // Nothing to remove is fine.
+        self.remove_rooms(&[]).await?;
+        assert_eq!(self.get_room_infos(&RoomLoadSettings::default()).await?.len(), 2);
+
+        self.remove_rooms(&[room_id.to_owned(), stripped_room_id.to_owned()]).await?;
+
+        assert!(
+            self.get_room_infos(&RoomLoadSettings::default()).await?.is_empty(),
+            "still room info found"
+        );
+        assert!(self.get_state_event(room_id, StateEventType::RoomName, "").await?.is_none());
+        assert!(self.get_member_event(room_id, user_id).await?.is_none());
+        assert!(self.get_profile(room_id, user_id).await?.is_none());
+        // What isn't a room's is kept.
+        assert_eq!(self.get_custom_value(b"kept").await?, Some(b"value".to_vec()));
         Ok(())
     }
 
@@ -3190,6 +3218,12 @@ macro_rules! statestore_integration_tests {
             async fn test_room_removal() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_room_removal().await
+            }
+
+            #[async_test]
+            async fn test_rooms_removal() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_rooms_removal().await
             }
 
             #[async_test]

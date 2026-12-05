@@ -240,6 +240,17 @@ impl<'a> IndexeddbMediaStoreTransaction<'a> {
         self.delete_media_by_content_size(ignore_policy, (lower, upper)).await
     }
 
+    /// Delete all [`MediaMetadata`] and [`MediaContent`] stored with
+    /// [`IgnoreMediaRetentionPolicy::No`] from IndexedDB
+    pub async fn delete_unpinned_media(&self) -> Result<(), TransactionError> {
+        let ignore_policy = IgnoreMediaRetentionPolicy::No;
+        let (_, lower, _) =
+            IndexedMediaMetadataContentSizeKey::lower_key_components_with_prefix(ignore_policy);
+        let (_, upper, _) =
+            IndexedMediaMetadataContentSizeKey::upper_key_components_with_prefix(ignore_policy);
+        self.delete_media_by_content_size(ignore_policy, (lower, upper)).await
+    }
+
     /// Delete [`MediaMetadata`] and [`MediaContent`] that matches the given
     /// [`IgnoreMediaRetentionPolicy`] and is strictly larger than the given
     /// content size from IndexedDB

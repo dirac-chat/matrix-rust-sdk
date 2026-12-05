@@ -392,6 +392,23 @@ pub trait StateStore: AsyncTraitDeps {
     /// * `room_id` - The `RoomId` of the room to delete.
     async fn remove_room(&self, room_id: &RoomId) -> Result<(), Self::Error>;
 
+    /// Remove each of the given rooms and all elements associated from the
+    /// state store, as [`Self::remove_room`] does for one.
+    ///
+    /// A store that can remove several rooms more cheaply at once than one by
+    /// one overrides it: the SQLite store compacts its file once, not after
+    /// each room.
+    ///
+    /// # Arguments
+    ///
+    /// * `room_ids` - The `RoomId`s of the rooms to delete.
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<(), Self::Error> {
+        for room_id in room_ids {
+            self.remove_room(room_id).await?;
+        }
+        Ok(())
+    }
+
     /// Save a request to be sent by a send queue later (e.g. sending an event).
     ///
     /// # Arguments
@@ -804,6 +821,10 @@ impl<T: StateStore> StateStore for &T {
         (*self).remove_room(room_id).await
     }
 
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<(), Self::Error> {
+        (*self).remove_rooms(room_ids).await
+    }
+
     async fn save_send_queue_request(
         &self,
         room_id: &RoomId,
@@ -1159,6 +1180,10 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
 
     async fn remove_room(&self, room_id: &RoomId) -> Result<(), Self::Error> {
         self.deref().remove_room(room_id).await
+    }
+
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<(), Self::Error> {
+        self.deref().remove_rooms(room_ids).await
     }
 
     async fn save_send_queue_request(
@@ -1528,6 +1553,10 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
 
     async fn remove_room(&self, room_id: &RoomId) -> Result<(), Self::Error> {
         self.0.remove_room(room_id).await.map_err(Into::into)
+    }
+
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<(), Self::Error> {
+        self.0.remove_rooms(room_ids).await.map_err(Into::into)
     }
 
     async fn save_send_queue_request(
@@ -1960,6 +1989,11 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
     async fn remove_room(&self, room_id: &RoomId) -> Result<(), Self::Error> {
         let _guard = self.lock.lock().await;
         self.store.remove_room(room_id).await
+    }
+
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<(), Self::Error> {
+        let _guard = self.lock.lock().await;
+        self.store.remove_rooms(room_ids).await
     }
 
     async fn save_send_queue_request(

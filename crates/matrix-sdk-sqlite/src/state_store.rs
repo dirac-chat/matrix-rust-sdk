@@ -2303,46 +2303,55 @@ impl StateStore for SqliteStateStore {
     }
 
     async fn remove_room(&self, room_id: &RoomId) -> Result<()> {
+        self.remove_rooms(&[room_id.to_owned()]).await
+    }
+
+    async fn remove_rooms(&self, room_ids: &[OwnedRoomId]) -> Result<()> {
+        if room_ids.is_empty() {
+            return Ok(());
+        }
         let this = self.clone();
-        let room_id = room_id.to_owned();
+        let room_ids = room_ids.to_vec();
 
         let conn = self.write().await?;
 
         conn.with_immediate_transaction(move |txn| -> Result<()> {
-            let room_info_room_id = this.encode_key(keys::ROOM_INFO, &room_id);
-            txn.remove_room_info(&room_info_room_id)?;
+            for room_id in &room_ids {
+                let room_info_room_id = this.encode_key(keys::ROOM_INFO, room_id);
+                txn.remove_room_info(&room_info_room_id)?;
 
-            let state_event_room_id = this.encode_key(keys::STATE_EVENT, &room_id);
-            txn.remove_room_state_events(&state_event_room_id, None)?;
+                let state_event_room_id = this.encode_key(keys::STATE_EVENT, room_id);
+                txn.remove_room_state_events(&state_event_room_id, None)?;
 
-            let member_room_id = this.encode_key(keys::MEMBER, &room_id);
-            txn.remove_room_members(&member_room_id, None)?;
+                let member_room_id = this.encode_key(keys::MEMBER, room_id);
+                txn.remove_room_members(&member_room_id, None)?;
 
-            let profile_room_id = this.encode_key(keys::PROFILE, &room_id);
-            txn.remove_room_profiles(&profile_room_id)?;
+                let profile_room_id = this.encode_key(keys::PROFILE, room_id);
+                txn.remove_room_profiles(&profile_room_id)?;
 
-            let room_account_data_room_id = this.encode_key(keys::ROOM_ACCOUNT_DATA, &room_id);
-            txn.remove_room_account_data(&room_account_data_room_id)?;
+                let room_account_data_room_id = this.encode_key(keys::ROOM_ACCOUNT_DATA, room_id);
+                txn.remove_room_account_data(&room_account_data_room_id)?;
 
-            let receipt_room_id = this.encode_key(keys::RECEIPT, &room_id);
-            txn.remove_room_receipts(&receipt_room_id)?;
+                let receipt_room_id = this.encode_key(keys::RECEIPT, room_id);
+                txn.remove_room_receipts(&receipt_room_id)?;
 
-            let display_name_room_id = this.encode_key(keys::DISPLAY_NAME, &room_id);
-            txn.remove_room_display_names(&display_name_room_id)?;
+                let display_name_room_id = this.encode_key(keys::DISPLAY_NAME, room_id);
+                txn.remove_room_display_names(&display_name_room_id)?;
 
-            let send_queue_room_id = this.encode_key(keys::SEND_QUEUE, &room_id);
-            txn.remove_room_send_queue(&send_queue_room_id)?;
+                let send_queue_room_id = this.encode_key(keys::SEND_QUEUE, room_id);
+                txn.remove_room_send_queue(&send_queue_room_id)?;
 
-            let dependent_send_queue_room_id =
-                this.encode_key(keys::DEPENDENTS_SEND_QUEUE, &room_id);
-            txn.remove_room_dependent_send_queue(&dependent_send_queue_room_id)?;
+                let dependent_send_queue_room_id =
+                    this.encode_key(keys::DEPENDENTS_SEND_QUEUE, room_id);
+                txn.remove_room_dependent_send_queue(&dependent_send_queue_room_id)?;
 
-            let thread_subscriptions_room_id =
-                this.encode_key(keys::THREAD_SUBSCRIPTIONS, &room_id);
-            txn.execute(
-                "DELETE FROM thread_subscriptions WHERE room_id = ?",
-                (thread_subscriptions_room_id,),
-            )?;
+                let thread_subscriptions_room_id =
+                    this.encode_key(keys::THREAD_SUBSCRIPTIONS, room_id);
+                txn.execute(
+                    "DELETE FROM thread_subscriptions WHERE room_id = ?",
+                    (thread_subscriptions_room_id,),
+                )?;
+            }
 
             Ok(())
         })
