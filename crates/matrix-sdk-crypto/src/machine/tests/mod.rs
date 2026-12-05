@@ -2478,3 +2478,49 @@ async fn test_answer_asked_for_before_a_reset_leaves_its_attempt_open() {
     });
     assert!(asked_again, "our keys are asked for again");
 }
+
+/// Changed for Dirac: a sender found for a session after it was read is saved
+/// with the copy stored since, not over it: an earlier index an import stored
+/// meanwhile stays.
+#[async_test]
+async fn test_sender_found_later_keeps_an_index_stored_meanwhile() {
+    use crate::olm::InboundGroupSession;
+
+    let alice = Account::with_device_id(alice_id(), alice_device_id());
+    let bob = OlmMachine::new(user_id(), bob_device_id()).await;
+    bob.store().save_device_data(&[DeviceData::from_account(&alice)]).await.unwrap();
+    let room_id = room_id!("!test:example.org");
+
+    let mut outbound = GroupSession::new(SessionConfig::version_1());
+    let key0 = outbound.session_key();
+    for _ in 0..5 {
+        outbound.encrypt("ratchet on");
+    }
+    let session = |key: &vodozemac::megolm::SessionKey| {
+        InboundGroupSession::new(
+            alice.identity_keys.curve25519,
+            alice.identity_keys.ed25519,
+            room_id,
+            key,
+            SenderData::unknown(),
+            None,
+            crate::types::EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+        .unwrap()
+    };
+    let key5 = outbound.session_key();
+    let read = session(&key5);
+    bob.store().save_inbound_group_sessions(&[read.clone()]).await.unwrap();
+    // While the sender of the copy read is looked up, the earlier index is
+    // stored.
+    bob.store().save_inbound_group_sessions(&[session(&key0)]).await.unwrap();
+
+    let sender_data = bob.get_or_update_sender_data(&read, alice_id()).await.unwrap();
+    assert!(sender_data.compare_trust_level(&SenderData::unknown()).is_gt());
+    let stored = bob.store().get_inbound_group_session(room_id, read.session_id()).await;
+    let stored = stored.unwrap().unwrap();
+    assert_eq!(stored.first_known_index(), 0, "the earlier index stays");
+    assert!(stored.sender_data.compare_trust_level(&SenderData::unknown()).is_gt());
+}

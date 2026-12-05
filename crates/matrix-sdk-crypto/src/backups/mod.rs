@@ -71,6 +71,36 @@ struct PendingBackup {
     request_id: OwnedTransactionId,
     request: KeysBackupRequest,
     sessions: BTreeMap<OwnedRoomId, BTreeMap<SenderKey, BTreeSet<SessionId>>>,
+    /// Changed for Dirac: the copy of each session the request uploads.
+    uploaded: BTreeMap<(OwnedRoomId, SessionId), UploadedCopy>,
+}
+
+/// Changed for Dirac: what the backup holds of a session once a request
+/// uploading it went through: its first known index, whether it came from an
+/// import, and its sender data. A copy stored since that is better in any of
+/// these is still to be backed up.
+#[derive(Clone, Debug)]
+struct UploadedCopy {
+    first_known_index: u32,
+    imported: bool,
+    sender_data: crate::olm::SenderData,
+}
+
+impl UploadedCopy {
+    fn of(session: &InboundGroupSession) -> Self {
+        Self {
+            first_known_index: session.first_known_index(),
+            imported: session.has_been_imported(),
+            sender_data: session.sender_data.clone(),
+        }
+    }
+
+    /// Whether `stored` is no better than this copy.
+    fn covers(&self, stored: &InboundGroupSession) -> bool {
+        stored.first_known_index() >= self.first_known_index
+            && (stored.has_been_imported() || !self.imported)
+            && !stored.sender_data.compare_trust_level(&self.sender_data).is_gt()
+    }
 }
 
 /// The result of a signature verification of a signed JSON object.
@@ -476,23 +506,31 @@ impl BackupMachine {
         let mut request = self.pending_backup.write().await;
         if let Some(r) = &*request {
             if r.request_id == request_id {
-                let room_and_session_ids: Vec<(&RoomId, &str)> = r
-                    .sessions
-                    .iter()
-                    .flat_map(|(room_id, sender_key_to_session_ids)| {
-                        std::iter::repeat(room_id).zip(sender_key_to_session_ids.values().flatten())
-                    })
-                    .map(|(room_id, session_id)| (room_id.as_ref(), session_id.as_str()))
-                    .collect();
+                // Changed for Dirac: only the sessions whose stored copy is the
+                // one uploaded, read under the lock under which better copies
+                // are stored: one improved while the request was on its way is
+                // still to be backed up.
+                let _keys_written = self.store.lock_room_key_writes().await;
+                let mut room_and_session_ids: Vec<(&RoomId, &str)> = Vec::new();
+                for ((room_id, session_id), uploaded) in &r.uploaded {
+                    let stored = self.store.get_inbound_group_session(room_id, session_id).await?;
+                    if stored.is_some_and(|stored| uploaded.covers(&stored)) {
+                        room_and_session_ids.push((room_id.as_ref(), session_id.as_str()));
+                    } else {
+                        debug!(%room_id, session_id, "A better copy was stored since the upload");
+                    }
+                }
 
                 trace!(request_id = ?r.request_id, keys = ?r.sessions, "Marking room keys as backed up");
 
-                self.store
-                    .mark_inbound_group_sessions_as_backed_up(
-                        &r.request.version,
-                        &room_and_session_ids,
-                    )
-                    .await?;
+                if !room_and_session_ids.is_empty() {
+                    self.store
+                        .mark_inbound_group_sessions_as_backed_up(
+                            &r.request.version,
+                            &room_and_session_ids,
+                        )
+                        .await?;
+                }
 
                 trace!(
                     request_id = ?r.request_id,
@@ -538,6 +576,15 @@ impl BackupMachine {
         }
 
         let key_count = sessions.len();
+        let uploaded = sessions
+            .iter()
+            .map(|session| {
+                (
+                    (session.room_id().to_owned(), session.session_id().to_owned()),
+                    UploadedCopy::of(session),
+                )
+            })
+            .collect();
         let (backup, session_record) = Self::backup_keys(sessions, backup_key).await?;
 
         info!(
@@ -551,6 +598,7 @@ impl BackupMachine {
             request_id: TransactionId::new(),
             request: KeysBackupRequest { version, rooms: backup },
             sessions: session_record,
+            uploaded,
         };
 
         Ok(Some(request))
@@ -901,6 +949,40 @@ mod tests {
             backup_request.is_none(),
             "If a session was imported from backup, it should not be backed up again."
         );
+    }
+
+    /// Changed for Dirac: an upload whose session was improved while it was
+    /// on its way marks nothing backed up: the backup holds the older copy.
+    #[async_test]
+    async fn test_upload_of_a_copy_improved_meanwhile_leaves_it_to_back_up() {
+        use crate::olm::InboundGroupSession;
+
+        let machine = OlmMachine::new(User::Alice.into(), TestDevice::Default.into()).await;
+        let backup_machine = machine.backup_machine();
+        let room_id = TestRoom::Default.into();
+        machine.create_outbound_group_session_with_defaults_test_helper(room_id).await.unwrap();
+        let session = machine.store().get_inbound_group_sessions().await.unwrap().remove(0);
+        // The device holds the session from index 10 on, and backs that up.
+        let later = InboundGroupSession::from_export(&session.export_at_index(10).await).unwrap();
+        machine.store().save_inbound_group_sessions(&[later]).await.unwrap();
+
+        let backup_key = BackupDecryptionKey::new().megolm_v1_public_key();
+        backup_key.set_version("1".to_owned());
+        backup_machine.enable_backup_v1(backup_key).await.unwrap();
+        let (request_id, _) = backup_machine.backup().await.unwrap().expect("a request");
+
+        // The copy from index 0 arrives while the upload is on its way.
+        let result = machine
+            .store()
+            .import_exported_room_keys(vec![session.export_at_index(0).await], |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        backup_machine.mark_request_as_sent(&request_id).await.unwrap();
+
+        let counts = backup_machine.room_key_counts().await.unwrap();
+        assert_eq!(counts.backed_up, 0, "the better copy is still to be backed up");
+        assert!(backup_machine.backup().await.unwrap().is_some());
     }
 
     #[async_test]

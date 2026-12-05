@@ -924,7 +924,8 @@ impl OlmMachine {
     ) -> Result<UncommittedCrossSigningReset, BootstrapCrossSigningError> {
         let public = identity.to_public_identity().await?;
         let upload_signing_keys_req = identity.as_upload_request().await;
-        let upload_signatures_req = identity.sign_account(self.inner.store.static_account()).await?;
+        let upload_signatures_req =
+            identity.sign_account(self.inner.store.static_account()).await?;
 
         Ok(UncommittedCrossSigningReset {
             identity,
@@ -2499,7 +2500,14 @@ impl OlmMachine {
                 // Yes - save it to the store
                 let mut new_session = session.clone();
                 new_session.sender_data = calculated_sender_data.clone();
-                self.store().save_inbound_group_sessions(&[new_session]).await?;
+                // Changed for Dirac: merged with the copy stored now, under the
+                // lock imports and the sync take, so that a better ratchet
+                // stored since the session was read is kept.
+                let _keys_written = self.store().lock_room_key_writes().await;
+                if let Some(merged) = self.store().merge_received_group_session(new_session).await?
+                {
+                    self.store().save_inbound_group_sessions(&[merged]).await?;
+                }
 
                 // and use it now.
                 calculated_sender_data
@@ -3962,10 +3970,7 @@ impl UncommittedCrossSigningReset {
         olm_machine
             .store()
             .save_changes(Changes {
-                identities: IdentityChanges {
-                    new: vec![public.into()],
-                    ..Default::default()
-                },
+                identities: IdentityChanges { new: vec![public.into()], ..Default::default() },
                 private_identity: Some(identity),
                 ..Default::default()
             })

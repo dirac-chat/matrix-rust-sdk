@@ -56,7 +56,7 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use itertools::{Either, Itertools};
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     encryption::KeyUsage, events::secret::request::SecretName,
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -708,97 +708,7 @@ impl Store {
             .store
             .get_inbound_group_session(session.room_id(), session.session_id())
             .await?;
-
-        // If there is no old session, just use the new session.
-        let Some(old_session) = old_session else {
-            info!("Received a new megolm room key");
-            return Ok(Some(session));
-        };
-
-        let index_comparison = session.compare_ratchet(&old_session).await;
-        let trust_level_comparison =
-            session.sender_data.compare_trust_level(&old_session.sender_data);
-
-        let result = match (index_comparison, trust_level_comparison) {
-            // Changed for Dirac: a key that reached us directly replaces a copy
-            // with the same session ID that only came from an import (a backup,
-            // a file, a forward), whose ratchet does not connect to it. A key
-            // received directly is signed by the session's own key, which is
-            // its ID, so only the session's creator can send it; an imported
-            // one is not, and anyone who can write to a backup can store one,
-            // which would otherwise keep the session unreadable.
-            (SessionOrdering::Unconnected, _)
-                if old_session.has_been_imported() && !session.has_been_imported() =>
-            {
-                warn!(
-                    "Received a group session directly that does not connect to an imported \
-                     one in the store, replacing the imported one"
-                );
-                Some(session)
-            }
-            (SessionOrdering::Unconnected, _) => {
-                // If this happens, it means that we have two sessions
-                // purporting to have the same session id, but where the
-                // ratchets do not match up. In other words, someone is playing
-                // silly buggers.
-                warn!(
-                    "Received a group session with an ratchet that does not connect to the one in the store, discarding"
-                );
-                None
-            }
-
-            (SessionOrdering::Better, std::cmp::Ordering::Greater)
-            | (SessionOrdering::Better, std::cmp::Ordering::Equal)
-            | (SessionOrdering::Equal, std::cmp::Ordering::Greater) => {
-                // The new session is unambiguously better than what we have in
-                // the store.
-                info!(
-                    ?index_comparison,
-                    ?trust_level_comparison,
-                    "Received a megolm room key that we have a worse version of, merging"
-                );
-                Some(session)
-            }
-
-            (SessionOrdering::Worse, std::cmp::Ordering::Less)
-            | (SessionOrdering::Worse, std::cmp::Ordering::Equal)
-            | (SessionOrdering::Equal, std::cmp::Ordering::Less) => {
-                // The new session is unambiguously worse than the one we have
-                // in the store.
-                warn!(
-                    ?index_comparison,
-                    ?trust_level_comparison,
-                    "Received a megolm room key that we already have a better version \
-                     of, discarding"
-                );
-                None
-            }
-
-            (SessionOrdering::Equal, std::cmp::Ordering::Equal) => {
-                // The new session is the same as what we have.
-                info!("Received a megolm room key that we already have, discarding");
-                None
-            }
-
-            (SessionOrdering::Better, std::cmp::Ordering::Less) => {
-                // We need to take the ratchet from the new session, and the
-                // sender data from the old session.
-                info!("Upgrading a previously-received megolm session with new ratchet");
-                let result = old_session.with_ratchet(&session);
-                // We'll need to back it up again.
-                result.reset_backup_state();
-                Some(result)
-            }
-
-            (SessionOrdering::Worse, std::cmp::Ordering::Greater) => {
-                // We need to take the ratchet from the old session, and the
-                // sender data from the new session.
-                info!("Upgrading a previously-received megolm session with new sender data");
-                Some(session.with_ratchet(&old_session))
-            }
-        };
-
-        Ok(result)
+        Ok(merge_group_sessions(old_session.as_ref(), session).await)
     }
 
     #[cfg(test)]
@@ -1668,24 +1578,35 @@ impl Store {
             None => self.lock_room_key_writes().await,
         };
 
+        // Changed for Dirac: a session given twice is merged with the better
+        // copy staged so far, not with the store alone.
+        let mut staged: BTreeMap<(OwnedRoomId, String), InboundGroupSession> = BTreeMap::new();
         for (i, session) in sessions.into_iter().enumerate() {
             // Only import the session if we didn't have this session or if it's
             // a better version of the same session.
-            if let Some(merged) = self.merge_received_group_session(session).await? {
-                if from_backup_version.is_some() {
-                    merged.mark_as_backed_up();
-                }
-
-                keys.entry(merged.room_id().to_owned())
-                    .or_insert_with(BTreeMap::new)
-                    .entry(merged.sender_key().to_base64())
-                    .or_insert_with(BTreeSet::new)
-                    .insert(merged.session_id().to_owned());
-
-                imported_sessions.push(merged);
+            let key = (session.room_id().to_owned(), session.session_id().to_owned());
+            let merged = match staged.get(&key) {
+                Some(staged) => merge_group_sessions(Some(staged), session).await,
+                None => self.merge_received_group_session(session).await?,
+            };
+            if let Some(merged) = merged {
+                staged.insert(key, merged);
             }
 
             progress_listener(i, total_count);
+        }
+        for merged in staged.into_values() {
+            if from_backup_version.is_some() {
+                merged.mark_as_backed_up();
+            }
+
+            keys.entry(merged.room_id().to_owned())
+                .or_insert_with(BTreeMap::new)
+                .entry(merged.sender_key().to_base64())
+                .or_insert_with(BTreeSet::new)
+                .insert(merged.session_id().to_owned());
+
+            imported_sessions.push(merged);
         }
 
         let imported_count = imported_sessions.len();
@@ -2073,6 +1994,77 @@ impl matrix_sdk_common::cross_process_lock::TryLock for LockableCryptoStore {
     }
 }
 
+/// Changed for Dirac: what to store of a room key received, given the copy of
+/// the same session `old` held already: `None` when `new` adds nothing.
+///
+/// The better copy wins on every attribute. The ratchet is the one with the
+/// earlier first known index. A key received directly (signed by the
+/// session's own key, so only its creator can send it) makes the session
+/// direct, with the creator information it proves: a connected ratchet from
+/// an import is authentic too, as it advances into the direct one. Otherwise
+/// the sender data is the more trusted. Two copies whose ratchets do not
+/// connect are not merged: a direct one replaces an imported one, and an
+/// imported one never replaces anything.
+pub(crate) async fn merge_group_sessions(
+    old: Option<&InboundGroupSession>,
+    new: InboundGroupSession,
+) -> Option<InboundGroupSession> {
+    let Some(old) = old else {
+        info!("Received a new megolm room key");
+        return Some(new);
+    };
+    let direct_new = !new.has_been_imported();
+    let direct_old = !old.has_been_imported();
+    let ordering = new.compare_ratchet(old).await;
+    if ordering == SessionOrdering::Unconnected {
+        if direct_new && !direct_old {
+            warn!(
+                "Received a group session directly that does not connect to an imported one in \
+                 the store, replacing the imported one"
+            );
+            return Some(new);
+        }
+        warn!(
+            "Received a group session with an ratchet that does not connect to the one in the \
+             store, discarding"
+        );
+        return None;
+    }
+    let ratchet_from_new = ordering == SessionOrdering::Better;
+    let trust = new.sender_data.compare_trust_level(&old.sender_data);
+    let base_is_new = if direct_new != direct_old {
+        direct_new
+    } else {
+        match trust {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => ratchet_from_new,
+        }
+    };
+    let improves = ratchet_from_new
+        || (direct_new && !direct_old)
+        || (base_is_new && trust == std::cmp::Ordering::Greater);
+    if !improves {
+        info!(?ordering, ?trust, "Received a megolm room key that adds nothing, discarding");
+        return None;
+    }
+    info!(?ordering, ?trust, direct_new, direct_old, "Merging a received megolm room key");
+    let mut merged = if base_is_new {
+        let ratchet = if ratchet_from_new { None } else { Some(old) };
+        match ratchet {
+            Some(old) => new.with_ratchet(old),
+            None => new,
+        }
+    } else {
+        let ratchet = if ratchet_from_new { &new } else { old };
+        old.clone().with_ratchet(ratchet)
+    };
+    merged.set_imported(!(direct_new || direct_old));
+    // What the backup holds is an older copy.
+    merged.reset_backup_state();
+    Some(merged)
+}
+
 #[cfg(test)]
 mod tests {
     use std::{assert_matches, collections::BTreeMap, pin::pin};
@@ -2349,6 +2341,110 @@ mod tests {
         receiver.lock().unwrap().take().unwrap().join().unwrap();
 
         let stored = bob.store().get_inbound_group_session(room_id, better.session_id()).await;
+        assert_eq!(stored.unwrap().unwrap().first_known_index(), 0);
+    }
+
+    /// Changed for Dirac: a direct copy of a session at index 5, the key at
+    /// index 0 of the same session, and the room, with unknown sender data.
+    async fn connected_copies() -> (InboundGroupSession, SessionKey, &'static RoomId) {
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+        let room_id = room_id!("!test:localhost");
+        let mut outbound = GroupSession::new(SessionConfig::version_1());
+        let key0 = outbound.session_key();
+        for _ in 0..5 {
+            outbound.encrypt("ratchet on");
+        }
+        let direct5 = InboundGroupSession::new(
+            Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+            Ed25519Keypair::new().public_key(),
+            room_id,
+            &outbound.session_key(),
+            SenderData::unknown(),
+            None,
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+        .unwrap();
+        (direct5, key0, room_id)
+    }
+
+    /// Changed for Dirac: of two connected copies with sender data of the same
+    /// trust, the merge keeps the earlier index and the direct provenance,
+    /// whichever arrives first.
+    #[async_test]
+    async fn test_merge_keeps_the_earlier_index_and_the_direct_provenance() {
+        let (direct5, key0, room_id) = connected_copies().await;
+        let import0 = || async {
+            let direct0 = direct5.clone().with_ratchet(
+                &InboundGroupSession::new(
+                    direct5.sender_key(),
+                    Ed25519Keypair::new().public_key(),
+                    room_id,
+                    &key0,
+                    SenderData::unknown(),
+                    None,
+                    EventEncryptionAlgorithm::MegolmV1AesSha2,
+                    None,
+                    false,
+                )
+                .unwrap(),
+            );
+            InboundGroupSession::from_export(&direct0.export_at_index(0).await).unwrap()
+        };
+        let session_id = direct5.session_id().to_owned();
+
+        // Direct first, then the import of an earlier index.
+        let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
+        bob.store().save_inbound_group_sessions(&[direct5.clone()]).await.unwrap();
+        let merged = bob.store().merge_received_group_session(import0().await).await.unwrap();
+        let merged = merged.expect("the earlier index is taken");
+        assert_eq!(merged.first_known_index(), 0);
+        assert!(!merged.has_been_imported(), "the session stays direct");
+
+        // The import first, then the direct key of a later index.
+        let carol = OlmMachine::new(user_id!("@c:s.co"), device_id!("GHI")).await;
+        carol.store().save_inbound_group_sessions(&[import0().await]).await.unwrap();
+        let merged = carol.store().merge_received_group_session(direct5.clone()).await.unwrap();
+        let merged = merged.expect("the direct provenance is taken");
+        assert_eq!(merged.first_known_index(), 0, "with the earlier index");
+        assert!(!merged.has_been_imported());
+        assert_eq!(merged.session_id(), session_id);
+    }
+
+    /// Changed for Dirac: a session given twice in one import keeps the better
+    /// copy, whatever the order.
+    #[async_test]
+    async fn test_import_of_a_session_given_twice_keeps_the_better_copy() {
+        let (direct5, key0, room_id) = connected_copies().await;
+        let direct0 = direct5.clone().with_ratchet(
+            &InboundGroupSession::new(
+                direct5.sender_key(),
+                Ed25519Keypair::new().public_key(),
+                room_id,
+                &key0,
+                SenderData::unknown(),
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
+        let result = bob
+            .store()
+            .import_exported_room_keys(
+                vec![direct0.export_at_index(0).await, direct0.export_at_index(5).await],
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        let stored = bob.store().get_inbound_group_session(room_id, direct5.session_id()).await;
         assert_eq!(stored.unwrap().unwrap().first_known_index(), 0);
     }
 

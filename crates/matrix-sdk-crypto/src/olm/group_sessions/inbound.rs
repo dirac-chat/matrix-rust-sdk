@@ -367,6 +367,12 @@ impl InboundGroupSession {
     /// If the two sessions are for different room IDs, or have different
     /// session IDs, this function will panic. It is up to the caller to ensure
     /// that it only attempts to merge related sessions.
+    /// Changed for Dirac: records whether the session came from an import
+    /// rather than directly from its creator, for a merge of two copies.
+    pub(crate) fn set_imported(&mut self, imported: bool) {
+        self.imported = imported;
+    }
+
     pub(crate) fn with_ratchet(mut self, other: &InboundGroupSession) -> Self {
         if self.session_id != other.session_id {
             panic!(

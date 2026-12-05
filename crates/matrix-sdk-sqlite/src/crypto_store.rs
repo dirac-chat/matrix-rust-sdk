@@ -570,8 +570,25 @@ trait SqliteConnectionExt {
     ) -> rusqlite::Result<()>;
 
     /// Changed for Dirac: a session of another room with the same session ID
-    /// is left as it is, as reads only find a session in its own room.
+    /// is left as it is, as reads only find a session in its own room. Says
+    /// whether the session was written.
     fn set_inbound_group_session(
+        &self,
+        room_id: &[u8],
+        session_id: &[u8],
+        data: &[u8],
+        backed_up: bool,
+        sender_key: Option<&[u8]>,
+        sender_data_type: Option<u8>,
+    ) -> rusqlite::Result<bool>;
+
+    /// Changed for Dirac: the stored data of the session with this session ID,
+    /// whatever its room.
+    fn inbound_group_session_data(&self, session_id: &[u8]) -> rusqlite::Result<Option<Vec<u8>>>;
+
+    /// Changed for Dirac: puts a session in place of the one with the same
+    /// session ID, room included.
+    fn replace_inbound_group_session(
         &self,
         room_id: &[u8],
         session_id: &[u8],
@@ -649,12 +666,38 @@ impl SqliteConnectionExt for rusqlite::Connection {
         backed_up: bool,
         sender_key: Option<&[u8]>,
         sender_data_type: Option<u8>,
-    ) -> rusqlite::Result<()> {
-        self.execute(
+    ) -> rusqlite::Result<bool> {
+        let written = self.execute(
             "INSERT INTO inbound_group_session (session_id, room_id, data, backed_up, sender_key, sender_data_type) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (session_id) DO UPDATE SET data = ?3, backed_up = ?4, sender_key = ?5, sender_data_type = ?6 \
              WHERE room_id = ?2",
+            (session_id, room_id, data, backed_up, sender_key, sender_data_type),
+        )?;
+        Ok(written > 0)
+    }
+
+    fn inbound_group_session_data(&self, session_id: &[u8]) -> rusqlite::Result<Option<Vec<u8>>> {
+        self.query_row(
+            "SELECT data FROM inbound_group_session WHERE session_id = ?1",
+            (session_id,),
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    fn replace_inbound_group_session(
+        &self,
+        room_id: &[u8],
+        session_id: &[u8],
+        data: &[u8],
+        backed_up: bool,
+        sender_key: Option<&[u8]>,
+        sender_data_type: Option<u8>,
+    ) -> rusqlite::Result<()> {
+        self.execute(
+            "UPDATE inbound_group_session SET room_id = ?2, data = ?3, backed_up = ?4, sender_key = ?5, \
+             sender_data_type = ?6 WHERE session_id = ?1",
             (session_id, room_id, data, backed_up, sender_key, sender_data_type),
         )?;
         Ok(())
@@ -1295,7 +1338,7 @@ impl CryptoStore for SqliteCryptoStore {
 
                 for (room_id, session_id, pickle, sender_key) in &inbound_session_changes {
                     let serialized_session = this.serialize_value(&pickle)?;
-                    txn.set_inbound_group_session(
+                    let written = txn.set_inbound_group_session(
                         room_id,
                         session_id,
                         &serialized_session,
@@ -1303,6 +1346,28 @@ impl CryptoStore for SqliteCryptoStore {
                         Some(sender_key),
                         Some(pickle.sender_data.to_type() as u8),
                     )?;
+                    // Changed for Dirac: the session ID is held by a session of
+                    // another room. A key received directly takes the place of
+                    // one that only came from an import, which anyone who can
+                    // write to a backup could have put under any room.
+                    if !written && !pickle.imported {
+                        let held = txn.inbound_group_session_data(session_id)?;
+                        let held_imported = held
+                            .and_then(|held| {
+                                this.deserialize_value::<PickledInboundGroupSession>(&held).ok()
+                            })
+                            .is_some_and(|held| held.imported);
+                        if held_imported {
+                            txn.replace_inbound_group_session(
+                                room_id,
+                                session_id,
+                                &serialized_session,
+                                pickle.backed_up,
+                                Some(sender_key),
+                                Some(pickle.sender_data.to_type() as u8),
+                            )?;
+                        }
+                    }
                 }
 
                 for (room_id, pickle) in &outbound_session_changes {
@@ -2046,6 +2111,58 @@ mod tests {
         let kept = store.get_inbound_group_session(room_id!("!real:localhost"), &session_id).await;
         let kept = kept.unwrap().expect("the session of the first room is still there");
         assert_eq!(kept.room_id(), room_id!("!real:localhost"), "and is still the first room's");
+        let other =
+            store.get_inbound_group_session(room_id!("!elsewhere:localhost"), &session_id).await;
+        assert!(other.unwrap().is_none());
+    }
+
+    /// Changed for Dirac: an imported session filed under another room does
+    /// not keep a key received directly for its own room out.
+    #[async_test]
+    async fn test_direct_session_takes_the_place_of_an_import_of_another_room() {
+        use matrix_sdk_crypto::{
+            olm::{InboundGroupSession, SenderData},
+            store::types::Changes,
+            types::EventEncryptionAlgorithm,
+        };
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        let outbound = GroupSession::new(SessionConfig::version_1());
+        let real = InboundGroupSession::new(
+            Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+            Ed25519SecretKey::new().public_key(),
+            room_id!("!real:localhost"),
+            &outbound.session_key(),
+            SenderData::unknown(),
+            None,
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut export = real.export().await;
+        export.room_id = room_id!("!elsewhere:localhost").to_owned();
+        let squatter = InboundGroupSession::from_export(&export).unwrap();
+        let session_id = real.session_id().to_owned();
+
+        store
+            .save_changes(Changes { inbound_group_sessions: vec![squatter], ..Default::default() })
+            .await
+            .unwrap();
+        store
+            .save_changes(Changes { inbound_group_sessions: vec![real], ..Default::default() })
+            .await
+            .unwrap();
+
+        let stored =
+            store.get_inbound_group_session(room_id!("!real:localhost"), &session_id).await;
+        let stored = stored.unwrap().expect("the direct session is stored in its room");
+        assert!(!stored.has_been_imported());
         let other =
             store.get_inbound_group_session(room_id!("!elsewhere:localhost"), &session_id).await;
         assert!(other.unwrap().is_none());
