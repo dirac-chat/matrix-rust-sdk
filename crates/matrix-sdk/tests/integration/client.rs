@@ -584,7 +584,8 @@ async fn test_cross_signing_status() {
 
     server.mock_upload_cross_signing_signatures().ok().expect(1).mount().await;
 
-    server.mock_upload_keys().ok().expect(1).mount().await;
+    // Changed for Dirac: acknowledge every key in the initial upload.
+    server.mock_upload_keys().ok_with_signed_curve_key_count(50).expect(1).mount().await;
 
     let status = client
         .encryption()

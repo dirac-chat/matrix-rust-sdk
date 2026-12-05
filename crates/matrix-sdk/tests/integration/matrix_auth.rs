@@ -325,7 +325,7 @@ async fn test_login_with_cross_signing_bootstrapping() {
     let token = "HUNTER2";
 
     server.mock_query_keys().ok().expect(2..).mount().await;
-    server.mock_upload_keys().ok().expect(2).mount().await;
+    server.mock_upload_keys().ok_with_signed_curve_key_count(50).expect(2).mount().await;
 
     server
         .mock_upload_cross_signing_signatures()
@@ -464,7 +464,16 @@ async fn test_login_doesnt_fail_if_cross_signing_bootstrapping_failed() {
     let password = "hunter2";
 
     server.mock_query_keys().ok().expect(1..).mount().await;
-    server.mock_upload_keys().ok().expect(1).mount().await;
+    server.mock_upload_keys().ok_with_signed_curve_key_count(50).expect(1).mount().await;
+    server
+        .mock_upload_cross_signing_keys()
+        .respond_with_code_and_json(
+            403,
+            json!({"errcode": "M_FORBIDDEN", "error": "Setup refused"}),
+        )
+        .expect(1)
+        .mount()
+        .await;
 
     // Login with username and password.
     server
@@ -505,15 +514,17 @@ async fn test_login_doesnt_fail_if_cross_signing_bootstrapping_failed() {
     client.encryption().wait_for_e2ee_initialization_tasks().await;
 
     let own_identity = client.encryption().get_user_identity(me).await.expect("succeeds");
-    let identity = own_identity.expect("created local default identity");
-    assert!(identity.is_verified());
+    // Changed for Dirac: only an accepted setup installs the identity.
+    assert!(own_identity.is_none());
 }
 
 #[cfg(feature = "e2e-encryption")]
 #[async_test]
 async fn test_login_with_cross_signing_bootstrapping_already_bootstrapped() {
-    // Even if we enabled cross-signing bootstrap for another device, it won't
-    // restart the procedure.
+    use matrix_sdk_base::crypto::OlmMachine;
+    use ruma::device_id;
+
+    // Changed for Dirac: login on another device keeps the existing identity.
     let server = MatrixMockServer::new().await;
     let user_id = User::Default;
     let username = "example";
@@ -534,82 +545,21 @@ async fn test_login_with_cross_signing_bootstrapping_already_bootstrapped() {
         .mount()
         .await;
 
-    server.mock_query_keys().ok_json(json!({
-            "device_keys": {
-                user_id: {
-                    "GHTYAJCE": {
-                        "user_id": user_id,
-                        "device_id": "GHTYAJCE",
-                        "algorithms": [
-                            "m.olm.v1.curve25519-aes-sha2",
-                            "m.megolm.v1.aes-sha2"
-                        ],
-                        "keys": {
-                            "curve25519:GHTYAJCE": "okg/vMIocD10QuctIUhBOk9ccrrNLUtBRzTDSJlVRw4",
-                            "ed25519:GHTYAJCE": "MxZSkgCAPVM4KZ3VCy0zG88vYp7Z+jjy8l5z1Ji3B7Y"
-                        },
-                        "signatures": {
-                            user_id: {
-                                "ed25519:784pBUxon7VPcJJs69XkvN+AbC1ks07bvMh4qOPnVgY": "369BRaMHLW4nwrpy34eBYl0TpUeZoCs+IFXvTWJUBAv8Va4iqgB07Wi7XcJ+mmE4M7asyKnf5f7Zh4kGjOoNAQ"
-                            }
-                        }
-                    }
-                }
-            },
-            "failures": {},
-            "master_keys": {
-                user_id: {
-                    "user_id": user_id,
-                    "usage": [
-                        "master"
-                    ],
-                    "keys": {
-                        "ed25519:qGlcu2K7qaDn6wBG3DHOtnOeTgu6Dj1QLsxHSEGtODg": "qGlcu2K7qaDn6wBG3DHOtnOeTgu6Dj1QLsxHSEGtODg"
-                    },
-                    "signatures": {
-                        user_id: {
-                            "ed25519:GHTYAJCE": "L3v/GSbEN+qO/vJipVupW6j3fHFn1CPSt8w5Ob0IpByM+LOuxKTc60kpisl94cueQZnl40mnKEFoYzI0JZWTDA",
-                            "ed25519:qGlcu2K7qaDn6wBG3DHOtnOeTgu6Dj1QLsxHSEGtODg": "rb1Y9O5nfF0bU2p7aWF+I4095C4sm3uc/IWxdC55Q8GtrGFNsiR+YTvi3tJahMLDxYOCzgXl7dJ1mXsvzRNwBA"
-                        }
-                    }
-                }
-            },
-            "self_signing_keys": {
-                user_id: {
-                    "user_id": user_id,
-                    "usage": [
-                      "self_signing"
-                    ],
-                    "keys": {
-                        "ed25519:784pBUxon7VPcJJs69XkvN+AbC1ks07bvMh4qOPnVgY": "784pBUxon7VPcJJs69XkvN+AbC1ks07bvMh4qOPnVgY"
-                    },
-                    "signatures": {
-                        user_id: {
-                            "ed25519:qGlcu2K7qaDn6wBG3DHOtnOeTgu6Dj1QLsxHSEGtODg": "TQQOP7BYFB6aZ/cVOa2qOzmzsap2kTpCLMEI1U8nO1kVtGRjXMGU+xoJ43DDWEgRvy2iUA7AMQpC1yCxo79BBA"
-                        }
-                    }
-                }
-            },
-            "user_signing_keys": {
-                user_id: {
-                    "user_id": user_id,
-                    "usage": [
-                        "user_signing"
-                    ],
-                    "keys": {
-                      "ed25519:D5nFYOzvmWUab4084Tahqhe4NgfQnuJ2XvdETSbOqrs": "D5nFYOzvmWUab4084Tahqhe4NgfQnuJ2XvdETSbOqrs"
-                    },
-                    "signatures": {
-                        user_id: {
-                            "ed25519:qGlcu2K7qaDn6wBG3DHOtnOeTgu6Dj1QLsxHSEGtODg": "fFf76W6aPyxiwrINjlEjYxTIvC+35uth/WK7mzNLtQgHCGyzhJqRZECvHVQ4slr/oSu1EAAYJbAkq/QU0bniDg"
-                        }
-                    }
-                }
-            },
+    let existing = OlmMachine::new(user_id.into(), device_id!("EXISTINGDEVICE")).await;
+    let keys = existing.bootstrap_cross_signing(false).await.unwrap().upload_signing_keys_req;
+    let master = keys.master_key.unwrap();
+    let expected_key = master.get_first_key_and_id().unwrap().1;
+    server
+        .mock_query_keys()
+        .ok_json(json!({
+            "master_keys": { user_id: master },
+            "self_signing_keys": { user_id: keys.self_signing_key.unwrap() },
+            "user_signing_keys": { user_id: keys.user_signing_key.unwrap() },
         }))
         .expect(1..)
         .mount()
         .await;
+    server.mock_upload_cross_signing_keys().ok().expect(0).mount().await;
 
     let client = server
         .client_builder()
@@ -632,7 +582,12 @@ async fn test_login_with_cross_signing_bootstrapping_already_bootstrapped() {
     client.encryption().wait_for_e2ee_initialization_tasks().await;
 
     let me = client.user_id().expect("we are now logged in");
-    let own_identity = client.encryption().get_user_identity(me).await.expect("succeeds");
-    let identity = own_identity.expect("created local default identity");
-    assert!(identity.is_verified());
+    let identity = client
+        .encryption()
+        .get_user_identity(me)
+        .await
+        .unwrap()
+        .expect("the existing identity should be cached");
+    assert_eq!(identity.master_key().get_first_key(), Some(expected_key));
+    assert!(!identity.is_verified(), "this new device has not verified the existing identity");
 }
