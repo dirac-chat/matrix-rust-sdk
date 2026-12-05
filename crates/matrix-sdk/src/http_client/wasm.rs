@@ -47,7 +47,18 @@ impl HttpClient {
         let response = if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
             send_with_xhr(request, config.timeout, send_progress).await?
         } else {
-            let request = reqwest::Request::try_from(request)?;
+            let request = if config.uncached {
+                // Changed for Dirac: see `RequestConfig::uncached()`.
+                let (parts, body) = request.into_parts();
+                self.inner
+                    .request(parts.method, parts.uri.to_string())
+                    .headers(parts.headers)
+                    .body(body)
+                    .fetch_cache_no_store()
+                    .build()?
+            } else {
+                reqwest::Request::try_from(request)?
+            };
             response_to_http_response(self.inner.execute(request).await?).await?
         };
 

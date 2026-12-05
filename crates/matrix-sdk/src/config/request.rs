@@ -52,6 +52,8 @@ pub struct RequestConfig {
     pub(crate) skip_auth: bool,
     /// Changed for Dirac: see [`RequestConfig::no_replay()`].
     pub(crate) no_replay: bool,
+    /// Changed for Dirac: see [`RequestConfig::uncached()`].
+    pub(crate) uncached: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -66,6 +68,7 @@ impl Debug for RequestConfig {
             max_concurrent_requests,
             skip_auth: skip_optional_auth,
             no_replay,
+            uncached,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -87,6 +90,10 @@ impl Debug for RequestConfig {
             res.field("no_replay", &true);
         }
 
+        if *uncached {
+            res.field("uncached", &true);
+        }
+
         res.finish()
     }
 }
@@ -102,6 +109,7 @@ impl Default for RequestConfig {
             force_auth: false,
             skip_auth: false,
             no_replay: false,
+            uncached: false,
         }
     }
 }
@@ -129,6 +137,16 @@ impl RequestConfig {
     pub fn no_replay(mut self) -> Self {
         self.retry_limit = Some(0);
         self.no_replay = true;
+        self
+    }
+
+    /// Changed for Dirac: never answer the request from a cache: in a
+    /// browser its `fetch` goes with the cache mode `no-store`. (Natively
+    /// nothing caches requests.) For a question whose answer decides what
+    /// may leave the device, such as whether a room is encrypted.
+    #[must_use]
+    pub fn uncached(mut self) -> Self {
+        self.uncached = true;
         self
     }
 
