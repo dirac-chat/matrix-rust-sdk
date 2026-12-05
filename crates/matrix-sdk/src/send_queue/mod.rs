@@ -1422,6 +1422,7 @@ impl RoomSendQueue {
                         // Changed for Dirac: the room's encryption is not
                         // settled yet; nothing went out, and deciding again
                         // later settles it (see `EncryptionHold`).
+                        crate::Error::RoomKeyRecipientsUnsettled => true,
                         crate::Error::EncryptionHeld(hold) => hold.is_recoverable(),
 
                         // As of 2024-06-27, all other error types are considered unrecoverable.

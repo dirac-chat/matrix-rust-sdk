@@ -1248,6 +1248,10 @@ impl Room {
                 // meanwhile is such a change.
                 for _ in 0..3 {
                     let ticket = self.client.own_membership_ticket();
+                    // Changed for Dirac: member events saved after this are
+                    // newer than the list, see
+                    // `BaseClient::receive_all_members_since()`.
+                    let asked_at = self.inner.state_save_counter();
                     let request =
                         get_member_events::v3::Request::new(self.inner.room_id().to_owned());
                     let response = self
@@ -1265,6 +1269,7 @@ impl Room {
                     let taken = Box::pin(self.client.base_client().receive_all_members_since(
                         &self.inner,
                         ticket,
+                        asked_at,
                         &request,
                         &response,
                     ))
@@ -3361,11 +3366,11 @@ impl Room {
         let _guard = self.client.encryption().spin_lock_store(Some(60000)).await?;
 
         {
-            let members = self
-                .client
-                .state_store()
-                .get_user_ids(self.room_id(), RoomMemberships::ACTIVE)
-                .await?;
+            // Changed for Dirac: Olm sessions only with the devices of the
+            // users the key goes to (`BaseClient::room_key_recipients()`), as
+            // v1.9.3 claimed them: an invited user who does not get the key
+            // keeps their one-time keys.
+            let members = self.client.base_client().room_key_recipients(&self.inner).await?;
             self.client.claim_one_time_keys(members.iter().map(Deref::deref)).await?;
         };
 
@@ -3534,14 +3539,32 @@ impl Room {
         let (req_id, request) =
             olm.query_keys_for_users_tracked(members_with_unknown_devices.iter().copied()).await?;
 
-        if !request.device_keys.is_empty()
-            && let Err(error) = self.client.keys_query(&req_id, request.device_keys).await
-        {
-            olm.key_query_failed(&req_id);
-            return Err(error);
+        // Changed for Dirac: the request stays registered only while it is
+        // in flight, also if this future is dropped half-way; one with
+        // nobody to ask about is not sent and leaves nothing to wait for.
+        let in_flight = QueryInFlight { olm, req_id: &req_id };
+        if request.device_keys.is_empty() {
+            return Ok(());
         }
+        let result = self.client.keys_query(&req_id, request.device_keys).await;
+        if result.is_ok() {
+            std::mem::forget(in_flight);
+        }
+        result.map(|_| ())
+    }
 
-        Ok(())
+    /// Changed for Dirac: the users the room key goes to whose devices are
+    /// not known or are out of date now, see
+    /// `BaseClient::room_key_recipients()`.
+    pub(crate) async fn recipients_not_up_to_date(&self) -> Result<Vec<OwnedUserId>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().expect("Olm machine wasn't started");
+        let recipients = self.client.base_client().room_key_recipients(&self.inner).await?;
+        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
+        Ok(recipients
+            .into_iter()
+            .filter(|user| !tracked.contains(user) || outdated.contains(user))
+            .collect())
     }
 
     /// Send a message-like event with custom JSON content to this room.
@@ -8283,4 +8306,20 @@ pub enum RedactionOutcome {
     Refused,
     /// No answer that says: it may have applied.
     Unknown,
+}
+
+/// Changed for Dirac: a `/keys/query` request registered as in flight, which
+/// is ended when this is dropped (see `OlmMachine::key_query_failed()`), so
+/// that nothing waits for an answer that will not come.
+#[cfg(feature = "e2e-encryption")]
+struct QueryInFlight<'a> {
+    olm: &'a matrix_sdk_base::crypto::OlmMachine,
+    req_id: &'a TransactionId,
+}
+
+#[cfg(feature = "e2e-encryption")]
+impl Drop for QueryInFlight<'_> {
+    fn drop(&mut self) {
+        self.olm.key_query_failed(self.req_id);
+    }
 }

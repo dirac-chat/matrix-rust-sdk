@@ -369,6 +369,13 @@ pub enum Error {
     #[error("Local cache doesn't contain all necessary data to perform the action.")]
     InsufficientData,
 
+    /// Changed for Dirac: who the room key goes to could not be made sure of
+    /// before the event was encrypted: the member list could not be loaded
+    /// whole, or what the check went by kept changing. Nothing was sent; try
+    /// again.
+    #[error("the room key's recipients are not settled")]
+    RoomKeyRecipientsUnsettled,
+
     /// Changed for Dirac: the room's encryption is not settled well enough to
     /// send something now: whether it is encrypted could not be asked, or it
     /// must be encrypted and its encryption is not usable here yet. Nothing

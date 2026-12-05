@@ -12,7 +12,11 @@ use matrix_sdk::{Client, Room, test_utils::mocks::MatrixMockServer};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedDeviceId, OwnedUserId, RoomId, UserId, device_id,
-    events::room::message::RoomMessageEventContent, owned_device_id, room_id, user_id,
+    events::room::{
+        history_visibility::HistoryVisibility, member::MembershipState,
+        message::RoomMessageEventContent,
+    },
+    owned_device_id, room_id, user_id,
 };
 use serde_json::{Value, json};
 use wiremock::{
@@ -113,6 +117,35 @@ async fn record_messages(server: &MatrixMockServer) -> Arc<Mutex<Vec<Value>>> {
         .mount(server.server())
         .await;
     messages
+}
+
+/// Serves the room's full member list as `members` say (user, membership),
+/// over what `encrypted_room` mounted, for as long as the guard lives.
+async fn serve_members(
+    server: &MatrixMockServer,
+    members: &[(&UserId, &str)],
+) -> wiremock::MockGuard {
+    let chunk: Vec<Value> = members
+        .iter()
+        .enumerate()
+        .map(|(n, (user, membership))| {
+            json!({
+                "type": "m.room.member",
+                "room_id": "!hall:localhost",
+                "state_key": user.as_str(),
+                "sender": user.as_str(),
+                "event_id": format!("$member{n}"),
+                "origin_server_ts": 1,
+                "content": { "membership": membership },
+            })
+        })
+        .collect();
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "chunk": chunk })))
+        .with_priority(1)
+        .mount_as_scoped(server.server())
+        .await
 }
 
 fn devices(pairs: &[(&UserId, &str)]) -> BTreeSet<(OwnedUserId, OwnedDeviceId)> {
@@ -231,6 +264,8 @@ async fn test_a_member_who_left_after_preparing_does_not_get_the_key() {
             );
         })
         .await;
+    let _roster =
+        serve_members(&server, &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "join")]).await;
     let shares = record_shares(&server, Default::default()).await;
     let messages = record_messages(&server).await;
 
@@ -343,23 +378,40 @@ async fn test_a_message_sent_during_a_preparation_checks_for_itself() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
-/// Opening a room reloads its members. A reload that finds the same members
-/// keeps the room key the preparation shared, so the message after it
-/// shares nothing; one that finds a member gone changes the key.
+/// A member who joined, got the room's history and left while this client
+/// missed the room's events (a sync with a gap) never gets a message sent
+/// after: the list loaded after the gap shows only who is there at its end,
+/// so the room key the preparation shared is not used again. The message
+/// goes with a new key, to those still there.
 #[async_test]
-async fn test_a_reload_of_the_same_members_keeps_the_key() {
+async fn test_a_member_hidden_in_a_gap_never_gets_the_next_message() {
     let server = MatrixMockServer::new().await;
     let room_id = room_id!("!hall:localhost");
     let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
-    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
     let shares = record_shares(&server, Default::default()).await;
     let messages = record_messages(&server).await;
 
     assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
     assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+    let prepared = alice
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .shared_room_key(room_id)
+        .await
+        .expect("a shared key");
 
-    // A gap in the room's timeline: its members are loaded again before the
-    // message, and they are the same.
+    // Carl joins, gets the history and leaves during a gap: the sync after
+    // it says nothing of him, and the full member list has him as left.
+    let _roster = serve_members(
+        &server,
+        &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "leave")],
+    )
+    .await;
     server
         .mock_sync()
         .ok_and_run(&alice, |builder| {
@@ -371,12 +423,15 @@ async fn test_a_reload_of_the_same_members_keeps_the_key() {
         })
         .await;
     assert!(!room.are_members_synced());
-    room.send(RoomMessageEventContent::text_plain("still us"))
+
+    room.send(RoomMessageEventContent::text_plain("after the gap"))
         .await
         .expect("the message should be sent");
-    assert!(room.are_members_synced());
-    assert_eq!(shares.lock().unwrap().len(), 1, "the same key, shared with nobody again");
-    assert_eq!(messages.lock().unwrap().len(), 1);
+    let shares = shares.lock().unwrap().clone();
+    assert_eq!(shares.len(), 2, "a new key after the gap: {shares:?}");
+    assert_eq!(shares[1], devices(&[(bob_id, "BOBDEVICE")]), "only to those still there");
+    let sent = messages.lock().unwrap()[0]["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(sent, prepared, "the key shared before the gap is not used again");
 }
 
 /// Learning the devices of the members, as the room's member list loads,
@@ -588,52 +643,164 @@ async fn test_a_member_who_joined_after_preparing_gets_the_key() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
-/// A sync with a gap after the preparation, which brings the members' and the
-/// encryption events again and leaves the member list to be loaded again: the message loads it
-/// again, finds the same members, and goes on what the preparation found,
-/// asking nothing else and sharing nothing.
+/// A member list the homeserver put together before a sync brought a
+/// member's leave does not bring the member back, and the next key does not
+/// go to them: where the list and the newer sync disagree, the list is not
+/// taken in.
 #[async_test]
-async fn test_a_gap_that_finds_the_same_members_keeps_the_preparation() {
+async fn test_a_member_list_older_than_a_leave_does_not_bring_the_member_back() {
     let server = MatrixMockServer::new().await;
     let room_id = room_id!("!hall:localhost");
     let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
     let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
     let shares = record_shares(&server, Default::default()).await;
     let messages = record_messages(&server).await;
-
     assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
-    assert!(room.encryption_ready_unchanged().await);
-    let before = recipient_requests(&server).await;
 
+    // A reload of the list is asked for while Bob is still in the room...
+    let chunk = json!({ "chunk": [
+        { "type": "m.room.member", "room_id": room_id, "state_key": alice_id, "sender": alice_id,
+          "event_id": "$a", "origin_server_ts": 1, "content": { "membership": "join" } },
+        { "type": "m.room.member", "room_id": room_id, "state_key": bob_id, "sender": bob_id,
+          "event_id": "$b", "origin_server_ts": 1, "content": { "membership": "join" } },
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chunk).set_delay(Duration::from_millis(500)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    room.mark_members_missing();
+    let reload = {
+        let room = room.clone();
+        tokio::spawn(async move { room.sync_members().await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // ...and his leave comes by sync before its answer.
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id).add_state_event(f.member(bob_id).leave()),
+            );
+        })
+        .await;
+    reload.await.unwrap().expect("the reload should end");
+
+    let bob = room.get_member_no_sync(bob_id).await.unwrap().expect("Bob is known");
+    assert_eq!(*bob.membership(), MembershipState::Leave, "the leave stays");
+    assert!(!room.are_members_synced(), "the older list was not taken in");
+
+    let _roster = serve_members(&server, &[(alice_id, "join"), (bob_id, "leave")]).await;
+    let before = shares.lock().unwrap().len();
+    room.send(RoomMessageEventContent::text_plain("Bob is gone"))
+        .await
+        .expect("the message should be sent");
+    assert!(
+        !shares.lock().unwrap()[before..].iter().any(|share| share.iter().any(|(u, _)| u == bob_id)),
+        "no key for Bob after his leave"
+    );
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// A user the store has as joined, whom the full member list does not name
+/// at all, is no member: the key does not go to them.
+#[async_test]
+async fn test_a_user_the_full_member_list_does_not_name_gets_no_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
     let f = EventFactory::new().room(room_id);
     server
         .mock_sync()
         .ok_and_run(&alice, |builder| {
             builder.add_joined_room(
                 JoinedRoomBuilder::new(room_id)
-                    .set_timeline_limited()
-                    .set_timeline_prev_batch("gap_token".to_owned())
-                    .add_state_event(f.member(bob_id).sender(bob_id))
-                    .add_state_event(f.member(alice_id).sender(alice_id))
-                    .add_state_event(f.room_encryption().sender(alice_id)),
+                    .add_state_event(f.member(carl_id.clone()).sender(&*carl_id)),
             );
         })
         .await;
-    assert!(!room.are_members_synced(), "the gap leaves the member list to load again");
-    assert!(!room.encryption_ready_unchanged().await, "not before the members are loaded again");
-    room.sync_members().await.expect("the members should load again");
-    assert!(
-        room.encryption_ready_unchanged().await,
-        "the same members, and the same encryption settings, change nothing"
-    );
+    let _roster = serve_members(&server, &[(alice_id, "join"), (bob_id, "join")]).await;
+    let shares = record_shares(&server, Default::default()).await;
 
-    room.send(RoomMessageEventContent::text_plain("still us"))
-        .await
-        .expect("the message should be sent");
-    let after = recipient_requests(&server).await;
-    assert_eq!(after.len(), before.len() + 1, "{after:?}");
-    assert!(after.last().unwrap().ends_with("/members"), "only the member list again: {after:?}");
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
     assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
-    assert_eq!(messages.lock().unwrap().len(), 1);
-    assert!(room.encryption_ready_unchanged().await);
+    assert!(room.get_member_no_sync(&carl_id).await.unwrap().is_none(), "Carl is no member");
+}
+
+/// A preparation whose key query leaves a member the key goes to out of date
+/// (the homeserver did not answer for them) is not kept: the next message
+/// checks the room again.
+#[async_test]
+async fn test_a_preparation_with_a_member_out_of_date_is_not_kept() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let _shares = record_shares(&server, Default::default()).await;
+
+    // Bob's devices changed, and the homeserver answers nothing about him.
+    let _silent = Mock::given(method("POST"))
+        .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "device_keys": {}, "failures": {} })),
+        )
+        .with_priority(1)
+        .mount_as_scoped(server.server())
+        .await;
+    server.mock_sync().ok_and_run(&alice, |builder| {
+        builder.add_change_device(bob_id);
+    }).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the preparation should end"));
+    assert!(!room.encryption_ready_unchanged().await, "nothing is kept while Bob is out of date");
+}
+
+/// In a room whose history only joined members see, an invited user does not
+/// get the room key, and the preparation makes no Olm session with their
+/// devices: their one-time keys are not used up.
+#[async_test]
+async fn test_an_invited_user_who_gets_no_key_keeps_their_one_time_keys() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(
+                        f.room_history_visibility(HistoryVisibility::Joined).sender(alice_id),
+                    )
+                    .add_state_event(f.member(alice_id).invited(carl_id.clone())),
+            );
+        })
+        .await;
+    let _roster =
+        serve_members(&server, &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "invite")]).await;
+    let shares = record_shares(&server, Default::default()).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+    let claimed_for_carl = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/keys/claim"))
+        .any(|request| String::from_utf8_lossy(&request.body).contains(carl_id.as_str()));
+    assert!(!claimed_for_carl, "no one-time key of Carl's is claimed");
 }

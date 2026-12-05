@@ -501,12 +501,41 @@ async fn prepare_message_like_event<'a>(
                 return Err(crate::Error::EncryptionHeld(crate::EncryptionHold::Reattach));
             }
 
-            ensure_room_encryption_ready(room).await?;
-
-            let olm = room.client.olm_machine().await;
-            let olm = olm.as_ref().expect("Olm machine wasn't started");
-
-            let result = olm.encrypt_room_event_raw(room.room_id(), event_type, &content).await?;
+            // Changed for Dirac: the room's lock is held from the check of
+            // the room until the event is encrypted, and the event is
+            // encrypted only with the key the check left, while what it went
+            // by still holds (see `Readiness::holds()`); otherwise the check
+            // runs again. A key changed or invalidated meanwhile, or a member,
+            // device or setting that changed, is never encrypted for.
+            let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+            let mut attempts = 0;
+            let result = loop {
+                attempts += 1;
+                let readiness = ensure_ready_locked(room).await?;
+                let olm = room.client.olm_machine().await.clone();
+                let olm = olm.as_ref().expect("Olm machine wasn't started");
+                let encrypted = match readiness.session_id.as_deref() {
+                    Some(session_id) if readiness.holds(room, olm).await => olm
+                        .encrypt_room_event_raw_with(
+                            room.room_id(),
+                            session_id,
+                            event_type,
+                            &content,
+                        )
+                        .await
+                        .ok(),
+                    _ => None,
+                };
+                if let Some(result) = encrypted
+                    && readiness.holds(room, olm).await
+                {
+                    break result;
+                }
+                if attempts >= 3 {
+                    return Err(crate::Error::RoomKeyRecipientsUnsettled);
+                }
+                tracing::debug!(attempts, "What the room's check went by changed before the event was encrypted, checking again");
+            };
             content = result.content.cast();
             encryption_info = Some(result.encryption_info);
             event_type = "m.room.encrypted";
@@ -896,90 +925,154 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+    ensure_ready_locked(room).await.map(|_| ())
+}
 
+/// Changed for Dirac: [`ensure_room_encryption_ready`], under the room's
+/// lock, which the caller holds. Returns what the room was found as at the
+/// end, and the room key it left to use.
+///
+/// When nothing the last complete check went by has changed since (see
+/// [`Readiness::holds`]), its result stands: the members, their devices and
+/// the room are neither read nor asked about again. Otherwise the whole
+/// check runs: the member list is loaded if it is not complete, the devices
+/// of the users the key goes to are asked for until they are known and up to
+/// date, Olm sessions are made with the devices that lack one, and the key is
+/// shared. Its result is kept for the next check only if it is whole: nothing
+/// it went by changed while it ran, every user the key goes to is tracked
+/// and up to date, and the key reached every device it was meant for.
+#[cfg(feature = "e2e-encryption")]
+pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
+    // Another process may have changed the crypto store: taking its lock
+    // builds the Olm machine again then, which no kept result was made with.
+    let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
     let olm = room.client.olm_machine().await.clone();
     let olm = olm.as_ref().expect("Olm machine wasn't started");
 
-    // Changed for Dirac: when nothing the last check went by has changed
-    // since (see `KeyStamp`), its result stands: the room key it shared is
-    // the one to use, and the members, their devices and the room are
-    // neither read nor asked about again. Anything that changed makes the
-    // whole check run again.
-    //
-    // A member list a sync gap left incomplete is loaded again first: if the
-    // reload finds the same members, it changes nothing the check went by.
-    let stamp = room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
-    if let Some(stamp) = stamp {
-        if !room.are_members_synced() {
-            room.sync_members().await?;
+    let kept = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
+    if let Some(kept) = kept {
+        if kept.holds(room, olm).await {
+            return Ok(kept);
         }
-        if stamp.stands(room, olm).await {
-            room.client
-                .locks()
-                .room_key_stamps
-                .lock()
-                .unwrap()
-                .insert(room.room_id().to_owned(), stamp);
-            return Ok(());
-        }
+        room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
     }
 
-    // Changed for Dirac: from now on the room's state epoch moves on only
-    // for a change of who is joined or invited, so that a stamp left below
-    // survives syncs that bring the same members again.
-    room.watch_state_epoch();
-
-    if !room.are_members_synced() {
+    // A member list that cannot be loaded whole is no list to share a key by.
+    for _ in 0..3 {
+        if room.are_members_synced() {
+            break;
+        }
         room.sync_members().await?;
     }
-
-    // Query keys in case we don't have them for newly synced members.
-    //
-    // Note we do it all the time, because we might have sync'd members before
-    // sending a message (so didn't enter the above branch), but could have not
-    // query their keys ever.
-    room.query_keys_for_untracked_or_dirty_users().await?;
-
-    // Changed for Dirac: what the recipients are collected from, as it is
-    // before they are; a change while they are invalidates the stamp.
-    let before = (room.state_epoch(), olm.recipients_epoch(), room.are_members_synced());
-
-    room.preshare_room_key().await?;
-
-    if before == (room.state_epoch(), olm.recipients_epoch(), true)
-        && let Some(session_id) = olm.usable_room_key(room.room_id()).await
-    {
-        room.client.locks().room_key_stamps.lock().unwrap().insert(
-            room.room_id().to_owned(),
-            KeyStamp { state_epoch: before.0, recipients_epoch: before.1, session_id },
-        );
+    if !room.are_members_synced() {
+        return Err(crate::Error::RoomKeyRecipientsUnsettled);
     }
 
-    Ok(())
+    // Query keys in case we don't have them for newly synced members, and
+    // again while a user the key goes to is still out of date (a newer change
+    // came during the query, or the homeserver did not answer for them).
+    let mut up_to_date = false;
+    for _ in 0..3 {
+        room.query_keys_for_untracked_or_dirty_users().await?;
+        if room.recipients_not_up_to_date().await?.is_empty() {
+            up_to_date = true;
+            break;
+        }
+    }
+
+    // What the recipients are collected from, as it is before they are: a
+    // change while they are (a sync, a key query) leaves no result to keep.
+    // One during the query above leaves its user out of date, checked again
+    // at the end.
+    let before = RoomSnapshot::take(room, olm).await;
+
+    room.preshare_room_key().await?;
+    // A device that had no Olm session gets one more try (a key query may
+    // have brought it only now); one that still has none is told the key is
+    // withheld, as upstream does.
+    if olm.usable_room_key(room.room_id()).await.is_none() {
+        room.preshare_room_key().await?;
+    }
+
+    let after = RoomSnapshot::take(room, olm).await;
+    let session_id = olm.shared_room_key(room.room_id()).await;
+    let reached_all = olm.usable_room_key(room.room_id()).await.is_some();
+    let up_to_date = up_to_date && room.recipients_not_up_to_date().await?.is_empty();
+    let readiness = Readiness { snapshot: after, session_id, olm: olm.clone() };
+    if up_to_date && reached_all && readiness.session_id.is_some() && before == readiness.snapshot
+    {
+        room.client
+            .locks()
+            .room_key_stamps
+            .lock()
+            .unwrap()
+            .insert(room.room_id().to_owned(), readiness.clone());
+    }
+    Ok(readiness)
 }
 
-/// Changed for Dirac: what a check of a room before an encrypted event went
-/// by, see `ensure_room_encryption_ready()`: the room's members, history
-/// visibility and encryption state (`Room::state_epoch()`), what was known
-/// of their devices and identities (`OlmMachine::recipients_epoch()`), and
-/// the room key it left shared. The room's member list must also still be
-/// complete (no gap in the sync since it was loaded).
+/// Changed for Dirac: what a check of a room before an encrypted event
+/// goes by, read together under the state store's save lock, so that the
+/// room's state, its info and the flag that says its member list is whole
+/// are of the same save: the room's member, history visibility and
+/// encryption state (`Room::state_epoch()`), the history visibility and
+/// encryption settings the key is shared by, whether the member list is
+/// complete, and what is known of devices and identities
+/// (`OlmMachine::recipients_epoch()`).
 #[cfg(feature = "e2e-encryption")]
-#[derive(Clone, Debug)]
-pub(crate) struct KeyStamp {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RoomSnapshot {
     state_epoch: u64,
     recipients_epoch: u64,
-    session_id: String,
+    members_synced: bool,
+    policy: String,
 }
 
 #[cfg(feature = "e2e-encryption")]
-impl KeyStamp {
-    /// Whether nothing the check went by changed since.
-    pub(crate) async fn stands(&self, room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine) -> bool {
-        room.are_members_synced()
-            && self.state_epoch == room.state_epoch()
-            && self.recipients_epoch == olm.recipients_epoch()
-            && olm.usable_room_key(room.room_id()).await.as_deref() == Some(&*self.session_id)
+impl RoomSnapshot {
+    async fn take(room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine) -> Self {
+        let _saves = room.client.base_client().state_store_lock().lock().await;
+        RoomSnapshot {
+            state_epoch: room.state_epoch(),
+            recipients_epoch: olm.recipients_epoch(),
+            members_synced: room.are_members_synced(),
+            policy: format!(
+                "{:?} {:?}",
+                room.history_visibility_or_default(),
+                room.encryption_settings()
+            ),
+        }
+    }
+}
+
+/// Changed for Dirac: the result of a check of a room before an encrypted
+/// event, see `ensure_ready_locked()`: the room as it was found at its end,
+/// the room key it left shared with everyone it was meant for, and the Olm
+/// machine it was made with.
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug)]
+pub(crate) struct Readiness {
+    snapshot: RoomSnapshot,
+    session_id: Option<String>,
+    olm: matrix_sdk_base::crypto::OlmMachine,
+}
+
+#[cfg(feature = "e2e-encryption")]
+impl Readiness {
+    /// Whether nothing the check went by changed since: the same Olm
+    /// machine, the room as it was (complete member list included), and its
+    /// room key still the one to use. The room is read again after the key
+    /// is looked up, so that a change during the lookup counts.
+    pub(crate) async fn holds(&self, room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine) -> bool {
+        if !self.olm.same_machine(olm) || !self.snapshot.members_synced {
+            return false;
+        }
+        let Some(session_id) = self.session_id.as_deref() else { return false };
+        if RoomSnapshot::take(room, olm).await != self.snapshot {
+            return false;
+        }
+        let current = olm.shared_room_key(room.room_id()).await;
+        current.as_deref() == Some(session_id) && RoomSnapshot::take(room, olm).await == self.snapshot
     }
 }
 
@@ -989,9 +1082,9 @@ impl KeyStamp {
 pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
     let olm = room.client.olm_machine().await.clone();
     let Some(olm) = olm.as_ref() else { return false };
-    let stamp = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
-    match stamp {
-        Some(stamp) => stamp.stands(room, olm).await,
+    let kept = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
+    match kept {
+        Some(kept) => kept.holds(room, olm).await,
         None => false,
     }
 }
