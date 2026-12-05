@@ -846,6 +846,13 @@ impl SlidingSync {
                         }
                     }
 
+                    // Changed for Dirac: the presence the requests carry
+                    // changed; the request under way is sent again with it.
+                    () = self.inner.client.inner.sync_presence_changed.notified() => {
+                        debug!("Sync stream: the sync presence changed, sending again");
+                        continue;
+                    }
+
                     update_summary = self.sync_once() => {
                         match update_summary {
                             Ok(updates) => {
@@ -1321,6 +1328,67 @@ mod tests {
 
             assert_eq!(request.set_presence, PresenceState::Offline);
         }
+
+        Ok(())
+    }
+
+    // Changed for Dirac.
+    #[async_test]
+    async fn test_a_presence_change_sends_the_long_poll_again_at_once() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        // A request that says online is held, as a long poll would be; one
+        // that says offline is answered at once.
+        let _mock_guard = Mock::given(SlidingSyncMatcher)
+            .respond_with(|request: &Request| {
+                let offline =
+                    request.url.query().is_some_and(|q| q.contains("set_presence=offline"));
+                let response = ResponseTemplate::new(200).set_body_json(json!({
+                    "pos": if offline { "offline" } else { "online" },
+                    "lists": {},
+                    "rooms": {}
+                }));
+                if offline { response } else { response.set_delay(Duration::from_secs(30)) }
+            })
+            .mount_as_scoped(&server)
+            .await;
+
+        let sliding_sync = client
+            .sliding_sync("test")?
+            .add_list(
+                SlidingSyncList::builder("list")
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
+            )
+            .build()
+            .await?;
+
+        let stream = sliding_sync.sync();
+        let mut stream = pin!(stream);
+
+        let changing = client.clone();
+        spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            changing.set_presence(PresenceState::Offline, None, false).await.unwrap();
+        });
+
+        let answered = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("the request was sent again with the new presence");
+        assert_matches!(answered, Some(Ok(_)));
+
+        let sync_requests: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| SlidingSyncMatcher.matches(request))
+            .collect();
+        assert_eq!(sync_requests.len(), 2);
+        assert!(!sync_requests[0].url.query().unwrap_or_default().contains("set_presence"));
+        assert!(sync_requests[1].url.query().unwrap_or_default().contains("set_presence=offline"));
+
+        sliding_sync.stop_sync().unwrap();
 
         Ok(())
     }

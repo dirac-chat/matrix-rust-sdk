@@ -405,6 +405,11 @@ pub(crate) struct ClientInner {
     /// processes must configure it in each process.
     sync_presence: Arc<StdRwLock<PresenceState>>,
 
+    /// Changed for Dirac: woken when [`Client::set_presence`] changes the
+    /// presence of generated sync requests, so that a long-polling sliding
+    /// sync request is sent again with it at once.
+    pub(crate) sync_presence_changed: Arc<tokio::sync::Notify>,
+
     /// The underlying HTTP client.
     pub(crate) http_client: HttpClient,
 
@@ -565,6 +570,7 @@ impl ClientInner {
         homeserver: Url,
         sliding_sync_version: SlidingSyncVersion,
         sync_presence: Arc<StdRwLock<PresenceState>>,
+        sync_presence_changed: Arc<tokio::sync::Notify>,
         http_client: HttpClient,
         base_client: BaseClient,
         supported_versions: CachedValue<TtlValue<SupportedVersions>>,
@@ -597,6 +603,7 @@ impl ClientInner {
             auth_ctx,
             sliding_sync_version: StdRwLock::new(sliding_sync_version),
             sync_presence,
+            sync_presence_changed,
             http_client,
             base_client,
             caches,
@@ -1030,13 +1037,26 @@ impl Client {
     /// [`PresenceState::Online`]. If `immediate` is `true`, this also calls the
     /// Matrix presence endpoint directly. `status_msg` is only sent when
     /// `immediate` is `true`.
+    ///
+    /// Changed for Dirac: a change cancels the sliding sync requests under way,
+    /// which are sent again at once with the new presence, so that a
+    /// homeserver which takes the presence from the sync (Tuwunel) learns it
+    /// without waiting for the end of a long poll.
     pub async fn set_presence(
         &self,
         presence: PresenceState,
         status_msg: Option<String>,
         immediate: bool,
     ) -> Result<()> {
-        *self.inner.sync_presence.write().unwrap() = presence.clone();
+        let changed = {
+            let mut current = self.inner.sync_presence.write().unwrap();
+            let changed = *current != presence;
+            *current = presence.clone();
+            changed
+        };
+        if changed {
+            self.inner.sync_presence_changed.notify_waiters();
+        }
 
         if !immediate {
             return Ok(());
@@ -4491,6 +4511,7 @@ impl Client {
                 self.homeserver(),
                 self.sliding_sync_version(),
                 self.inner.sync_presence.clone(),
+                self.inner.sync_presence_changed.clone(),
                 self.inner.http_client.clone(),
                 self.inner
                     .base_client

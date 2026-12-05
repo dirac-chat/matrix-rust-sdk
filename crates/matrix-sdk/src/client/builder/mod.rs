@@ -833,6 +833,7 @@ impl ClientBuilder {
             homeserver,
             sliding_sync_version,
             Arc::new(StdRwLock::new(PresenceState::Online)),
+            Default::default(),
             http_client,
             base_client,
             supported_versions,
