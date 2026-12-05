@@ -18,7 +18,10 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use std::future::IntoFuture;
+
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use gloo_utils::format::JsValueSerdeExt;
 use hkdf::Hkdf;
 use indexed_db_futures::{
@@ -1087,10 +1090,16 @@ impl_crypto_store! {
         let device_keys = self.get_own_device().await?.as_device_keys().clone();
         let tx = self.inner.transaction(keys::SESSION).with_mode(TransactionMode::Readonly).build()?;
         let os = tx.object_store(keys::SESSION)?;
+        // The requests all go out before any answer is awaited.
+        let ranges: Vec<_> =
+            sender_keys.iter().map(|key| self.serializer.encode_to_range(keys::SESSION, key)).collect();
+        let answers = join_all(
+            ranges.iter().map(|range| os.get_all().with_query(range).into_future()),
+        )
+        .await;
         let mut pickles = Vec::new();
-        for sender_key in sender_keys {
-            let range = self.serializer.encode_to_range(keys::SESSION, sender_key);
-            let found: Vec<JsValue> = os.get_all().with_query(&range).await?.filter_map(Result::ok).collect();
+        for (sender_key, found) in sender_keys.iter().zip(answers) {
+            let found: Vec<JsValue> = found?.filter_map(Result::ok).collect();
             if !found.is_empty() {
                 pickles.push((*sender_key, found));
             }
@@ -1247,22 +1256,27 @@ impl_crypto_store! {
             .build()?;
         let store = tx.object_store(keys::INBOUND_GROUP_SESSIONS_V3)?;
         let idx = store.index(keys::INBOUND_GROUP_SESSIONS_SENDER_KEY_INDEX)?;
+        // The requests all go out before any answer is awaited.
+        let ranges: Vec<KeyRange<Array>> = curve_keys
+            .iter()
+            .map(|curve_key| {
+                let sender_key = self
+                    .serializer
+                    .encode_key(keys::INBOUND_GROUP_SESSIONS_V3, curve_key.to_base64());
+                let lower_bound: Array =
+                    [sender_key.clone(), (sender_data_type as u8).into(), "".into()].iter().collect();
+                let upper_bound: Array =
+                    [sender_key, ((sender_data_type as u8) + 1).into()].iter().collect();
+                KeyRange::Bound(lower_bound, true, upper_bound, true)
+            })
+            .collect();
+        let answers = join_all(ranges.into_iter().map(|key| {
+            idx.get_all().with_query::<Array, _>(key).with_limit(1).into_future()
+        }))
+        .await;
         let mut senders = HashSet::new();
-        for curve_key in curve_keys {
-            let sender_key =
-                self.serializer.encode_key(keys::INBOUND_GROUP_SESSIONS_V3, curve_key.to_base64());
-            let lower_bound: Array =
-                [sender_key.clone(), (sender_data_type as u8).into(), "".into()].iter().collect();
-            let upper_bound: Array =
-                [sender_key, ((sender_data_type as u8) + 1).into()].iter().collect();
-            let key = KeyRange::Bound(lower_bound, true, upper_bound, true);
-            let found: Vec<JsValue> = idx
-                .get_all()
-                .with_query::<Array, _>(key)
-                .with_limit(1)
-                .await?
-                .filter_map(Result::ok)
-                .collect();
+        for (curve_key, found) in curve_keys.iter().zip(answers) {
+            let found: Vec<JsValue> = found?.filter_map(Result::ok).collect();
             if !found.is_empty() {
                 senders.insert(*curve_key);
             }
@@ -1457,13 +1471,16 @@ impl_crypto_store! {
         // Changed for Dirac: all in one transaction.
         let tx = self.inner.transaction(keys::DEVICES).with_mode(TransactionMode::Readonly).build()?;
         let os = tx.object_store(keys::DEVICES)?;
+        // The requests all go out before any answer is awaited.
+        let ranges: Vec<_> =
+            users.iter().map(|user_id| self.serializer.encode_to_range(keys::DEVICES, user_id)).collect();
+        let found = join_all(
+            ranges.iter().map(|range| os.get_all().with_query(range).into_future()),
+        )
+        .await;
         let mut all = BTreeMap::new();
-        for user_id in users {
-            let range = self.serializer.encode_to_range(keys::DEVICES, user_id);
-            let devices = os
-                .get_all()
-                .with_query(&range)
-                .await?
+        for (user_id, found) in users.iter().zip(found) {
+            let devices = found?
                 .filter_map(Result::ok)
                 .filter_map(|d| {
                     let d: DeviceData = self.serializer.deserialize_value(d).ok()?;
@@ -1483,13 +1500,14 @@ impl_crypto_store! {
         let tx =
             self.inner.transaction(keys::IDENTITIES).with_mode(TransactionMode::Readonly).build()?;
         let os = tx.object_store(keys::IDENTITIES)?;
+        // The requests all go out before any answer is awaited.
+        let keys: Vec<_> =
+            users.iter().map(|user_id| self.serializer.encode_key(keys::IDENTITIES, user_id)).collect();
+        let found = join_all(keys.iter().map(|key| os.get(key).into_future())).await;
         let mut all = BTreeMap::new();
-        for user_id in users {
-            let identity: Option<UserIdentityData> = os
-                .get(&self.serializer.encode_key(keys::IDENTITIES, user_id))
-                .await?
-                .map(|i| self.serializer.deserialize_value(i))
-                .transpose()?;
+        for (user_id, found) in users.iter().zip(found) {
+            let identity: Option<UserIdentityData> =
+                found?.map(|i| self.serializer.deserialize_value(i)).transpose()?;
             if let Some(identity) = identity {
                 all.insert((*user_id).to_owned(), identity);
             }
