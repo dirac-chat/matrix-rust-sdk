@@ -2120,6 +2120,22 @@ async fn test_pause_stays_while_the_deleted_version_is_served() {
 /// device makes no backup on its own.
 #[async_test]
 async fn test_pause_of_a_deletion_confirmed_during_the_check_stays() {
+    second_deletion_during_a_check("2").await;
+}
+
+/// Changed for Dirac: as above, when the second deletion is of the same
+/// version as the first, as when another device deleted the backup that
+/// replaced it and the server serves the older one again: each deletion's
+/// pause is its own, and the second stays.
+#[async_test]
+async fn test_pause_of_a_second_deletion_of_the_same_version_stays() {
+    second_deletion_during_a_check("1").await;
+}
+
+/// Changed for Dirac: the first deletion, of version 1, then a check of its
+/// pause whose answer (version 2) comes late, and meanwhile the deletion of
+/// version `second`.
+async fn second_deletion_during_a_check(second: &'static str) {
     use std::{collections::VecDeque, time::Duration};
 
     let user_id = user_id!("@example:morpheus.localhost");
@@ -2137,9 +2153,9 @@ async fn test_pause_of_a_deletion_confirmed_during_the_check_stays() {
             // The check of its pause, answered late: another device made
             // version 2 meanwhile.
             (Some("2"), 1500),
-            // The second deletion, of version 2, while the check waits.
-            (Some("2"), 0),
-            (Some("2"), 0),
+            // The second deletion, while the check waits.
+            (Some(second), 0),
+            (Some(second), 0),
             (None, 0),
         ]
         .into(),
@@ -2176,15 +2192,39 @@ async fn test_pause_of_a_deletion_confirmed_during_the_check_stays() {
     let first = backups.deletion_plan().await.unwrap().expect("the first backup");
     assert_eq!(backups.delete_as_planned(&first).await.unwrap(), BackupDeletion::Deleted);
 
-    let second = async {
+    let deletion = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let plan = backups.deletion_plan().await.unwrap().expect("the second backup");
-        assert_eq!(plan.version, "2");
+        assert_eq!(plan.version, second);
         assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::Deleted);
     };
-    let (paused, ()) = tokio::join!(backups.deleted_here(), second);
+    let (paused, ()) = tokio::join!(backups.deleted_here(), deletion);
     assert!(paused.unwrap(), "the second deletion pauses making a backup");
     assert!(backups.deleted_here().await.unwrap(), "its pause stays");
+}
+
+/// Changed for Dirac: from the moment the user confirms the deletion of the
+/// backup in use, it gets no more room keys from this device, also when the
+/// delete itself fails and the homeserver still serves it: the device stops
+/// using it before the delete goes out, and does not take it up again from
+/// its key.
+#[async_test]
+async fn test_a_backup_being_deleted_gets_no_more_keys() {
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    enable(user_id, &client, &server, true).await;
+    let backups = client.encryption().backups();
+    assert!(backups.are_enabled().await);
+    let served = serve_backups(&client, &server).await;
+    *served.lock().unwrap() = [Served::Ours("1")].into();
+    mock_delete_backup(&server, 500).await;
+    let plan = backups.deletion_plan().await.unwrap().unwrap();
+
+    backups.delete_as_planned(&plan).await.unwrap_err();
+    assert!(!backups.are_enabled().await, "the version being deleted is no longer used");
+    // Following the server, which still serves it, with its key at hand.
+    backups.follow_server().await.unwrap();
+    assert!(!backups.are_enabled().await, "not taken up again");
 }
 
 /// Changed for Dirac: the server has no key backup.

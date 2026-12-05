@@ -52,6 +52,7 @@ use ruma::{
     },
     serde::Raw,
 };
+use serde::{Deserialize, Serialize};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Span, error, info, instrument, trace, warn};
 use zeroize::Zeroize as _;
@@ -1083,6 +1084,7 @@ impl Backups {
     ) -> Result<(), Error> {
         trace!("Uploading some room keys");
 
+        let failed_version = request.version.clone();
         let add_backup_keys = add_backup_keys::v3::Request::new(request.version, request.rooms);
 
         match self.client.send(add_backup_keys).await {
@@ -1105,9 +1107,14 @@ impl Backups {
                 Ok(())
             }
             Err(error) => {
+                let still_in_use = olm_machine.backup_machine().backup_version().await.as_deref()
+                    == Some(failed_version.as_str());
                 if let Some(kind) = error.client_api_error_kind() {
                     match kind {
-                        ErrorKind::NotFound => {
+                        // Changed for Dirac: only if the version that failed is
+                        // still the one in use: an upload to an older one,
+                        // answered late, leaves a backup set up since alone.
+                        ErrorKind::NotFound if still_in_use => {
                             warn!(
                                 "No backup found on the server, the backup likely got deleted, \
                                  disabling backups."
@@ -1115,7 +1122,7 @@ impl Backups {
 
                             self.handle_deleted_backup_version(olm_machine).await?;
                         }
-                        ErrorKind::WrongRoomKeysVersion(wrong_version) => {
+                        ErrorKind::WrongRoomKeysVersion(wrong_version) if still_in_use => {
                             warn!(
                                 new_version = wrong_version.current_version,
                                 "A new backup version was found on the server, disabling backups."
@@ -1150,6 +1157,15 @@ impl Backups {
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
         while let Some((request_id, request)) = olm_machine.backup_machine().backup().await? {
+            // Changed for Dirac: a version whose deletion the user asked for
+            // gets no more room keys from this device, however it came to be
+            // in use again, see `delete_as_planned()`.
+            if paused_version(olm_machine).await?.as_deref() == Some(request.version.as_str()) {
+                info!(version = request.version, "Not uploading to a backup deleted here");
+                olm_machine.backup_machine().disable_backup().await?;
+                self.set_state(BackupState::Unknown);
+                break;
+            }
             self.send_backup_request(olm_machine, &request_id, request).await?;
         }
 
@@ -1242,6 +1258,17 @@ impl Backups {
                 // caller using the return value that backups are enabled.
                 Ok(true)
             } else if decryption_key.backup_key_matches(&backup_info) {
+                // Changed for Dirac: a version whose deletion the user asked
+                // for here is not used again; using another one ends the
+                // pause, as one served does, see `deleted_here()`.
+                match paused_version(olm_machine).await? {
+                    Some(paused) if paused == current_version.version => {
+                        info!("Not using the backup that was deleted from this device");
+                        return Ok(false);
+                    }
+                    Some(_) => olm_machine.store().remove_custom_value(BACKUP_DELETED_HERE).await?,
+                    None => {}
+                }
                 info!(
                     "We have found the correct backup recovery key. Storing the backup recovery \
                      key and enabling backups."
@@ -1409,18 +1436,20 @@ impl Backups {
         }
 
         // Noted first: a device that stops after the delete went out makes
-        // no new backup either.
+        // no new backup either. Each deletion's pause is its own.
         olm_machine
             .store()
-            .set_custom_value(BACKUP_DELETED_HERE, plan.version.as_bytes().to_vec())
+            .set_custom_value(BACKUP_DELETED_HERE, DeletionMarker::new(&plan.version))
             .await?;
-        info!(version = plan.version, "Deleting the backup the user confirmed");
-        self.delete_backup_from_server(plan.version.clone()).await?;
-
+        // From now on the version gets no more room keys from this device,
+        // whatever becomes of the delete: an upload under way that answers
+        // later does not start it again, see `backup_room_keys()`.
         let backup_machine = olm_machine.backup_machine();
         if backup_machine.backup_version().await.as_deref() == Some(plan.version.as_str()) {
             self.handle_deleted_backup_version(olm_machine).await?;
         }
+        info!(version = plan.version, "Deleting the backup the user confirmed");
+        self.delete_backup_from_server(plan.version.clone()).await?;
         Ok(BackupDeletion::Deleted)
     }
 
@@ -1441,7 +1470,7 @@ impl Backups {
         };
         let Some(deleted) = deleted else { return Ok(false) };
         let Some(current) = self.get_current_version().await? else { return Ok(true) };
-        if current.version.as_bytes() == deleted.as_slice() {
+        if current.version == DeletionMarker::version_of(&deleted) {
             return Ok(true);
         }
         // Under the lock every deletion notes its pause under, see
@@ -1488,6 +1517,14 @@ impl Backups {
                 && let Ok(info) = current.algorithm.deserialize_as::<RoomKeyBackupInfo>()
                 && key.backup_key_matches(&info)
             {
+                // Changed for Dirac: see `maybe_enable_backups()`.
+                match paused_version(olm_machine).await? {
+                    Some(paused) if paused == current.version => {
+                        return Ok(HeldBackup::NotHeld);
+                    }
+                    Some(_) => olm_machine.store().remove_custom_value(BACKUP_DELETED_HERE).await?,
+                    None => {}
+                }
                 info!(version = current.version, "Using the server's backup again");
                 backup_machine.disable_backup().await?;
                 let backup_key = key.megolm_v1_public_key();
@@ -1598,22 +1635,21 @@ impl Backups {
 
         // Changed for Dirac: the backup deleted from this device is not taken
         // up again from the store, see `delete_as_planned()`.
-        let deleted = olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?;
+        let deleted = paused_version(olm_machine).await?;
         let stored = olm_machine.backup_machine().get_backup_keys().await?.backup_version;
-        let resumed =
-            if deleted.is_some() && deleted.as_deref() == stored.as_deref().map(str::as_bytes) {
-                info!("Not resuming the backup that was deleted from this device");
-                // The `OlmMachine` took it up from the store as it started.
-                let backup_machine = olm_machine.backup_machine();
-                if backup_machine.backup_version().await == stored {
-                    backup_machine.disable_backup().await?;
-                }
-                false
-            } else {
-                // Let us first check if we have a stored backup recovery key and a
-                // backup version.
-                self.resume_backup_from_stored_backup_key(olm_machine).await?
-            };
+        let resumed = if deleted.is_some() && deleted == stored {
+            info!("Not resuming the backup that was deleted from this device");
+            // The `OlmMachine` took it up from the store as it started.
+            let backup_machine = olm_machine.backup_machine();
+            if backup_machine.backup_version().await == stored {
+                backup_machine.disable_backup().await?;
+            }
+            false
+        } else {
+            // Let us first check if we have a stored backup recovery key and a
+            // backup version.
+            self.resume_backup_from_stored_backup_key(olm_machine).await?
+        };
         if !resumed {
             // We didn't manage to enable backups from a stored backup recovery
             // key, let us check our secret inbox. Perhaps we can find a valid
@@ -1769,8 +1805,44 @@ pub(crate) enum StoredBackupKey {
 const PENDING_BACKUP_KEY: &str = "dirac.pending_backup_key";
 
 /// Changed for Dirac: the crypto store's custom value that notes the version
-/// of a backup deleted from this device, see [`Backups::delete_as_planned()`].
+/// of a backup deleted from this device, see [`Backups::delete_as_planned()`]:
+/// a [`DeletionMarker`] as JSON, or, as earlier versions wrote it, the bare
+/// version.
 const BACKUP_DELETED_HERE: &str = "dirac.backup_deleted_here";
+
+/// Changed for Dirac: one deletion's pause, see [`BACKUP_DELETED_HERE`]. Each
+/// deletion writes one with an ID of its own, so that two deletions of the
+/// same version are told apart.
+#[derive(Serialize, Deserialize)]
+struct DeletionMarker {
+    version: String,
+    id: String,
+}
+
+impl DeletionMarker {
+    /// A new deletion's pause of `version`.
+    fn new(version: &str) -> Vec<u8> {
+        let id = TransactionId::new().to_string();
+        serde_json::to_vec(&Self { version: version.to_owned(), id })
+            .expect("a deletion marker serializes")
+    }
+
+    /// The version a stored pause is about.
+    fn version_of(stored: &[u8]) -> String {
+        serde_json::from_slice::<Self>(stored)
+            .map(|marker| marker.version)
+            .unwrap_or_else(|_| String::from_utf8_lossy(stored).into_owned())
+    }
+}
+
+/// Changed for Dirac: the version a deletion from this device pauses, if any.
+async fn paused_version(olm_machine: &OlmMachine) -> Result<Option<String>, Error> {
+    Ok(olm_machine
+        .store()
+        .get_custom_value(BACKUP_DELETED_HERE)
+        .await?
+        .map(|stored| DeletionMarker::version_of(&stored)))
+}
 
 /// Changed for Dirac: the homeserver's current key backup as one answer read
 /// it, see [`Backups::deletion_plan()`].
