@@ -9,6 +9,7 @@ mod joined;
 mod left;
 mod notification_mode;
 mod pinned_events;
+mod raw_send;
 mod redaction_targets;
 mod spaces;
 mod state_events;

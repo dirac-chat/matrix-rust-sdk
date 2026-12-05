@@ -405,7 +405,18 @@ async fn prepare_message_like_event<'a>(
         Span::current().record("is_room_encrypted", true);
         // Reactions are currently famously not encrypted, skip encrypting
         // them until they are.
-        if MessageLikeEventType::from(event_type) == MessageLikeEventType::Reaction {
+        //
+        // Changed for Dirac: nor are a redaction, which the spec has no
+        // encrypted form of and which the homeserver must see as one to apply
+        // it, or content that is already encrypted, which a second pass would
+        // wrap in another envelope its readers would not open. A raw event of
+        // either type goes out as given.
+        if matches!(
+            MessageLikeEventType::from(event_type),
+            MessageLikeEventType::Reaction
+                | MessageLikeEventType::RoomRedaction
+                | MessageLikeEventType::RoomEncrypted
+        ) {
             trace!("Sending plaintext event because of the event type.");
         } else {
             trace!(
