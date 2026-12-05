@@ -770,6 +770,21 @@ impl Store {
 
     /// Get the device data for the given [`UserId`] and [`DeviceId`].
     ///
+    /// _Note_: This method will include our own device which is always present
+    /// in the store.
+    ///
+    /// Changed for Dirac: only tests read a single device this way now.
+    #[cfg(test)]
+    pub(crate) async fn get_device_data(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+    ) -> Result<Option<DeviceData>> {
+        self.inner.store.get_device(user_id, device_id).await
+    }
+
+    /// Get the device data for the given [`UserId`] and [`DeviceId`].
+    ///
     /// _Note_: This method will **not** include our own device.
     ///
     /// Use this method if you need a list of recipients for a given user, since
