@@ -800,6 +800,21 @@ impl EventCacheInner {
     /// Handles a single set of room updates at once.
     #[instrument(skip(self, updates))]
     async fn handle_room_updates(&self, updates: RoomUpdates) -> Result<()> {
+        // Changed for Dirac: the store's cross-process lock is taken once for
+        // all the rooms of the response. Each room's state takes it again,
+        // which costs nothing while it is held; otherwise each room took and
+        // gave back the lease in the store, and a first sync of a hundred
+        // rooms spent much of its time there. A lock found dirty (another
+        // process had it) is not held, so that each room's state finds it
+        // dirty and reloads itself, as before.
+        let _held = match self.client.get() {
+            Some(client) => match client.event_cache_store().lock().await {
+                Ok(MappedCrossProcessLockState::Clean(guard)) => Some(guard),
+                Ok(MappedCrossProcessLockState::Dirty(_)) | Err(_) => None,
+            },
+            None => None,
+        };
+
         // NOTE: We tried to make this concurrent at some point, but it turned
         // out to be a performance regression, even for large sync updates.
         // Lacking time to investigate, this code remains sequential for now.

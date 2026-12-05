@@ -1257,6 +1257,62 @@ mod tests {
         assert!(calls.leases > 0, "{calls:?}");
     }
 
+    /// The event cache takes the store's cross-process lock once for all the
+    /// rooms of a response, not once per room: on the web each taking is a
+    /// transaction in the store, and a first sync has a hundred rooms.
+    #[async_test]
+    async fn test_a_first_sync_of_many_rooms_takes_the_event_cache_lease_once() {
+        use matrix_sdk_base::{
+            event_cache::store::ControlledMemoryStore,
+            store::{MemoryStore, StoreConfig},
+        };
+        use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
+
+        let lock_config = CrossProcessLockConfig::multi_process("hodor");
+        let event_cache_store = ControlledMemoryStore::new();
+        let client = MockClientBuilder::new(None)
+            .on_builder({
+                let event_cache_store = event_cache_store.clone();
+                move |builder| {
+                    builder
+                        .store_config(
+                            StoreConfig::new(lock_config.clone())
+                                .state_store(std::sync::Arc::new(MemoryStore::new()))
+                                .event_cache_store(event_cache_store),
+                        )
+                        .cross_process_store_config(lock_config)
+                }
+            })
+            .build()
+            .await;
+        let before = event_cache_store.calls_to("try_take_leased_lock");
+
+        let alice = user_id!("@alice:e.uk");
+        let mut response = http::Response::new("5".to_owned());
+        for index in 0..8 {
+            let room_id = ruma::OwnedRoomId::try_from(format!("!r{index}:e.uk")).unwrap();
+            let event_id = ruma::OwnedEventId::try_from(format!("$e{index}:e.uk")).unwrap();
+            let f = EventFactory::new().room(&room_id).sender(alice);
+            let room = assign!(http::response::Room::new(), {
+                timeline: vec![f.text_msg("hello").event_id(&event_id).into_raw_sync()],
+            });
+            response.rooms.insert(room_id, room);
+        }
+        client
+            .process_sliding_sync_test_helper(&response, &RequestedRequiredStates::default())
+            .await
+            .unwrap();
+
+        let leases = event_cache_store.calls_to("try_take_leased_lock") - before;
+        assert_eq!(leases, 1, "the lease of the store is taken once for the eight rooms");
+        for index in 0..8 {
+            let room_id = ruma::OwnedRoomId::try_from(format!("!r{index}:e.uk")).unwrap();
+            let (room_event_cache, _drop_handles) =
+                client.event_cache().unwrap().room(&room_id).await.unwrap();
+            assert_eq!(room_event_cache.events().await.unwrap().len(), 1);
+        }
+    }
+
     /// A single process without the statement: no lease, and otherwise the
     /// reads of upstream, since another client of the same process could
     /// still write the stores.
