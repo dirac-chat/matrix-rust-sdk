@@ -164,7 +164,9 @@ pub(crate) mod homeserver_capabilities;
 pub(crate) mod thread_subscriptions;
 
 pub use self::builder::{ClientBuildError, ClientBuilder, sanitize_server_name};
-pub(crate) use self::encryption_guards::{EncryptionGuards, Protection, wall_clock_ms};
+pub(crate) use self::encryption_guards::{
+    EncryptionGuards, Protection, refers_to_unencrypted_media, wall_clock_ms,
+};
 pub use self::encryption_guards::{
     EncryptionHold, EncryptionWriteGuard, encryption_write_refused,
     initial_state_turns_encryption_on,

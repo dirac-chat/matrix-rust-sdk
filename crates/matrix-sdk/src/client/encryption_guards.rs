@@ -165,6 +165,31 @@ pub(crate) struct EncryptionGuards {
     deadlines: BTreeMap<OwnedRoomId, Instant>,
     /// By room, the lock its writes of its encryption take, one at a time.
     writes: BTreeMap<OwnedRoomId, std::sync::Arc<tokio::sync::Mutex<()>>>,
+    /// By room, how many plaintext requests were admitted by their dispatch
+    /// guard and are being handed over (see [`Client::admit_plain_dispatch`]).
+    in_flight: BTreeMap<OwnedRoomId, usize>,
+    /// Woken when a plaintext request ends its hand-over.
+    dispatched: std::sync::Arc<tokio::sync::Notify>,
+    /// Rooms whose state could not be read by the takeover of older
+    /// records: held until it can be, since it may hold their encryption.
+    pub(crate) unverified: BTreeSet<OwnedRoomId>,
+    /// The older list of rooms could not be read or taken over in whole:
+    /// every room is held until it is, since it may name any of them.
+    pub(crate) legacy_list_pending: bool,
+}
+
+impl EncryptionGuards {
+    /// Whether plaintext to the room is forbidden by what memory holds: it,
+    /// or a room it replaces, is required, or its record was not read yet.
+    fn plain_blocked(&self, room_id: &RoomId, predecessors: &[OwnedRoomId]) -> bool {
+        let blocks = |room_id: &RoomId| {
+            self.rooms
+                .get(room_id)
+                .filter(|kept| kept.stored || kept.protection.required)
+                .is_none_or(|kept| kept.protection.required)
+        };
+        blocks(room_id) || predecessors.iter().any(|predecessor| blocks(predecessor))
+    }
 }
 
 const LEGACY_LIST_KEY: &[u8] = b"dirac.expected_room_encryption";
@@ -245,12 +270,23 @@ impl Client {
             // room whose state holds an encryption event in any form must
             // be encrypted: older versions kept a redacted or unusable one
             // out of the room's info.
+            let mut unverified = BTreeSet::new();
             for room in self.rooms() {
                 let room_id = room.room_id();
-                let in_state = matches!(
-                    store.get_state_event(room_id, StateEventType::RoomEncryption, "").await,
-                    Ok(Some(_))
-                );
+                // A state that cannot be read is not a state without an
+                // encryption event: the room is held until it can be read.
+                let in_state = match store
+                    .get_state_event(room_id, StateEventType::RoomEncryption, "")
+                    .await
+                {
+                    Ok(event) => event.is_some(),
+                    Err(error) => {
+                        warn!(%room_id, %error, "could not read the room's state");
+                        unverified.insert(room_id.to_owned());
+                        complete = false;
+                        false
+                    }
+                };
                 if let Err(error) = self.load_protection(room_id).await {
                     warn!(%room_id, %error, "could not take over the room's encryption record");
                     complete = false;
@@ -265,7 +301,17 @@ impl Client {
             }
             // The older list goes once each room it names has its record;
             // each room it names that can be read counts, whatever the others.
-            if let Some(value) = store.get_custom_value(LEGACY_LIST_KEY).await? {
+            let mut legacy_list_pending = false;
+            let legacy = match store.get_custom_value(LEGACY_LIST_KEY).await {
+                Ok(legacy) => legacy,
+                Err(error) => {
+                    warn!(%error, "could not read the older list of encrypted rooms");
+                    legacy_list_pending = true;
+                    complete = false;
+                    None
+                }
+            };
+            if let Some(value) = legacy {
                 match serde_json::from_slice::<Vec<Value>>(&value) {
                     Ok(items) => {
                         let mut kept = true;
@@ -286,9 +332,10 @@ impl Client {
                                 kept = false;
                             }
                         }
-                        if kept {
-                            store.remove_custom_value(LEGACY_LIST_KEY).await?;
-                        } else {
+                        let removed =
+                            kept && store.remove_custom_value(LEGACY_LIST_KEY).await.is_ok();
+                        if !removed {
+                            legacy_list_pending = !kept;
                             complete = false;
                         }
                     }
@@ -338,6 +385,10 @@ impl Client {
             if store.remove_custom_value(LEGACY_CREATES_KEY).await.is_err() {
                 complete = false;
             }
+            self.with_encryption_guards(|guards| {
+                guards.unverified = unverified;
+                guards.legacy_list_pending = legacy_list_pending;
+            });
             if !complete {
                 return Err(StoreError::Backend(
                     "the older encryption records were not all taken over".into(),
@@ -346,7 +397,11 @@ impl Client {
             }
             store.set_custom_value(CONVERTED_KEY, vec![CONVERTED]).await?;
         }
-        self.with_encryption_guards(|guards| guards.converted = true);
+        self.with_encryption_guards(|guards| {
+            guards.converted = true;
+            guards.unverified.clear();
+            guards.legacy_list_pending = false;
+        });
         Ok(())
     }
 
@@ -403,10 +458,21 @@ impl Client {
         }
         self.encryption_store_fails()?;
         let value = self.state_store().get_custom_value(&room_key(room_id)).await?;
-        let (read, rewrite) = match value {
+        let (mut read, rewrite) = match value {
             Some(value) => decode(room_id, &value),
             None => (Protection::default(), false),
         };
+        // The mark the store writes when it removes a room seen encrypted
+        // (its own key, see `room_required_key`): required, whatever this
+        // record says.
+        if self
+            .state_store()
+            .get_custom_value(&matrix_sdk_base::store::room_required_key(room_id))
+            .await?
+            .is_some()
+        {
+            read.required = true;
+        }
         let changed = self
             .with_encryption_guards(|guards| {
                 let kept = guards.rooms.entry(room_id.to_owned()).or_insert(Kept {
@@ -517,6 +583,15 @@ impl Client {
         if let Err(error) = self.convert_encryption_records().await {
             warn!(%error, "could not take over the older encryption records in whole");
         }
+        // What the takeover could not read may hold this room's encryption.
+        if self
+            .with_encryption_guards(|guards| {
+                guards.legacy_list_pending || guards.unverified.contains(room_id)
+            })
+            .unwrap_or(true)
+        {
+            return Err(Error::EncryptionHeld(EncryptionHold::Storage));
+        }
         self.load_protection(room_id).await.map_err(held)?;
         let unstored: Vec<OwnedRoomId> = self
             .with_encryption_guards(|guards| {
@@ -552,9 +627,105 @@ impl Client {
     /// could not keep it, which is tried again before each send.
     pub async fn require_room_encryption(&self, room_id: &RoomId) -> Result<()> {
         self.change_protection(room_id, |protection| protection.required = true);
+        // A plaintext request admitted before this is handed over first.
+        self.plain_dispatches_ended(room_id).await;
         let _store = self.locks().encryption_guards_store.lock().await;
         self.load_protection(room_id).await?;
         self.store_protection(room_id).await
+    }
+
+    /// Changed for Dirac: admits one plaintext request to the room right
+    /// before it is handed to the transport, under the same lock as every
+    /// requirement this client sets: unless the room (or one of
+    /// `predecessors`) is required, not read yet, or `seen` encrypted, it is
+    /// counted as being handed over until the returned ticket is dropped.
+    /// A requirement set meanwhile waits for it
+    /// ([`Client::require_room_encryption`],
+    /// [`Client::begin_encryption_write`]): the hand-over sees the
+    /// requirement, or the requirement waits for the hand-over, never
+    /// neither.
+    pub(crate) fn admit_plain_dispatch(
+        &self,
+        room_id: &RoomId,
+        predecessors: &[OwnedRoomId],
+        seen: bool,
+    ) -> Option<crate::http_client::DispatchTicket> {
+        let dispatched = self
+            .with_encryption_guards(|guards| {
+                if seen || guards.plain_blocked(room_id, predecessors) {
+                    return None;
+                }
+                *guards.in_flight.entry(room_id.to_owned()).or_default() += 1;
+                Some(guards.dispatched.clone())
+            })
+            .flatten()?;
+        let client = self.clone();
+        let room_id = room_id.to_owned();
+        Some(crate::http_client::DispatchTicket::new(move || {
+            client.with_encryption_guards(|guards| {
+                if let Some(count) = guards.in_flight.get_mut(&room_id) {
+                    *count -= 1;
+                    if *count == 0 {
+                        guards.in_flight.remove(&room_id);
+                    }
+                }
+            });
+            dispatched.notify_waiters();
+        }))
+    }
+
+    /// Changed for Dirac: whether memory forbids plaintext to the room now
+    /// (see [`Client::admit_plain_dispatch`]), without admitting anything.
+    pub(crate) fn plain_blocked_now(&self, room_id: &RoomId, predecessors: &[OwnedRoomId]) -> bool {
+        self.with_encryption_guards(|guards| guards.plain_blocked(room_id, predecessors))
+            .unwrap_or(true)
+    }
+
+    /// Waits until no plaintext request admitted to the room is being
+    /// handed over.
+    async fn plain_dispatches_ended(&self, room_id: &RoomId) {
+        loop {
+            let Some((busy, dispatched)) = self.with_encryption_guards(|guards| {
+                (guards.in_flight.contains_key(room_id), guards.dispatched.clone())
+            }) else {
+                return;
+            };
+            if !busy {
+                return;
+            }
+            let ended = dispatched.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if !self
+                .with_encryption_guards(|guards| guards.in_flight.contains_key(room_id))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    /// Changed for Dirac: makes every room that replaces a room that must be
+    /// encrypted (see [`crate::Room::known_predecessors`]) required itself,
+    /// durably: once written there, the requirement no longer depends on the
+    /// chain of rooms staying known (a removed room in the middle, a chain
+    /// longer than its walk). Called when links may have been learned: after
+    /// a sync response, after an upgrade.
+    pub async fn propagate_encryption_requirements(&self) -> Result<()> {
+        for room in self.rooms() {
+            if self.with_encryption_guards(|guards| {
+                guards.rooms.get(room.room_id()).is_some_and(|kept| kept.protection.required)
+            }) == Some(true)
+                || room.known_predecessors().is_empty()
+            {
+                continue;
+            }
+            if room.must_never_get_plaintext().await? {
+                self.require_room_encryption(room.room_id()).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Changed for Dirac: whether the room must never get plaintext from this
@@ -641,8 +812,10 @@ impl Client {
         content: Value,
     ) -> Result<EncryptionWriteGuard> {
         let turn = self.encryption_write_turn(room_id).await;
-        // Required at once, whatever the store says: the user asked.
+        // Required at once, whatever the store says: the user asked. A
+        // plaintext request admitted before this is handed over first.
         self.change_protection(room_id, |protection| protection.required = true);
+        self.plain_dispatches_ended(room_id).await;
         let _store = self.locks().encryption_guards_store.lock().await;
         self.load_protection(room_id).await?;
         self.change_protection(room_id, |protection| {
@@ -717,82 +890,22 @@ impl Client {
     }
 }
 
-/// How many of the files a room had uploaded unencrypted are remembered.
-const PLAIN_UPLOADS_KEPT: usize = 256;
-
-fn plain_uploads_key(room_id: &RoomId) -> Vec<u8> {
-    [b"dirac.plain_uploads.".as_slice(), room_id.as_bytes()].concat()
-}
-
-/// The `mxc://` addresses an event's content refers to as media.
-fn media_addresses(value: &Value, found: &mut Vec<String>) {
+/// Changed for Dirac: whether an event's content refers to unencrypted media
+/// (a `url` or `thumbnail_url` holding an `mxc://` address, outside the
+/// `file` and `thumbnail_file` objects of encrypted media), for an event
+/// whose upload status is not known (see
+/// [`matrix_sdk_base::store::LocalMediaStatus::Unknown`]).
+pub(crate) fn refers_to_unencrypted_media(value: &Value) -> bool {
     match value {
-        Value::Object(object) => {
-            for (key, value) in object {
-                match value {
-                    Value::String(address)
-                        if (key == "url" || key == "thumbnail_url")
-                            && address.starts_with("mxc://") =>
-                    {
-                        found.push(address.clone())
-                    }
-                    other => media_addresses(other, found),
-                }
+        Value::Object(object) => object.iter().any(|(key, value)| match value {
+            Value::String(address) => {
+                (key == "url" || key == "thumbnail_url") && address.starts_with("mxc://")
             }
-        }
-        Value::Array(items) => items.iter().for_each(|item| media_addresses(item, found)),
-        _ => {}
-    }
-}
-
-impl Client {
-    /// Changed for Dirac: remembers that this client uploaded `address`
-    /// unencrypted for the room, so that it is never published in an event
-    /// that must be encrypted (see [`Client::refers_to_plain_upload`]).
-    pub(crate) async fn record_plain_upload(&self, room_id: &RoomId, address: &str) {
-        let key = plain_uploads_key(room_id);
-        let store = self.state_store();
-        let _store = self.locks().encryption_guards_store.lock().await;
-        let mut kept: Vec<String> = match store.get_custom_value(&key).await {
-            Ok(Some(value)) => serde_json::from_slice(&value).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        kept.retain(|kept| kept != address);
-        kept.push(address.to_owned());
-        let excess = kept.len().saturating_sub(PLAIN_UPLOADS_KEPT);
-        kept.drain(..excess);
-        if let Ok(value) = serde_json::to_vec(&kept)
-            && let Err(error) = store.set_custom_value(&key, value).await
-        {
-            warn!(%room_id, %error, "could not remember a file uploaded unencrypted");
-        }
-    }
-
-    /// Changed for Dirac: whether `content` refers to a file this client
-    /// uploaded unencrypted for the room (see
-    /// [`Client::record_plain_upload`]). Media from elsewhere, such as a
-    /// forwarded file, does not count.
-    /// Fails with [`EncryptionHold::Storage`] when the store cannot tell.
-    pub(crate) async fn refers_to_plain_upload(
-        &self,
-        room_id: &RoomId,
-        content: &Value,
-    ) -> Result<bool> {
-        let mut addresses = Vec::new();
-        media_addresses(content, &mut addresses);
-        if addresses.is_empty() {
-            return Ok(false);
-        }
-        let kept: Vec<String> = match self
-            .state_store()
-            .get_custom_value(&plain_uploads_key(room_id))
-            .await
-            .map_err(|_| Error::EncryptionHeld(EncryptionHold::Storage))?
-        {
-            Some(value) => serde_json::from_slice(&value).unwrap_or_default(),
-            None => Vec::new(),
-        };
-        Ok(addresses.iter().any(|address| kept.contains(address)))
+            _ if key == "file" || key == "thumbnail_file" => false,
+            other => refers_to_unencrypted_media(other),
+        }),
+        Value::Array(items) => items.iter().any(refers_to_unencrypted_media),
+        _ => false,
     }
 }
 

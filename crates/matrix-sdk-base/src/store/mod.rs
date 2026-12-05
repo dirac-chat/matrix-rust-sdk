@@ -98,12 +98,19 @@ pub use self::send_queue::{AccumulatedSentMediaInfo, FinishGalleryItemInfo};
 pub fn room_protection_key(room_id: &RoomId) -> Vec<u8> {
     [b"dirac.room_encryption.".as_slice(), room_id.as_bytes()].concat()
 }
+
+/// Changed for Dirac: the key of the mark that a room seen encrypted here was
+/// removed from this store: it must stay encrypted. Written only when a room
+/// is removed, never changed or removed.
+pub fn room_required_key(room_id: &RoomId) -> Vec<u8> {
+    [b"dirac.room_required.".as_slice(), room_id.as_bytes()].concat()
+}
 pub use self::{
     memory_store::MemoryStore,
     send_queue::{
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, EncryptionHold,
-        FinishUploadThumbnailInfo, QueueWedgeError, QueuedRequest, QueuedRequestKind,
-        SentMediaInfo, SentRequestKey, SerializableEventContent,
+        FinishUploadThumbnailInfo, LocalMediaStatus, QueueWedgeError, QueuedRequest,
+        QueuedRequestKind, SentMediaInfo, SentRequestKey, SerializableEventContent,
     },
     traits::{
         ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent, DraftThumbnail,
@@ -481,27 +488,12 @@ impl BaseStateStore {
         Ok(())
     }
 
-    /// Changed for Dirac: writes that the room must be encrypted into its
-    /// record (see [`room_protection_key`]), keeping what else it says. A
-    /// record of an older form, or one that cannot be read, already means
-    /// so, and is left as it is.
+    /// Changed for Dirac: writes that the room must be encrypted, as a mark
+    /// of its own (see [`room_required_key`]) that only this store writes and
+    /// nothing removes: the record `matrix_sdk`'s encryption guards keep is
+    /// theirs alone, so the two writers never overwrite each other.
     async fn keep_encryption_required(&self, room_id: &RoomId) -> Result<()> {
-        let key = room_protection_key(room_id);
-        let record = match self.inner.get_custom_value(&key).await? {
-            None => serde_json::json!({ "v": 2, "required": true }),
-            Some(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                Ok(serde_json::Value::Object(mut record)) if record.get("v") == Some(&2.into()) => {
-                    if record.get("required") == Some(&true.into()) {
-                        return Ok(());
-                    }
-                    record.insert("required".to_owned(), true.into());
-                    serde_json::Value::Object(record)
-                }
-                _ => return Ok(()),
-            },
-        };
-        let bytes = serde_json::to_vec(&record).map_err(StoreError::Json)?;
-        self.inner.set_custom_value(&key, bytes).await?;
+        self.inner.set_custom_value(&room_required_key(room_id), vec![1]).await?;
         Ok(())
     }
 

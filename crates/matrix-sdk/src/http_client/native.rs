@@ -353,9 +353,10 @@ pub(super) async fn execute_request(
 
     // Changed for Dirac: the last check before the body is handed to the
     // transport, after every wait above (see `DispatchGuard`).
-    if guard.is_some_and(|guard| !guard()) {
-        return Err(HttpError::DispatchRefused);
-    }
+    let _admitted = match guard {
+        Some(guard) => Some(guard().ok_or(HttpError::DispatchRefused)?),
+        None => None,
+    };
     let response = client.execute(request).await?;
     Ok(response_to_http_response(response).await?)
 }

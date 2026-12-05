@@ -52,14 +52,46 @@ pub use native::HttpSettings;
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Changed for Dirac: decides, synchronously and right before a request's
-/// body is handed to the transport, whether it may still go; `false` refuses
-/// it with [`HttpError::DispatchRefused`] (see
+/// body is handed to the transport, whether it may still go; `None` refuses
+/// it with [`HttpError::DispatchRefused`], and the ticket it returns is held
+/// until the request ended (see
 /// [`crate::client::futures::SendRequest::with_dispatch_guard`]).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) type DispatchGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+pub(crate) type DispatchGuard = Arc<dyn Fn() -> Option<DispatchTicket> + Send + Sync>;
 /// Changed for Dirac: see the other definition; the web runs on one thread.
 #[cfg(target_family = "wasm")]
-pub(crate) type DispatchGuard = Arc<dyn Fn() -> bool>;
+pub(crate) type DispatchGuard = Arc<dyn Fn() -> Option<DispatchTicket>>;
+
+/// Changed for Dirac: held while a request its [`DispatchGuard`] admitted is
+/// being handed over; what the guard counted ends when it is dropped.
+pub(crate) struct DispatchTicket(Option<TicketEnd>);
+
+#[cfg(not(target_family = "wasm"))]
+type TicketEnd = Box<dyn FnOnce() + Send>;
+/// Changed for Dirac: the web runs on one thread, and the client is not
+/// `Send` there.
+#[cfg(target_family = "wasm")]
+type TicketEnd = Box<dyn FnOnce()>;
+
+impl DispatchTicket {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn new(end: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(end)))
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn new(end: impl FnOnce() + 'static) -> Self {
+        Self(Some(Box::new(end)))
+    }
+}
+
+impl Drop for DispatchTicket {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            end();
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct MaybeSemaphore(Arc<Option<Semaphore>>);

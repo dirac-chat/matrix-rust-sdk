@@ -159,8 +159,8 @@ use matrix_sdk_base::{
     media::{MediaFormat, MediaRequestParameters, store::MediaStoreError},
     store::{
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore,
-        FinishUploadThumbnailInfo, QueueWedgeError, QueuedRequest, QueuedRequestKind,
-        SentMediaInfo, SentRequestKey, SerializableEventContent,
+        FinishUploadThumbnailInfo, LocalMediaStatus, QueueWedgeError, QueuedRequest,
+        QueuedRequestKind, SentMediaInfo, SentRequestKey, SerializableEventContent,
     },
     task_monitor::BackgroundTaskHandle,
 };
@@ -889,6 +889,7 @@ impl RoomSendQueue {
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
             transaction_id: None,
+            local_media: LocalMediaStatus::NotUploaded,
         }
     }
 
@@ -898,6 +899,7 @@ impl RoomSendQueue {
         content: SerializableEventContent,
         #[cfg(feature = "unstable-msc4354")] sticky_duration: Option<StickyDurationMs>,
         transaction_id: Option<OwnedTransactionId>,
+        local_media: LocalMediaStatus,
     ) -> Result<SendHandle, RoomSendQueueError> {
         let Some(room) = self.inner.room.get() else {
             return Err(RoomSendQueueError::RoomDisappeared);
@@ -910,6 +912,7 @@ impl RoomSendQueue {
             content: content.clone(),
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
+            local_media,
         };
 
         let created_at = MilliSecondsSinceUnixEpoch::now();
@@ -1500,13 +1503,15 @@ impl RoomSendQueue {
                 content,
                 #[cfg(feature = "unstable-msc4354")]
                 sticky_duration,
+                local_media,
             } => {
                 let (event, event_type) = content.into_raw();
 
                 let future = room
                     .send_raw(&event_type, &event)
                     .with_transaction_id(&request.transaction_id)
-                    .with_request_config(RequestConfig::short_retry());
+                    .with_request_config(RequestConfig::short_retry())
+                    .with_local_media(local_media);
 
                 #[cfg(feature = "unstable-msc4354")]
                 let future = match sticky_duration {
@@ -1598,9 +1603,6 @@ impl RoomSendQueue {
                             req = req.with_send_progress_observable(progress);
                         }
                         let res = req.await?;
-                        room.client
-                            .record_plain_upload(room.room_id(), res.content_uri.as_str())
-                            .await;
 
                         MediaSource::Plain(res.content_uri)
                     };
@@ -2528,6 +2530,7 @@ impl QueueStorage {
             content: serializable,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: self.sticky_duration_of(store, transaction_id).await?,
+            local_media: self.local_media_of(store, transaction_id).await?,
         };
 
         let edited =
@@ -2555,6 +2558,25 @@ impl QueueStorage {
             });
 
         Ok(sticky_duration)
+    }
+
+    /// Changed for Dirac: what the media of the queued event went up as, kept
+    /// through an edit of it.
+    async fn local_media_of(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+    ) -> Result<LocalMediaStatus, RoomSendQueueStorageError> {
+        Ok(store
+            .load_send_queue_requests(&self.room_id)
+            .await?
+            .into_iter()
+            .find(|request| request.transaction_id == *transaction_id)
+            .and_then(|request| match request.kind {
+                QueuedRequestKind::Event { local_media, .. } => Some(local_media),
+                _ => None,
+            })
+            .unwrap_or(LocalMediaStatus::Unknown))
     }
 
     /// Push requests (and dependents) to upload a media.
@@ -3271,6 +3293,7 @@ impl QueueStorage {
                         sticky_duration: self
                             .sticky_duration_of(store, parent_transaction_id)
                             .await?,
+                        local_media: self.local_media_of(store, parent_transaction_id).await?,
                     };
 
                     let edited = store
@@ -3856,6 +3879,9 @@ impl<'a> IntoFuture for SendEvent<'a> {
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                     None,
+                    // Built here from content: nothing in it was uploaded by
+                    // this queue (forwarded media is not concerned).
+                    LocalMediaStatus::NotUploaded,
                 )
                 .await
         })
@@ -3870,9 +3896,18 @@ pub struct SendRawEvent<'a> {
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
     transaction_id: Option<OwnedTransactionId>,
+    local_media: LocalMediaStatus,
 }
 
 impl SendRawEvent<'_> {
+    /// Changed for Dirac: says what the media the event refers to went up
+    /// as, when the caller uploaded it (see [`LocalMediaStatus`]); by
+    /// default the event refers to no media the caller uploaded.
+    pub fn with_local_media(mut self, local_media: LocalMediaStatus) -> Self {
+        self.local_media = local_media;
+        self
+    }
+
     /// Queue the event under the given transaction id instead of a new one.
     ///
     /// The caller can then tell, after a restart, whether it queued the event
@@ -3906,6 +3941,7 @@ impl<'a> IntoFuture for SendRawEvent<'a> {
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                     self.transaction_id,
+                    self.local_media,
                 )
                 .await
         })

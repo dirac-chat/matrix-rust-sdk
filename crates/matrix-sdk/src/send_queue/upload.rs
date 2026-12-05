@@ -26,7 +26,8 @@ use matrix_sdk_base::{
     },
     store::{
         ChildTransactionId, DependentQueuedRequestKind, FinishUploadThumbnailInfo,
-        QueuedRequestKind, SentMediaInfo, SentRequestKey, SerializableEventContent,
+        LocalMediaStatus, QueuedRequestKind, SentMediaInfo, SentRequestKey,
+        SerializableEventContent,
     },
 };
 #[cfg(feature = "unstable-msc4274")]
@@ -872,6 +873,11 @@ impl QueueStorage {
 
         update_media_cache_keys_after_upload(client, &file_upload_txn, thumbnail_info, &sent_media)
             .await?;
+        // Changed for Dirac: what the file and its thumbnail went up as goes
+        // with the event until it is sent.
+        let clear = matches!(sent_media.file, MediaSource::Plain(_))
+            || matches!(sent_media.thumbnail, Some(MediaSource::Plain(_)));
+        let local_media = if clear { LocalMediaStatus::Clear } else { LocalMediaStatus::Encrypted };
         update_media_event_after_upload(&mut local_echo, sent_media);
 
         let new_content = merge_extra_content(
@@ -895,7 +901,12 @@ impl QueueStorage {
                 &self.room_id,
                 event_txn,
                 MilliSecondsSinceUnixEpoch::now(),
-                new_content.into(),
+                QueuedRequestKind::Event {
+                    content: new_content,
+                    #[cfg(feature = "unstable-msc4354")]
+                    sticky_duration: None,
+                    local_media,
+                },
                 Self::HIGH_PRIORITY,
             )
             .await
@@ -976,7 +987,15 @@ impl QueueStorage {
                 &self.room_id,
                 event_txn,
                 MilliSecondsSinceUnixEpoch::now(),
-                new_content.into(),
+                QueuedRequestKind::Event {
+                    content: new_content,
+                    #[cfg(feature = "unstable-msc4354")]
+                    sticky_duration: None,
+                    // Changed for Dirac: not tracked item by item; an event
+                    // that must go encrypted and refers to clear media is
+                    // not sent (see `LocalMediaStatus::Unknown`).
+                    local_media: LocalMediaStatus::Unknown,
+                },
                 Self::HIGH_PRIORITY,
             )
             .await

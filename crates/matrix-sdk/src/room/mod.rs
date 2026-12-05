@@ -1179,6 +1179,19 @@ impl Room {
             {
                 targets_of_json(event.json(), &rules, &mut targets);
             }
+            // Changed for Dirac: an encryption event the answer holds, also
+            // in its state list, requires encryption at once (see
+            // `Room::observe_encryption_events`).
+            self.observe_encryption_events(
+                response
+                    .event
+                    .iter()
+                    .chain(&response.events_before)
+                    .chain(&response.events_after)
+                    .map(|event| event.json())
+                    .chain(response.state.iter().map(|event| event.json())),
+            )
+            .await;
 
             let push_ctx = self.push_context().await?;
             let push_ctx = push_ctx.as_ref();
@@ -1320,9 +1333,13 @@ impl Room {
                 return self.encrypted_or_held(&protection).await;
             }
             let deadline = self.settle_deadline(&protection).await;
+            let predecessors = self.known_predecessors();
             let asked = Instant::now();
             match self.read_encryption_state().await {
                 Ok(true) => return self.encrypted_or_held(&protection).await,
+                // A room this one replaces became known while the question
+                // was on its way: decided again, with its record read.
+                Ok(false) if self.known_predecessors() != predecessors => continue,
                 Ok(false) => {
                     if let Some(deadline) = deadline
                         && asked < deadline
@@ -1391,13 +1408,22 @@ impl Room {
         Ok(self.replaces_an_encrypted_room_now())
     }
 
+    /// Changed for Dirac: whether this room must never get plaintext from this
+    /// client, reading what the store keeps of it and of the rooms it
+    /// replaces: its record requires it, it was seen encrypted, or a room it
+    /// replaces must be encrypted. Fails if the store cannot tell.
+    pub async fn must_never_get_plaintext(&self) -> Result<bool> {
+        Ok(self.client.room_protection(self.room_id()).await?.required
+            || self.must_be_encrypted().await?)
+    }
+
     /// Changed for Dirac: the rooms this one replaces, as far as this client
     /// knows them, nearest first: the room its create event names, and any
     /// room whose tombstone names this one, then theirs, at most 16 and none
     /// twice. A link the other end contradicts (a create event naming a room
     /// whose tombstone names another replacement, or a tombstone naming a
     /// room whose create event names another predecessor) is not followed.
-    fn known_predecessors(&self) -> Vec<OwnedRoomId> {
+    pub(crate) fn known_predecessors(&self) -> Vec<OwnedRoomId> {
         const DEPTH: usize = 16;
         let mut found: Vec<OwnedRoomId> = Vec::new();
         let mut next: Vec<(OwnedRoomId, Option<OwnedRoomId>)> = vec![(
@@ -1492,13 +1518,22 @@ impl Room {
     /// Synchronous, so that nothing comes between it and the hand-over.
     pub fn check_plain_dispatch(&self) -> Result<()> {
         self.ensure_room_joined()?;
-        let required = self.inner.encryption_ever_seen()
-            || self.client.protection_in_memory(self.room_id()).is_none_or(|p| p.required)
-            || self.replaces_an_encrypted_room_now();
-        if required {
+        let predecessors = self.known_predecessors();
+        if self.seen_encrypted_with(&predecessors)
+            || self.client.plain_blocked_now(self.room_id(), &predecessors)
+        {
             return Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting));
         }
         Ok(())
+    }
+
+    /// Changed for Dirac: whether this room, or one of `predecessors`, was
+    /// seen encrypted here.
+    fn seen_encrypted_with(&self, predecessors: &[OwnedRoomId]) -> bool {
+        self.inner.encryption_ever_seen()
+            || predecessors.iter().any(|room_id| {
+                self.client.get_room(room_id).is_some_and(|room| room.encryption_ever_seen())
+            })
     }
 
     /// Changed for Dirac: [`Room::check_plain_dispatch`] as a dispatch guard,
@@ -1507,7 +1542,12 @@ impl Room {
     /// [`crate::client::futures::SendRequest::with_dispatch_guard`]).
     pub(crate) fn plain_dispatch_guard(&self) -> crate::http_client::DispatchGuard {
         let room = self.clone();
-        Arc::new(move || room.check_plain_dispatch().is_ok())
+        Arc::new(move || {
+            room.ensure_room_joined().ok()?;
+            let predecessors = room.known_predecessors();
+            let seen = room.seen_encrypted_with(&predecessors);
+            room.client.admit_plain_dispatch(room.room_id(), &predecessors, seen)
+        })
     }
 
     /// Changed for Dirac: decides as [`Room::encryption_state_for_sending`]
@@ -3578,22 +3618,24 @@ impl Room {
             )
             .await?;
 
-        // With extra content, the event is sent raw so the custom fields can be
-        // included.
-        if let Some(object) = merge_attachment_extra_content(&content, extra_content)? {
-            let event_type = content.event_type().to_string();
-            let mut fut = self.send_raw(&event_type, serde_json::Value::Object(object));
-            if let Some(txn_id) = &txn_id {
-                fut = fut.with_transaction_id(txn_id);
-            }
-            return fut.await.map(|result| result.response);
-        }
-
-        let mut fut = self.send(content);
-        if let Some(txn_id) = txn_id {
+        // Changed for Dirac: sent raw, with the custom fields of the extra
+        // content if any, and with what its media went up as (see
+        // `SendRawMessageLikeEvent::with_local_media`).
+        let event_type = content.event_type().to_string();
+        let value = match merge_attachment_extra_content(&content, extra_content)? {
+            Some(object) => serde_json::Value::Object(object),
+            None => serde_json::to_value(&content)
+                .map_err(|error| Error::UnknownError(Box::new(error)))?,
+        };
+        let local_media = if crate::client::refers_to_unencrypted_media(&value) {
+            matrix_sdk_base::store::LocalMediaStatus::Clear
+        } else {
+            matrix_sdk_base::store::LocalMediaStatus::Encrypted
+        };
+        let mut fut = self.send_raw(&event_type, value).with_local_media(local_media);
+        if let Some(txn_id) = &txn_id {
             fut = fut.with_transaction_id(txn_id);
         }
-
         fut.await.map(|result| result.response)
     }
 
@@ -3693,9 +3735,6 @@ impl Room {
                             Some(self.plain_dispatch_guard()),
                         )
                         .await?;
-                    if let Some((MediaSource::Plain(address), _)) = &plain_thumbnail {
-                        self.client.record_plain_upload(self.room_id(), address.as_str()).await;
-                    }
                     if self.encryption_state_for_sending().await?.is_encrypted() {
                         thumbnail = Some(copy);
                         plain_thumbnail = None;
@@ -3711,9 +3750,6 @@ impl Room {
                         .with_send_progress_observable(send_progress)
                         .with_dispatch_guard(Some(self.plain_dispatch_guard()))
                         .await?;
-                    self.client
-                        .record_plain_upload(self.room_id(), response.content_uri.as_str())
-                        .await;
                     break 'uploaded (MediaSource::Plain(response.content_uri), plain_thumbnail);
                 }
             }
@@ -7730,47 +7766,233 @@ mod tests {
 
     // Changed for Dirac: an event that must go encrypted and refers to a file
     // this client uploaded unencrypted is never sent: the file is attached
-    // again. A file from elsewhere (a forward) is not concerned.
+    // again. What the upload went up as travels with the event; one whose
+    // upload is not known (queued by an older version) is refused when it
+    // refers to unencrypted media, and goes on when its media is encrypted.
     #[async_test]
     async fn test_a_file_uploaded_in_plaintext_is_never_published_encrypted() {
+        use matrix_sdk_base::store::LocalMediaStatus;
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        Mock::given(method("GET"))
-            .and(path_regex(r"media.*/config"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(serde_json::json!({ "m.upload.size": 1_000_000 })),
-            )
-            .mount(server.server())
-            .await;
-        server.mock_upload().ok(ruma::mxc_uri!("mxc://b.c/plain")).mount().await;
-        let content = room
-            .upload_attachment(
-                "note.txt",
-                &mime::TEXT_PLAIN,
-                b"meet at the north gate".to_vec(),
-                AttachmentConfig::new(),
-                Default::default(),
-            )
-            .await
-            .unwrap();
-        // This device turns encryption on before the event goes.
-        server
+        let room = server
             .sync_room(
                 &client,
-                JoinedRoomBuilder::new(room.room_id()).add_state_event(
+                JoinedRoomBuilder::new(room_id!("!sealed:b.c")).add_state_event(
                     EventFactory::new().sender(user_id!("@example:localhost")).room_encryption(),
                 ),
             )
             .await;
         server.mock_room_send().ok(event_id!("$sent")).never().mount().await;
-        let sent = room.send_raw("m.room.message", content).await;
+        let clear = serde_json::json!({
+            "msgtype": "m.file", "body": "note.txt", "url": "mxc://b.c/plain",
+            "info": { "thumbnail_url": "mxc://b.c/thumb" },
+        });
+        let encrypted = serde_json::json!({
+            "msgtype": "m.file", "body": "note.txt",
+            "file": { "url": "mxc://b.c/cipher", "v": "v2" },
+        });
+        for (content, status, refused) in [
+            (&clear, LocalMediaStatus::Clear, true),
+            (&clear, LocalMediaStatus::Unknown, true),
+            (&encrypted, LocalMediaStatus::Unknown, false),
+            (&encrypted, LocalMediaStatus::Encrypted, false),
+        ] {
+            let sent =
+                room.send_raw("m.room.message", content.clone()).with_local_media(status).await;
+            assert_eq!(
+                matches!(sent, Err(Error::EncryptionHeld(crate::EncryptionHold::Reattach))),
+                refused,
+                "{status:?}: {sent:?}"
+            );
+        }
+    }
+
+    // Changed for Dirac: a requirement this client sets while a plaintext
+    // request to the room is being handed over waits for that hand-over to
+    // end, and every hand-over after it is refused: the two never miss each
+    // other.
+    #[async_test]
+    async fn test_a_requirement_and_a_plaintext_hand_over_never_miss_each_other() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        let guard = room.plain_dispatch_guard();
+        let handing_over = guard().expect("admitted");
+        let requiring = {
+            let client = client.clone();
+            let room_id = room.room_id().to_owned();
+            tokio::spawn(async move { client.require_room_encryption(&room_id).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!requiring.is_finished(), "the requirement did not wait for the hand-over");
+        // Set in memory at once: nothing is admitted meanwhile.
+        assert!(guard().is_none());
+        drop(handing_over);
+        timeout(requiring, Duration::from_secs(5)).await.unwrap().unwrap().unwrap();
+        assert!(guard().is_none());
+    }
+
+    // Changed for Dirac: the encryption event in the state list of a context
+    // read requires encryption at once.
+    #[async_test]
+    async fn test_an_encryption_event_in_a_context_read_requires_encryption() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        let f = EventFactory::new().sender(user_id!("@alice:b.c")).room(room.room_id());
+        server
+            .mock_room_event_context()
+            .ok(crate::test_utils::mocks::RoomContextResponseTemplate::new(
+                f.text_msg("hi").event_id(event_id!("$hi")).into_event(),
+            )
+            .state_events(vec![f.room_encryption().into_raw()]))
+            .mount()
+            .await;
+        room.event_with_context(event_id!("$hi"), true, ruma::uint!(10), None).await.unwrap();
+        assert!(client.requires_room_encryption(room.room_id()));
+    }
+
+    // Changed for Dirac: the mark the store writes when it removes a room
+    // seen encrypted is its own: a record the guards write later, from what
+    // they held before, cannot take it back.
+    #[async_test]
+    async fn test_a_removed_room_stays_required_whatever_its_record_says_later() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!gone:b.c");
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_state_event(
+                    EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
+                ),
+            )
+            .await;
+        client.base_client().forget_room(room_id).await.unwrap();
+        // A late write of a record taken before the removal.
+        client
+            .state_store()
+            .set_custom_value(
+                &matrix_sdk_base::store::room_protection_key(room_id),
+                br#"{"v":2,"required":false,"settled":true}"#.to_vec(),
+            )
+            .await
+            .unwrap();
+        let room = server.sync_joined_room(&client, room_id).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
+    }
+
+    // Changed for Dirac: a room that replaces one that must be encrypted is
+    // made required itself, durably, when the link is known: after that, the
+    // chain need not stay known.
+    #[async_test]
+    async fn test_a_replacement_inherits_the_requirement_durably() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let old = room_id!("!old:b.c");
+        let new = room_id!("!new:b.c");
+        server.sync_joined_room(&client, old).await;
+        client.require_room_encryption(old).await.unwrap();
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(new).add_state_event(
+                    EventFactory::new()
+                        .create(user_id!("@alice:b.c"), RoomVersionId::V11)
+                        .predecessor(old),
+                ),
+            )
+            .await;
+        client.propagate_encryption_requirements().await.unwrap();
+        let kept = client
+            .state_store()
+            .get_custom_value(&matrix_sdk_base::store::room_protection_key(new))
+            .await
+            .unwrap()
+            .expect("the replacement's record");
+        let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(kept["required"], true);
+    }
+
+    // Changed for Dirac: a room this one replaces, learned while its question
+    // was on its way, makes the decision start again with that room's record
+    // read: the negative answer is not taken.
+    #[async_test]
+    async fn test_a_predecessor_learned_during_the_question_is_taken() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let old = room_id!("!old:b.c");
+        let room = server.sync_joined_room(&client, room_id!("!new:b.c")).await;
+        server.sync_joined_room(&client, old).await;
+        client.require_room_encryption(old).await.unwrap();
+        server
+            .mock_room_state_encryption()
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" }))
+                    .set_delay(Duration::from_millis(600)),
+            )
+            .mount()
+            .await;
+        let deciding = {
+            let room = room.clone();
+            tokio::spawn(async move { room.encryption_state_for_sending().await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The old room's tombstone names this one.
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(old).add_state_event(
+                    EventFactory::new()
+                        .sender(user_id!("@alice:b.c"))
+                        .room_tombstone("upgraded", room.room_id()),
+                ),
+            )
+            .await;
+        let decided = deciding.await.unwrap();
         assert!(
-            matches!(sent, Err(Error::EncryptionHeld(crate::EncryptionHold::Reattach))),
-            "{sent:?}"
+            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))),
+            "{decided:?}"
         );
+    }
+
+    // Changed for Dirac: what the takeover of older records could not read
+    // holds the rooms it may concern until it can be read: the room whose
+    // state could not be read, or every room while the older list could not.
+    #[async_test]
+    async fn test_what_the_takeover_could_not_read_holds_its_rooms() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        client.prepare_encryption_protection().await.unwrap();
+        client
+            .locks()
+            .encryption_guards
+            .lock()
+            .unwrap()
+            .unverified
+            .insert(room.room_id().to_owned());
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Storage))
+        ));
+        {
+            let mut guards = client.locks().encryption_guards.lock().unwrap();
+            guards.unverified.clear();
+            guards.legacy_list_pending = true;
+        }
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Storage))
+        ));
     }
 
     // Changed for Dirac: the settle time of a room created here counts from

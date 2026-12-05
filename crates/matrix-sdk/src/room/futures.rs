@@ -22,7 +22,7 @@ use std::borrow::Borrow;
 use std::{future::IntoFuture, time::Duration};
 
 use eyeball::SharedObservable;
-use matrix_sdk_base::deserialized_responses::EncryptionInfo;
+use matrix_sdk_base::{deserialized_responses::EncryptionInfo, store::LocalMediaStatus};
 use matrix_sdk_common::boxed_into_future;
 use mime::Mime;
 #[cfg(feature = "e2e-encryption")]
@@ -167,9 +167,22 @@ pub struct SendRawMessageLikeEvent<'a> {
     request_config: Option<RequestConfig>,
     #[cfg(feature = "unstable-msc4354")]
     sticky_duration: Option<StickyDurationMs>,
+    /// Changed for Dirac: see [`SendRawMessageLikeEvent::with_local_media`].
+    local_media: LocalMediaStatus,
 }
 
 impl<'a> SendRawMessageLikeEvent<'a> {
+    /// Changed for Dirac: what the media the event refers to went up as,
+    /// when this client uploaded it: an event that must go encrypted is not
+    /// sent with media that went up unencrypted, nor with unencrypted media
+    /// whose upload is [`LocalMediaStatus::Unknown`] (fails with
+    /// [`crate::EncryptionHold::Reattach`]). By default the event refers to
+    /// no media this client uploaded for it.
+    pub fn with_local_media(mut self, local_media: LocalMediaStatus) -> Self {
+        self.local_media = local_media;
+        self
+    }
+
     pub(crate) fn new(
         room: &'a Room,
         event_type: &'a str,
@@ -185,6 +198,7 @@ impl<'a> SendRawMessageLikeEvent<'a> {
             request_config: None,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
+            local_media: LocalMediaStatus::NotUploaded,
         }
     }
 
@@ -268,11 +282,13 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             request_config,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
+            local_media,
         } = self;
 
         let fut = async move {
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain } =
-                prepare_message_like_event(room, event_type, content, transaction_id).await?;
+                prepare_message_like_event(room, event_type, content, transaction_id, local_media)
+                    .await?;
             let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
 
             let request = send_message_event::v3::Request::new_raw(
@@ -341,13 +357,15 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                     request_config,
                     #[cfg(feature = "unstable-msc4354")]
                     sticky_duration,
+                    local_media,
                 },
             delay,
         } = self;
 
         let fut = async move {
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _, plain } =
-                prepare_message_like_event(room, event_type, content, transaction_id).await?;
+                prepare_message_like_event(room, event_type, content, transaction_id, local_media)
+                    .await?;
             let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
 
             let request = send_delayed_event::msc4140::Request::new_raw(
@@ -420,6 +438,7 @@ async fn prepare_message_like_event<'a>(
     mut event_type: &'a str,
     mut content: Raw<AnyMessageLikeEventContent>,
     transaction_id: Option<OwnedTransactionId>,
+    local_media: LocalMediaStatus,
 ) -> Result<PreparedMessageLikeEvent<'a>> {
     room.ensure_room_joined()?;
 
@@ -467,9 +486,18 @@ async fn prepare_message_like_event<'a>(
 
             // Changed for Dirac: a file this client uploaded unencrypted,
             // before the room was known to need encryption, is never
-            // published in an encrypted event: it is attached again.
-            let value: serde_json::Value = serde_json::from_str(content.json().get())?;
-            if room.client.refers_to_plain_upload(room.room_id(), &value).await? {
+            // published in an encrypted event: it is attached again. One
+            // whose upload is not known (queued by an older version) counts
+            // as unencrypted when the event refers to unencrypted media.
+            let reattach = match local_media {
+                LocalMediaStatus::Clear => true,
+                LocalMediaStatus::Unknown => {
+                    let value: serde_json::Value = serde_json::from_str(content.json().get())?;
+                    crate::client::refers_to_unencrypted_media(&value)
+                }
+                LocalMediaStatus::NotUploaded | LocalMediaStatus::Encrypted => false,
+            };
+            if reattach {
                 return Err(crate::Error::EncryptionHeld(crate::EncryptionHold::Reattach));
             }
 

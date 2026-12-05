@@ -97,6 +97,12 @@ pub enum QueuedRequestKind {
         #[cfg(feature = "unstable-msc4354")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sticky_duration: Option<StickyDurationMs>,
+
+        /// Changed for Dirac: what the media this event refers to went up as,
+        /// when this client uploaded it. A request an older version queued
+        /// does not say ([`LocalMediaStatus::Unknown`]).
+        #[serde(default)]
+        local_media: LocalMediaStatus,
     },
 
     /// Content to upload on the media server.
@@ -136,12 +142,30 @@ pub enum QueuedRequestKind {
     },
 }
 
+/// Changed for Dirac: what the media a queued event refers to went up as, when
+/// this client uploaded it, so that a file uploaded unencrypted is never
+/// published in an event that must be encrypted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalMediaStatus {
+    /// Not known: queued by an older version. An event that must go
+    /// encrypted and refers to unencrypted media is then not sent.
+    #[default]
+    Unknown,
+    /// The event refers to no media this client uploaded for it.
+    NotUploaded,
+    /// Its media (file or thumbnail) went up unencrypted.
+    Clear,
+    /// Its media went up encrypted.
+    Encrypted,
+}
+
 impl From<SerializableEventContent> for QueuedRequestKind {
     fn from(content: SerializableEventContent) -> Self {
         Self::Event {
             content,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
+            local_media: LocalMediaStatus::NotUploaded,
         }
     }
 }

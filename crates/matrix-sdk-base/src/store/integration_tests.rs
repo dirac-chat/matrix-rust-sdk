@@ -2070,6 +2070,7 @@ impl StateStoreIntegrationTests for DynStateStore {
             QueuedRequestKind::Event {
                 content,
                 sticky_duration: Some(StickyDurationMs::new_clamped(300_000u32)),
+                local_media: crate::store::LocalMediaStatus::NotUploaded,
             },
             0,
         )
