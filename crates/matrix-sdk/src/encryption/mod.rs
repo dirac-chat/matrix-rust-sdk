@@ -4341,17 +4341,16 @@ mod tests {
             .to_base64()
     }
 
-    /// Changed for Dirac: another device resets the identity after the
-    /// homeserver took the keys of ours, and the response with its identity
-    /// is processed before ours is committed. The commit doesn't note that
-    /// identity as replaced, since nothing shows that ours is newer, and the
-    /// device takes it.
+    /// Changed for Dirac: the homeserver accepts our new keys, but before we
+    /// can commit the reset another device resets the identity. Learning that
+    /// device's identity closes our attempt and the late commit leaves it in place.
     #[cfg(not(target_family = "wasm"))]
     #[async_test]
     async fn test_identity_reset_elsewhere_before_our_commit_is_not_replaced() {
-        use std::time::Duration;
+        use std::{num::NonZeroUsize, time::Duration};
 
-        use ruma::device_id;
+        use matrix_sdk_base::crypto::identity_archive::{AttemptState, Ended};
+        use ruma::{api::client::discovery::get_supported_versions, device_id};
 
         use crate::{
             encryption::CrossSigningResetAuthType,
@@ -4365,6 +4364,13 @@ mod tests {
         let alice_id = user_id!("@alice:example.org");
         let alice = server
             .client_builder_for_crypto_end_to_end(alice_id, device_id!("ALICEDEVICE"))
+            .on_builder(|builder| {
+                builder.request_config(
+                    RequestConfig::new()
+                        .disable_retry()
+                        .max_concurrent_requests(NonZeroUsize::new(1)),
+                )
+            })
             .build()
             .await;
         alice.encryption().wait_for_e2ee_initialization_tasks().await;
@@ -4384,57 +4390,59 @@ mod tests {
                 .with_priority(1)
                 .mount(server.server())
                 .await;
-            Arc::new(alice.encryption().reset_cross_signing().await.unwrap().expect("a handle"))
+            alice.encryption().reset_cross_signing().await.unwrap().expect("a handle")
         };
 
-        // The approved upload is taken a little later, which tells when it
-        // went out.
-        let sent = Arc::new(AtomicBool::new(false));
-        let went_out = sent.clone();
-        Mock::given(method("POST"))
-            .and(path_regex(UPLOAD))
-            .and(move |_: &Request| {
-                went_out.store(true, Ordering::SeqCst);
-                true
-            })
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({}))
-                    .set_delay(Duration::from_secs(1)),
-            )
-            .up_to_n_times(1)
-            .with_priority(1)
-            .mount(server.server())
-            .await;
-
+        server.mock_versions().ok().mount().await;
+        let accepted =
+            server.mock_accepted_cross_signing_upload_after(Duration::from_secs(1)).await;
+        let before = server.server().received_requests().await.unwrap().len();
         let CrossSigningResetAuthType::Uiaa(uiaa_info) = handle.auth_type() else {
             panic!("the reset should ask for a password");
         };
         let auth_data =
             uiaa_info.as_password_auth_data(alice_id.to_owned().into(), "1234".to_owned()).unwrap();
-        let approved = tokio::spawn({
-            let handle = handle.clone();
-            async move { handle.auth(auth_data).await }
-        });
 
-        // The upload went out: the commit waits once it returned.
-        while !sent.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let held = handle.inner.lock().await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        let learn_other_reset =
+            async {
+                // Hold the commit lock while the server delays the upload reply.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let requests = server.server().received_requests().await.unwrap();
+                        if requests.iter().skip(before).any(|request| {
+                            request.url.path().ends_with("/keys/device_signing/upload")
+                        }) {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the homeserver should receive the approved upload");
+                let _held = handle.inner.lock().await;
+                drop(accepted);
 
-        let other = server
-            .client_builder_for_crypto_end_to_end(alice_id, device_id!("OTHERDEVICE"))
-            .build()
-            .await;
-        server.mock_sync().ok_and_run(&other, |_| {}).await;
-        assert!(other.encryption().reset_cross_signing().await.unwrap().is_none());
-        let their_key = own_master_key(&other).await;
-        alice.encryption().request_user_identity(alice_id).await.unwrap();
+                // Alice only sends one request at a time. This request completes
+                // after the upload reply, while the local commit remains blocked.
+                alice.send(get_supported_versions::Request::new()).await.unwrap();
 
-        drop(held);
-        assert!(approved.await.unwrap().unwrap(), "the reset should be committed");
+                let other = server
+                    .client_builder_for_crypto_end_to_end(alice_id, device_id!("OTHERDEVICE"))
+                    .build()
+                    .await;
+                server.mock_sync().ok_and_run(&other, |_| {}).await;
+                assert!(other.encryption().reset_cross_signing().await.unwrap().is_none());
+                let their_key = own_master_key(&other).await;
+                alice.encryption().request_user_identity(alice_id).await.unwrap();
+                assert_eq!(
+                    alice.encryption().identity_archive_state().await.unwrap().attempt,
+                    Some(AttemptState::Ended { why: Ended::Conflict }),
+                );
+                their_key
+            };
+        let (their_key, approved) = tokio::join!(biased; learn_other_reset, handle.auth(auth_data));
+        assert!(!approved.unwrap(), "the conflicted reset should not be committed");
+        assert_eq!(own_master_key(&alice).await, their_key);
         alice.encryption().request_user_identity(alice_id).await.unwrap();
         assert_eq!(own_master_key(&alice).await, their_key);
     }
