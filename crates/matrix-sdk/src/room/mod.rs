@@ -3481,8 +3481,11 @@ impl Room {
         let members_with_unknown_devices =
             members.iter().filter(|member| tracked.get(*member).is_none_or(|dirty| *dirty));
 
-        let (req_id, request) =
-            olm.query_keys_for_users(members_with_unknown_devices.map(|owned| owned.borrow()));
+        // Changed for Dirac: its answer marks the members up to date, so the
+        // next message does not ask for all of them again.
+        let (req_id, request) = olm
+            .query_keys_for_users_tracked(members_with_unknown_devices.map(|owned| owned.borrow()))
+            .await?;
 
         if !request.device_keys.is_empty() {
             self.client.keys_query(&req_id, request.device_keys).await?;

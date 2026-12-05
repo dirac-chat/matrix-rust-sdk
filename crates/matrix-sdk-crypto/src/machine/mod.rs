@@ -726,6 +726,17 @@ impl OlmMachine {
         self.inner.identity_manager.build_key_query_for_users(users)
     }
 
+    /// Changed for Dirac: as [`OlmMachine::query_keys_for_users`], for a
+    /// request whose answer marks the users up to date unless their devices
+    /// changed after it was built, and is never taken in over the answer to a
+    /// newer request.
+    pub async fn query_keys_for_users_tracked<'a>(
+        &self,
+        users: impl IntoIterator<Item = &'a UserId>,
+    ) -> StoreResult<(OwnedTransactionId, KeysQueryRequest)> {
+        self.inner.identity_manager.build_tracked_key_query(users).await
+    }
+
     /// Mark the request with the given request id as sent.
     ///
     /// # Arguments

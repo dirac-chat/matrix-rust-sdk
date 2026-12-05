@@ -121,6 +121,9 @@ pub(crate) struct IdentityManager {
     /// `IdentityManager::note_own_query()`.
     own_queries: Arc<std::sync::Mutex<OwnQueries>>,
 
+    /// Changed for Dirac: see `IdentityManager::query_order()`.
+    query_order: Arc<std::sync::Mutex<QueryOrder>>,
+
     /// The current X.509 signature re-upload request, if any.
     ///
     /// We check whether we need to re-sign when
@@ -143,6 +146,32 @@ struct KeysQueryRequestDetails {
     request_ids: HashSet<OwnedTransactionId>,
 }
 
+/// Changed for Dirac: the order of the `/keys/query` requests, so that an
+/// answer never undoes a newer one, see `IdentityManager::query_order()`.
+#[derive(Debug, Default)]
+struct QueryOrder {
+    /// The requests in flight that this manager built, with the sequence
+    /// number of the last change of devices it knew of then, and whether
+    /// the request was built out of band (`build_tracked_key_query()`).
+    in_flight: HashMap<OwnedTransactionId, (SequenceNumber, bool)>,
+    /// For each user, the sequence number of the newest request whose answer
+    /// was taken in.
+    taken: HashMap<OwnedUserId, SequenceNumber>,
+}
+
+impl QueryOrder {
+    /// The most requests remembered in flight: one that never got an answer
+    /// is forgotten once there are more.
+    const REMEMBERED: usize = 1024;
+
+    fn note(&mut self, request_id: &TransactionId, sequence_number: SequenceNumber, own: bool) {
+        if self.in_flight.len() >= Self::REMEMBERED {
+            self.in_flight.clear();
+        }
+        self.in_flight.insert(request_id.to_owned(), (sequence_number, own));
+    }
+}
+
 // Helper type to handle key query response
 struct KeySetInfo {
     user_id: OwnedUserId,
@@ -162,6 +191,7 @@ impl IdentityManager {
             failures: Default::default(),
             keys_query_request_details: keys_query_request_details.into(),
             own_queries: Default::default(),
+            query_order: Default::default(),
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signature_upload_request: Arc::new(Mutex::new(
                 X509SignatureUploadRequest::Unknown,
@@ -262,6 +292,9 @@ impl IdentityManager {
         // `CryptoStoreWrapper::lock_identity_writes()`.
         let wrapper = self.store.crypto_store();
         let writes = wrapper.lock_identity_writes().await;
+        // Changed for Dirac: see `IdentityManager::query_order()`.
+        let (ordered, out_of_band) = self.query_order(request_id, response);
+        let response = ordered.as_ref().unwrap_or(response);
         let devices = self.handle_devices_from_key_query(response.device_keys.clone()).await?;
         // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
         let stale = self.asked_before_reset(request_id, response);
@@ -315,6 +348,10 @@ impl IdentityManager {
             })
         };
 
+        // Changed for Dirac: an answer to a request built out of band marks
+        // its users up to date too, unless their devices changed since it
+        // was built; see `IdentityManager::build_tracked_key_query()`.
+        let sequence_number = sequence_number.or(out_of_band);
         if let Some(sequence_number) = sequence_number {
             let cache = self.store.cache().await?;
             self.key_query_manager
@@ -989,6 +1026,75 @@ impl IdentityManager {
     ///
     /// A tuple containing the request ID for the request, and the request
     /// itself.
+    /// Changed for Dirac: takes the answer to a `/keys/query` request in the
+    /// order the requests were built in, not in the order the answers come
+    /// in: the users whose devices or identity the answer to a newer request
+    /// already set (one built after a change of their devices that this one
+    /// missed) are left out of it, so that an old answer never brings back a
+    /// device deleted since. Returns the answer to take in when it is not
+    /// `response` itself, and the sequence number of a request built out of
+    /// band, see `IdentityManager::build_tracked_key_query()`. Called with
+    /// the identity writes locked, so that answers are ordered one at a
+    /// time.
+    fn query_order(
+        &self,
+        request_id: &TransactionId,
+        response: &KeysQueryResponse,
+    ) -> (Option<KeysQueryResponse>, Option<SequenceNumber>) {
+        let mut order = self.query_order.lock().unwrap();
+        let Some((sequence_number, out_of_band)) = order.in_flight.remove(request_id) else {
+            return (None, None);
+        };
+        let answered: BTreeSet<OwnedUserId> = response
+            .device_keys
+            .keys()
+            .chain(response.master_keys.keys())
+            .chain(response.self_signing_keys.keys())
+            .chain(response.user_signing_keys.keys())
+            .cloned()
+            .collect();
+        let (stale, fresh): (BTreeSet<_>, BTreeSet<_>) = answered
+            .into_iter()
+            .partition(|user| order.taken.get(user).is_some_and(|taken| *taken > sequence_number));
+        for user in fresh {
+            let taken = order.taken.entry(user).or_insert(sequence_number);
+            if *taken < sequence_number {
+                *taken = sequence_number;
+            }
+        }
+        let out_of_band = out_of_band.then_some(sequence_number);
+        if stale.is_empty() {
+            return (None, out_of_band);
+        }
+        info!(?request_id, ?stale, "Leaving out of a `/keys/query` answer what a newer one set");
+        let mut ordered = response.clone();
+        ordered.device_keys.retain(|user, _| !stale.contains(user));
+        ordered.master_keys.retain(|user, _| !stale.contains(user));
+        ordered.self_signing_keys.retain(|user, _| !stale.contains(user));
+        ordered.user_signing_keys.retain(|user, _| !stale.contains(user));
+        (Some(ordered), out_of_band)
+    }
+
+    /// Changed for Dirac: as [`IdentityManager::build_key_query_for_users`],
+    /// for a request whose answer marks its users up to date, unless their
+    /// devices changed after it was built, as an answer to a request of
+    /// [`IdentityManager::users_for_key_query`] does. A room about to be
+    /// encrypted for asks this way for the devices of its members that are
+    /// not known or out of date; otherwise the message sent next asked for
+    /// them all again.
+    pub(crate) async fn build_tracked_key_query<'a>(
+        &self,
+        users: impl IntoIterator<Item = &'a UserId>,
+    ) -> StoreResult<(OwnedTransactionId, KeysQueryRequest)> {
+        let sequence_number = {
+            let cache = self.store.cache().await?;
+            self.key_query_manager.synced(&cache).await?.users_for_key_query().await.1
+        };
+        let (request_id, request) = self.build_key_query_for_users(users);
+        self.query_order.lock().unwrap().note(&request_id, sequence_number, true);
+        Ok((request_id, request))
+    }
+
     pub(crate) fn build_key_query_for_users<'a>(
         &self,
         users: impl IntoIterator<Item = &'a UserId>,
@@ -1109,6 +1215,8 @@ impl IdentityManager {
                     let request = KeysQueryRequest::new(user_chunk);
                     // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
                     self.note_own_query(&request_id, &request);
+                    // Changed for Dirac: see `IdentityManager::query_order()`.
+                    self.query_order.lock().unwrap().note(&request_id, sequence_number, false);
 
                     debug!(?request_id, users = ?request.device_keys.keys(), "Created a /keys/query request");
 
@@ -2171,6 +2279,93 @@ pub(crate) mod tests {
         let devices = manager.store.get_user_devices(user_id()).await.unwrap();
         assert_eq!(devices.devices().count(), 1);
         assert_eq!(devices.devices().next().unwrap().device_id(), "LVWOVGOXME");
+    }
+
+    /// Changed for Dirac: the answer to a tracked out-of-band request marks
+    /// its users up to date, unless their devices changed after it was built.
+    #[async_test]
+    async fn test_tracked_out_of_band_key_query_marks_users_up_to_date() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let other = other_user_id();
+        let dirty = |manager: &super::IdentityManager| {
+            let manager = manager.clone();
+            async move {
+                let cache = manager.store.cache().await.unwrap();
+                let synced = manager.key_query_manager.synced(&cache).await.unwrap();
+                synced.users_for_key_query().await.0.contains(other_user_id())
+            }
+        };
+        {
+            let cache = manager.store.cache().await.unwrap();
+            let synced = manager.key_query_manager.synced(&cache).await.unwrap();
+            synced.mark_user_as_changed(other).await.unwrap();
+        }
+        assert!(dirty(&manager).await);
+
+        let (request_id, request) = manager.build_tracked_key_query([other]).await.unwrap();
+        assert!(request.device_keys.contains_key(other));
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        assert!(!dirty(&manager).await, "the answer marks the user up to date");
+
+        // A change of devices while the request is out keeps the user dirty.
+        let (request_id, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        {
+            let cache = manager.store.cache().await.unwrap();
+            let synced = manager.key_query_manager.synced(&cache).await.unwrap();
+            synced.mark_user_as_changed(other).await.unwrap();
+        }
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        assert!(dirty(&manager).await, "a change since the request keeps the user dirty");
+
+        // An untracked out-of-band request still marks nobody.
+        let (request_id, _) = manager.build_key_query_for_users([other]);
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        assert!(dirty(&manager).await);
+    }
+
+    /// Changed for Dirac: an answer to an older request that comes after the
+    /// answer to a newer one does not bring back a device deleted since.
+    #[async_test]
+    async fn test_an_old_key_query_answer_does_not_undo_a_newer_one() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let other = other_user_id();
+        let mark_changed = || async {
+            let cache = manager.store.cache().await.unwrap();
+            let synced = manager.key_query_manager.synced(&cache).await.unwrap();
+            synced.mark_user_as_changed(other).await.unwrap();
+        };
+        let in_band = || async {
+            let requests = manager.users_for_key_query().await.unwrap();
+            requests
+                .into_iter()
+                .find(|(_, request)| request.device_keys.contains_key(other))
+                .expect("a request for the other user")
+                .0
+        };
+        let device_count = || async {
+            manager.store.get_user_devices(other).await.unwrap().devices().count()
+        };
+
+        mark_changed().await;
+        let first = in_band().await;
+        manager.receive_keys_query_response(&first, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 1);
+
+        // A room asks while the device is still there...
+        let (old, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        // ...the device is deleted, and the sync's request learns it first.
+        mark_changed().await;
+        let newer = in_band().await;
+        let deleted: KeysQueryResponse = ruma_response_from_json(&json!({
+            "device_keys": { "@example2:localhost": {} },
+            "failures": {},
+        }));
+        manager.receive_keys_query_response(&newer, &deleted).await.unwrap();
+        assert_eq!(device_count().await, 0);
+
+        // The old answer comes last and changes nothing.
+        manager.receive_keys_query_response(&old, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 0, "the deleted device stays deleted");
     }
 
     #[async_test]
