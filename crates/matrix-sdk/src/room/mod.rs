@@ -1218,28 +1218,37 @@ impl Room {
             .members_request_deduplicated_handler
             .run(self.room_id().to_owned(), async move {
                 // Changed for Dirac: a list put together before a later change
-                // of the account's own membership is not taken in.
-                let ticket = self.client.own_membership_ticket();
-                let request = get_member_events::v3::Request::new(self.inner.room_id().to_owned());
-                let response = self
-                    .client
-                    .send(request.clone())
-                    .with_request_config(
-                        // In some cases it can take longer than 30s to load:
-                        // https://github.com/element-hq/synapse/issues/16872
-                        RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3),
-                    )
-                    .await?;
+                // of the account's own membership is not taken in. A fresh one
+                // is asked for then, a few times, so that whoever asked gets
+                // the room's members: the sync's own news of a join completing
+                // meanwhile is such a change.
+                for _ in 0..3 {
+                    let ticket = self.client.own_membership_ticket();
+                    let request =
+                        get_member_events::v3::Request::new(self.inner.room_id().to_owned());
+                    let response = self
+                        .client
+                        .send(request.clone())
+                        .with_request_config(
+                            // In some cases it can take longer than 30s to load:
+                            // https://github.com/element-hq/synapse/issues/16872
+                            RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3),
+                        )
+                        .await?;
 
-                // That's a large `Future`. Let's `Box::pin` to reduce its size
-                // on the stack.
-                Box::pin(self.client.base_client().receive_all_members_since(
-                    &self.inner,
-                    ticket,
-                    &request,
-                    &response,
-                ))
-                .await?;
+                    // That's a large `Future`. Let's `Box::pin` to reduce its size
+                    // on the stack.
+                    let taken = Box::pin(self.client.base_client().receive_all_members_since(
+                        &self.inner,
+                        ticket,
+                        &request,
+                        &response,
+                    ))
+                    .await?;
+                    if taken {
+                        break;
+                    }
+                }
 
                 Ok(())
             })

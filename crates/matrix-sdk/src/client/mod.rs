@@ -8127,28 +8127,34 @@ mod own_membership_tests {
         let client = server.client_builder().build().await;
         let hall = owned_room_id!("!hall:localhost");
         process(&client, &own_member_response(&hall, "join")).await;
+        // What the homeserver answers when asked for the member list now.
+        let answer = Arc::new(Mutex::new(members_answer("$join")));
         let reached = Arc::new(Notify::new());
-        let tell = reached.clone();
+        let (tell, now) = (reached.clone(), answer.clone());
         Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/members$"))
             .respond_with(move |_: &Request| {
                 tell.notify_one();
-                ResponseTemplate::new(200).set_body_json(members_answer("$join")).set_delay(HELD)
+                let body = now.lock().unwrap().clone();
+                ResponseTemplate::new(200).set_body_json(body).set_delay(HELD)
             })
             .mount(server.server())
             .await;
 
         // Kicked, as the homeserver says, while the member list it put
         // together before is on its way: the list does not bring the join
-        // back.
+        // back, and the one asked for again says what the homeserver says
+        // now.
         let room = client.get_room(&hall).unwrap();
         let members = tokio::spawn({
             let room = room.clone();
             async move { room.request_members().await }
         });
         reached.notified().await;
-        let kick: Raw<ruma::events::AnySyncStateEvent> =
-            Raw::new(&member("$kick", "leave", "@frank:localhost")).unwrap().cast_unchecked();
+        let mut kick = member("$kick", "leave", "@frank:localhost");
+        kick["room_id"] = json!("!hall:localhost");
+        *answer.lock().unwrap() = json!({ "chunk": [kick.clone()] });
+        let kick: Raw<ruma::events::AnySyncStateEvent> = Raw::new(&kick).unwrap().cast_unchecked();
         let ticket = client.own_membership_ticket();
         assert!(
             room.settle_own_membership(ticket, ServerMembership::Left(Some(kick)), || true)
@@ -8158,7 +8164,10 @@ mod own_membership_tests {
         members.await.unwrap().unwrap();
         let own = room.get_member_no_sync(ruma::user_id!("@example:localhost")).await.unwrap();
         assert_eq!(own.unwrap().event().event_id().map(|id| id.as_str()), Some("$kick"));
-        assert!(!room.are_members_synced());
+        assert!(room.are_members_synced(), "the list asked for again is taken");
+        // The second request reached the homeserver too.
+        reached.notified().await;
+        *answer.lock().unwrap() = members_answer("$join");
 
         // Forgotten and known again while the list is on its way: the list
         // is not taken for the new room.
