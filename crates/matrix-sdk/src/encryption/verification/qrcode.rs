@@ -17,6 +17,7 @@ use futures_core::Stream;
 use matrix_sdk_base::crypto::{
     CancelInfo, DeviceData, QrVerification as BaseQrVerification, QrVerificationState,
     matrix_sdk_qrcode::{EncodingError, qrcode::QrCode},
+    types::requests::OutgoingVerificationRequest,
 };
 use ruma::{RoomId, UserId};
 
@@ -111,11 +112,28 @@ impl QrVerification {
     /// [`QrVerification::reciprocate()`](matrix_sdk_base::crypto::QrVerification::reciprocate).
     /// Says whether there was one to send: not once the other side
     /// confirmed, nor once the verification ended.
+    ///
+    /// As the first send of the answer, the room of a verification in a room
+    /// is made ready first, and the verification is checked again after
+    /// that, right before the answer goes out: one that ended meanwhile is
+    /// not answered.
     pub async fn reciprocate_again(&self) -> Result<bool> {
-        if self.inner.is_cancelled() || self.inner.is_done() {
+        let Some(request) = self.inner.reciprocate() else { return Ok(false) };
+        if let OutgoingVerificationRequest::InRoom(in_room) = &request
+            && let Some(room) = self.client.get_room(&in_room.room_id)
+            && room.latest_encryption_state().await?.is_encrypted()
+        {
+            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room)).await?;
+        }
+        let request_ended = self
+            .client
+            .encryption()
+            .get_verification_request(self.inner.other_user_id(), self.inner.flow_id().as_str())
+            .await
+            .is_some_and(|request| request.is_cancelled() || request.is_done());
+        if request_ended || self.inner.is_cancelled() || self.inner.is_done() {
             return Ok(false);
         }
-        let Some(request) = self.inner.reciprocate() else { return Ok(false) };
         self.client.send_verification_request(request).await?;
         Ok(true)
     }
