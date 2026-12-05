@@ -1230,11 +1230,14 @@ impl BaseClient {
             // With the introduction of MSC4268, it is no longer sufficient to
             // check for changes to session recipients when we send a message,
             // since we may miss join/leave pairs in our view of the room state.
-            // Instead, we should rotate the room key whenever we fully reload
-            // the member list as a precaution.
-            tracing::debug!("Rotating room key due to full member list reload");
-            if let Err(e) = olm.discard_room_key(room_id).await {
-                tracing::warn!("Error discarding room key: {e:?}");
+            //
+            // Changed for Dirac: unless the reload finds every member the key
+            // was last shared for, see
+            // `OlmMachine::discard_room_key_after_reload()`.
+            match olm.discard_room_key_after_reload(room_id, &user_ids).await {
+                Ok(true) => tracing::debug!("Rotating room key due to full member list reload"),
+                Ok(false) => {}
+                Err(e) => tracing::warn!("Error discarding room key: {e:?}"),
             }
         }
 

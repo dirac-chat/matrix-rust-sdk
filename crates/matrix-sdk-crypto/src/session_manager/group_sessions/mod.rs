@@ -159,6 +159,12 @@ impl GroupSessionManager {
         Self { store: store.clone(), sessions: GroupSessionCache::new(store) }
     }
 
+    /// Changed for Dirac: the room's current outbound group session, from
+    /// the cache or the store.
+    pub(crate) async fn outbound_session(&self, room_id: &RoomId) -> Option<OutboundGroupSession> {
+        self.sessions.get_or_load(room_id).await
+    }
+
     pub async fn invalidate_group_session(&self, room_id: &RoomId) -> StoreResult<bool> {
         if let Some(s) = self.sessions.get_or_load(room_id).await {
             s.invalidate_session();
@@ -726,11 +732,23 @@ impl GroupSessionManager {
             changes.inbound_group_sessions.push(inbound);
         }
 
+        // Changed for Dirac: the members are noted with each share, so that
+        // one who left since rotates the session whether or not they had a
+        // device it went to, see `OutboundGroupSession::members_left()`.
+        let members: BTreeSet<OwnedUserId> = users.map(ToOwned::to_owned).collect();
+        let members_left = outbound.members_left(&members) == Some(true);
+
         // Collect the recipient devices and check if either the settings or the
         // recipient list changed in a way that requires the session to be
         // rotated.
-        let CollectRecipientsResult { should_rotate, devices, mut withheld_devices } =
-            self.collect_session_recipients(users, &encryption_settings, &outbound).await?;
+        let CollectRecipientsResult { should_rotate, devices, mut withheld_devices } = self
+            .collect_session_recipients(
+                members.iter().map(|user| &**user),
+                &encryption_settings,
+                &outbound,
+            )
+            .await?;
+        let should_rotate = should_rotate || members_left;
 
         let outbound = self
             .maybe_rotate_group_session(
@@ -742,6 +760,8 @@ impl GroupSessionManager {
                 device,
             )
             .await?;
+
+        outbound.note_members(members);
 
         // Filter out the devices that already received this room key or have a
         // to-device message already queued up.

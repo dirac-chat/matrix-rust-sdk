@@ -339,3 +339,39 @@ async fn test_a_message_sent_during_a_preparation_checks_for_itself() {
     );
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
+
+/// Opening a room reloads its members. A reload that finds the same members
+/// keeps the room key the preparation shared, so the message after it
+/// shares nothing; one that finds a member gone changes the key.
+#[async_test]
+async fn test_a_reload_of_the_same_members_keeps_the_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+
+    // A gap in the room's timeline: its members are loaded again before the
+    // message, and they are the same.
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("gap".to_owned()),
+            );
+        })
+        .await;
+    assert!(!room.are_members_synced());
+    room.send(RoomMessageEventContent::text_plain("still us"))
+        .await
+        .expect("the message should be sent");
+    assert!(room.are_members_synced());
+    assert_eq!(shares.lock().unwrap().len(), 1, "the same key, shared with nobody again");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}

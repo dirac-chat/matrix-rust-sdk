@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -212,6 +213,10 @@ pub struct OutboundGroupSession {
     settings: Arc<EncryptionSettings>,
     shared_with_set: Arc<StdRwLock<ShareInfoSet>>,
     to_share_with_set: Arc<StdRwLock<ToShareMap>>,
+    /// Changed for Dirac: the room's joined and invited members as of the
+    /// last share of this session, while this client runs (not kept in the
+    /// store), see [`OutboundGroupSession::members_left`].
+    members: Arc<StdRwLock<Option<BTreeSet<OwnedUserId>>>>,
 }
 
 /// A a map of userid/device it to a `ShareInfo`.
@@ -391,7 +396,23 @@ impl OutboundGroupSession {
             settings: Arc::new(settings),
             shared_with_set: Default::default(),
             to_share_with_set: Default::default(),
+            members: Default::default(),
         })
+    }
+
+    /// Changed for Dirac: notes the room's joined and invited members as of
+    /// a share of this session.
+    pub(crate) fn note_members(&self, members: BTreeSet<OwnedUserId>) {
+        *self.members.write() = Some(members);
+    }
+
+    /// Changed for Dirac: whether one of the room's members as of the last
+    /// share of this session is not among `members` any more: they left, or
+    /// were removed, since the session was shared for them, whether or not
+    /// they had a device it went to. `None` when no share was noted since
+    /// this client loaded the session.
+    pub(crate) fn members_left(&self, members: &BTreeSet<OwnedUserId>) -> Option<bool> {
+        self.members.read().as_ref().map(|noted| !noted.is_subset(members))
     }
 
     /// Add a to-device request that is sending the session key (or room key)
@@ -833,6 +854,7 @@ impl OutboundGroupSession {
             settings: pickle.settings,
             shared_with_set: Arc::new(StdRwLock::new(pickle.shared_with_set)),
             to_share_with_set: Arc::new(StdRwLock::new(pickle.requests)),
+            members: Default::default(),
         })
     }
 

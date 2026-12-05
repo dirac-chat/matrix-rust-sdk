@@ -16,7 +16,7 @@
 #[cfg(feature = "experimental-encrypted-state-events")]
 use std::borrow::Borrow;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -1678,6 +1678,30 @@ impl OlmMachine {
     /// to invalidate.
     pub async fn discard_room_key(&self, room_id: &RoomId) -> StoreResult<bool> {
         self.inner.group_session_manager.invalidate_group_session(room_id).await
+    }
+
+    /// Changed for Dirac: discards the room's current room key after a full
+    /// reload of its member list, unless every member the key was last shared
+    /// for is among `members`, the joined and invited members the reload
+    /// gives: someone may have left without the sync saying so, and joins and
+    /// leaves the sync did not bring may have happened. A reload that finds
+    /// them all keeps the key, as v1.9.3 did: opening a room reloads its
+    /// members, and changing the key at each open shared a new key with every
+    /// device. A key not shared since this client loaded it is discarded, as
+    /// before. A send still checks the members, their devices and the room's
+    /// settings before it uses the key, and changes it on any of the rules.
+    pub async fn discard_room_key_after_reload(
+        &self,
+        room_id: &RoomId,
+        members: &BTreeSet<OwnedUserId>,
+    ) -> StoreResult<bool> {
+        let unchanged = self
+            .inner
+            .group_session_manager
+            .outbound_session(room_id)
+            .await
+            .is_some_and(|session| session.members_left(members) == Some(false));
+        if unchanged { Ok(false) } else { self.discard_room_key(room_id).await }
     }
 
     /// Get to-device requests to share a room key with users in a room.
