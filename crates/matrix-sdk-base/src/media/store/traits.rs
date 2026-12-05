@@ -121,12 +121,6 @@ pub trait MediaStore: AsyncTraitDeps {
     /// request was never saved.
     async fn remove_pinned_media_content(&self) -> Result<(), Self::Error>;
 
-    /// Remove the content of every media file that is kept under the
-    /// retention policy: the media cache, without the files stored or marked
-    /// with [`IgnoreMediaRetentionPolicy::Yes`], such as those of the uploads
-    /// the send queue hasn't done yet.
-    async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error>;
-
     /// Set the `MediaRetentionPolicy` to use for deciding whether to store or
     /// keep media content.
     ///
@@ -363,10 +357,6 @@ impl<T: MediaStore> MediaStore for EraseMediaStoreError<T> {
 
     async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
         self.0.remove_pinned_media_content().await.map_err(Into::into)
-    }
-
-    async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
-        self.0.remove_unpinned_media_content().await.map_err(Into::into)
     }
 
     async fn set_media_retention_policy(
