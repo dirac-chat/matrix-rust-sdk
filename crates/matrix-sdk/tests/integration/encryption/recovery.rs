@@ -2113,6 +2113,80 @@ async fn test_pause_stays_while_the_deleted_version_is_served() {
     server.verify().await;
 }
 
+/// Changed for Dirac: a second deletion confirmed while the check of the
+/// first deletion's pause waits for the homeserver keeps its own pause. The
+/// check saw the version another device made, which ends the first pause,
+/// but the pause in place now is the second deletion's: it stays, and the
+/// device makes no backup on its own.
+#[async_test]
+async fn test_pause_of_a_deletion_confirmed_during_the_check_stays() {
+    use std::{collections::VecDeque, time::Duration};
+
+    let user_id = user_id!("@example:morpheus.localhost");
+    let (client, server) = test_client(user_id).await;
+    let key = matrix_sdk_base::crypto::store::types::BackupDecryptionKey::new()
+        .megolm_v1_public_key()
+        .to_base64();
+    // The version served, and how long the answer takes, read by read; the
+    // last one for every read after it.
+    let answers: Arc<Mutex<VecDeque<(Option<&'static str>, u64)>>> = Arc::new(Mutex::new(
+        [
+            // The first deletion: its plan, and its read before the delete.
+            (Some("1"), 0),
+            (Some("1"), 0),
+            // The check of its pause, answered late: another device made
+            // version 2 meanwhile.
+            (Some("2"), 1500),
+            // The second deletion, of version 2, while the check waits.
+            (Some("2"), 0),
+            (Some("2"), 0),
+            (None, 0),
+        ]
+        .into(),
+    ));
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with({
+            let answers = answers.clone();
+            move |_: &wiremock::Request| {
+                let mut answers = answers.lock().unwrap();
+                let answer = if answers.len() > 1 { answers.pop_front() } else { None };
+                let (version, delay) = answer.unwrap_or(answers[0]);
+                let template = match version {
+                    None => ResponseTemplate::new(404).set_body_json(json!({
+                        "errcode": "M_NOT_FOUND",
+                        "error": "No backup found"
+                    })),
+                    Some(version) => ResponseTemplate::new(200).set_body_json(json!({
+                        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                        "auth_data": { "public_key": key },
+                        "count": 0,
+                        "etag": "0",
+                        "version": version,
+                    })),
+                };
+                template.set_delay(Duration::from_millis(delay))
+            }
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mock_delete_backup(&server, 200).await;
+    let backups = client.encryption().backups();
+    let first = backups.deletion_plan().await.unwrap().expect("the first backup");
+    assert_eq!(backups.delete_as_planned(&first).await.unwrap(), BackupDeletion::Deleted);
+
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let plan = backups.deletion_plan().await.unwrap().expect("the second backup");
+        assert_eq!(plan.version, "2");
+        assert_eq!(backups.delete_as_planned(&plan).await.unwrap(), BackupDeletion::Deleted);
+    };
+    let (paused, ()) = tokio::join!(backups.deleted_here(), second);
+    assert!(paused.unwrap(), "the second deletion pauses making a backup");
+    assert!(backups.deleted_here().await.unwrap(), "its pause stays");
+}
+
 /// Changed for Dirac: the server has no key backup.
 async fn mock_no_backup(server: &wiremock::MockServer) {
     Mock::given(method("GET"))

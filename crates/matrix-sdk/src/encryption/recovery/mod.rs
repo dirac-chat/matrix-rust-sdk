@@ -148,6 +148,9 @@ pub(super) enum BackupCreation {
     AlreadyEnabled,
     /// The homeserver has a backup this client is not connected to.
     ExistsOnServer,
+    /// Changed for Dirac: none was made on this client's own initiative, as
+    /// a backup was deleted from it, see `Backups::deleted_here()`.
+    Paused,
 }
 
 impl Recovery {
@@ -279,9 +282,22 @@ impl Recovery {
     /// ```
     #[instrument(skip_all)]
     pub async fn enable_backup(&self) -> Result<()> {
-        match self.create_backup_if_missing().await? {
+        self.enable_backup_with(false).await
+    }
+
+    /// Changed for Dirac: [`Recovery::enable_backup()`], and with
+    /// `on_its_own` for a backup this client makes on its own initiative,
+    /// which a deletion from this client pauses: checked again under the
+    /// lock the deletion notes its pause under, so that a deletion confirmed
+    /// after `should_auto_enable_backups()` looked is not undone.
+    async fn enable_backup_with(&self, on_its_own: bool) -> Result<()> {
+        match self.create_backup_if_missing_with(on_its_own).await? {
             BackupCreation::Created => {
                 self.client.encryption().backups().maybe_trigger_backup();
+                Ok(())
+            }
+            BackupCreation::Paused => {
+                info!("A backup was deleted from this device meanwhile, not making a new one");
                 Ok(())
             }
             BackupCreation::AlreadyEnabled | BackupCreation::ExistsOnServer => {
@@ -299,9 +315,17 @@ impl Recovery {
     /// between them. Two versions would leave the recovery key holding the
     /// key of one while the other is the homeserver's latest.
     pub(super) async fn create_backup_if_missing(&self) -> Result<BackupCreation> {
+        self.create_backup_if_missing_with(false).await
+    }
+
+    /// Changed for Dirac: see [`Recovery::enable_backup_with()`].
+    async fn create_backup_if_missing_with(&self, on_its_own: bool) -> Result<BackupCreation> {
         let backups = self.client.encryption().backups();
         let _guard = self.client.locks().backup_modify_lock.lock().await;
 
+        if on_its_own && backups.paused_with_lock_held().await? {
+            return Ok(BackupCreation::Paused);
+        }
         if backups.are_enabled().await {
             return Ok(BackupCreation::AlreadyEnabled);
         }
@@ -794,7 +818,7 @@ impl Recovery {
         self.update_recovery_state().await?;
 
         if self.should_auto_enable_backups().await? {
-            self.enable_backup().await?; // 3.
+            self.enable_backup_with(true).await?; // 3.
         }
 
         Ok(())
@@ -979,7 +1003,7 @@ impl Recovery {
         if self.should_auto_enable_backups().await? {
             info!("Trying to automatically enable backups");
 
-            if let Err(e) = self.enable_backup().await {
+            if let Err(e) = self.enable_backup_with(true).await {
                 warn!("Could not automatically enable backups: {e:?}");
             }
         }

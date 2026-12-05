@@ -1429,6 +1429,10 @@ impl Backups {
     /// [`Backups::delete_as_planned()`]. The pause ends once the homeserver
     /// serves a backup of another version, which another device made: the
     /// same version served means that its deletion did not land yet.
+    ///
+    /// Only the pause the answer was compared with ends: one that a deletion
+    /// confirmed while the homeserver was asked put in its place stays, as
+    /// that deletion's answer is what ends it.
     pub async fn deleted_here(&self) -> Result<bool, Error> {
         let deleted = {
             let olm_machine = self.client.olm_machine().await;
@@ -1440,11 +1444,29 @@ impl Backups {
         if current.version.as_bytes() == deleted.as_slice() {
             return Ok(true);
         }
-        info!(version = current.version, "Another device made a backup, ending the pause");
+        // Under the lock every deletion notes its pause under, see
+        // `delete_as_planned()`: compared and removed in one step.
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        let now = olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?;
+        if now.as_deref() != Some(deleted.as_slice()) {
+            info!("Another deletion paused making a backup meanwhile, keeping its pause");
+            return Ok(now.is_some());
+        }
+        info!(version = current.version, "Another device made a backup, ending the pause");
         olm_machine.store().remove_custom_value(BACKUP_DELETED_HERE).await?;
         Ok(false)
+    }
+
+    /// Changed for Dirac: whether a deletion from this device pauses making a
+    /// backup on its own, as noted in the store, without asking the
+    /// homeserver. The caller holds `backup_modify_lock`, under which every
+    /// deletion notes its pause.
+    pub(crate) async fn paused_with_lock_held(&self) -> Result<bool, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?.is_some())
     }
 
     /// Changed for Dirac: compares the backup this device uses with the
