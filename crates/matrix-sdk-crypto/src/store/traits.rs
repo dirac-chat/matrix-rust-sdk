@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     sync::Arc,
 };
@@ -100,6 +100,24 @@ pub trait CryptoStore: AsyncTraitDeps {
     ///
     /// * `sender_key` - The sender key that was used to establish the sessions.
     async fn get_sessions(&self, sender_key: &str) -> Result<Option<Vec<Session>>, Self::Error>;
+
+    /// Changed for Dirac: the Olm sessions with each of `sender_keys` that
+    /// has any, as [`CryptoStore::get_sessions`] gives them, read together
+    /// where the store can: the devices of a room's members are looked at
+    /// all at once before its key is shared, and reading each in a
+    /// transaction of its own was much of that time on the web.
+    async fn get_sessions_of_senders(
+        &self,
+        sender_keys: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Session>>, Self::Error> {
+        let mut all = BTreeMap::new();
+        for sender_key in sender_keys {
+            if let Some(sessions) = self.get_sessions(sender_key).await? {
+                all.insert((*sender_key).to_owned(), sessions);
+            }
+        }
+        Ok(all)
+    }
 
     /// Get the inbound group session from our store.
     ///
@@ -191,6 +209,29 @@ pub trait CryptoStore: AsyncTraitDeps {
         after_session_id: Option<String>,
         limit: usize,
     ) -> Result<Vec<InboundGroupSession>, Self::Error>;
+
+    /// Changed for Dirac: which of `curve_keys` sent us at least one
+    /// [`InboundGroupSession`] whose sender data is of the given type, see
+    /// [`CryptoStore::get_inbound_group_sessions_for_device_batch`]; looked
+    /// up together where the store can, see
+    /// [`CryptoStore::get_sessions_of_senders`].
+    async fn senders_of_inbound_group_sessions(
+        &self,
+        curve_keys: &[Curve25519PublicKey],
+        sender_data_type: SenderDataType,
+    ) -> Result<HashSet<Curve25519PublicKey>, Self::Error> {
+        let mut senders = HashSet::new();
+        for curve_key in curve_keys {
+            if !self
+                .get_inbound_group_sessions_for_device_batch(*curve_key, sender_data_type, None, 1)
+                .await?
+                .is_empty()
+            {
+                senders.insert(*curve_key);
+            }
+        }
+        Ok(senders)
+    }
 
     /// Return a batch of ['InboundGroupSession'] ("room keys") that have not
     /// yet been backed up in the supplied backup version.
@@ -519,6 +560,13 @@ impl<T: CryptoStore> CryptoStore for EraseCryptoStoreError<T> {
         self.0.get_sessions(sender_key).await.map_err(Into::into)
     }
 
+    async fn get_sessions_of_senders(
+        &self,
+        sender_keys: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Session>>> {
+        self.0.get_sessions_of_senders(sender_keys).await.map_err(Into::into)
+    }
+
     async fn get_inbound_group_session(
         &self,
         room_id: &RoomId,
@@ -554,6 +602,14 @@ impl<T: CryptoStore> CryptoStore for EraseCryptoStoreError<T> {
             )
             .await
             .map_err(Into::into)
+    }
+
+    async fn senders_of_inbound_group_sessions(
+        &self,
+        curve_keys: &[Curve25519PublicKey],
+        sender_data_type: SenderDataType,
+    ) -> Result<HashSet<Curve25519PublicKey>> {
+        self.0.senders_of_inbound_group_sessions(curve_keys, sender_data_type).await.map_err(Into::into)
     }
 
     async fn inbound_group_session_counts(

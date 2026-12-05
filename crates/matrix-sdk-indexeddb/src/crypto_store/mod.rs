@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, RwLock},
 };
 
@@ -1079,6 +1079,45 @@ impl_crypto_store! {
         }
     }
 
+    async fn get_sessions_of_senders(
+        &self,
+        sender_keys: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Session>>> {
+        // Changed for Dirac: all in one transaction.
+        let device_keys = self.get_own_device().await?.as_device_keys().clone();
+        let tx = self.inner.transaction(keys::SESSION).with_mode(TransactionMode::Readonly).build()?;
+        let os = tx.object_store(keys::SESSION)?;
+        let mut pickles = Vec::new();
+        for sender_key in sender_keys {
+            let range = self.serializer.encode_to_range(keys::SESSION, sender_key);
+            let found: Vec<JsValue> = os.get_all().with_query(&range).await?.filter_map(Result::ok).collect();
+            if !found.is_empty() {
+                pickles.push((*sender_key, found));
+            }
+        }
+        drop(os);
+        drop(tx);
+        let mut all = BTreeMap::new();
+        for (sender_key, found) in pickles {
+            let sessions = found
+                .into_iter()
+                .filter_map(|f| {
+                    self.serializer.deserialize_value(f).ok().map(|p| {
+                        Session::from_pickle(device_keys.clone(), p).map_err(|_| {
+                            IndexeddbCryptoStoreError::CryptoStoreError(
+                                CryptoStoreError::AccountUnset,
+                            )
+                        })
+                    })
+                })
+                .collect::<Result<Vec<Session>>>()?;
+            if !sessions.is_empty() {
+                all.insert(sender_key.to_owned(), sessions);
+            }
+        }
+        Ok(all)
+    }
+
     async fn get_inbound_group_session(
         &self,
         room_id: &RoomId,
@@ -1192,6 +1231,43 @@ impl_crypto_store! {
             .collect::<Vec<InboundGroupSession>>();
 
         Ok(result)
+    }
+
+    async fn senders_of_inbound_group_sessions(
+        &self,
+        curve_keys: &[Curve25519PublicKey],
+        sender_data_type: SenderDataType,
+    ) -> Result<HashSet<Curve25519PublicKey>> {
+        // Changed for Dirac: all in one transaction, see
+        // `get_inbound_group_sessions_for_device_batch()` for the ranges.
+        let tx = self
+            .inner
+            .transaction(keys::INBOUND_GROUP_SESSIONS_V3)
+            .with_mode(TransactionMode::Readonly)
+            .build()?;
+        let store = tx.object_store(keys::INBOUND_GROUP_SESSIONS_V3)?;
+        let idx = store.index(keys::INBOUND_GROUP_SESSIONS_SENDER_KEY_INDEX)?;
+        let mut senders = HashSet::new();
+        for curve_key in curve_keys {
+            let sender_key =
+                self.serializer.encode_key(keys::INBOUND_GROUP_SESSIONS_V3, curve_key.to_base64());
+            let lower_bound: Array =
+                [sender_key.clone(), (sender_data_type as u8).into(), "".into()].iter().collect();
+            let upper_bound: Array =
+                [sender_key, ((sender_data_type as u8) + 1).into()].iter().collect();
+            let key = KeyRange::Bound(lower_bound, true, upper_bound, true);
+            let found: Vec<JsValue> = idx
+                .get_all()
+                .with_query::<Array, _>(key)
+                .with_limit(1)
+                .await?
+                .filter_map(Result::ok)
+                .collect();
+            if !found.is_empty() {
+                senders.insert(*curve_key);
+            }
+        }
+        Ok(senders)
     }
 
     async fn inbound_group_session_counts(

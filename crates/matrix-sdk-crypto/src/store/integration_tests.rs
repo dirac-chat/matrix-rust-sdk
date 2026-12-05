@@ -246,6 +246,74 @@ macro_rules! cryptostore_integration_tests {
                 assert_eq!(&session, &loaded_session, "The loaded session should be the same one we put into the store.");
             }
 
+            /// Changed for Dirac: the sessions of several senders read at
+            /// once are those each has, and a sender without any is left out.
+            #[async_test]
+            async fn test_sessions_of_senders() {
+                let store = get_store("sessions_of_senders", None, true).await;
+                let (account, session) = get_account_and_session().await;
+                store
+                    .save_pending_changes(PendingChanges { account: Some(account.deep_clone()) })
+                    .await
+                    .expect("Can't save account");
+                let changes = Changes {
+                    sessions: vec![session.clone()],
+                    devices: DeviceChanges { new: vec![DeviceData::from_account(&account)], ..Default::default() },
+                    ..Default::default()
+                };
+                store.save_changes(changes).await.unwrap();
+
+                let sender_key = session.sender_key.to_base64();
+                let stranger = Account::with_device_id(bob_id(), bob_device_id()).identity_keys().curve25519.to_base64();
+                let sessions = store
+                    .get_sessions_of_senders(&[&sender_key, &stranger])
+                    .await
+                    .expect("Can't load sessions");
+                assert_eq!(sessions.len(), 1, "only the sender with a session");
+                assert_eq!(sessions[&sender_key], vec![session]);
+            }
+
+            /// Changed for Dirac: the devices and identities of several users
+            /// read at once are those each has.
+            #[async_test]
+            async fn test_devices_and_identities_of_users() {
+                let (_account, store) = get_loaded_store("devices_and_identities_of_users").await;
+                let alice = user_id!("@alice:localhost");
+                let bob = user_id!("@bob:localhost");
+                let carl = user_id!("@carl:localhost");
+                let device = |user: &UserId, id: &str| {
+                    DeviceData::from_account(&Account::with_device_id(user, id.into()))
+                };
+                let other_identity = get_other_identity();
+                let changes = Changes {
+                    devices: DeviceChanges {
+                        new: vec![device(alice, "FIRST"), device(alice, "SECOND"), device(bob, "BOBDEVICE")],
+                        ..Default::default()
+                    },
+                    identities: IdentityChanges {
+                        new: vec![other_identity.clone().into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                store.save_changes(changes).await.unwrap();
+
+                let devices = store.get_devices_of_users(&[alice, bob, carl]).await.unwrap();
+                assert_eq!(devices[alice].len(), 2);
+                assert_eq!(devices[bob].len(), 1);
+                assert!(devices.get(carl).is_none_or(|d| d.is_empty()));
+
+                let identities = store
+                    .get_identities_of_users(&[other_identity.user_id(), carl])
+                    .await
+                    .unwrap();
+                assert_eq!(identities.len(), 1);
+                assert_eq!(
+                    identities[other_identity.user_id()].other().unwrap().clone(),
+                    other_identity
+                );
+            }
+
             #[async_test]
             async fn test_add_and_save_session() {
                 let store_name = "add_and_save_session";
@@ -730,6 +798,48 @@ macro_rules! cryptostore_integration_tests {
                     [dev_1_keys_a, dev_1_keys_b, dev_1_keys_c, dev_1_keys_d],
                     "device 1 batched results"
                 );
+            }
+
+            /// Changed for Dirac: the inbound group session senders of a list
+            /// are those that sent sessions in the asked state, and only them.
+            #[async_test]
+            async fn test_senders_of_inbound_group_sessions() {
+                let (account, store) =
+                    get_loaded_store("senders_of_inbound_group_sessions").await;
+
+                let dev1 = Curve25519PublicKey::from_base64(
+                    "wjLpTLRqbqBzLs63aYaEv2Boi6cFEbbM/sSRQ2oAKk4"
+                ).unwrap();
+                let dev2 = Curve25519PublicKey::from_base64(
+                    "LTpv2DGMhggPAXO02+7f68CNEp6A40F0Yl8B094Y8gc"
+                ).unwrap();
+                let dev3 = Account::with_device_id(bob_id(), bob_device_id()).identity_keys().curve25519;
+
+                let changes = Changes {
+                    inbound_group_sessions: vec![
+                        create_session(&account, &dev1, SenderDataType::UnknownDevice).await,
+                        create_session(&account, &dev1, SenderDataType::UnknownDevice).await,
+                        create_session(&account, &dev2, SenderDataType::DeviceInfo).await,
+                    ],
+                    ..Default::default()
+                };
+                store.save_changes(changes).await.expect("Can't save group session");
+
+                let unknown = store
+                    .senders_of_inbound_group_sessions(&[dev1, dev2, dev3], SenderDataType::UnknownDevice)
+                    .await
+                    .unwrap();
+                assert_eq!(unknown, [dev1].into_iter().collect());
+                let device_info = store
+                    .senders_of_inbound_group_sessions(&[dev1, dev2, dev3], SenderDataType::DeviceInfo)
+                    .await
+                    .unwrap();
+                assert_eq!(device_info, [dev2].into_iter().collect());
+                let none = store
+                    .senders_of_inbound_group_sessions(&[dev3], SenderDataType::DeviceInfo)
+                    .await
+                    .unwrap();
+                assert!(none.is_empty());
             }
 
             /// Assert that two lists of sessions are the same, modulo ordering.

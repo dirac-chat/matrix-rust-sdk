@@ -14,7 +14,7 @@
 // limitations under the License.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     ops::Deref,
     path::{Path, PathBuf},
@@ -41,7 +41,8 @@ use matrix_sdk_crypto::{
 };
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, RoomId, TransactionId, UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
+    UserId,
     events::secret::request::SecretName,
 };
 use rusqlite::{OptionalExtension, named_params, params_from_iter};
@@ -849,6 +850,18 @@ impl SqliteConnectionExt for rusqlite::Connection {
 
 #[async_trait]
 trait SqliteObjectCryptoStoreExt: SqliteAsyncConnExt {
+    /// Changed for Dirac: the rows of `sql`, a query of one parameter, for
+    /// each of `keys` in turn, all on one trip to the connection.
+    async fn rows_for_each_key(&self, sql: &'static str, keys: Vec<Key>) -> Result<Vec<Vec<Vec<u8>>>> {
+        Ok(self
+            .prepare(sql, move |mut stmt| {
+                keys.iter()
+                    .map(|key| stmt.query((key,))?.mapped(|row| row.get(0)).collect())
+                    .collect()
+            })
+            .await?)
+    }
+
     async fn get_sessions_for_sender_key(&self, sender_key: Key) -> Result<Vec<Vec<u8>>> {
         Ok(self
             .prepare("SELECT data FROM session WHERE sender_key = ?", |mut stmt| {
@@ -1481,6 +1494,38 @@ impl CryptoStore for SqliteCryptoStore {
         if sessions.is_empty() { Ok(None) } else { Ok(Some(sessions)) }
     }
 
+    async fn get_sessions_of_senders(
+        &self,
+        sender_keys: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Session>>> {
+        // Changed for Dirac: our own device read once, and the sessions all on
+        // one trip to the connection.
+        let device_keys = self.get_own_device().await?.as_device_keys().clone();
+        let keys =
+            sender_keys.iter().map(|key| self.encode_key("session", key.as_bytes())).collect();
+        let rows = self
+            .read()
+            .await?
+            .rows_for_each_key("SELECT data FROM session WHERE sender_key = ?", keys)
+            .await?;
+        let mut all = BTreeMap::new();
+        for (sender_key, rows) in sender_keys.iter().zip(rows) {
+            if rows.is_empty() {
+                continue;
+            }
+            let sessions = rows
+                .into_iter()
+                .map(|bytes| {
+                    let pickle = self.deserialize_value(&bytes)?;
+                    Session::from_pickle(device_keys.clone(), pickle)
+                        .map_err(|_| Error::AccountUnset)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            all.insert((*sender_key).to_owned(), sessions);
+        }
+        Ok(all)
+    }
+
     #[instrument(skip(self))]
     async fn get_inbound_group_session(
         &self,
@@ -1707,6 +1752,51 @@ impl CryptoStore for SqliteCryptoStore {
                 Ok((device.device_id().to_owned(), device))
             })
             .collect()
+    }
+
+    async fn get_devices_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>> {
+        // Changed for Dirac: all on one trip to the connection.
+        let keys = users.iter().map(|user| self.encode_key("device", user.as_bytes())).collect();
+        let rows = self
+            .read()
+            .await?
+            .rows_for_each_key("SELECT data FROM device WHERE user_id = ?", keys)
+            .await?;
+        let mut all = BTreeMap::new();
+        for (user_id, rows) in users.iter().zip(rows) {
+            let devices = rows
+                .into_iter()
+                .map(|value| {
+                    let device: DeviceData = self.deserialize_value(&value)?;
+                    Ok((device.device_id().to_owned(), device))
+                })
+                .collect::<Result<HashMap<_, _>>>()?;
+            all.insert((*user_id).to_owned(), devices);
+        }
+        Ok(all)
+    }
+
+    async fn get_identities_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, UserIdentityData>> {
+        // Changed for Dirac: all on one trip to the connection.
+        let keys = users.iter().map(|user| self.encode_key("identity", user.as_bytes())).collect();
+        let rows = self
+            .read()
+            .await?
+            .rows_for_each_key("SELECT data FROM identity WHERE user_id = ?", keys)
+            .await?;
+        let mut all = BTreeMap::new();
+        for (user_id, rows) in users.iter().zip(rows) {
+            if let Some(value) = rows.into_iter().next() {
+                all.insert((*user_id).to_owned(), self.deserialize_value(&value)?);
+            }
+        }
+        Ok(all)
     }
 
     async fn get_own_device(&self) -> Result<DeviceData> {
