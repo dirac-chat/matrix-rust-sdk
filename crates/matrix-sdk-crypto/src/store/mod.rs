@@ -1621,6 +1621,9 @@ impl Store {
         // Changed for Dirac: a session given twice is merged with the better
         // copy staged so far, not with the store alone.
         let mut staged: BTreeMap<(OwnedRoomId, String), InboundGroupSession> = BTreeMap::new();
+        // The order the sessions were given in, which they are saved and
+        // announced in, as before the staging.
+        let mut order = Vec::new();
         for (i, session) in sessions.into_iter().enumerate() {
             // Only import the session if we didn't have this session or if it's
             // a better version of the same session.
@@ -1629,13 +1632,15 @@ impl Store {
                 Some(staged) => merge_group_sessions(Some(staged), session).await,
                 None => self.merge_received_group_session(session).await?,
             };
-            if let Some(merged) = merged {
-                staged.insert(key, merged);
+            if let Some(merged) = merged
+                && staged.insert(key.clone(), merged).is_none()
+            {
+                order.push(key);
             }
 
             progress_listener(i, total_count);
         }
-        for merged in staged.into_values() {
+        for merged in order.into_iter().filter_map(|key| staged.remove(&key)) {
             if from_backup_version.is_some() {
                 merged.mark_as_backed_up();
             }
