@@ -7774,11 +7774,20 @@ pub(crate) mod tests {
             assert_eq!(kept["required"], true);
         }
         assert_eq!(client.rooms_with_encryption_writes().await.unwrap(), vec![writing.clone()]);
+        // The held sends stay held until they are released, so that a move
+        // of one of them can cancel it first; the cancelled one is gone, the
+        // other is decided again.
         for room_id in [&queued, &worded] {
             let requests = store.load_send_queue_requests(room_id).await.unwrap();
-            assert_eq!(requests.len(), 1);
-            assert!(requests[0].error.is_none(), "{room_id}");
+            assert!(requests[0].error.is_some(), "{room_id}");
         }
+        store.remove_send_queue_request(&worded, &worded_txn).await.unwrap();
+        assert!(client.release_rows_held_by_older_versions().await.unwrap());
+        let requests = store.load_send_queue_requests(&queued).await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].error.is_none());
+        assert!(store.load_send_queue_requests(&worded).await.unwrap().is_empty());
+        assert!(!client.release_rows_held_by_older_versions().await.unwrap());
     }
 }
 

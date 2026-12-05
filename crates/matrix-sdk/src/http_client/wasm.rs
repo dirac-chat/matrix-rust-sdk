@@ -49,17 +49,18 @@ impl HttpClient {
         }
 
         let send = async {
-            // Changed for Dirac: a request sent once (`RequestConfig::no_replay`)
-            // goes through a `fetch` that refuses redirects: the browser would
-            // otherwise send its body again where the redirect points, also
-            // after its caller decided it must not go.
-            if config.no_replay {
-                send_without_redirects(request, &send_progress).await
-            } else if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
+            if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
                 // `fetch` can't report how much of a request body was sent,
                 // so a request whose sending progress someone watches (a
-                // media upload) goes through `XMLHttpRequest` instead.
+                // media upload) goes through `XMLHttpRequest` instead. It
+                // follows a redirect the homeserver answers with, within the
+                // same request: the upload goes where the homeserver points.
                 send_with_xhr(request, config.timeout, send_progress.clone()).await
+            } else if config.no_replay {
+                // Changed for Dirac: any other request sent once
+                // (`RequestConfig::no_replay`) goes through a `fetch` that
+                // refuses redirects, so that its body is never sent again.
+                send_without_redirects(request, &send_progress).await
             } else {
                 let request = if config.uncached {
                     // Changed for Dirac: see `RequestConfig::uncached()`.

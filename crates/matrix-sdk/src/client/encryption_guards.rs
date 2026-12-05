@@ -169,6 +169,8 @@ pub(crate) struct EncryptionGuards {
 
 const LEGACY_LIST_KEY: &[u8] = b"dirac.expected_room_encryption";
 const LEGACY_CREATES_KEY: &[u8] = b"dirac.encrypted_creates";
+/// The sends older versions held back for encryption, still to release.
+const LEGACY_HELD_ROWS_KEY: &[u8] = b"dirac.encryption_held_rows";
 /// The version of the takeover of older records; a device that took over
 /// with an earlier one takes over again.
 const CONVERTED: u8 = 3;
@@ -295,8 +297,15 @@ impl Client {
                 }
             }
             // An older version wedged sends it held back for encryption: they
-            // are decided again, and held only while that holds them. A room
-            // whose queue cannot be read is left as it is.
+            // are written down here, and released to be decided again later
+            // (`Client::release_rows_held_by_older_versions`), once the page
+            // had a chance to finish a move of one of them to another room.
+            // A room whose queue cannot be read is left as it is.
+            let mut held: Vec<(OwnedRoomId, ruma::OwnedTransactionId)> =
+                match store.get_custom_value(LEGACY_HELD_ROWS_KEY).await? {
+                    Some(value) => serde_json::from_slice(&value).unwrap_or_default(),
+                    None => Vec::new(),
+                };
             match store.load_rooms_with_unsent_requests().await {
                 Ok(rooms) => {
                     for room_id in rooms {
@@ -309,22 +318,20 @@ impl Client {
                             }
                         };
                         for request in requests {
+                            let row = (room_id.clone(), request.transaction_id.clone());
                             if request.error.as_ref().is_some_and(held_by_an_older_version)
-                                && store
-                                    .update_send_queue_request_status(
-                                        &room_id,
-                                        &request.transaction_id,
-                                        None,
-                                    )
-                                    .await
-                                    .is_err()
+                                && !held.contains(&row)
                             {
-                                complete = false;
+                                held.push(row);
                             }
                         }
                     }
                 }
                 Err(_) => complete = false,
+            }
+            if !held.is_empty() {
+                let value = serde_json::to_vec(&held).map_err(StoreError::Json)?;
+                store.set_custom_value(LEGACY_HELD_ROWS_KEY, value).await?;
             }
             // Older versions' records of encrypted creations name no room;
             // nothing reads them any more.
@@ -341,6 +348,43 @@ impl Client {
         }
         self.with_encryption_guards(|guards| guards.converted = true);
         Ok(())
+    }
+
+    /// Changed for Dirac: releases the sends older versions held back for
+    /// encryption (written down by [`Client::prepare_encryption_protection`]):
+    /// each is decided again as any other send, with its content, media and
+    /// place in its queue. Called once the page had a chance to finish a
+    /// move of one of them to another room, which cancels it first. Returns
+    /// whether any remained to release.
+    pub async fn release_rows_held_by_older_versions(&self) -> Result<bool> {
+        let _store = self.locks().encryption_guards_store.lock().await;
+        let store = self.state_store();
+        let Some(value) = store.get_custom_value(LEGACY_HELD_ROWS_KEY).await? else {
+            return Ok(false);
+        };
+        let held: Vec<(OwnedRoomId, ruma::OwnedTransactionId)> =
+            serde_json::from_slice(&value).unwrap_or_default();
+        for (room_id, transaction_id) in &held {
+            // One cancelled meanwhile is gone: nothing to release.
+            let still_held = store
+                .load_send_queue_requests(room_id)
+                .await
+                .map(|requests| {
+                    requests.iter().any(|request| {
+                        &request.transaction_id == transaction_id
+                            && request.error.as_ref().is_some_and(held_by_an_older_version)
+                    })
+                })
+                .unwrap_or(false);
+            if still_held {
+                store.update_send_queue_request_status(room_id, transaction_id, None).await?;
+            }
+            if let Some(room) = self.get_room(room_id) {
+                room.send_queue().set_enabled(true);
+            }
+        }
+        store.remove_custom_value(LEGACY_HELD_ROWS_KEY).await?;
+        Ok(true)
     }
 
     /// Reads the room's record into memory, once, and again whenever memory
@@ -779,6 +823,13 @@ impl EncryptionWriteGuard {
     /// encrypted.
     pub async fn succeeded(self) {
         self.client.end_encryption_write(&self.room_id, Some(false)).await;
+    }
+
+    /// The homeserver refused the write for good (for a caller that reads
+    /// its answer itself): it is not written again; the room stays required
+    /// to be encrypted.
+    pub async fn refused(self) {
+        self.client.end_encryption_write(&self.room_id, Some(true)).await;
     }
 
     /// Ends the write as its error says (see [`encryption_write_refused`]):

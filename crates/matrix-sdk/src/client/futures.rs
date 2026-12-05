@@ -207,7 +207,11 @@ where
                 // caller decides (it has a dispatch guard) hears that it can
                 // be decided and sent anew; any other gets its error back.
                 if config.is_some_and(|config| config.no_replay) {
-                    return if guard.is_some() { Err(HttpError::RefreshedNotReplayed) } else { res };
+                    return if guard.is_some() {
+                        Err(HttpError::RefreshedNotReplayed)
+                    } else {
+                        res
+                    };
                 }
                 return Box::pin(client.send_inner(request, config, send_progress, guard)).await;
             }
