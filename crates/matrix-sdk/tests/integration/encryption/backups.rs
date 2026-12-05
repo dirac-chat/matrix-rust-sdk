@@ -1842,9 +1842,12 @@ async fn test_restore_takes_every_key_of_the_backup() {
         .restore_current(|done, total| seen.lock().unwrap().push((done, total)))
         .await
         .unwrap();
-    assert_eq!(restore, BackupRestore { total: 2, imported: 1, skipped: 0, failed: 1 });
+    assert_eq!(
+        restore,
+        BackupRestore { version: "6".to_owned(), total: 2, imported: 1, skipped: 0, failed: 1 }
+    );
     let seen = seen.into_inner().unwrap();
-    assert_eq!(seen.first(), Some(&(1, 2)));
+    assert_eq!(seen.first(), Some(&(0, 2)));
     assert_eq!(seen.last(), Some(&(2, 2)));
 
     let olm = client.olm_machine_for_testing().await;
@@ -1854,7 +1857,93 @@ async fn test_restore_takes_every_key_of_the_backup() {
     drop(olm);
 
     let again = client.encryption().backups().restore_current(|_, _| {}).await.unwrap();
-    assert_eq!(again, BackupRestore { total: 2, imported: 0, skipped: 1, failed: 1 });
+    assert_eq!(
+        again,
+        BackupRestore { version: "6".to_owned(), total: 2, imported: 0, skipped: 1, failed: 1 }
+    );
+}
+
+/// Changed for Dirac: a large backup is restored in batches, each stored and
+/// announced on its own, and the other tasks of the thread run between them.
+#[async_test]
+async fn test_restore_goes_by_batches() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let key = client.encryption().backups().decryption_key().await.unwrap().unwrap();
+    let backup_key = key.megolm_v1_public_key();
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let signing_key = Ed25519SecretKey::new().public_key();
+    let sender_keys = IdentityKeys {
+        ed25519: signing_key,
+        curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+    };
+    let mut sessions = serde_json::Map::new();
+    for _ in 0..450 {
+        let outbound = OutboundGroupSession::new(
+            owned_device_id!("KIUVQQSDTM"),
+            Arc::new(sender_keys),
+            room_id,
+            matrix_sdk_base::crypto::EncryptionSettings::default(),
+        )
+        .unwrap();
+        let inbound =
+            inbound_session_from_outbound_session(signing_key, room_id, &outbound).await.unwrap();
+        let data = backup_key.encrypt(inbound).await.unwrap();
+        sessions.insert(outbound.session_id().to_owned(), serde_json::to_value(data).unwrap());
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rooms": { room_id.as_str(): { "sessions": sessions } }
+        })))
+        .mount(&server)
+        .await;
+
+    // Counts the turns another task of the thread gets.
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ticker = {
+        let turns = turns.clone();
+        spawn(async move {
+            loop {
+                turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let mut batches = pin!(client.encryption().backups().room_keys_for_room_stream(room_id));
+    let seen = std::sync::Mutex::new(Vec::new());
+    let restore = client
+        .encryption()
+        .backups()
+        .restore_current(|done, total| {
+            seen.lock().unwrap().push((
+                done,
+                total,
+                turns.load(std::sync::atomic::Ordering::SeqCst),
+            ))
+        })
+        .await
+        .unwrap();
+    ticker.abort();
+    assert_eq!(
+        restore,
+        BackupRestore { version: "6".to_owned(), total: 450, imported: 450, skipped: 0, failed: 0 }
+    );
+
+    // Three batches, each announced with its own keys.
+    let mut announced = 0;
+    for _ in 0..3 {
+        let batch = batches.next().now_or_never().flatten().unwrap().unwrap();
+        announced += batch.values().map(|sessions| sessions.len()).sum::<usize>();
+    }
+    assert_eq!(announced, 450);
+    assert!(batches.next().now_or_never().is_none(), "more than three batches");
+
+    // The ticker ran between the batches.
+    let seen = seen.into_inner().unwrap();
+    let turns_at = |done: usize| seen.iter().find(|(d, _, _)| *d == done).unwrap().2;
+    assert_eq!(seen.last().map(|(done, total, _)| (*done, *total)), Some((450, 450)));
+    assert!(turns_at(200) < turns_at(201), "the ticker never ran after the first batch");
+    assert!(turns_at(400) < turns_at(401), "the ticker never ran after the second batch");
 }
 
 /// Changed for Dirac: a backup the key this device holds doesn't open, such

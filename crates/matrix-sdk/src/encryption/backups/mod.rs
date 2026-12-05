@@ -83,8 +83,10 @@ pub struct CurrentBackup {
 
 /// Changed for Dirac: what [`Backups::restore_current()`] did, counted in
 /// room keys.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackupRestore {
+    /// The version of the backup the keys came from.
+    pub version: String,
     /// The room keys the backup holds.
     pub total: usize,
     /// Those this device lacked, or held in a worse form, and took in.
@@ -93,6 +95,19 @@ pub struct BackupRestore {
     pub skipped: usize,
     /// Those that could not be read.
     pub failed: usize,
+}
+
+/// Changed for Dirac: how many room keys [`Backups::restore_current()`] reads
+/// and stores before it lets other tasks run.
+const RESTORE_BATCH: usize = 200;
+
+/// Changed for Dirac: gives the other tasks on this thread their turn. In a
+/// browser, only a timer lets the page's own events in as well.
+async fn let_others_run() {
+    #[cfg(not(target_family = "wasm"))]
+    tokio::task::yield_now().await;
+    #[cfg(target_family = "wasm")]
+    crate::sleep::sleep(std::time::Duration::ZERO).await;
 }
 
 /// Changed for Dirac: why [`Backups::restore_current()`] restored nothing.
@@ -638,7 +653,9 @@ impl Backups {
     /// that the backup key this device holds opens that backup.
     ///
     /// `progress` is told how many of the backup's room keys were handled,
-    /// and how many it holds, as the import goes on. Unlike
+    /// and how many it holds, as the import goes on. The keys are read and
+    /// stored in batches, each announced like keys downloaded otherwise, with
+    /// the other tasks of the thread let in between batches. Unlike
     /// [`Backups::download_room_keys_for_room()`], this covers the rooms the
     /// account is no longer in as well.
     pub async fn restore_current(
@@ -668,46 +685,68 @@ impl Backups {
         let request = get_backup_keys::v3::Request::new(version.clone());
         let response = self.client.send(request).await.map_err(Error::from)?;
 
-        let mut failed = 0;
-        let mut room_keys = Vec::new();
-        for (room_id, backup) in response.rooms {
-            for (session_id, room_key) in backup.sessions {
+        let sessions: Vec<_> = response
+            .rooms
+            .into_iter()
+            .flat_map(|(room_id, backup)| {
+                backup
+                    .sessions
+                    .into_iter()
+                    .map(move |(session_id, room_key)| (room_id.clone(), session_id, room_key))
+            })
+            .collect();
+        let total = sessions.len();
+        let mut restore = BackupRestore { version, total, ..Default::default() };
+        let mut done = 0;
+        progress(done, total);
+
+        // A batch at a time, with a pause between batches: reading a room key
+        // takes a key agreement, and on a single thread a large backup read in
+        // one go would hold up everything else for seconds. Each batch is
+        // stored, and announced, as soon as it is read.
+        let mut sessions = sessions.into_iter().peekable();
+        while sessions.peek().is_some() {
+            let mut room_keys = Vec::new();
+            let mut read = 0;
+            for (room_id, session_id, room_key) in sessions.by_ref().take(RESTORE_BATCH) {
+                read += 1;
                 let room_key = room_key
                     .deserialize()
                     .ok()
                     .and_then(|key| decryption_key.decrypt_session_data(key.session_data).ok());
                 match room_key {
                     Some(room_key) => room_keys.push(ExportedRoomKey::from_backed_up_room_key(
-                        room_id.clone(),
-                        session_id,
-                        room_key,
+                        room_id, session_id, room_key,
                     )),
                     None => {
                         warn!(%room_id, session_id, "Couldn't read a room key from the backup");
-                        failed += 1;
+                        restore.failed += 1;
                     }
                 }
             }
+
+            let decrypted = room_keys.len();
+            let base = done + read - decrypted;
+            let result = olm_machine
+                .store()
+                .import_room_keys(room_keys, Some(&restore.version), |imported, _| {
+                    progress(base + imported, total)
+                })
+                .await
+                .map_err(Error::from)?;
+            done += read;
+            progress(done, total);
+
+            // Keys that didn't convert into sessions count as failed as well.
+            restore.imported += result.imported_count;
+            restore.skipped += result.total_count - result.imported_count;
+            restore.failed += decrypted - result.total_count;
+            let _ = self.client.inner.e2ee.backup_state.room_keys_broadcaster.send(result);
+
+            if sessions.peek().is_some() {
+                let_others_run().await;
+            }
         }
-
-        let read = room_keys.len();
-        let total = read + failed;
-        progress(failed, total);
-        let result = olm_machine
-            .store()
-            .import_room_keys(room_keys, Some(&version), |done, _| progress(failed + done, total))
-            .await
-            .map_err(Error::from)?;
-        progress(total, total);
-
-        // Keys that didn't convert into sessions count as failed as well.
-        let restore = BackupRestore {
-            total,
-            imported: result.imported_count,
-            skipped: result.total_count - result.imported_count,
-            failed: failed + (read - result.total_count),
-        };
-        let _ = self.client.inner.e2ee.backup_state.room_keys_broadcaster.send(result);
 
         Ok(restore)
     }
@@ -1412,21 +1451,20 @@ impl Backups {
         // up again from the store, see `delete_as_planned()`.
         let deleted = olm_machine.store().get_custom_value(BACKUP_DELETED_HERE).await?;
         let stored = olm_machine.backup_machine().get_backup_keys().await?.backup_version;
-        let resumed = if deleted.is_some()
-            && deleted.as_deref() == stored.as_deref().map(str::as_bytes)
-        {
-            info!("Not resuming the backup that was deleted from this device");
-            // The `OlmMachine` took it up from the store as it started.
-            let backup_machine = olm_machine.backup_machine();
-            if backup_machine.backup_version().await == stored {
-                backup_machine.disable_backup().await?;
-            }
-            false
-        } else {
-            // Let us first check if we have a stored backup recovery key and a
-            // backup version.
-            self.resume_backup_from_stored_backup_key(olm_machine).await?
-        };
+        let resumed =
+            if deleted.is_some() && deleted.as_deref() == stored.as_deref().map(str::as_bytes) {
+                info!("Not resuming the backup that was deleted from this device");
+                // The `OlmMachine` took it up from the store as it started.
+                let backup_machine = olm_machine.backup_machine();
+                if backup_machine.backup_version().await == stored {
+                    backup_machine.disable_backup().await?;
+                }
+                false
+            } else {
+                // Let us first check if we have a stored backup recovery key and a
+                // backup version.
+                self.resume_backup_from_stored_backup_key(olm_machine).await?
+            };
         if !resumed {
             // We didn't manage to enable backups from a stored backup recovery
             // key, let us check our secret inbox. Perhaps we can find a valid
