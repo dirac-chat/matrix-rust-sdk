@@ -1071,7 +1071,8 @@ macro_rules! cryptostore_integration_tests {
             /// same secret, the latter request will replace the former.
             #[async_test]
             async fn test_secret_request_replacement() {
-                let (account, store) = get_loaded_store("key_request_saving").await;
+                // Changed for Dirac: this test runs in parallel with key_request_saving.
+                let (account, store) = get_loaded_store("secret_request_replacement").await;
 
                 let id1 = TransactionId::new();
                 let request1 = GossipRequest {
