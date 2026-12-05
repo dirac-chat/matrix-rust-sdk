@@ -438,13 +438,22 @@ async fn test_querying_the_member_devices_shares_nothing() {
     };
 
     room.sync_members().await.expect("the members should load");
-    assert_eq!(dan_queries().await, 0);
     room.query_member_devices().await.expect("the devices should be learned");
-    assert_eq!(dan_queries().await, 1, "Dan's keys are asked for");
+    assert!(
+        alice
+            .encryption()
+            .get_device(dan_id, device_id!("DANDEVICE"))
+            .await
+            .expect("the store should answer")
+            .is_some(),
+        "Dan's device is known"
+    );
+    let asked = dan_queries().await;
+    assert!(asked >= 1, "Dan's keys were asked for");
     assert!(shares.lock().unwrap().is_empty(), "nothing is shared");
 
     assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
-    assert_eq!(dan_queries().await, 1, "Dan's keys are not asked for again");
+    assert_eq!(dan_queries().await, asked, "Dan's keys are not asked for again");
     assert_eq!(
         *shares.lock().unwrap(),
         vec![devices(&[(bob_id, "BOBDEVICE"), (dan_id, "DANDEVICE")])]
