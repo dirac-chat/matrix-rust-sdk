@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,12 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use matrix_sdk_common::{AsyncTraitDeps, cross_process_lock::CrossProcessLockGeneration};
 use ruma::{
-    DeviceId, OwnedDeviceId, RoomId, TransactionId, UserId, events::secret::request::SecretName,
+    DeviceId, OwnedDeviceId, OwnedUserId, RoomId, TransactionId, UserId,
+    events::secret::request::SecretName,
 };
 use vodozemac::Curve25519PublicKey;
 use zeroize::Zeroizing;
@@ -270,6 +276,38 @@ pub trait CryptoStore: AsyncTraitDeps {
         &self,
         user_id: &UserId,
     ) -> Result<HashMap<OwnedDeviceId, DeviceData>, Self::Error>;
+
+    /// Changed for Dirac: the devices of each of `users`, as
+    /// [`CryptoStore::get_user_devices`] gives them, read together where the
+    /// store can: a room's members are looked at all at once before a room
+    /// key is shared, and reading each in a transaction of its own was much
+    /// of that time on the web.
+    async fn get_devices_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>, Self::Error> {
+        let mut devices = BTreeMap::new();
+        for user_id in users {
+            devices.insert((*user_id).to_owned(), self.get_user_devices(user_id).await?);
+        }
+        Ok(devices)
+    }
+
+    /// Changed for Dirac: the identity of each of `users` that has one, as
+    /// [`CryptoStore::get_user_identity`] gives it, read together where the
+    /// store can, see [`CryptoStore::get_devices_of_users`].
+    async fn get_identities_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, UserIdentityData>, Self::Error> {
+        let mut identities = BTreeMap::new();
+        for user_id in users {
+            if let Some(identity) = self.get_user_identity(user_id).await? {
+                identities.insert((*user_id).to_owned(), identity);
+            }
+        }
+        Ok(identities)
+    }
 
     /// Get the device for the current client.
     ///
@@ -587,6 +625,20 @@ impl<T: CryptoStore> CryptoStore for EraseCryptoStoreError<T> {
         user_id: &UserId,
     ) -> Result<HashMap<OwnedDeviceId, DeviceData>> {
         self.0.get_user_devices(user_id).await.map_err(Into::into)
+    }
+
+    async fn get_devices_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>> {
+        self.0.get_devices_of_users(users).await.map_err(Into::into)
+    }
+
+    async fn get_identities_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, UserIdentityData>> {
+        self.0.get_identities_of_users(users).await.map_err(Into::into)
     }
 
     async fn get_own_device(&self) -> Result<DeviceData> {

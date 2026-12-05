@@ -255,13 +255,19 @@ pub(crate) async fn collect_recipients_for_share_strategy(
 
     let own_identity = store.get_user_identity(store.user_id()).await?.and_then(|i| i.into_own());
 
+    // Changed for Dirac: the devices and identities of all the users are read
+    // at once, see `CryptoStore::get_devices_of_users()`.
+    let user_list: Vec<&UserId> = users.iter().copied().collect();
+    let mut devices_of_users = store.get_device_data_for_users_filtered(&user_list).await?;
+    let mut identities_of_users = store.get_identities_of_users(&user_list).await?;
+
     // Get the recipient and withheld devices, based on the collection strategy.
     match share_strategy {
         CollectStrategy::AllDevices => {
             for user_id in users {
                 trace!(?user_id, "CollectStrategy::AllDevices: Considering recipient devices",);
-                let user_devices = store.get_device_data_for_user_filtered(user_id).await?;
-                let device_owner_identity = store.get_user_identity(user_id).await?;
+                let user_devices = devices_of_users.remove(user_id).unwrap_or_default();
+                let device_owner_identity = identities_of_users.remove(user_id);
 
                 let recipient_devices = split_devices_for_user_for_all_devices_strategy(
                     user_devices,
@@ -282,9 +288,9 @@ pub(crate) async fn collect_recipients_for_share_strategy(
                     ?user_id,
                     "CollectStrategy::ErrorOnVerifiedUserProblem: Considering recipient devices"
                 );
-                let user_devices = store.get_device_data_for_user_filtered(user_id).await?;
+                let user_devices = devices_of_users.remove(user_id).unwrap_or_default();
 
-                let device_owner_identity = store.get_user_identity(user_id).await?;
+                let device_owner_identity = identities_of_users.remove(user_id);
 
                 if has_identity_verification_violation(
                     own_identity.as_ref(),
@@ -354,9 +360,9 @@ pub(crate) async fn collect_recipients_for_share_strategy(
                     ?user_id,
                     "CollectStrategy::IdentityBasedStrategy: Considering recipient devices"
                 );
-                let user_devices = store.get_device_data_for_user_filtered(user_id).await?;
+                let user_devices = devices_of_users.remove(user_id).unwrap_or_default();
 
-                let device_owner_identity = store.get_user_identity(user_id).await?;
+                let device_owner_identity = identities_of_users.remove(user_id);
 
                 if has_identity_verification_violation(
                     own_identity.as_ref(),
@@ -384,8 +390,8 @@ pub(crate) async fn collect_recipients_for_share_strategy(
                     ?user_id,
                     "CollectStrategy::OnlyTrustedDevices: Considering recipient devices"
                 );
-                let user_devices = store.get_device_data_for_user_filtered(user_id).await?;
-                let device_owner_identity = store.get_user_identity(user_id).await?;
+                let user_devices = devices_of_users.remove(user_id).unwrap_or_default();
+                let device_owner_identity = identities_of_users.remove(user_id);
 
                 let recipient_devices = split_devices_for_user_for_only_trusted_devices(
                     user_devices,

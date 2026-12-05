@@ -1278,9 +1278,14 @@ impl IdentityManager {
         let mut users_with_no_devices_on_failed_servers = Vec::new();
         let mut users_with_no_devices_on_unfailed_servers = Vec::new();
 
+        // Changed for Dirac: read at once, see
+        // `CryptoStore::get_devices_of_users()`.
+        let users: Vec<&UserId> = users.collect();
+        let mut stored_devices = self.store.get_device_data_for_users_filtered(&users).await?;
+
         for user_id in users {
             // First of all, check the store for this user.
-            let devices = self.store.get_device_data_for_user_filtered(user_id).await?;
+            let devices = stored_devices.remove(user_id).unwrap_or_default();
 
             // Now, look for users who have no devices at all.
             //
@@ -2343,7 +2348,8 @@ pub(crate) mod tests {
                 .0
         };
         let device_count = || async {
-            manager.store.get_user_devices(other).await.unwrap().devices().count()
+            let devices = manager.store.get_user_devices(other).await.unwrap();
+            devices.devices().count()
         };
 
         mark_changed().await;

@@ -53,8 +53,8 @@ use matrix_sdk_crypto::{
 };
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, RoomId, TransactionId, UserId,
-    events::secret::request::SecretName,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
+    UserId, events::secret::request::SecretName,
 };
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -1372,6 +1372,53 @@ impl_crypto_store! {
                 Some((d.device_id().to_owned(), d))
             })
             .collect::<HashMap<_, _>>())
+    }
+
+    async fn get_devices_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>> {
+        // Changed for Dirac: all in one transaction.
+        let tx = self.inner.transaction(keys::DEVICES).with_mode(TransactionMode::Readonly).build()?;
+        let os = tx.object_store(keys::DEVICES)?;
+        let mut all = BTreeMap::new();
+        for user_id in users {
+            let range = self.serializer.encode_to_range(keys::DEVICES, user_id);
+            let devices = os
+                .get_all()
+                .with_query(&range)
+                .await?
+                .filter_map(Result::ok)
+                .filter_map(|d| {
+                    let d: DeviceData = self.serializer.deserialize_value(d).ok()?;
+                    Some((d.device_id().to_owned(), d))
+                })
+                .collect::<HashMap<_, _>>();
+            all.insert((*user_id).to_owned(), devices);
+        }
+        Ok(all)
+    }
+
+    async fn get_identities_of_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, UserIdentityData>> {
+        // Changed for Dirac: all in one transaction.
+        let tx =
+            self.inner.transaction(keys::IDENTITIES).with_mode(TransactionMode::Readonly).build()?;
+        let os = tx.object_store(keys::IDENTITIES)?;
+        let mut all = BTreeMap::new();
+        for user_id in users {
+            let identity: Option<UserIdentityData> = os
+                .get(&self.serializer.encode_key(keys::IDENTITIES, user_id))
+                .await?
+                .map(|i| self.serializer.deserialize_value(i))
+                .transpose()?;
+            if let Some(identity) = identity {
+                all.insert((*user_id).to_owned(), identity);
+            }
+        }
+        Ok(all)
     }
 
     async fn get_own_device(&self) -> Result<DeviceData> {

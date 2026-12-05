@@ -775,6 +775,19 @@ impl Store {
         })
     }
 
+    /// Changed for Dirac: [`Store::get_device_data_for_user_filtered`] for
+    /// many users at once, see `CryptoStore::get_devices_of_users()`.
+    pub(crate) async fn get_device_data_for_users_filtered(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>> {
+        let mut all = self.inner.store.get_devices_of_users(users).await?;
+        if let Some(own) = all.get_mut(self.user_id()) {
+            own.remove(self.device_id());
+        }
+        Ok(all)
+    }
+
     /// Get the [`DeviceData`] for all the devices a user has.
     ///
     /// _Note_: This method will include our own device which is always present
