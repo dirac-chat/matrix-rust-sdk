@@ -1656,6 +1656,14 @@ impl Client {
         AppliedSync { state: *self.inner.sync_applied.borrow(), _lease: lease }
     }
 
+    /// Changed for Dirac: [`Client::hold_applied_sync`] if no response is
+    /// being taken in now (nor waiting to be), without waiting; `None`
+    /// otherwise.
+    pub fn try_hold_applied_sync(&self) -> Option<AppliedSync> {
+        let lease = self.inner.sync_revision.clone().try_read_owned().ok()?;
+        Some(AppliedSync { state: *self.inner.sync_applied.borrow(), _lease: lease })
+    }
+
     /// Changed for Dirac: marks a sync response as being taken in until the
     /// returned guard is committed or dropped, once no reader holds what the
     /// responses applied ([`Client::hold_applied_sync`]). Public for tests
