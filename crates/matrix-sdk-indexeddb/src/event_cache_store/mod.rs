@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -512,6 +513,9 @@ impl EventCacheStore for IndexeddbEventCacheStore {
                 transaction.clear::<types::Chunk>()?;
                 transaction.clear::<types::Event>()?;
                 transaction.clear::<types::Gap>()?;
+                // Changed for Dirac: and what was known of the threads, which
+                // their events no longer back.
+                transaction.clear::<types::Thread>()?;
                 transaction.commit().await?;
             }
 
@@ -540,6 +544,9 @@ impl EventCacheStore for IndexeddbEventCacheStore {
                         transaction.delete_chunks_by_linked_chunk_id(linked_chunk_id).await?;
                         transaction.delete_gaps_by_linked_chunk_id(linked_chunk_id).await?;
                         transaction.delete_events_by_linked_chunk_id(linked_chunk_id).await?;
+                        // Changed for Dirac: and what was known of the
+                        // thread, which its events no longer back.
+                        transaction.delete_thread_info(&thread.room_id, &thread.thread_id).await?;
                     }
                 }
 

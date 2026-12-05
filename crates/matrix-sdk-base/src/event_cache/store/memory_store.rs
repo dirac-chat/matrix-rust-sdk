@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -228,18 +229,26 @@ impl EventCacheStore for MemoryStore {
 
         let key = (room_id.to_owned(), thread_id.to_owned());
 
-        *threads.get_mut(&key).expect("The thread entry must exist") = thread_info.clone();
+        // Changed for Dirac: stored whether or not the thread is remembered,
+        // as clearing the events forgets it.
+        threads.insert(key, thread_info.clone());
 
         Ok(())
     }
 
     async fn clear_all_events(&self, room_id: Option<&RoomId>) -> Result<(), Self::Error> {
         match room_id {
+            // Changed for Dirac: what was known of the threads goes with
+            // their events.
             Some(room_id) => {
-                self.inner.write().unwrap().events.clear_room(room_id);
+                let mut inner = self.inner.write().unwrap();
+                inner.events.clear_room(room_id);
+                inner.threads.retain(|(thread_room_id, _), _| thread_room_id != room_id);
             }
             None => {
-                self.inner.write().unwrap().events.clear();
+                let mut inner = self.inner.write().unwrap();
+                inner.events.clear();
+                inner.threads.clear();
             }
         }
 

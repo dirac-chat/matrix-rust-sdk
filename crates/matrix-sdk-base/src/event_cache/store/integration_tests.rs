@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1768,6 +1769,21 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
             // No more events!
             assert!(self.get_room_events(room_id, None, None).await.unwrap().is_empty());
+
+            // Changed for Dirac: nothing known of the thread either; a thread
+            // still open stores what it knows again.
+            if let LinkedChunkId::Thread(_, thread_id) = &linked_chunk_id {
+                assert!(self.load_thread_info(room_id, thread_id, false).await.unwrap().is_none());
+                let info = ThreadInfo { number_of_replies: 2, ..Default::default() };
+                self.update_thread_info(room_id, thread_id, &info).await.unwrap();
+                assert_eq!(
+                    self.load_thread_info(room_id, thread_id, false)
+                        .await
+                        .unwrap()
+                        .map(|info| info.number_of_replies),
+                    Some(2)
+                );
+            }
         }
     }
 
@@ -1852,6 +1868,11 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
             // No more events!
             assert!(self.get_room_events(room_id, None, None).await.unwrap().is_empty());
+
+            // Changed for Dirac: nothing known of the thread either.
+            if let LinkedChunkId::Thread(_, thread_id) = &linked_chunk_id {
+                assert!(self.load_thread_info(room_id, thread_id, false).await.unwrap().is_none());
+            }
         }
 
         // Check all the other data are untouched.
@@ -1859,6 +1880,11 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
             linked_chunk_ids_for_room_0.iter().chain(&linked_chunk_ids_for_room_2)
         {
             let room_id = linked_chunk_id.room_id();
+
+            // Changed for Dirac: what is known of the thread too.
+            if let LinkedChunkId::Thread(_, thread_id) = &linked_chunk_id {
+                assert!(self.load_thread_info(room_id, thread_id, false).await.unwrap().is_some());
+            }
 
             // Linked chunks all exist!
             assert!(

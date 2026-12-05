@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1546,13 +1547,17 @@ impl EventCacheStore for SqliteEventCacheStore {
             .encryption
             .encode_linked_chunk(keys::LINKED_CHUNKS, &LinkedChunkId::Thread(room_id, thread_id));
         let encoded_thread_info = self.encryption.encode_thread_info(thread_info)?;
+        // Changed for Dirac: stored whether or not the thread is remembered,
+        // as clearing the events forgets it.
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        let hashed_thread_id = self.encryption.encode_thread_id(thread_id)?;
 
         self.write()
             .await?
             .with_immediate_transaction(move |txn| {
                 txn.execute(
-                    "UPDATE threads SET info = ? WHERE linked_chunk_id = ?",
-                    (encoded_thread_info, hashed_linked_chunk_id),
+                    "INSERT OR REPLACE INTO threads VALUES (?, ?, ?, ?)",
+                    (hashed_linked_chunk_id, hashed_room_id, hashed_thread_id, encoded_thread_info),
                 )?;
 
                 Ok(())
@@ -1576,6 +1581,10 @@ impl EventCacheStore for SqliteEventCacheStore {
                         // Also clear all the events' contents, and let
                         // cascading do its job.
                         txn.execute("DELETE FROM events", ())?;
+
+                        // Changed for Dirac: and what was known of the
+                        // threads, which their events no longer back.
+                        txn.execute("DELETE FROM threads", ())?;
 
                         Ok(())
                     })
@@ -1616,6 +1625,10 @@ impl EventCacheStore for SqliteEventCacheStore {
                                 (&encoded_room_id,),
                             )?;
                         }
+
+                        // Changed for Dirac: and what was known of the
+                        // room's threads, which their events no longer back.
+                        txn.execute("DELETE FROM threads WHERE room_id = ?", (&encoded_room_id,))?;
 
                         // Also clear all the events' contents.
                         txn.execute(

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -701,6 +702,15 @@ impl<'a> IndexeddbEventCacheStoreTransaction<'a> {
     /// Update a thread info.
     pub fn update_thread_info(&self, thread: &Thread) -> Result<IndexedThread, TransactionError> {
         self.put_item(thread)
+    }
+
+    /// Changed for Dirac: delete a thread info.
+    pub async fn delete_thread_info(
+        &self,
+        room_id: &RoomId,
+        thread_id: &EventId,
+    ) -> Result<(), TransactionError> {
+        self.delete_item_by_key::<Thread, IndexedThreadIdKey>((room_id, thread_id)).await
     }
 
     /// List all threads (remembered with [`Self::update_thread_info`]) for a
