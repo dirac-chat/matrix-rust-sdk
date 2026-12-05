@@ -1416,13 +1416,10 @@ impl RoomSendQueue {
                         // we'll get the actual underlying error.
                         crate::Error::ConcurrentRequestFailed => true,
 
-                        // Changed for Dirac: whether the room is encrypted
-                        // is not confirmed yet; nothing went out, and asking
-                        // again later can settle it.
-                        crate::Error::EncryptionStateUnconfirmed => true,
-                        // Changed for Dirac: some holds clear by themselves,
-                        // others need the user (see `EncryptionHold`).
-                        crate::Error::EncryptionHeld(hold) => hold.is_recoverable(),
+                        // Changed for Dirac: the room's encryption is not
+                        // settled yet; nothing went out, and deciding again
+                        // later settles it (see `EncryptionHold`).
+                        crate::Error::EncryptionHeld(_) => true,
 
                         // As of 2024-06-27, all other error types are considered unrecoverable.
                         _ => false,
@@ -1561,11 +1558,10 @@ impl RoomSendQueue {
                         ))
                     })?;
 
-                    // The store may not know yet that the room turned
-                    // encryption on: an upload started again after a lost
-                    // connection can come before sync tells.
+                    // Changed for Dirac: decided for this upload alone (see
+                    // `Room::encryption_state_for_sending`).
                     #[cfg(feature = "e2e-encryption")]
-                    let media_source = if room.confirm_encryption_state().await?
+                    let media_source = if room.encryption_state_for_sending().await?
                         != crate::room::SendingEncryption::ConfirmedPlain
                     {
                         trace!("upload will be encrypted (encrypted room)");
@@ -1584,12 +1580,15 @@ impl RoomSendQueue {
                     } else {
                         trace!("upload will be in clear text (room without encryption)");
 
-                        // Tried once: the room may turn encryption on before
-                        // a retry, so a failure goes back through the check
-                        // above before the next attempt.
+                        // Sent once, also across a token refresh: the room
+                        // may turn encryption on before a retry, so a failure
+                        // goes back through the decision above before the
+                        // next attempt, which is checked once more right
+                        // before it goes.
                         let request_config = RequestConfig::short_retry()
-                            .disable_retry()
+                            .no_replay()
                             .timeout(Media::reasonable_upload_timeout(&data));
+                        room.check_plain_dispatch()?;
                         let mut req =
                             room.client().media().upload(&mime, data, Some(request_config));
                         if let Some(progress) = progress {

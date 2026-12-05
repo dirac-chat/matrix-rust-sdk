@@ -811,7 +811,10 @@ async fn test_a_refused_encryption_lookup_is_tried_again() {
     q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
     let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "1" });
     let error = assert_update!((global_watch, watch) => error { recoverable=true, txn=txn });
-    assert_matches!(*error, matrix_sdk::Error::EncryptionStateUnconfirmed);
+    assert_matches!(
+        *error,
+        matrix_sdk::Error::EncryptionHeld(matrix_sdk::EncryptionHold::Checking)
+    );
     assert!(errors.recv().await.unwrap().is_recoverable);
     assert!(!q.is_enabled());
 
@@ -822,11 +825,11 @@ async fn test_a_refused_encryption_lookup_is_tried_again() {
     assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$sent") });
 }
 
-// Changed for Dirac: a send held back from a room not known as encrypted, for
-// a reason only the user can act on, keeps that reason in the queue: read
-// again (as after a restart), its local echo still says why.
+// Changed for Dirac: a send to a room whose record cannot be read (it may
+// have said "encrypted") is held, never in plaintext and never for good: the
+// queue tries it again by itself, and nothing is wedged.
 #[async_test]
-async fn test_a_held_send_keeps_its_reason_in_the_queue() {
+async fn test_a_send_held_for_encryption_is_never_wedged() {
     let mock = MatrixMockServer::new().await;
     let client = mock.client_builder().build().await;
     let room = mock.sync_default_joined_room(&client).await;
@@ -840,20 +843,12 @@ async fn test_a_held_send_keeps_its_reason_in_the_queue() {
 
     q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
     let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "1" });
-    let error = assert_update!((global_watch, watch) => error { recoverable=false, txn=txn });
-    assert_matches!(*error, matrix_sdk::Error::EncryptionHeld(matrix_sdk::EncryptionHold::NotOn));
+    let error = assert_update!((global_watch, watch) => error { recoverable=true, txn=txn });
+    assert_matches!(*error, matrix_sdk::Error::EncryptionHeld(matrix_sdk::EncryptionHold::Waiting));
 
     let (local_echoes, _) = q.subscribe().await.unwrap();
     assert_eq!(local_echoes.len(), 1);
-    assert_matches!(
-        &local_echoes[0].content,
-        LocalEchoContent::Event {
-            send_error: Some(matrix_sdk_base::store::QueueWedgeError::EncryptionHeld {
-                hold: matrix_sdk::EncryptionHold::NotOn
-            }),
-            ..
-        }
-    );
+    assert_matches!(&local_echoes[0].content, LocalEchoContent::Event { send_error: None, .. });
 }
 
 #[async_test]
@@ -900,7 +895,7 @@ async fn test_error_then_locally_reenabling() {
 
             ResponseTemplate::new(500)
         })
-        .expect(3)
+        .expect(1) // Changed for Dirac: plaintext goes once.
         .mount_as_scoped()
         .await;
 
@@ -982,7 +977,7 @@ async fn test_error_then_globally_reenabling() {
 
     mock.verify_and_reset().await;
     mock.mock_room_state_encryption().plain().mount().await;
-    mock.mock_room_send().error500().expect(3).mount().await;
+    mock.mock_room_send().error500().expect(1).mount().await;
 
     q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
 
@@ -1537,7 +1532,9 @@ async fn test_edit_while_being_sent_and_fails() {
 
             ResponseTemplate::new(500)
         })
-        .expect(3) // reattempts, because of short_retry()
+        // Changed for Dirac: once; a message in plaintext is never sent
+        // again by the transport (see `room::futures::plain_dispatch`).
+        .expect(1)
         .mount()
         .await;
 
@@ -1668,8 +1665,10 @@ async fn test_abort_after_disable() {
 
     mock.mock_room_state_encryption().plain().mount().await;
 
-    // Respond to /send with a transient 500 error.
-    mock.mock_room_send().error500().expect(3).mount().await;
+    // Respond to /send with a transient 500 error. Changed for Dirac: a
+    // message in plaintext goes once; the queue decides again before it
+    // tries again.
+    mock.mock_room_send().error500().expect(1).mount().await;
 
     // One message is queued.
     let handle = q.send(RoomMessageEventContent::text_plain("hey there").into()).await.unwrap();
@@ -1784,7 +1783,7 @@ async fn test_abort_while_being_sent_and_fails() {
 
             ResponseTemplate::new(500)
         })
-        .expect(3) // reattempts, because of short_retry()
+        .expect(1) // Changed for Dirac: plaintext goes once.
         .mount()
         .await;
 
@@ -2104,7 +2103,9 @@ async fn test_request_wedged_by_a_rejected_token_is_unwedged_on_refresh() {
     let (_, mut watch) = q.subscribe().await.unwrap();
 
     mock.verify_and_reset().await;
-    mock.mock_room_state_encryption().plain().mount().await;
+    // Changed for Dirac: asked again before each try, also with the new
+    // access token.
+    mock.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
 
     // The first /send is answered with a rejected access token, the second one
     // goes through.
@@ -4949,6 +4950,8 @@ async fn test_sending_reply_in_thread_auto_subscribe() {
 
     // Check the endpoints have been correctly called.
     server.server().reset().await;
+    // Changed for Dirac: each send asks whether the room is encrypted.
+    server.mock_room_state_encryption().plain().mount().await;
 
     // Now, if I send a message in a thread I've already subscribed to, in
     // automatic mode, this promotes the subscription to manual.
@@ -4986,6 +4989,8 @@ async fn test_sending_reply_in_thread_auto_subscribe() {
 
     // Check the endpoints have been correctly called.
     server.server().reset().await;
+    // Changed for Dirac: each send asks whether the room is encrypted.
+    server.mock_room_state_encryption().plain().mount().await;
 
     // Subscribed, but manually.
     server

@@ -18,7 +18,7 @@
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, BTreeSet, HashMap},
-    future::Future,
+    future::{Future, IntoFuture},
     ops::Deref,
     sync::Arc,
     time::Duration,
@@ -41,9 +41,8 @@ use matrix_sdk_base::crypto::{
 };
 pub use matrix_sdk_base::store::StoredThreadSubscription;
 use matrix_sdk_base::{
-    ComposerDraft, DmRoomDefinition, EncryptionSnapshot, EncryptionState,
-    RoomInfoNotableUpdateReasons, RoomMemberships, SendOutsideWasm, StateStoreDataKey,
-    StateStoreDataValue, SyncOutsideWasm,
+    ComposerDraft, DmRoomDefinition, EncryptionState, RoomInfoNotableUpdateReasons,
+    RoomMemberships, SendOutsideWasm, StateStoreDataKey, StateStoreDataValue, SyncOutsideWasm,
     deserialized_responses::{
         RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
     },
@@ -181,13 +180,13 @@ use crate::event_cache::EventCache;
 use crate::room::futures::SendStateEvent;
 use crate::{
     BaseRoom, Client, Error, HttpResult, Result, RoomState, TransmissionProgress,
-    attachment::{AttachmentConfig, AttachmentInfo},
-    client::{EncryptionGuardReading, Hold, WeakClient},
+    attachment::{AttachmentConfig, AttachmentInfo, Thumbnail},
+    client::{Protection, WeakClient},
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
     live_locations_observer::LiveLocationsObserver,
-    media::{MediaFormat, MediaRequestParameters},
+    media::{Media, MediaFormat, MediaRequestParameters},
     notification_settings::{IsEncrypted, IsOneToOne, RoomNotificationMode},
     room::{
         knock_requests::{KnockRequest, KnockRequestMemberInfo},
@@ -1271,234 +1270,303 @@ impl Room {
             .await
     }
 
-    /// Asks the homeserver for the room's encryption state, also when the
-    /// store knows one, saves what it answers, and says how an upload goes.
-    ///
-    /// For what must not go out in plaintext to a room that turned
-    /// encryption on while this device was away, before sync has told: an
-    /// upload that would go unencrypted asks first. A room already known to
-    /// be encrypted stays so whatever the answer.
-    ///
-    /// Changed for Dirac: decides as [`Room::encryption_state_for_sending`]
-    /// does, and fails as it does.
-    pub async fn confirm_encryption_state(&self) -> Result<SendingEncryption> {
-        // On the heap: the decision's future is large, and it runs deep
-        // inside every send.
-        Box::pin(self.decide_encryption_state(true)).await
-    }
-
     /// How what is about to be sent to the room goes: encrypted, or in
-    /// plaintext. A room not known to be encrypted is asked about, unless
-    /// the homeserver itself said it is not, since this client started, and
-    /// nothing expects the room to be encrypted (see
-    /// [`Client::expect_room_encryption`]).
+    /// plaintext. Decided anew for each thing that leaves the device (an
+    /// event, a file, a thumbnail).
     ///
-    /// Changed for Dirac: a sync response that lists a room without its
-    /// `m.room.encryption` event counts as "not encrypted", but the event
-    /// may only be missing because the room was listed before it existed: a
-    /// homeserver lists a new room once its creator has joined, before the
-    /// rest of its initial state. A first message sent at once into a room
-    /// created encrypted went out in plaintext.
+    /// Changed for Dirac: a room that must be encrypted (this client created
+    /// it encrypted, turned its encryption on, saw it encrypted in any form,
+    /// or it replaces a room that must be) never gets plaintext: until its
+    /// encryption is usable here this fails with
+    /// [`crate::EncryptionHold::Waiting`] (or `Refused`). Any other room is
+    /// asked about at once, past every cache; only an answer that its
+    /// `m.room.encryption` event is not found lets this one thing go in
+    /// plaintext. A failed question fails with
+    /// [`crate::EncryptionHold::Checking`]: nothing went out, and asking
+    /// again later settles it.
     ///
-    /// Fails with [`Error::EncryptionStateUnconfirmed`], which the send
-    /// queue retries, while the state is still unknown, or while a room
-    /// expected to be encrypted is not known as encrypted.
+    /// A homeserver lists a new room once its creator has joined, before the
+    /// rest of its initial state: for a room this account created less than
+    /// [`ENCRYPTION_SETTLE_TIME`] ago, a "not found" is not taken until that
+    /// time is over, while the question is asked again; an answer that it is
+    /// encrypted is taken at once. Rooms created by anyone else, and older
+    /// ones, are never delayed.
+    ///
+    /// The caller checks [`Room::check_plain_dispatch`] once more right
+    /// before it hands plaintext to the transport.
     pub async fn encryption_state_for_sending(&self) -> Result<SendingEncryption> {
         // On the heap: the decision's future is large, and it runs deep
         // inside every send.
-        Box::pin(self.decide_encryption_state(false)).await
+        Box::pin(self.decide_sending_encryption()).await
+    }
+
+    async fn decide_sending_encryption(&self) -> Result<SendingEncryption> {
+        loop {
+            self.ensure_room_joined()?;
+            let protection = self.client.room_protection(self.room_id()).await?;
+            if protection.required || self.must_be_encrypted().await? {
+                return self.encrypted_or_held(&protection).await;
+            }
+            let deadline = self.settle_deadline(&protection).await;
+            let asked = Instant::now();
+            match self.read_encryption_state().await {
+                Ok(true) => return self.encrypted_or_held(&protection).await,
+                Ok(false) => {
+                    if let Some(deadline) = deadline
+                        && asked < deadline
+                    {
+                        // Asked again once the settle time is over, or at
+                        // once when encryption shows meanwhile: a "not
+                        // found" to a question asked before then is never
+                        // taken.
+                        self.wait_for_encryption_until(deadline).await;
+                        continue;
+                    }
+                    if deadline.is_some() {
+                        self.client.room_settled(self.room_id()).await;
+                    }
+                    return Ok(SendingEncryption::ConfirmedPlain);
+                }
+                Err(error) => {
+                    warn!(room_id = %self.room_id(), %error, "could not ask whether the room is encrypted");
+                    return Err(Error::EncryptionHeld(crate::EncryptionHold::Checking));
+                }
+            }
+        }
+    }
+
+    /// Changed for Dirac: whether the room shows encryption here (in any
+    /// form), or replaces a room that must be encrypted. A room whose
+    /// predecessor this client does not know is not taken as plain for that.
+    async fn must_be_encrypted(&self) -> Result<bool> {
+        if self.inner.encryption_ever_seen() {
+            return Ok(true);
+        }
+        let Some(predecessor) = self.inner.predecessor_room() else {
+            return Ok(false);
+        };
+        let predecessor = predecessor.room_id;
+        if self.client.get_room(&predecessor).is_some_and(|room| room.encryption_ever_seen()) {
+            return Ok(true);
+        }
+        Ok(self.client.room_protection(&predecessor).await?.required)
+    }
+
+    /// Changed for Dirac: the room must be encrypted: encrypted if its
+    /// encryption is usable here, asking the homeserver for it if it is not
+    /// yet, and held otherwise. The requirement is kept for good first.
+    async fn encrypted_or_held(&self, protection: &Protection) -> Result<SendingEncryption> {
+        if !protection.required
+            && let Err(error) = self.client.require_room_encryption(self.room_id()).await
+        {
+            // Held in memory; stored again before the next decision.
+            warn!(room_id = %self.room_id(), %error, "could not store that the room must be encrypted");
+        }
+        if let Some(decision) = self.usable_encryption() {
+            return Ok(decision);
+        }
+        if let Err(error) = self.read_encryption_state().await {
+            debug!(room_id = %self.room_id(), %error, "could not ask for the room's encryption");
+        }
+        if let Some(decision) = self.usable_encryption() {
+            return Ok(decision);
+        }
+        let refused = self.client.protection_in_memory(self.room_id()).is_some_and(|p| p.refused);
+        Err(Error::EncryptionHeld(if refused {
+            crate::EncryptionHold::Refused
+        } else {
+            crate::EncryptionHold::Waiting
+        }))
+    }
+
+    /// Changed for Dirac: how to send encrypted, if the room's encryption is
+    /// known here with settings that can be used.
+    fn usable_encryption(&self) -> Option<SendingEncryption> {
+        let settings = self.inner.encryption_settings()?;
+        settings.algorithm.as_ref()?;
+        #[cfg(feature = "experimental-encrypted-state-events")]
+        if settings.encrypt_state_events {
+            return Some(SendingEncryption::StateEncrypted);
+        }
+        Some(SendingEncryption::Encrypted)
+    }
+
+    /// Changed for Dirac: checks, right before plaintext decided by
+    /// [`Room::encryption_state_for_sending`] is handed to the transport,
+    /// that nothing known here since forbids it: the account is still in the
+    /// room, the room did not show encryption, and nothing requires it.
+    /// Synchronous, so that nothing comes between it and the hand-over.
+    pub fn check_plain_dispatch(&self) -> Result<()> {
+        self.ensure_room_joined()?;
+        let required = self.inner.encryption_ever_seen()
+            || self.client.protection_in_memory(self.room_id()).is_none_or(|p| p.required);
+        if required {
+            return Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting));
+        }
+        Ok(())
     }
 
     /// Changed for Dirac: decides as [`Room::encryption_state_for_sending`]
-    /// does, again while that is not settled, for at most 20 seconds: for
-    /// what is sent right after creating the room encrypted, which must not
-    /// go before its encryption is known.
+    /// does, again while that holds the room, for at most 20 seconds: for
+    /// what is sent right after creating the room encrypted, which waits for
+    /// its encryption.
     pub(crate) async fn settled_encryption_for_sending(&self) -> Result<SendingEncryption> {
         const DEADLINE: Duration = Duration::from_secs(20);
         const PAUSE: Duration = Duration::from_millis(500);
         let settle = async {
             loop {
                 match self.encryption_state_for_sending().await {
-                    Err(Error::EncryptionStateUnconfirmed) => {
-                        matrix_sdk_common::sleep::sleep(PAUSE).await;
-                    }
-                    Err(Error::EncryptionHeld(hold)) if hold.is_recoverable() => {
-                        matrix_sdk_common::sleep::sleep(PAUSE).await;
-                    }
+                    Err(Error::EncryptionHeld(_)) => matrix_sdk_common::sleep::sleep(PAUSE).await,
                     decided => return decided,
                 }
             }
         };
-        timeout(settle, DEADLINE).await.map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?
+        timeout(settle, DEADLINE)
+            .await
+            .map_err(|_elapsed| Error::EncryptionHeld(crate::EncryptionHold::Waiting))?
     }
 
-    /// Changed for Dirac: see [`Room::encryption_state_for_sending`];
-    /// `always_ask` also asks when the homeserver has answered already.
-    async fn decide_encryption_state(&self, always_ask: bool) -> Result<SendingEncryption> {
-        /// How long a send waits for an encrypted room being created.
-        const CREATE_DEADLINE: Duration = Duration::from_secs(20);
-        /// How many times a decision is made again: after a decision to send
-        /// in plaintext that a reading taken after it contradicts, or after
-        /// finishing a write of the room's encryption that was cut off.
-        const ROUNDS: usize = 3;
-        for _ in 0..ROUNDS {
-            // What the store keeps for the room counts from the first send
-            // on, and what it could not keep is tried again.
-            self.client.prepare_encryption_guards(self.room_id()).await;
-            let mut decision = self.sending_encryption().0;
-            if let Some(encrypted) = decision.filter(|decision| decision.is_encrypted()) {
-                return Ok(self.known_as(encrypted).await);
-            }
-            if always_ask || decision.is_none() {
-                self.ask_encryption_state().await?;
-                decision = self.sending_encryption().0;
-            }
-            // The homeserver calls it unencrypted, but it may be a room this
-            // client is creating encrypted, listed before its encryption:
-            // wait until the creation has returned, and ask again if it was
-            // this one.
-            if !decision.is_some_and(SendingEncryption::is_encrypted)
-                && self.client.encryption_guard_reading(self.room_id()).creating
-            {
-                timeout(self.client.after_encrypted_creates(self.room_id()), CREATE_DEADLINE)
-                    .await
-                    .map_err(|_elapsed| Error::EncryptionStateUnconfirmed)?;
-                decision = self.sending_encryption().0;
-                if decision.is_none() {
-                    self.ask_encryption_state().await?;
-                    decision = self.sending_encryption().0;
-                }
-            }
-            let Some(decision) = decision else {
-                self.held_encryption().await?;
-                continue;
-            };
-            if decision.is_encrypted() {
-                return Ok(self.known_as(decision).await);
-            }
-            #[cfg(test)]
-            self.client.run_encryption_decided_hook().await;
-            // Plaintext only if a reading taken after every wait above says
-            // so too: a creation or a write may have made the room expected
-            // since the decision read it, or a creation may have started.
-            match self.sending_encryption() {
-                (Some(SendingEncryption::ConfirmedPlain), reading) if !reading.creating => {
-                    return Ok(SendingEncryption::ConfirmedPlain);
-                }
-                (Some(encrypted), _) if encrypted.is_encrypted() => {
-                    return Ok(self.known_as(encrypted).await);
-                }
-                _ => {}
-            }
+    /// Changed for Dirac: when the settle time of the room ends, if it is a
+    /// room this account created and its settle time is not over (see
+    /// [`ENCRYPTION_SETTLE_TIME`]). A room counts as this account's when its
+    /// create event's sender is this account (an additional creator does
+    /// not count), or when this client created it. How old it is comes from
+    /// the homeserver's own clock, as the create event's age; failing that,
+    /// from when this device first knew it as this account's room.
+    async fn settle_deadline(&self, protection: &Protection) -> Option<Instant> {
+        if protection.settled {
+            return None;
         }
-        Err(Error::EncryptionStateUnconfirmed)
-    }
-
-    /// Changed for Dirac: what holds a send to a room that is neither known
-    /// as encrypted nor free to get plaintext. A write of its encryption
-    /// that was cut off is finished here, once the homeserver has just said
-    /// that the room is not encrypted, as the user asked when they began it;
-    /// `Ok` then, to decide again.
-    async fn held_encryption(&self) -> Result<()> {
-        use crate::EncryptionHold;
-        let snapshot = self.inner.encryption_snapshot();
-        let reading = self.client.encryption_guard_reading(self.room_id());
-        let absent = SendingEncryption::confirmed_absent(&snapshot, &reading);
-        match reading.hold {
-            Some(Hold::Storage) => Err(Error::EncryptionHeld(EncryptionHold::Storage)),
-            Some(Hold::Write) if absent => {
-                match Box::pin(self.client.write_room_encryption_again(self)).await {
-                    Ok(()) => Ok(()),
-                    Err(error) => {
-                        warn!(room_id = %self.room_id(), %error, "could not finish turning encryption on");
-                        let refused = error
-                            .as_client_api_error()
-                            .is_some_and(|error| error.status_code.is_client_error());
-                        Err(Error::EncryptionHeld(if refused {
-                            EncryptionHold::Refused
-                        } else {
-                            EncryptionHold::Finishing
-                        }))
-                    }
-                }
-            }
-            Some(Hold::Unknown | Hold::Created) if absent => {
-                Err(Error::EncryptionHeld(EncryptionHold::NotOn))
-            }
-            _ => Err(Error::EncryptionStateUnconfirmed),
+        let own = self.client.user_id()?;
+        let created_by_account =
+            self.inner.create_content().is_some_and(|content| content.creator == own);
+        let created_here =
+            protection.seen_at.is_some() || self.client.settle_deadline(self.room_id()).is_some();
+        if !created_by_account && !created_here {
+            return None;
         }
-    }
-
-    /// Changed for Dirac: turns encryption on in the room on the user's word,
-    /// to release what is held because turning it on was cut off (see
-    /// [`crate::EncryptionHold`]): with what that write asked for if it is
-    /// known, else with the default. Does nothing in a room the homeserver
-    /// says is encrypted already. A refusal keeps what is held.
-    pub async fn finish_encryption(&self) -> Result<()> {
-        if self.latest_encryption_state().await?.is_encrypted() {
-            self.client.room_encryption_known(self.room_id()).await;
-            return Ok(());
+        if let Some(deadline) = self.client.settle_deadline(self.room_id()) {
+            return Some(deadline);
         }
-        Box::pin(self.client.write_room_encryption_again(self)).await
+        let remaining = match self.create_event_age().await {
+            Some(age) => ENCRYPTION_SETTLE_TIME.saturating_sub(age),
+            None => match protection.seen_at {
+                // Across a restart: this device's clock, within the bounds of
+                // the settle time.
+                Some(seen_at) => ENCRYPTION_SETTLE_TIME.saturating_sub(
+                    Duration::from_millis(crate::client::wall_clock_ms().saturating_sub(seen_at))
+                        .min(ENCRYPTION_SETTLE_TIME),
+                ),
+                None => ENCRYPTION_SETTLE_TIME,
+            },
+        };
+        let deadline = Instant::now() + remaining;
+        self.client.set_settle_deadline(self.room_id(), deadline).await;
+        Some(deadline)
     }
 
-    /// Changed for Dirac: a room known here as encrypted is no longer
-    /// expected to be (see [`Client::expect_room_encryption`]).
-    async fn known_as(&self, decision: SendingEncryption) -> SendingEncryption {
-        if decision.is_encrypted() && self.client.expects_room_encryption(self.room_id()) {
-            self.client.room_encryption_known(self.room_id()).await;
-        }
-        decision
-    }
-
-    /// Changed for Dirac: how something goes to the room as far as is known
-    /// now, from one reading of its state and one of what this client
-    /// expects of it, the latter taken after the former; `None` if that
-    /// does not settle it.
-    fn sending_encryption(&self) -> (Option<SendingEncryption>, EncryptionGuardReading) {
-        let snapshot = self.inner.encryption_snapshot();
-        #[cfg(test)]
-        self.client.run_encryption_read_hook();
-        let reading = self.client.encryption_guard_reading(self.room_id());
-        (SendingEncryption::from_reading(&snapshot, &reading), reading)
-    }
-
-    /// Asks the homeserver for the room's encryption state, once at a time
-    /// per room. Bounded: a few quick tries, and a deadline also where the
-    /// transport has none (the browser's). The deadline covers the whole
-    /// wait, also for a lookup of the room that another caller started.
-    ///
-    /// Changed for Dirac: any failure is
-    /// [`Error::EncryptionStateUnconfirmed`], which the send queue retries by
-    /// itself: whatever the homeserver answered, nothing was sent.
-    async fn ask_encryption_state(&self) -> Result<()> {
-        const DEADLINE: Duration = Duration::from_secs(20);
-        let config = RequestConfig::short_retry().timeout(Duration::from_secs(10));
-        let ask = self
+    /// Changed for Dirac: how old the room's create event is, by the
+    /// homeserver's clock (its `unsigned.age`, asked for now), if the
+    /// homeserver says.
+    async fn create_event_age(&self) -> Option<Duration> {
+        let event_id = match self
             .client
-            .locks()
-            .encryption_state_deduplicated_handler
-            .run(self.room_id().to_owned(), self.fetch_encryption_event(Some(config)));
-        match timeout(ask, DEADLINE).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                warn!(room_id = %self.room_id(), %error, "could not ask whether the room is encrypted");
-                Err(Error::EncryptionStateUnconfirmed)
+            .state_store()
+            .get_state_event(self.room_id(), StateEventType::RoomCreate, "")
+            .await
+        {
+            Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) => {
+                raw.get_field::<OwnedEventId>("event_id").ok().flatten()
             }
-            Err(_elapsed) => Err(Error::EncryptionStateUnconfirmed),
+            _ => None,
         }
+        // From room version 12 on, the room's ID is its create event's.
+        .or_else(|| {
+            let id = self.room_id().as_str().strip_prefix('!')?;
+            (!id.contains(':')).then(|| EventId::parse(format!("${id}")).ok()).flatten()
+        })?;
+        let request = get_room_event::v3::Request::new(self.room_id().to_owned(), event_id);
+        let config =
+            RequestConfig::new().disable_retry().uncached().timeout(Duration::from_secs(5));
+        let response = self.client.send(request).with_request_config(config).await.ok()?;
+        let age = response.event.get_field::<serde_json::Value>("unsigned").ok().flatten()?;
+        let age = age.get("age")?.as_u64()?;
+        Some(Duration::from_millis(age))
+    }
+
+    /// Changed for Dirac: waits until `deadline`, or until the room shows
+    /// encryption, or something requires it.
+    async fn wait_for_encryption_until(&self, deadline: Instant) {
+        const LOOK: Duration = Duration::from_millis(250);
+        loop {
+            let now = Instant::now();
+            if now >= deadline
+                || self.inner.encryption_ever_seen()
+                || self.client.requires_room_encryption(self.room_id())
+            {
+                return;
+            }
+            matrix_sdk_common::sleep::sleep(LOOK.min(deadline - now)).await;
+        }
+    }
+
+    /// Changed for Dirac: asks the homeserver for the room's
+    /// `m.room.encryption` event with the empty state key, now: never from a
+    /// cache, never one question for two decisions, sent once. Says whether
+    /// it is there; only a 404 with `M_NOT_FOUND` says it is not. Any other
+    /// answer (another error, a body that cannot be read, no answer within
+    /// the deadline) fails. What it finds is saved, and an encryption event
+    /// requires encryption from then on.
+    async fn read_encryption_state(&self) -> Result<bool> {
+        const DEADLINE: Duration = Duration::from_secs(20);
+        let request = get_state_event_for_key::v3::Request::new(
+            self.room_id().to_owned(),
+            StateEventType::RoomEncryption,
+            "".to_owned(),
+        );
+        let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
+        let config =
+            RequestConfig::new().disable_retry().uncached().timeout(Duration::from_secs(10));
+        let send = self.client.send(request).with_request_config(config);
+        let answer = match timeout(send.into_future(), DEADLINE).await {
+            Ok(answer) => answer,
+            Err(_elapsed) => return Err(Error::EncryptionHeld(crate::EncryptionHold::Checking)),
+        };
+        let content = match answer {
+            Ok(response) => Some(
+                response
+                    .into_content()
+                    .deserialize_as_unchecked::<PossiblyRedactedRoomEncryptionEventContent>()?,
+            ),
+            Err(err)
+                if err.client_api_error_kind() == Some(&ErrorKind::NotFound)
+                    && err
+                        .as_client_api_error()
+                        .is_some_and(|error| error.status_code == StatusCode::NOT_FOUND) =>
+            {
+                None
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let found = content.is_some();
+        if found {
+            // Required at once, before anything else can read the room.
+            self.client.require_room_encryption(self.room_id()).await.ok();
+        }
+        self.update_and_save_room_info(|mut room_info| {
+            room_info.mark_encryption_state_synced();
+            room_info.set_encryption_event(content);
+            room_info.mark_encryption_state_confirmed(asked_at);
+            (room_info, RoomInfoNotableUpdateReasons::empty())
+        })
+        .await?;
+        Ok(found)
     }
 
     /// Reads the room's `m.room.encryption` state event from the homeserver
     /// and saves it. "Not found" means unencrypted; any other failure is
     /// returned, and nothing is saved.
     async fn fetch_encryption_event(&self, request_config: Option<RequestConfig>) -> Result<()> {
-        // Changed for Dirac: an earlier "not encrypted" no longer counts once
-        // the homeserver is asked again: only a valid answer to this question
-        // gives it back, never one that fails on its way, as a body that is
-        // not JSON does before it gets here. The answer is about the room as
-        // it was when it was asked, not when it arrives.
-        self.client.drop_encryption_confirmation(self.room_id());
         let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
         let request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
@@ -1539,6 +1607,66 @@ impl Room {
         .await?;
 
         Ok(())
+    }
+
+    /// Changed for Dirac: finishes the write of this room's encryption that
+    /// this client began and that may not have reached the homeserver (see
+    /// [`Client::begin_encryption_write`]): asks the homeserver first, and
+    /// writes it again, once, if the room is not encrypted. Says what became
+    /// of it; [`EncryptionWriteFinished::Again`] carries how long the
+    /// homeserver asked to wait, if it did.
+    pub async fn finish_encryption_write(&self) -> Result<EncryptionWriteFinished> {
+        let _turn = self.client.encryption_write_turn(self.room_id()).await;
+        let Some(content) = self.client.room_protection(self.room_id()).await?.pending else {
+            return Ok(EncryptionWriteFinished::Done);
+        };
+        if self.ensure_room_joined().is_err() {
+            return Ok(EncryptionWriteFinished::Again(None));
+        }
+        let again = |error: &Error| {
+            EncryptionWriteFinished::Again(
+                match error.as_client_api_error().map(|e| e.error_kind()) {
+                    Some(Some(ErrorKind::LimitExceeded(limit))) => match limit.retry_after {
+                        Some(ruma::api::error::RetryAfter::Delay(delay)) => Some(delay),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+            )
+        };
+        match self.read_encryption_state().await {
+            Ok(true) => {
+                self.client.end_encryption_write(self.room_id(), Some(false)).await;
+                return Ok(EncryptionWriteFinished::Done);
+            }
+            Ok(false) => {}
+            Err(error) => return Ok(again(&error)),
+        }
+        let request = send_state_event::v3::Request::new_raw(
+            self.room_id().to_owned(),
+            StateEventType::RoomEncryption,
+            String::new(),
+            Raw::new(&content)
+                .map_err(|error| Error::UnknownError(Box::new(error)))?
+                .cast_unchecked(),
+        );
+        let config = self.client.request_config().no_replay();
+        match self.client.send(request).with_request_config(config).await {
+            Ok(_) => {
+                self.client.end_encryption_write(self.room_id(), Some(false)).await;
+                Ok(EncryptionWriteFinished::Done)
+            }
+            Err(error) => {
+                let error = Error::from(error);
+                if crate::client::encryption_write_refused(&error) {
+                    warn!(room_id = %self.room_id(), %error, "the homeserver refused to turn encryption on");
+                    self.client.end_encryption_write(self.room_id(), Some(true)).await;
+                    Ok(EncryptionWriteFinished::Refused)
+                } else {
+                    Ok(again(&error))
+                }
+            }
+        }
     }
 
     /// Check the encryption state of this room.
@@ -3350,8 +3478,8 @@ impl Room {
     /// send it, without sending it: the caller sends it, through the send
     /// queue for instance. The configuration's transaction ID is unused.
     ///
-    /// A room the store believes unencrypted is asked about first (see
-    /// [`Room::confirm_encryption_state`]). The upload requests are not
+    /// Each upload is decided apart (see
+    /// [`Room::encryption_state_for_sending`]). The upload requests are not
     /// retried: the caller tries again as it sees fit.
     pub async fn upload_attachment(
         &self,
@@ -3410,35 +3538,58 @@ impl Room {
             None
         };
 
-        // Changed for Dirac: the store may not know yet that the room turned
-        // encryption on (an upload after a lost connection, or a room a sync
-        // listed before its encryption event), so a room not known as
-        // encrypted is asked about, for every way of sending an attachment.
+        // Changed for Dirac: decided for each upload apart (see
+        // `Room::encryption_state_for_sending`): the thumbnail, then the
+        // file. A room that turns out encrypted after the thumbnail went up
+        // in plaintext gets both encrypted; the plaintext thumbnail is not
+        // used. Plaintext goes up once per decision.
         #[cfg(feature = "e2e-encryption")]
-        let (media_source, thumbnail) =
-            if self.confirm_encryption_state().await? != SendingEncryption::ConfirmedPlain {
-                self.client
-                    .upload_encrypted_media_and_thumbnail(
-                        &data,
-                        thumbnail,
-                        send_progress,
-                        request_config,
-                    )
-                    .await?
-            } else {
-                self.client
-                    .media()
-                    .upload_plain_media_and_thumbnail(
-                        content_type,
-                        // TODO: get rid of this clone; wait for Ruma to use `Bytes`
-                        // or something similar.
-                        data.clone(),
-                        thumbnail,
-                        send_progress,
-                        request_config,
-                    )
-                    .await?
-            };
+        let (media_source, thumbnail) = 'uploaded: {
+            let mut thumbnail = thumbnail;
+            if !self.encryption_state_for_sending().await?.is_encrypted() {
+                let plain_config =
+                    request_config.unwrap_or_else(|| self.client.request_config()).no_replay();
+                let mut plain_thumbnail = None;
+                if let Some(original) = thumbnail.take() {
+                    let copy = Thumbnail {
+                        data: original.data.clone(),
+                        content_type: original.content_type.clone(),
+                        height: original.height,
+                        width: original.width,
+                        size: original.size,
+                    };
+                    self.check_plain_dispatch()?;
+                    plain_thumbnail = self
+                        .client
+                        .media()
+                        .upload_thumbnail(Some(original), send_progress.clone(), Some(plain_config))
+                        .await?;
+                    if self.encryption_state_for_sending().await?.is_encrypted() {
+                        thumbnail = Some(copy);
+                        plain_thumbnail = None;
+                    }
+                }
+                if thumbnail.is_none() {
+                    self.check_plain_dispatch()?;
+                    let config = plain_config.timeout(Media::reasonable_upload_timeout(&data));
+                    let response = self
+                        .client
+                        .media()
+                        .upload(content_type, data.clone(), Some(config))
+                        .with_send_progress_observable(send_progress)
+                        .await?;
+                    break 'uploaded (MediaSource::Plain(response.content_uri), plain_thumbnail);
+                }
+            }
+            self.client
+                .upload_encrypted_media_and_thumbnail(
+                    &data,
+                    thumbnail,
+                    send_progress,
+                    request_config,
+                )
+                .await?
+        };
 
         #[cfg(not(feature = "e2e-encryption"))]
         let (media_source, thumbnail) = self
@@ -4421,6 +4572,13 @@ impl Room {
 
         let room_id = self.room_id();
         let was_direct = self.inner.direct_targets_length() != 0;
+
+        // Changed for Dirac: what this room's record says of its encryption
+        // goes with it; a room seen encrypted stays required to be, also if
+        // the account joins it again.
+        if self.inner.encryption_ever_seen() {
+            self.client.require_room_encryption(room_id).await?;
+        }
 
         // A sync result that changes the membership while the forget is on its
         // way may be newer than the forget.
@@ -5746,6 +5904,11 @@ fn merge_attachment_extra_content(
     Ok(Some(object))
 }
 
+/// Changed for Dirac: how long a negative answer about the encryption of a
+/// room this account created a moment ago is not taken (see
+/// [`Room::encryption_state_for_sending`]).
+pub const ENCRYPTION_SETTLE_TIME: Duration = Duration::from_secs(15);
+
 /// Changed for Dirac: how something about to be sent to a room goes. There
 /// is no "unknown": a room whose state does not settle it is not sent to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5755,8 +5918,8 @@ pub enum SendingEncryption {
     /// Encrypted, also its state events.
     #[cfg(feature = "experimental-encrypted-state-events")]
     StateEncrypted,
-    /// In plaintext: the homeserver itself said, since this client started,
-    /// that the room is not encrypted, and nothing expects it to be.
+    /// In plaintext, this one thing: the homeserver said just now that the
+    /// room's encryption event is not found, and nothing requires it.
     ConfirmedPlain,
 }
 
@@ -5765,37 +5928,19 @@ impl SendingEncryption {
     pub fn is_encrypted(self) -> bool {
         !matches!(self, Self::ConfirmedPlain)
     }
+}
 
-    /// From one reading of the room's state and one of what this client
-    /// expects of it: `None` unless it is encrypted, or not encrypted as the
-    /// homeserver itself said since what this client knew of it last
-    /// changed, and not expected to be.
-    pub(crate) fn from_reading(
-        snapshot: &EncryptionSnapshot,
-        reading: &EncryptionGuardReading,
-    ) -> Option<Self> {
-        match snapshot.state {
-            EncryptionState::Encrypted => Some(Self::Encrypted),
-            #[cfg(feature = "experimental-encrypted-state-events")]
-            EncryptionState::StateEncrypted => Some(Self::StateEncrypted),
-            EncryptionState::NotEncrypted
-                if Self::confirmed_absent(snapshot, reading) && reading.hold.is_none() =>
-            {
-                Some(Self::ConfirmedPlain)
-            }
-            EncryptionState::NotEncrypted | EncryptionState::Unknown => None,
-        }
-    }
-
-    /// Whether the homeserver itself said that the room is not encrypted,
-    /// since what this client knew of it last changed.
-    pub(crate) fn confirmed_absent(
-        snapshot: &EncryptionSnapshot,
-        reading: &EncryptionGuardReading,
-    ) -> bool {
-        matches!(snapshot.state, EncryptionState::NotEncrypted)
-            && snapshot.confirmed_at.is_some_and(|asked_at| asked_at > reading.dropped_at)
-    }
+/// Changed for Dirac: what became of a write of a room's encryption that
+/// [`Room::finish_encryption_write`] finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptionWriteFinished {
+    /// The room is encrypted, or the write was taken; or there was none.
+    Done,
+    /// The homeserver refused it: it is not written again. The room stays
+    /// required to be encrypted.
+    Refused,
+    /// To be tried again, after this long if the homeserver said so.
+    Again(Option<Duration>),
 }
 
 #[cfg(all(test, not(target_family = "wasm")))]
@@ -5824,10 +5969,16 @@ mod tests {
         matchers::{header, method, path_regex},
     };
 
+    use matrix_sdk_common::timeout::timeout;
+    use ruma::{events::AnySyncStateEvent, serde::Raw, time::Instant};
+
     use crate::{
-        Client, Room,
+        Client, Error, Room,
         config::RequestConfig,
-        room::messages::{IncludeRelations, ListThreadsOptions, RelationsOptions},
+        room::{
+            EncryptionWriteFinished, SendingEncryption,
+            messages::{IncludeRelations, ListThreadsOptions, RelationsOptions},
+        },
         test_utils::{
             client::mock_matrix_session,
             logged_in_client,
@@ -6855,234 +7006,344 @@ mod tests {
         assert!(room.encryption_state().is_encrypted());
     }
 
-    // Changed for Dirac: the decision to send is taken from one reading of
-    // the room and one of what this client expects of it: no reading of an
-    // encrypted, unknown, unconfirmed or expected room ever says "send in
-    // plaintext".
-    #[test]
-    fn test_sending_encryption_is_plain_only_from_one_confirmed_unexpected_reading() {
-        use matrix_sdk_base::{EncryptionSnapshot, EncryptionState};
-
-        use crate::room::SendingEncryption;
-
-        use crate::client::{EncryptionGuardReading, Hold};
-
-        let holds = [
-            None,
-            Some(Hold::Storage),
-            Some(Hold::Expected),
-            Some(Hold::Write),
-            Some(Hold::Unknown),
-            Some(Hold::Created),
-        ];
-        for state in 0..3 {
-            for confirmed_at in [None, Some(5), Some(10)] {
-                for dropped_at in [0, 7, u64::MAX] {
-                    for hold in holds {
-                        for creating in [false, true] {
-                            let state = match state {
-                                0 => EncryptionState::Encrypted,
-                                1 => EncryptionState::NotEncrypted,
-                                _ => EncryptionState::Unknown,
-                            };
-                            let encrypted = state.is_encrypted();
-                            let plain_state = matches!(state, EncryptionState::NotEncrypted);
-                            let snapshot = EncryptionSnapshot { state, confirmed_at };
-                            let reading = EncryptionGuardReading { hold, creating, dropped_at };
-                            let decided = SendingEncryption::from_reading(&snapshot, &reading);
-                            let plain = plain_state
-                                && confirmed_at.is_some_and(|at| at > dropped_at)
-                                && hold.is_none();
-                            match decided {
-                                Some(SendingEncryption::ConfirmedPlain) => {
-                                    assert!(plain, "plain from {snapshot:?} and {reading:?}")
-                                }
-                                Some(_) => assert!(encrypted),
-                                None => assert!(!encrypted && !plain),
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    /// How many times the room's encryption state was asked for.
+    async fn encryption_reads(server: &MatrixMockServer) -> usize {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|request| {
+                request.method == wiremock::http::Method::GET
+                    && request.url.path().contains("/state/m.room.encryption")
+            })
+            .count()
     }
 
-    /// Sets the hook a send runs once it has decided to go in plaintext,
-    /// to run `f` once.
-    fn once_decided_plain<F, Fut>(client: &Client, f: F)
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let f = std::sync::Mutex::new(Some(f));
-        *client.locks().encryption_decided_hook.lock().unwrap() =
-            Some(std::sync::Arc::new(move || {
-                let f = f.lock().unwrap().take();
-                Box::pin(async move {
-                    if let Some(f) = f {
-                        f().await;
-                    }
-                })
-            }));
-    }
-
-    // Changed for Dirac: a send that decided "plaintext" checks again before
-    // it goes: a write of the room's encryption that the homeserver took
-    // while the send decided makes it expected, and nothing goes in
-    // plaintext.
-    #[async_test]
-    async fn test_plain_is_checked_again_after_an_encryption_write_was_taken() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-
-        let writer = client.clone();
-        let room_id = room.room_id().to_owned();
-        once_decided_plain(&client, move || async move {
-            let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
-            writer.begin_encryption_write(&room_id, content).await.unwrap().succeeded().await;
-        });
-        let decided = room.encryption_state_for_sending().await;
-        assert!(matches!(decided, Err(crate::Error::EncryptionStateUnconfirmed)), "{decided:?}");
-        assert!(client.expects_room_encryption(room.room_id()));
-    }
-
-    // Changed for Dirac: the same for a creation of the room, encrypted, that
-    // returns while the send decides.
-    #[async_test]
-    async fn test_plain_is_checked_again_after_an_encrypted_create_returned() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-
-        let creator = client.clone();
-        let room_id = room.room_id().to_owned();
-        once_decided_plain(&client, move || async move {
-            creator.begin_encrypted_create().await.unwrap().created(&room_id).await.unwrap();
-        });
-        let decided = room.encryption_state_for_sending().await;
-        assert!(matches!(decided, Err(crate::Error::EncryptionStateUnconfirmed)), "{decided:?}");
-    }
-
-    // Changed for Dirac: an encryption event that sync saves while a send
-    // decides on "plaintext" is taken: the send goes encrypted.
-    #[async_test]
-    async fn test_encryption_saved_while_a_send_decides_is_taken() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-
-        let syncing = room.clone();
-        let sync_server = std::sync::Arc::new(server);
-        let syncs = sync_server.clone();
-        let synced = client.clone();
-        once_decided_plain(&client, move || async move {
-            syncs
-                .sync_room(
-                    &synced,
-                    JoinedRoomBuilder::new(syncing.room_id()).add_state_event(
-                        EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
-                    ),
-                )
+    /// A joined room whose create event this account (`@example:localhost`)
+    /// or someone else sent, and a homeserver that says its create event is
+    /// `age` old.
+    async fn created_room(
+        server: &MatrixMockServer,
+        client: &Client,
+        creator: &ruma::UserId,
+        age: Option<u64>,
+    ) -> Room {
+        let room_id = room_id!("!created:example.org");
+        let room = server
+            .sync_room(
+                client,
+                JoinedRoomBuilder::new(room_id).add_state_event(
+                    EventFactory::new()
+                        .create(creator.to_owned(), RoomVersionId::V11)
+                        .event_id(event_id!("$create")),
+                ),
+            )
+            .await;
+        if let Some(age) = age {
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/v3/rooms/.*/event/.*create"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "type": "m.room.create",
+                    "state_key": "",
+                    "event_id": "$create",
+                    "room_id": room_id,
+                    "sender": creator,
+                    "origin_server_ts": 1,
+                    "content": { "room_version": "11" },
+                    "unsigned": { "age": age },
+                })))
+                .mount(server.server())
                 .await;
-        });
-        let decided = room.encryption_state_for_sending().await.unwrap();
-        assert!(decided.is_encrypted(), "decided to send in plaintext: {decided:?}");
+        }
+        room
     }
 
-    // Changed for Dirac: a send's last reading takes the room's state, then
-    // the guards. Encryption that sync brings between the two, and the
-    // expectation another send retires on seeing it, must not pair with the
-    // state read before: retiring an expectation drops what the homeserver
-    // said of the room before, under the guards' lock.
+    // Changed for Dirac: a "not found" for a room this account created
+    // 15,000 ms ago or more is taken at once, after one question; one
+    // created 14,999 ms ago is asked about again once its settle time is
+    // over, and the earlier answer is not reused. A room someone else created
+    // is never delayed, and its age is not even asked for.
     #[async_test]
-    async fn test_an_expectation_retired_between_the_two_readings_is_not_plain() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-
-        let writer = client.clone();
-        let syncing = room.clone();
-        once_decided_plain(&client, move || async move {
-            let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
-            let writing = writer.begin_encryption_write(syncing.room_id(), content).await.unwrap();
-            writing.succeeded().await;
-            let retiring = writer.clone();
-            *writer.locks().encryption_read_hook.lock().unwrap() = Some(Box::new(move || {
-                let store = retiring.base_client().state_store_lock().try_lock().unwrap();
-                syncing
-                    .inner
-                    .update_room_info_with_store_guard(&store, |mut info| {
-                        info.set_encryption_event(Some(
-                            serde_json::from_value(
-                                serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" }),
-                            )
-                            .unwrap(),
-                        ));
-                        (info, matrix_sdk_base::RoomInfoNotableUpdateReasons::empty())
-                    })
-                    .unwrap();
-                assert!(retiring.retire_encryption_guards(syncing.room_id()));
-            }));
-        });
-        let decided = room.encryption_state_for_sending().await;
-        assert!(
-            !matches!(decided, Ok(crate::room::SendingEncryption::ConfirmedPlain)),
-            "{decided:?}"
-        );
-    }
-
-    // Changed for Dirac: once the homeserver has said that the room is
-    // encrypted, an earlier "not encrypted" no longer counts, also while the
-    // answer is still being saved (or if saving it fails): a send at that
-    // moment waits for it instead of going in plaintext.
-    #[async_test]
-    async fn test_encrypted_answer_drops_not_encrypted_before_it_is_saved() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
+    async fn test_the_settle_time_holds_a_negative_only_for_a_young_room_of_the_account() {
+        let own = user_id!("@example:localhost");
+        for (creator, age, reads) in
+            [(own, 15_000, 1), (own, 14_999, 2), (user_id!("@other:example.org"), 0, 1)]
         {
-            let _plain = server.mock_room_state_encryption().plain().mount_as_scoped().await;
-            assert!(!room.confirm_encryption_state().await.unwrap().is_encrypted());
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            let room = created_room(&server, &client, creator, Some(age)).await;
+            server.mock_room_state_encryption().plain().mount().await;
+            let decided = room.encryption_state_for_sending().await.unwrap();
+            assert_eq!(decided, SendingEncryption::ConfirmedPlain, "{creator} {age}");
+            assert_eq!(encryption_reads(&server).await, reads, "{creator} {age}");
+            room.check_plain_dispatch().unwrap();
         }
-        server.mock_room_state_encryption().encrypted().mount().await;
-        let lookups = || async {
-            server
-                .server()
-                .received_requests()
-                .await
-                .unwrap_or_default()
-                .iter()
-                .filter(|request| request.url.path().contains("/state/m.room.encryption"))
-                .count()
-        };
+    }
 
-        let saving = client.base_client().state_store_lock().lock().await;
-        let asking = {
-            let room = room.clone();
-            tokio::spawn(async move { room.confirm_encryption_state().await })
-        };
-        while lookups().await < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let sending = {
+    // Changed for Dirac: during the settle time of a room created here, an
+    // encryption event that sync brings ends the wait at once: encrypted.
+    // Without an age from the homeserver, the settle time counts from when
+    // this client created the room.
+    #[async_test]
+    async fn test_encryption_during_the_settle_time_is_taken_at_once() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = created_room(&server, &client, user_id!("@example:localhost"), None).await;
+        client.room_created_here(room.room_id()).await.unwrap();
+        server.mock_room_state_encryption().plain().mount().await;
+        let deciding = {
             let room = room.clone();
             tokio::spawn(async move { room.encryption_state_for_sending().await })
         };
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        drop(saving);
-        let sending = sending.await.unwrap().unwrap();
-        assert!(sending.is_encrypted(), "decided to send in plaintext: {sending:?}");
-        assert!(asking.await.unwrap().unwrap().is_encrypted());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!deciding.is_finished());
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room.room_id()).add_state_event(
+                    EventFactory::new().sender(user_id!("@example:localhost")).room_encryption(),
+                ),
+            )
+            .await;
+        let decided = timeout(deciding, Duration::from_secs(2)).await.unwrap().unwrap().unwrap();
+        assert!(decided.is_encrypted());
+    }
+
+    // Changed for Dirac: the settle time ends at its deadline: then a fresh
+    // "not found" lets the send go in plaintext, and the room is settled for
+    // good.
+    #[async_test]
+    async fn test_a_negative_after_the_settle_time_sends_in_plaintext() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = created_room(&server, &client, user_id!("@example:localhost"), None).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        client.room_protection(room.room_id()).await.unwrap();
+        let started = Instant::now();
+        client.set_settle_deadline(room.room_id(), started + Duration::from_millis(400)).await;
+        let decided = room.encryption_state_for_sending().await.unwrap();
+        assert_eq!(decided, SendingEncryption::ConfirmedPlain);
+        assert!(started.elapsed() >= Duration::from_millis(400));
+        assert_eq!(encryption_reads(&server).await, 2);
+        assert!(client.room_protection(room.room_id()).await.unwrap().settled);
+        // Settled: the next send asks once and goes.
+        room.encryption_state_for_sending().await.unwrap();
+        assert_eq!(encryption_reads(&server).await, 3);
+    }
+
+    // Changed for Dirac: each thing sent is decided with its own question;
+    // a decision is never reused for the next one.
+    #[async_test]
+    async fn test_two_sends_ask_twice() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        room.encryption_state_for_sending().await.unwrap();
+        room.encryption_state_for_sending().await.unwrap();
+        assert_eq!(encryption_reads(&server).await, 2);
+    }
+
+    // Changed for Dirac: encryption that sync brings after the decision and
+    // before the hand-over, or a requirement set meanwhile, stops the
+    // plaintext at the last check.
+    #[async_test]
+    async fn test_a_positive_between_the_decision_and_the_hand_over_stops_plaintext() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room.room_id()).add_state_event(
+                    EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
+                ),
+            )
+            .await;
+        assert!(room.check_plain_dispatch().is_err());
+
+        let other = server.sync_joined_room(&client, room_id!("!other:b.c")).await;
+        assert!(!other.encryption_state_for_sending().await.unwrap().is_encrypted());
+        client.require_room_encryption(other.room_id()).await.unwrap();
+        assert!(other.check_plain_dispatch().is_err());
+    }
+
+    // Changed for Dirac: a question that fails (a homeserver error, a rate
+    // limit, a body that cannot be read) never lets plaintext go: the send
+    // waits, and goes once a question succeeds.
+    #[async_test]
+    async fn test_a_failed_question_holds_and_recovers() {
+        for failure in [
+            ResponseTemplate::new(500),
+            ResponseTemplate::new(429).set_body_json(
+                serde_json::json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "slow down" }),
+            ),
+            ResponseTemplate::new(404).set_body_string("not found"),
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "no" })),
+            ResponseTemplate::new(200).set_body_string("{"),
+        ] {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            let room = server.sync_default_joined_room(&client).await;
+            {
+                let _failing = server
+                    .mock_room_state_encryption()
+                    .respond_with(failure)
+                    .mount_as_scoped()
+                    .await;
+                let decided = room.encryption_state_for_sending().await;
+                assert!(
+                    matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::Checking))),
+                    "{decided:?}"
+                );
+            }
+            server.mock_room_state_encryption().plain().mount().await;
+            assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        }
+    }
+
+    // Changed for Dirac: a room that must be encrypted never gets plaintext,
+    // whatever the homeserver answers; it goes encrypted once its encryption
+    // is known. One whose encryption event was redacted must be encrypted
+    // too, and waits, since its settings cannot be used.
+    #[async_test]
+    async fn test_a_room_that_must_be_encrypted_never_goes_in_plaintext() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        client.require_room_encryption(room.room_id()).await.unwrap();
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room.room_id()).add_state_event(
+                    EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
+                ),
+            )
+            .await;
+        assert!(room.encryption_state_for_sending().await.unwrap().is_encrypted());
+
+        let redacted = room_id!("!redacted:b.c");
+        let event: Raw<AnySyncStateEvent> = Raw::new(&serde_json::json!({
+            "type": "m.room.encryption",
+            "state_key": "",
+            "content": {},
+            "event_id": "$enc",
+            "sender": "@alice:b.c",
+            "origin_server_ts": 1,
+            "unsigned": { "redacted_because": {
+                "type": "m.room.redaction", "content": {}, "redacts": "$enc",
+                "event_id": "$red", "sender": "@alice:b.c", "origin_server_ts": 2,
+            } },
+        }))
+        .unwrap()
+        .cast_unchecked();
+        let redacted = server
+            .sync_room(&client, JoinedRoomBuilder::new(redacted).add_state_event(event))
+            .await;
+        assert!(redacted.encryption_ever_seen());
+        assert!(matches!(
+            redacted.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
+    }
+
+    // Changed for Dirac: a room that replaces a room known here as encrypted
+    // must be encrypted too, whatever the homeserver answers of it.
+    #[async_test]
+    async fn test_a_replacement_of_an_encrypted_room_never_goes_in_plaintext() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let old = room_id!("!old:b.c");
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(old).add_state_event(
+                    EventFactory::new().sender(user_id!("@alice:b.c")).room_encryption(),
+                ),
+            )
+            .await;
+        let new = server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id!("!new:b.c")).add_state_event(
+                    EventFactory::new()
+                        .create(user_id!("@alice:b.c"), RoomVersionId::V11)
+                        .predecessor(old),
+                ),
+            )
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(matches!(
+            new.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
+        assert!(client.requires_room_encryption(new.room_id()));
+    }
+
+    // Changed for Dirac: a write of the room's encryption that may not have
+    // arrived stays, and is finished by itself: after a rate limit it is
+    // tried again when the homeserver says; a refusal ends it, and the room
+    // stays required to be encrypted; a write taken ends it.
+    #[async_test]
+    async fn test_an_encryption_write_is_finished_by_itself() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+        // Cut off before its answer: it may have arrived, or not.
+        drop(client.begin_encryption_write(room.room_id(), content).await.unwrap());
+        assert_eq!(
+            client.rooms_with_encryption_writes().await.unwrap(),
+            vec![room.room_id().to_owned()]
+        );
+        {
+            let _limited = server
+                .mock_set_room_state_encryption()
+                .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                    "errcode": "M_LIMIT_EXCEEDED", "error": "slow down", "retry_after_ms": 1500,
+                })))
+                .mount_as_scoped()
+                .await;
+            assert_eq!(
+                room.finish_encryption_write().await.unwrap(),
+                EncryptionWriteFinished::Again(Some(Duration::from_millis(1500)))
+            );
+        }
+        {
+            let _refused =
+                server
+                    .mock_set_room_state_encryption()
+                    .respond_with(ResponseTemplate::new(403).set_body_json(
+                        serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "no" }),
+                    ))
+                    .expect(1)
+                    .mount_as_scoped()
+                    .await;
+            assert_eq!(
+                room.finish_encryption_write().await.unwrap(),
+                EncryptionWriteFinished::Refused
+            );
+            assert_eq!(
+                room.finish_encryption_write().await.unwrap(),
+                EncryptionWriteFinished::Done
+            );
+        }
+        assert!(client.rooms_with_encryption_writes().await.unwrap().is_empty());
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Refused))
+        ));
     }
 
     // Changed for Dirac: the observer of redactions is waited for before

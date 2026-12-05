@@ -44,6 +44,12 @@ impl Room {
     pub fn encryption_settings(&self) -> Option<PossiblyRedactedRoomEncryptionEventContent> {
         self.info.read().base_info.encryption.clone()
     }
+
+    /// Changed for Dirac: whether this room was ever seen encrypted here, in
+    /// any form (see [`crate::RoomInfo::encryption_ever_seen`]).
+    pub fn encryption_ever_seen(&self) -> bool {
+        self.info.read().encryption_ever_seen()
+    }
 }
 
 /// Changed for Dirac: a room's encryption state and whether the homeserver

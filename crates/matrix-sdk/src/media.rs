@@ -23,6 +23,7 @@ use std::{fmt, time::Duration};
 use std::{fs::File, path::Path};
 
 use eyeball::SharedObservable;
+#[cfg(not(feature = "e2e-encryption"))]
 use futures_util::future::try_join;
 use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 pub use matrix_sdk_base::media::{store::MediaRetentionPolicy, *};
@@ -747,6 +748,9 @@ impl Media {
     }
 
     /// Upload the file bytes in `data` and return the source information.
+    // Changed for Dirac: with encryption support, an attachment's uploads
+    // are decided one by one (see `Room::upload_attachment_impl`).
+    #[cfg(not(feature = "e2e-encryption"))]
     pub(crate) async fn upload_plain_media_and_thumbnail(
         &self,
         content_type: &Mime,
@@ -774,7 +778,7 @@ impl Media {
 
     /// Uploads an unencrypted thumbnail to the media repository, and returns
     /// its source and extra information.
-    async fn upload_thumbnail(
+    pub(crate) async fn upload_thumbnail(
         &self,
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,

@@ -248,35 +248,28 @@ pub enum QueueWedgeError {
     },
 }
 
-/// Changed for Dirac: why nothing goes out in plaintext to a room whose
-/// encryption this client expects but cannot confirm.
+/// Changed for Dirac: why nothing went out yet to a room whose encryption is
+/// not settled. Every one of them is tried again by itself; none needs the
+/// user. Older builds kept other names, which are read as their meaning now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 pub enum EncryptionHold {
-    /// What this device keeps of the rooms being made encrypted cannot be
-    /// read now. Tried again by itself.
+    /// What this device keeps of the room's encryption cannot be read now.
     #[error("this device's store cannot be read")]
     Storage,
-    /// Encryption was being turned on in the room when that was cut off, and
-    /// the homeserver says it is not on: this client is turning it on
-    /// again. Tried again by itself.
-    #[error("encryption is being turned on")]
-    Finishing,
-    /// Encryption was being turned on in the room, or the room created
-    /// encrypted, and the homeserver says it is not on; this client no
-    /// longer knows enough to finish that by itself: the user's word does.
-    #[error("encryption was being turned on and is not on")]
-    NotOn,
-    /// Encryption was being turned on in the room, and the homeserver
-    /// refused to turn it on now: a room administrator must.
+    /// The homeserver could not be asked whether the room is encrypted, or
+    /// did not answer clearly.
+    #[error("whether the room is encrypted is not known yet")]
+    Checking,
+    /// The room must be encrypted (this device created it so, turned
+    /// encryption on, or saw it encrypted), and its encryption is not known
+    /// here as usable yet.
+    #[serde(alias = "Finishing", alias = "NotOn")]
+    #[error("the room must be encrypted, and its encryption is not known yet")]
+    Waiting,
+    /// The room must be encrypted, and the homeserver refused to turn its
+    /// encryption on: it goes once the room is encrypted.
     #[error("the homeserver refused to turn encryption on")]
     Refused,
-}
-
-impl EncryptionHold {
-    /// Whether the send queue tries again by itself.
-    pub fn is_recoverable(self) -> bool {
-        matches!(self, Self::Storage | Self::Finishing)
-    }
 }
 
 /// The specific user intent that characterizes a [`DependentQueuedRequest`].

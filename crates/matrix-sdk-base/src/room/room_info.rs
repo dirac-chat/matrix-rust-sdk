@@ -190,6 +190,13 @@ pub struct BaseRoomInfo {
     pub(crate) dm_targets: HashSet<OwnedDirectUserIdentifier>,
     /// The `m.room.encryption` event content that enabled E2EE in this room.
     pub(crate) encryption: Option<PossiblyRedactedRoomEncryptionEventContent>,
+    /// Changed for Dirac: whether an `m.room.encryption` state event with the
+    /// empty state key was ever seen for this room, in any form: redacted,
+    /// without an algorithm, or in an invite's stripped state. Never unset:
+    /// a room that showed encryption once must not get plaintext, even where
+    /// its settings are not usable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) encryption_seen: bool,
     /// The guest access policy of this room.
     pub(crate) guest_access: Option<MinimalStateEvent<PossiblyRedactedRoomGuestAccessEventContent>>,
     /// The history visibility policy of this room.
@@ -254,6 +261,10 @@ impl BaseRoomInfo {
     ) -> bool {
         match (&raw_event.event_type, raw_event.state_key.as_str()) {
             (StateEventType::RoomEncryption, "") => {
+                // Changed for Dirac: whatever its form, it says the room is
+                // encrypted (see `BaseRoomInfo::encryption_seen`).
+                let first_seen = !self.encryption_seen;
+                self.encryption_seen = true;
                 // To avoid breaking encrypted rooms, we ignore
                 // `m.room.encryption` events that fail to deserialize or that
                 // are redacted (i.e. they don't contain the algorithm used for
@@ -265,7 +276,7 @@ impl BaseRoomInfo {
                     self.encryption = Some(event.content);
                     true
                 } else {
-                    false
+                    first_seen
                 }
             }
             (StateEventType::RoomAvatar, "") => {
@@ -582,6 +593,7 @@ impl Default for BaseRoomInfo {
             dm_targets: Default::default(),
             member_hints: None,
             encryption: None,
+            encryption_seen: false,
             guest_access: None,
             history_visibility: None,
             join_rules: None,
@@ -925,9 +937,19 @@ impl RoomInfo {
         &mut self,
         event: Option<PossiblyRedactedRoomEncryptionEventContent>,
     ) {
+        if event.is_some() {
+            self.base_info.encryption_seen = true;
+        }
         if event.is_some() || self.base_info.encryption.is_none() {
             self.base_info.encryption = event;
         }
+    }
+
+    /// Changed for Dirac: whether this room was ever seen encrypted here, in
+    /// any form (see [`BaseRoomInfo::encryption_seen`]): nothing may go to it
+    /// in plaintext, also while its encryption settings are not usable.
+    pub fn encryption_ever_seen(&self) -> bool {
+        self.base_info.encryption_seen || self.base_info.encryption.is_some()
     }
 
     /// Handle the encryption state.

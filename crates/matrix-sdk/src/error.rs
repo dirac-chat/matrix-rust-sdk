@@ -353,18 +353,11 @@ pub enum Error {
     #[error("Local cache doesn't contain all necessary data to perform the action.")]
     InsufficientData,
 
-    /// Changed for Dirac: whether the room is encrypted is not known well
-    /// enough to send something that would go in plaintext: the homeserver
-    /// could not be asked, or a room this client made encrypted is not known
-    /// as encrypted yet. Nothing was sent; try again.
-    #[error("the room's encryption is not confirmed yet")]
-    EncryptionStateUnconfirmed,
-
-    /// Changed for Dirac: the room's encryption was being turned on, or the
-    /// room created encrypted, by this client, and it is not known as
-    /// encrypted: nothing was sent. The hold says whether the send queue
-    /// tries again by itself, or what the user can do.
-    #[error("the room's encryption is not on: {0}")]
+    /// Changed for Dirac: the room's encryption is not settled well enough to
+    /// send something now: whether it is encrypted could not be asked, or it
+    /// must be encrypted and its encryption is not usable here yet. Nothing
+    /// was sent; deciding again later settles it.
+    #[error("not sent yet: {0}")]
     EncryptionHeld(crate::EncryptionHold),
 
     /// Changed for Dirac: the user was invited, but the keys of the room's

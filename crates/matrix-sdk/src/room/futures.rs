@@ -271,8 +271,9 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
-            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info } =
+            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
+            let request_config = plain_dispatch(room, plain, request_config)?;
 
             let request = send_message_event::v3::Request::new_raw(
                 room.room_id().to_owned(),
@@ -340,8 +341,9 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
-            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _ } =
+            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _, plain } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
+            let request_config = plain_dispatch(room, plain, request_config)?;
 
             let request = send_delayed_event::msc4140::Request::new_raw(
                 event_type.into(),
@@ -373,6 +375,26 @@ struct PreparedMessageLikeEvent<'a> {
     content: Raw<AnyMessageLikeEventContent>,
     /// The encryption info, if the content was encrypted.
     encryption_info: Option<EncryptionInfo>,
+    /// Changed for Dirac: whether it goes in plaintext because the room is
+    /// not encrypted (see [`plain_dispatch`]).
+    plain: bool,
+}
+
+/// Changed for Dirac: right before a message-like event goes in plaintext to
+/// a room that is not encrypted, checks once more that nothing forbids it
+/// now (see [`Room::check_plain_dispatch`]), and sends it once: never again
+/// after a transient error or a token refresh, since the room may turn
+/// encryption on meanwhile; the caller decides again before it tries again.
+fn plain_dispatch(
+    room: &Room,
+    plain: bool,
+    request_config: Option<RequestConfig>,
+) -> Result<Option<RequestConfig>> {
+    if !plain {
+        return Ok(request_config);
+    }
+    room.check_plain_dispatch()?;
+    Ok(Some(request_config.unwrap_or_else(|| room.client.request_config()).no_replay()))
 }
 
 /// The steps shared by every way of sending a message-like event: check that
@@ -398,8 +420,13 @@ async fn prepare_message_like_event<'a>(
     #[cfg(not(feature = "e2e-encryption"))]
     let encryption_info: Option<EncryptionInfo> = None;
 
-    // Changed for Dirac: a room believed unencrypted from a sync alone is
-    // asked about first (see `Room::encryption_state_for_sending`).
+    #[cfg(not(feature = "e2e-encryption"))]
+    let plain = false;
+    #[cfg(feature = "e2e-encryption")]
+    let mut plain = false;
+
+    // Changed for Dirac: decided for this event alone (see
+    // `Room::encryption_state_for_sending`).
     #[cfg(feature = "e2e-encryption")]
     if room.encryption_state_for_sending().await? != super::SendingEncryption::ConfirmedPlain {
         Span::current().record("is_room_encrypted", true);
@@ -437,9 +464,10 @@ async fn prepare_message_like_event<'a>(
     } else {
         Span::current().record("is_room_encrypted", false);
         trace!("Sending plaintext event because the room is NOT encrypted.");
+        plain = true;
     }
 
-    Ok(PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info })
+    Ok(PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain })
 }
 
 /// Future returned by [`Room::send_attachment`].

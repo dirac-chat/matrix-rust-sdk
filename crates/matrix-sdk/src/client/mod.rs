@@ -155,8 +155,7 @@ use crate::{
 
 mod builder;
 pub(crate) mod caches;
-// Changed for Dirac: what this client knows of the rooms it made, or is
-// making, encrypted.
+// Changed for Dirac: the rooms that never get plaintext from this client.
 mod encryption_guards;
 pub(crate) mod futures;
 #[cfg(feature = "unstable-msc4536")]
@@ -165,10 +164,11 @@ pub(crate) mod homeserver_capabilities;
 pub(crate) mod thread_subscriptions;
 
 pub use self::builder::{ClientBuildError, ClientBuilder, sanitize_server_name};
+pub(crate) use self::encryption_guards::{EncryptionGuards, Protection, wall_clock_ms};
 pub use self::encryption_guards::{
-    EncryptedCreateGuard, EncryptionHold, EncryptionWriteGuard, initial_state_turns_encryption_on,
+    EncryptionHold, EncryptionWriteGuard, encryption_write_refused,
+    initial_state_turns_encryption_on,
 };
-pub(crate) use self::encryption_guards::{EncryptionGuardReading, EncryptionGuards, Hold};
 #[cfg(feature = "experimental-search")]
 use crate::search_index::SearchIndex;
 
@@ -312,10 +312,9 @@ pub(crate) struct ClientLocks {
     /// time, given a room.
     pub(crate) encryption_state_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
 
-    /// Changed for Dirac: what this client knows of the rooms it made, or is
-    /// making, encrypted, read and changed under this one lock, so that a
-    /// send never reads a room between two of its steps (see
-    /// [`Client::expect_room_encryption`]).
+    /// Changed for Dirac: the rooms that never get plaintext from this
+    /// client, read and changed under this one lock (see
+    /// [`Client::require_room_encryption`]).
     pub(crate) encryption_guards: std::sync::Mutex<EncryptionGuards>,
 
     /// Changed for Dirac: held while what `ClientLocks::encryption_guards`
@@ -326,25 +325,6 @@ pub(crate) struct ClientLocks {
     /// fail, for tests.
     #[cfg(test)]
     pub(crate) encryption_store_fails: std::sync::atomic::AtomicBool,
-
-    /// Changed for Dirac: makes the store of the rooms' own records of
-    /// `ClientLocks::encryption_guards` fail, for tests.
-    #[cfg(test)]
-    pub(crate) encryption_room_records_fail: std::sync::atomic::AtomicBool,
-
-    /// Changed for Dirac: run by a send once it has decided to go in
-    /// plaintext, before it checks that again, for tests.
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) encryption_decided_hook: std::sync::Mutex<
-        Option<Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>>,
-    >,
-
-    /// Changed for Dirac: run once by a send between its reading of a room's
-    /// state and its reading of `ClientLocks::encryption_guards`, for tests.
-    #[cfg(test)]
-    #[allow(clippy::type_complexity)]
-    pub(crate) encryption_read_hook: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 
     /// Deduplicating handler for sending read receipts. The string is an
     /// internal implementation detail, see [`Self::send_single_receipt`].
@@ -2581,41 +2561,23 @@ impl Client {
         let invite = request.invite.clone();
         let is_direct_room = request.is_direct;
 
-        // Changed for Dirac: a room created encrypted is expected to be from
-        // the start, also by a send into a room the homeserver lists before
-        // its encryption (see `Client::begin_encrypted_create`).
-        // It is kept in the store before the request goes, and the request
-        // does not go if it cannot be.
-        let creating = if request.initial_state.iter().any(initial_state_turns_encryption_on) {
-            Some(self.begin_encrypted_create().await?)
-        } else {
-            None
-        };
+        let encrypted = request.initial_state.iter().any(initial_state_turns_encryption_on);
 
+        // Changed for Dirac: sent once, never repeated to recover a lost
+        // answer: a repeat could make a second room.
         let request_config = self.request_config().disable_retry();
-        let response = match self.send(request).with_request_config(request_config).await {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(creating) = creating
-                    && error
-                        .as_client_api_error()
-                        .is_some_and(|error| error.status_code.is_client_error())
-                {
-                    creating.refused().await;
-                }
-                return Err(error.into());
-            }
-        };
+        let response = self.send(request).with_request_config(request_config).await?;
 
-        match creating {
-            // The store keeps the creation until it keeps the room's record,
-            // so a failure here still holds the room after a restart.
-            Some(creating) => {
-                if let Err(error) = creating.created(&response.room_id).await {
-                    warn!(%error, "could not store that the new room is expected to be encrypted");
-                }
-            }
-            None => self.room_created_unencrypted(&response.room_id).await,
+        // Changed for Dirac: a room created encrypted never gets plaintext
+        // from this client, from the moment its ID is known (see
+        // `Client::require_room_encryption`); any room created here waits for
+        // its settle time before a "not encrypted" is taken.
+        if encrypted && let Err(error) = self.require_room_encryption(&response.room_id).await {
+            // Held in memory; stored again before the next send.
+            warn!(%error, "could not store that the new room must be encrypted");
+        }
+        if let Err(error) = self.room_created_here(&response.room_id).await {
+            warn!(%error, "could not store when the new room was created");
         }
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
@@ -7547,16 +7509,16 @@ pub(crate) mod tests {
         assert_pending!(stream);
     }
 
-    /// Makes the store of the rooms expected to be encrypted fail, or work.
+    /// Makes the store of the rooms that must be encrypted fail, or work.
     fn encryption_store_fails(client: &Client, fails: bool) {
         client.locks().encryption_store_fails.store(fails, Ordering::SeqCst);
     }
 
-    // Changed for Dirac: a store that cannot be read for the rooms expected
-    // to be encrypted is not taken as empty: nothing goes in plaintext until
-    // it can be read, and then it does.
+    // Changed for Dirac: a store that cannot be read for the rooms that must
+    // be encrypted is not taken as empty: nothing goes in plaintext until it
+    // can be read, and then it does.
     #[async_test]
-    async fn test_an_unreadable_expectation_store_holds_plaintext() {
+    async fn test_an_unreadable_protection_store_holds_plaintext() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room = server.sync_default_joined_room(&client).await;
@@ -7568,17 +7530,16 @@ pub(crate) mod tests {
             matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::Storage))),
             "{decided:?}"
         );
-        assert!(client.expects_room_encryption(room.room_id()));
 
         encryption_store_fails(&client, false);
         assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
     }
 
-    // Changed for Dirac: when the store cannot keep a room expected to be
+    // Changed for Dirac: when the store cannot keep that a room must be
     // encrypted, the caller hears of it, the room is held in memory, and the
     // store gets it once it works again; other rooms are not held by it.
     #[async_test]
-    async fn test_a_store_that_cannot_keep_an_expectation_holds_that_room() {
+    async fn test_a_store_that_cannot_keep_a_requirement_holds_that_room() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         let room = server.sync_default_joined_room(&client).await;
@@ -7587,102 +7548,34 @@ pub(crate) mod tests {
 
         encryption_store_fails(&client, true);
         let other = ruma::owned_room_id!("!other:example.org");
-        client.expect_room_encryption(&other).await.unwrap_err();
-        assert!(client.expects_room_encryption(&other));
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
+        client.require_room_encryption(&other).await.unwrap_err();
+        assert!(client.requires_room_encryption(&other));
 
         encryption_store_fails(&client, false);
         assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-        assert!(client.expects_room_encryption(&other));
+        assert!(client.requires_room_encryption(&other));
         let key = [b"dirac.room_encryption.".as_slice(), other.as_bytes()].concat();
-        assert!(client.state_store().get_custom_value(&key).await.unwrap().is_some());
+        let kept = client.state_store().get_custom_value(&key).await.unwrap().unwrap();
+        let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+        assert_eq!(kept["required"], true);
     }
 
-    // Changed for Dirac: an encrypted creation is in the store before its
-    // request goes, or the request does not go; the room it made replaces it
-    // there only once the room's record is written. If that write fails, the
-    // creation stays: after a restart, a room the client did not know when it
-    // started is held, also on a "not found" from the homeserver, until it is
-    // known as encrypted.
-    #[cfg(feature = "sqlite")]
-    #[async_test]
-    async fn test_a_creation_whose_room_was_not_stored_holds_it_after_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let server = MatrixMockServer::new().await;
-        let room_id = ruma::owned_room_id!("!made:example.org");
-        {
-            let client = server
-                .client_builder()
-                .on_builder(|builder| builder.sqlite_store(dir.path(), None))
-                .build()
-                .await;
-            encryption_store_fails(&client, true);
-            client.begin_encrypted_create().await.unwrap_err();
-            encryption_store_fails(&client, false);
-            let creating = client.begin_encrypted_create().await.unwrap();
-            client.locks().encryption_room_records_fail.store(true, Ordering::SeqCst);
-            creating.created(&room_id).await.unwrap_err();
-        }
-
-        let client = server
-            .client_builder()
-            .on_builder(|builder| builder.sqlite_store(dir.path(), None))
-            .build()
-            .await;
-        let room = server.sync_joined_room(&client, room_id.clone()).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        let decided = room.encryption_state_for_sending().await;
-        assert!(
-            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::NotOn))),
-            "{decided:?}"
-        );
-    }
-
-    // Changed for Dirac: an encrypted creation that ended without saying which
-    // room it made may have made any room of the account the client did not
-    // know when it started. Another such room known as encrypted (one made on
-    // another device) is only not the creation's room: the room the creation
-    // did make is still held, also on a "not found" from the homeserver.
-    #[async_test]
-    async fn test_another_encrypted_room_does_not_release_a_creation() {
-        let server = MatrixMockServer::new().await;
-        let client = server.client_builder().build().await;
-        drop(client.begin_encrypted_create().await.unwrap());
-
-        let elsewhere = ruma::owned_room_id!("!elsewhere:example.org");
-        server
-            .sync_room(
-                &client,
-                JoinedRoomBuilder::new(&elsewhere).add_state_event(
-                    EventFactory::new().sender(user_id!("@example:localhost")).room_encryption(),
-                ),
-            )
-            .await;
-        let elsewhere = client.get_room(&elsewhere).unwrap();
-        assert!(elsewhere.encryption_state_for_sending().await.unwrap().is_encrypted());
-        assert!(!client.expects_room_encryption(elsewhere.room_id()));
-
-        let made = server.sync_joined_room(&client, ruma::room_id!("!made:example.org")).await;
-        server.mock_room_state_encryption().plain().mount().await;
-        let decided = made.encryption_state_for_sending().await;
-        assert!(
-            matches!(decided, Err(Error::EncryptionHeld(crate::EncryptionHold::NotOn))),
-            "{decided:?}"
-        );
-    }
-
-    // Changed for Dirac: a room created encrypted is not created when the
-    // store cannot keep that it is being created.
+    // Changed for Dirac: a room created encrypted is created also when the
+    // store cannot keep that it must be encrypted: memory holds it, and its
+    // sends wait for the store, then for its encryption, never in plaintext.
     #[cfg(feature = "e2e-encryption")]
     #[async_test]
-    async fn test_an_encrypted_room_is_not_created_unless_the_store_keeps_it() {
+    async fn test_an_encrypted_room_whose_requirement_is_not_stored_is_held_in_memory() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
-        let room = server.sync_default_joined_room(&client).await;
+        let room_id = ruma::owned_room_id!("!made:example.org");
+        server
+            .mock_create_room()
+            .ok_json(serde_json::json!({ "room_id": room_id }))
+            .mock_once()
+            .mount()
+            .await;
         server.mock_room_state_encryption().plain().mount().await;
-        // What the store keeps is read; only keeping the creation fails.
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-        server.mock_create_room().ok().never().mount().await;
         encryption_store_fails(&client, true);
         let mut request = ruma::api::client::room::create_room::v3::Request::new();
         request.initial_state = vec![
@@ -7691,11 +7584,23 @@ pub(crate) mod tests {
             )
             .to_raw_any(),
         ];
-        client.create_room(request).await.unwrap_err();
+        client.create_room(request).await.unwrap();
+        assert!(client.requires_room_encryption(&room_id));
+        let room = server.sync_joined_room(&client, room_id.clone()).await;
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Storage))
+        ));
+        encryption_store_fails(&client, false);
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
     }
 
     // Changed for Dirac: a write of a room's encryption is not sent when the
-    // store cannot keep that it is on its way.
+    // store cannot keep that it is on its way; the room must be encrypted
+    // from then on all the same.
     #[async_test]
     async fn test_an_encryption_write_does_not_start_unless_the_store_keeps_it() {
         let server = MatrixMockServer::new().await;
@@ -7707,11 +7612,106 @@ pub(crate) mod tests {
 
         encryption_store_fails(&client, true);
         room.enable_encryption().await.unwrap_err();
-        // The write never went, and left the room as it was.
-        assert!(!client.expects_room_encryption(room.room_id()));
+        assert!(client.requires_room_encryption(room.room_id()));
         encryption_store_fails(&client, false);
-        assert!(!room.encryption_state_for_sending().await.unwrap().is_encrypted());
-        assert!(!client.expects_room_encryption(room.room_id()));
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
+        ));
+    }
+
+    // Changed for Dirac: what older versions kept is taken over at the first
+    // start: their room records and their list of rooms require encryption,
+    // a write that was on its way is kept and finished, their list of
+    // encrypted creations is left as it is, and a send they wedged for
+    // encryption goes back to its queue, to be decided again.
+    #[cfg(feature = "sqlite")]
+    #[async_test]
+    async fn test_the_records_of_older_versions_are_taken_over() {
+        use matrix_sdk_base::store::{
+            QueueWedgeError, QueuedRequestKind, SerializableEventContent,
+        };
+        use ruma::events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent};
+
+        let dir = tempfile::tempdir().unwrap();
+        let server = MatrixMockServer::new().await;
+        let listed = ruma::owned_room_id!("!listed:example.org");
+        let writing = ruma::owned_room_id!("!writing:example.org");
+        let queued = ruma::owned_room_id!("!queued:example.org");
+        let room_key =
+            |room_id: &RoomId| [b"dirac.room_encryption.".as_slice(), room_id.as_bytes()].concat();
+        let creates = br#"[{"id":"x","known":[]}]"#.to_vec();
+        let txn = ruma::TransactionId::new();
+        {
+            let client = server
+                .client_builder()
+                .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+                .build()
+                .await;
+            let store = client.state_store();
+            store
+                .set_custom_value(
+                    b"dirac.expected_room_encryption",
+                    serde_json::to_vec(&[&listed]).unwrap(),
+                )
+                .await
+                .unwrap();
+            store
+                .set_custom_value(
+                    &room_key(&writing),
+                    br#"{"intent":"write","content":{"algorithm":"m.megolm.v1.aes-sha2"}}"#
+                        .to_vec(),
+                )
+                .await
+                .unwrap();
+            store.set_custom_value(b"dirac.encrypted_creates", creates.clone()).await.unwrap();
+            let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+                RoomMessageEventContent::text_plain("held"),
+            ))
+            .unwrap();
+            store
+                .save_send_queue_request(
+                    &queued,
+                    txn.clone(),
+                    ruma::MilliSecondsSinceUnixEpoch::now(),
+                    QueuedRequestKind::from(content),
+                    0,
+                )
+                .await
+                .unwrap();
+            store
+                .update_send_queue_request_status(
+                    &queued,
+                    &txn,
+                    Some(QueueWedgeError::EncryptionHeld { hold: crate::EncryptionHold::Waiting }),
+                )
+                .await
+                .unwrap();
+        }
+
+        let client = server
+            .client_builder()
+            .on_builder(|builder| builder.sqlite_store(dir.path(), None))
+            .build()
+            .await;
+        server.sync_joined_room(&client, writing.clone()).await;
+        client.prepare_encryption_protection().await.unwrap();
+        let store = client.state_store();
+        assert!(store.get_custom_value(b"dirac.expected_room_encryption").await.unwrap().is_none());
+        assert_eq!(
+            store.get_custom_value(b"dirac.encrypted_creates").await.unwrap(),
+            Some(creates)
+        );
+        for room_id in [&listed, &writing] {
+            let kept = store.get_custom_value(&room_key(room_id)).await.unwrap().unwrap();
+            let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
+            assert_eq!(kept["v"], 2);
+            assert_eq!(kept["required"], true);
+        }
+        assert_eq!(client.rooms_with_encryption_writes().await.unwrap(), vec![writing.clone()]);
+        let requests = store.load_send_queue_requests(&queued).await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].error.is_none());
     }
 }
 
