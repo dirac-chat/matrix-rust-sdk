@@ -7921,6 +7921,30 @@ mod own_membership_tests {
         reached
     }
 
+    /// Changed for Dirac: the homeserver's answers after a join that
+    /// accepted `inviter`'s invitation, where the inviter of a join comes
+    /// from: the own join, naming the invite it replaced, and that invite.
+    async fn join_replacing_invite(server: &MatrixMockServer, hall: &ruma::RoomId, inviter: &str) {
+        let now: u64 = ruma::MilliSecondsSinceUnixEpoch::now().get().into();
+        let mut join = member("$the-join", "join", ME);
+        join["room_id"] = json!(hall);
+        join["origin_server_ts"] = json!(now);
+        join["unsigned"] = json!({ "replaces_state": "$the-invite" });
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/[^/]+$"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(join))
+            .mount(server.server())
+            .await;
+        let mut invite = member("$the-invite", "invite", inviter);
+        invite["room_id"] = json!(hall);
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/event/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(invite))
+            .mount(server.server())
+            .await;
+    }
+
     /// Long enough for the test to apply a sync response while a request
     /// that reached the homeserver waits for its answer.
     const HELD: Duration = Duration::from_millis(500);
@@ -8021,6 +8045,7 @@ mod own_membership_tests {
         let hall = owned_room_id!("!hall:localhost");
         let frank = ruma::owned_user_id!("@frank:localhost");
         process(&client, &invitation(&hall, frank.as_str())).await;
+        join_replacing_invite(&server, &hall, frank.as_str()).await;
 
         let reached = answer_later(&server, "join", json!({ "room_id": hall }), HELD).await;
         let join = tokio::spawn({

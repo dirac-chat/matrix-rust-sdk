@@ -547,7 +547,12 @@ mod test {
         InvitedRoomBuilder, JoinedRoomBuilder, async_test, event_factory::EventFactory,
     };
     use ruma::{room_id, user_id};
+    use serde_json::json;
     use vodozemac::Curve25519PublicKey;
+    use wiremock::{
+        Mock, ResponseTemplate,
+        matchers::{method, path_regex, query_param},
+    };
 
     use crate::{room::shared_room_history, test_utils::mocks::MatrixMockServer};
 
@@ -615,6 +620,37 @@ mod test {
             "We should not accept a bundle if we didn't join the room."
         );
 
+        // Changed for Dirac: the homeserver names the invite the join
+        // replaced, where the inviter of a join comes from.
+        let now: u64 = ruma::MilliSecondsSinceUnixEpoch::now().get().into();
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/[^/]+$"))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "m.room.member",
+                "room_id": invited_rom_id,
+                "state_key": alice_user_id,
+                "sender": alice_user_id,
+                "event_id": "$alice-join",
+                "origin_server_ts": now,
+                "content": { "membership": "join" },
+                "unsigned": { "replaces_state": "$alice-invite" },
+            })))
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/event/[^/]+$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "type": "m.room.member",
+                "room_id": invited_rom_id,
+                "state_key": alice_user_id,
+                "sender": bob_user_id,
+                "event_id": "$alice-invite",
+                "origin_server_ts": 0,
+                "content": { "membership": "invite" },
+            })))
+            .mount(server.server())
+            .await;
         server.mock_room_join(invited_rom_id).ok().mock_once().mount().await;
 
         let room = client
