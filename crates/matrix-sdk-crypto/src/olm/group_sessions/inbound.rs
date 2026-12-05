@@ -789,6 +789,11 @@ impl HistoricRoomKey {
 
         let config = OutboundGroupSession::session_config(algorithm)?;
         let session = InnerSession::import(session_key, config);
+        // Changed for Dirac: the ID given beside the key must be the one the
+        // key makes, so that an entry cannot take another session's place.
+        if session.session_id() != *session_id {
+            return Err(SessionCreationError::MismatchedSessionId);
+        }
         let first_known_index = session.first_known_index();
 
         Ok(InboundGroupSession {
@@ -831,6 +836,11 @@ impl TryFrom<&ExportedRoomKey> for InboundGroupSession {
 
         let config = OutboundGroupSession::session_config(algorithm)?;
         let session = InnerSession::import(session_key, config);
+        // Changed for Dirac: the ID given beside the key must be the one the
+        // key makes, so that an entry cannot take another session's place.
+        if session.session_id() != *session_id {
+            return Err(SessionCreationError::MismatchedSessionId);
+        }
         let first_known_index = session.first_known_index();
 
         Ok(InboundGroupSession {

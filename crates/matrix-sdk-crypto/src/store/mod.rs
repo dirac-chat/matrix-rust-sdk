@@ -720,6 +720,22 @@ impl Store {
             session.sender_data.compare_trust_level(&old_session.sender_data);
 
         let result = match (index_comparison, trust_level_comparison) {
+            // Changed for Dirac: a key that reached us directly replaces a copy
+            // with the same session ID that only came from an import (a backup,
+            // a file, a forward), whose ratchet does not connect to it. A key
+            // received directly is signed by the session's own key, which is
+            // its ID, so only the session's creator can send it; an imported
+            // one is not, and anyone who can write to a backup can store one,
+            // which would otherwise keep the session unreadable.
+            (SessionOrdering::Unconnected, _)
+                if old_session.has_been_imported() && !session.has_been_imported() =>
+            {
+                warn!(
+                    "Received a group session directly that does not connect to an imported \
+                     one in the store, replacing the imported one"
+                );
+                Some(session)
+            }
             (SessionOrdering::Unconnected, _) => {
                 // If this happens, it means that we have two sessions
                 // purporting to have the same session id, but where the
@@ -1557,7 +1573,44 @@ impl Store {
                 })
                 .ok()
         });
-        self.import_sessions_impl(exported_keys, from_backup_version, progress_listener).await
+        self.import_sessions_impl(exported_keys, from_backup_version, progress_listener, None).await
+    }
+
+    /// Changed for Dirac: the lock under which room keys are compared with the
+    /// stored ones and saved, by an import as by the sync.
+    pub(crate) async fn lock_room_key_writes(&self) -> OwnedRwLockWriteGuard<StoreCache> {
+        self.inner.cache.clone().write_owned().await
+    }
+
+    /// Changed for Dirac: [`Store::import_room_keys()`], under the lock of
+    /// [`Store::lock_room_key_writes()`] the caller holds already.
+    pub(crate) async fn import_room_keys_locked(
+        &self,
+        keys_written: OwnedRwLockWriteGuard<StoreCache>,
+        exported_keys: Vec<ExportedRoomKey>,
+        from_backup_version: Option<&str>,
+        progress_listener: impl Fn(usize, usize),
+    ) -> Result<RoomKeyImportResult> {
+        let exported_keys = exported_keys.iter().filter_map(|key| {
+            key.try_into()
+                .map_err(|e| {
+                    warn!(
+                        sender_key = key.sender_key().to_base64(),
+                        room_id = ?key.room_id(),
+                        session_id = key.session_id(),
+                        error = ?e,
+                        "Couldn't import a room key from a backup."
+                    );
+                })
+                .ok()
+        });
+        self.import_sessions_impl(
+            exported_keys,
+            from_backup_version,
+            progress_listener,
+            Some(keys_written),
+        )
+        .await
     }
 
     /// Import the given room keys into our store.
@@ -1599,12 +1652,21 @@ impl Store {
         sessions: impl Iterator<Item = InboundGroupSession>,
         from_backup_version: Option<&str>,
         progress_listener: impl Fn(usize, usize),
+        keys_written: Option<OwnedRwLockWriteGuard<StoreCache>>,
     ) -> Result<RoomKeyImportResult> {
         let sessions: Vec<_> = sessions.collect();
         let mut imported_sessions = Vec::new();
 
         let total_count = sessions.len();
         let mut keys = BTreeMap::new();
+
+        // Changed for Dirac: compared and saved under the lock the sync takes
+        // to receive room keys, so that a better copy received meanwhile is
+        // not overwritten by the one compared before it arrived.
+        let _keys_written = match keys_written {
+            Some(keys_written) => keys_written,
+            None => self.lock_room_key_writes().await,
+        };
 
         for (i, session) in sessions.into_iter().enumerate() {
             // Only import the session if we didn't have this session or if it's
@@ -1876,7 +1938,7 @@ impl Store {
                         .ok()
                 });
 
-                self.import_sessions_impl(keys, None, progress_listener).await?;
+                self.import_sessions_impl(keys, None, progress_listener, None).await?;
             }
         }
 
@@ -2059,8 +2121,15 @@ mod tests {
         inbound_at_index_5.sender_data = inbound.sender_data.clone();
         bob.store().save_inbound_group_sessions(&[inbound_at_index_5.clone()]).await.unwrap();
 
-        // No changes if we get a disconnected session.
-        let disconnected = make_inbound_group_session(&alice_account, &megolm_signing_key, room_id);
+        // No changes if we get a disconnected session that was imported too.
+        // Changed for Dirac: one received directly replaces the imported copy
+        // Bob holds, see `test_direct_key_replaces_an_unconnected_imported_one`.
+        let disconnected = InboundGroupSession::from_export(
+            &make_inbound_group_session(&alice_account, &megolm_signing_key, room_id)
+                .export()
+                .await,
+        )
+        .unwrap();
         assert_eq!(bob.store().merge_received_group_session(disconnected).await.unwrap(), None);
 
         // No changes needed when we receive a worse copy of the session
@@ -2175,6 +2244,112 @@ mod tests {
         session_key_bytes[165..229].copy_from_slice(&sig.to_bytes());
 
         SessionKey::from_bytes(&session_key_bytes).unwrap()
+    }
+
+    /// Changed for Dirac: an exported key whose session ID is not that of the
+    /// session its key makes is refused.
+    #[async_test]
+    async fn test_exported_key_with_another_session_id_is_refused() {
+        let alice = Account::with_device_id(user_id!("@a:s.co"), device_id!("ABC"));
+        let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
+        let room_id = room_id!("!test:localhost");
+        let mut exported =
+            make_inbound_group_session(&alice, &Ed25519Keypair::new(), room_id).export().await;
+        exported.session_id = make_inbound_group_session(&alice, &Ed25519Keypair::new(), room_id)
+            .session_id()
+            .to_owned();
+
+        assert_matches!(
+            InboundGroupSession::from_export(&exported),
+            Err(crate::olm::SessionCreationError::MismatchedSessionId)
+        );
+        let result = bob.store().import_exported_room_keys(vec![exported], |_, _| {}).await;
+        assert_eq!(result.unwrap().total_count, 0);
+    }
+
+    /// Changed for Dirac: a key received directly replaces an imported copy
+    /// with the same session ID whose ratchet does not connect to it, and an
+    /// imported copy never replaces a direct one.
+    #[async_test]
+    async fn test_direct_key_replaces_an_unconnected_imported_one() {
+        let alice = Account::with_device_id(user_id!("@a:s.co"), device_id!("ABC"));
+        let room_id = room_id!("!test:localhost");
+        let signing_key = Ed25519Keypair::new();
+        // The same session ID, two ratchets that do not connect.
+        let forged_session = make_inbound_group_session(&alice, &signing_key, room_id);
+        let forged = forged_session.export().await;
+        let real = make_inbound_group_session(&alice, &signing_key, room_id);
+        assert_eq!(forged.session_id, real.session_id());
+
+        // Imported first: the direct key takes its place.
+        let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
+        let result = bob.store().import_exported_room_keys(vec![forged], |_, _| {});
+        assert_eq!(result.await.unwrap().imported_count, 1);
+        let merged = bob.store().merge_received_group_session(real.clone()).await.unwrap();
+        assert!(merged.is_some_and(|merged| !merged.has_been_imported()));
+
+        // Direct first: the import changes nothing.
+        let carol = OlmMachine::new(user_id!("@c:s.co"), device_id!("GHI")).await;
+        carol.store().save_inbound_group_sessions(&[real.clone()]).await.unwrap();
+        let result =
+            carol.store().import_exported_room_keys(vec![forged_session.export().await], |_, _| {});
+        assert_eq!(result.await.unwrap().imported_count, 0);
+        let stored = carol.store().get_inbound_group_session(room_id, real.session_id()).await;
+        assert!(!stored.unwrap().unwrap().has_been_imported());
+    }
+
+    /// Changed for Dirac: a better copy of a session received while an import
+    /// compares and saves its batch is not overwritten by the worse copy the
+    /// import compared before it arrived.
+    #[async_test]
+    async fn test_import_keeps_a_better_key_received_meanwhile() {
+        use std::{
+            sync::{
+                Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        let alice = Account::with_device_id(user_id!("@a:s.co"), device_id!("ABC"));
+        let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
+        let room_id = room_id!("!test:localhost");
+        let better = make_inbound_group_session(&alice, &Ed25519Keypair::new(), room_id);
+        let worse = better.export_at_index(2).await;
+
+        // While the import has compared its key, the sync receives the better
+        // one directly, on a thread of its own, as it takes the same lock.
+        let store = bob.store().clone();
+        let received = better.clone();
+        let started = AtomicBool::new(false);
+        let receiver = Mutex::new(None);
+        let import = bob.store().import_exported_room_keys(vec![worse], |_, _| {
+            if started.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (done, finished) = std::sync::mpsc::channel();
+            let store = store.clone();
+            let received = received.clone();
+            *receiver.lock().unwrap() = Some(std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                runtime.block_on(async {
+                    let _keys_written = store.lock_room_key_writes().await;
+                    if let Some(merged) =
+                        store.merge_received_group_session(received).await.unwrap()
+                    {
+                        store.save_inbound_group_sessions(&[merged]).await.unwrap();
+                    }
+                });
+                let _ = done.send(());
+            }));
+            // Without the lock it is saved by now; with it, it waits.
+            let _ = finished.recv_timeout(Duration::from_millis(300));
+        });
+        import.await.unwrap();
+        receiver.lock().unwrap().take().unwrap().join().unwrap();
+
+        let stored = bob.store().get_inbound_group_session(room_id, better.session_id()).await;
+        assert_eq!(stored.unwrap().unwrap().first_known_index(), 0);
     }
 
     #[async_test]

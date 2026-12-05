@@ -596,6 +596,32 @@ impl BackupMachine {
         Ok((backup, session_record))
     }
 
+    /// Changed for Dirac: imports room keys downloaded from the backup
+    /// `version`. They count as backed up only if that version is still the
+    /// one in use, decided under the lock that turning a backup off or on
+    /// takes: a backup switched before they are stored resets nothing they
+    /// carry, so that they are uploaded to the new one; one switched after
+    /// they are stored resets them with the rest.
+    pub async fn import_room_keys_from_backup(
+        &self,
+        room_keys: Vec<ExportedRoomKey>,
+        version: &str,
+        progress_listener: impl Fn(usize, usize),
+    ) -> Result<RoomKeyImportResult, CryptoStoreError> {
+        // In the order the sync takes them: the room-key lock, then the
+        // backup key.
+        let keys_written = self.store.lock_room_key_writes().await;
+        let backup_key = self.backup_key.read().await;
+        let in_use = backup_key.as_ref().and_then(|key| key.backup_version());
+        let backed_up_to = (in_use.as_deref() == Some(version)).then_some(version);
+        let result = self
+            .store
+            .import_room_keys_locked(keys_written, room_keys, backed_up_to, progress_listener)
+            .await;
+        drop(backup_key);
+        result
+    }
+
     /// Import the given room keys into our store.
     ///
     /// # Arguments

@@ -55,6 +55,10 @@ pub enum SessionCreationError {
     /// The room key key couldn't be decoded.
     #[error(transparent)]
     Decode(#[from] SessionKeyDecodeError),
+    /// Changed for Dirac: the session ID given with an exported room key is
+    /// not the ID of the session its key makes.
+    #[error("The session ID given with the room key is not that of its session")]
+    MismatchedSessionId,
 }
 
 /// An error type for the export of inbound group sessions.

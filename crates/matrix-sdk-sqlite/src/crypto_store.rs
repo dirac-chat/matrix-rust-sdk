@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -568,6 +569,8 @@ trait SqliteConnectionExt {
         data: &[u8],
     ) -> rusqlite::Result<()>;
 
+    /// Changed for Dirac: a session of another room with the same session ID
+    /// is left as it is, as reads only find a session in its own room.
     fn set_inbound_group_session(
         &self,
         room_id: &[u8],
@@ -650,7 +653,8 @@ impl SqliteConnectionExt for rusqlite::Connection {
         self.execute(
             "INSERT INTO inbound_group_session (session_id, room_id, data, backed_up, sender_key, sender_data_type) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (session_id) DO UPDATE SET data = ?3, backed_up = ?4, sender_key = ?5, sender_data_type = ?6",
+             ON CONFLICT (session_id) DO UPDATE SET data = ?3, backed_up = ?4, sender_key = ?5, sender_data_type = ?6 \
+             WHERE room_id = ?2",
             (session_id, room_id, data, backed_up, sender_key, sender_data_type),
         )?;
         Ok(())
@@ -1990,6 +1994,61 @@ mod tests {
             .expect("Can't open the test store");
 
         TestDb { _dir: tmpdir, database }
+    }
+
+    /// Changed for Dirac: a session saved under another room with the same
+    /// session ID, as a backup entry could claim, leaves the first one in
+    /// place.
+    #[async_test]
+    async fn test_session_of_another_room_keeps_the_first() {
+        use matrix_sdk_crypto::{
+            olm::{InboundGroupSession, SenderData},
+            store::types::Changes,
+            types::EventEncryptionAlgorithm,
+        };
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        let outbound = GroupSession::new(SessionConfig::version_1());
+        let sender_key = Curve25519PublicKey::from(&Curve25519SecretKey::new());
+        let signing_key = Ed25519SecretKey::new().public_key();
+        let session = |room| {
+            InboundGroupSession::new(
+                sender_key,
+                signing_key,
+                room,
+                &outbound.session_key(),
+                SenderData::unknown(),
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let real = session(room_id!("!real:localhost"));
+        let squatter = session(room_id!("!elsewhere:localhost"));
+        let session_id = real.session_id().to_owned();
+
+        store
+            .save_changes(Changes { inbound_group_sessions: vec![real], ..Default::default() })
+            .await
+            .unwrap();
+        store
+            .save_changes(Changes { inbound_group_sessions: vec![squatter], ..Default::default() })
+            .await
+            .unwrap();
+
+        let kept = store.get_inbound_group_session(room_id!("!real:localhost"), &session_id).await;
+        let kept = kept.unwrap().expect("the session of the first room is still there");
+        assert_eq!(kept.room_id(), room_id!("!real:localhost"), "and is still the first room's");
+        let other =
+            store.get_inbound_group_session(room_id!("!elsewhere:localhost"), &session_id).await;
+        assert!(other.unwrap().is_none());
     }
 
     #[async_test]
