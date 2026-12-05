@@ -258,7 +258,9 @@ impl VerificationRequest {
         };
         // Changed for Dirac: if the verification ended meanwhile, before or
         // while the room was made ready, the other side was told nothing:
-        // there is no verification to go on with.
+        // there is no verification to go on with. If the answer cannot be
+        // sent, the scanned code stays taken, and
+        // `QrVerification::reciprocate_again()` sends the same answer again.
         let Some(request) = qr.reciprocate() else { return Ok(None) };
         if !self.send_unless_ended(request).await? {
             return Ok(None);

@@ -182,6 +182,9 @@ pub struct QrVerification {
     /// Changed for Dirac: the cancel this side sent, see
     /// [`QrVerification::cancel_again()`].
     sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
+    /// Changed for Dirac: the reciprocation of a scanned code, made once, see
+    /// [`QrVerification::reciprocate()`].
+    reciprocation: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
     /// Changed for Dirac: when the verification times out, see [`MAX_AGE`];
     /// shared by its copies, so that the tests of the timeout can move it.
     deadline: Arc<StdMutex<Instant>>,
@@ -456,11 +459,20 @@ impl QrVerification {
     ///
     /// This will return some `OutgoingContent` if the object is in the correct
     /// state to start the verification flow, otherwise `None`.
+    ///
+    /// Changed for Dirac: the same request each time, with the same
+    /// transaction ID, so that one sent again after its send failed, as its
+    /// answer may only have been lost, reaches the other side once: the
+    /// homeserver takes a transaction ID once. A second start of the same
+    /// verification would end it there.
     pub fn reciprocate(&self) -> Option<OutgoingVerificationRequest> {
         match &*self.state.read() {
-            InnerState::Reciprocated(s) => {
-                Some(self.content_to_request(s.as_content(self.flow_id())))
-            }
+            InnerState::Reciprocated(s) => Some(
+                self.reciprocation
+                    .lock()
+                    .get_or_insert_with(|| self.content_to_request(s.as_content(self.flow_id())))
+                    .clone(),
+            ),
             InnerState::Created(_)
             | InnerState::Scanned(_)
             | InnerState::Confirmed(_)
@@ -855,6 +867,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
+            reciprocation: Default::default(),
             deadline: Arc::new(StdMutex::new(deadline(request_handle.as_ref()))),
             identities,
             we_started,
@@ -879,6 +892,7 @@ impl QrVerification {
             })),
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
+            reciprocation: Default::default(),
             deadline: Arc::new(StdMutex::new(deadline(request_handle.as_ref()))),
             identities,
             we_started,
@@ -1537,6 +1551,10 @@ mod tests {
 
             let request = bob_verification.reciprocate().unwrap();
             assert_matches!(bob_verification.state(), QrVerificationState::Reciprocated);
+            // Changed for Dirac: asked again, as after its send failed, the
+            // reciprocation is the same request, which the homeserver takes
+            // once by its transaction ID.
+            assert_eq!(bob_verification.reciprocate().unwrap().request_id(), request.request_id());
 
             let content = OutgoingContent::try_from(request).unwrap();
             let content = StartContent::try_from(&content).unwrap();

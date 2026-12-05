@@ -105,6 +105,21 @@ impl QrVerification {
         Ok(())
     }
 
+    /// Changed for Dirac: sends the answer to the other side's code, which
+    /// this side scanned, again, after its send failed: the same request, with
+    /// the same transaction ID, which the homeserver takes once, see
+    /// [`QrVerification::reciprocate()`](matrix_sdk_base::crypto::QrVerification::reciprocate).
+    /// Says whether there was one to send: not once the other side
+    /// confirmed, nor once the verification ended.
+    pub async fn reciprocate_again(&self) -> Result<bool> {
+        if self.inner.is_cancelled() || self.inner.is_done() {
+            return Ok(false);
+        }
+        let Some(request) = self.inner.reciprocate() else { return Ok(false) };
+        self.client.send_verification_request(request).await?;
+        Ok(true)
+    }
+
     /// Abort the verification flow and notify the other side that we did so.
     ///
     /// Changed for Dirac: called again after the cancel this side sent may
