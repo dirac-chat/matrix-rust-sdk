@@ -204,6 +204,14 @@ impl From<matrix_sdk::encryption::recovery::RecoveryError> for RecoveryError {
             recovery::RecoveryError::SecretStorage(e) => {
                 Self::SecretStorage { error_message: e.to_string() }
             }
+            // Changed for Dirac: the errors of a recovery key change, with
+            // the SDK's message.
+            recovery::RecoveryError::NoKeyChange
+            | recovery::RecoveryError::BackupChangedElsewhere
+            | recovery::RecoveryError::StagedKeyIncomplete
+            | recovery::RecoveryError::KeyChangeSuperseded => {
+                Self::Client { source: ClientError::from_err(value) }
+            }
         }
     }
 }
