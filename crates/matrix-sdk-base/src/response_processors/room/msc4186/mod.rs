@@ -500,6 +500,19 @@ fn properties(
         JsOption::Undefined => {}
     }
 
+    // Changed for Dirac: a change of the member counts, or a membership in
+    // the timeline whose state did not come with it, says the stored members
+    // fell behind: they are loaded again before a room key goes out.
+    let counts_changed = room_response
+        .joined_count
+        .is_some_and(|count| u64::from(count) != room_info.joined_members_count())
+        || room_response
+            .invited_count
+            .is_some_and(|count| u64::from(count) != room_info.invited_members_count());
+    if counts_changed || membership_only_in_timeline(room_response) {
+        room_info.mark_members_missing();
+    }
+
     // Sliding sync doesn't have a room summary, nevertheless it contains the
     // joined and invited member counts, in addition to the heroes.
     if let Some(count) = room_response.joined_count {
@@ -554,4 +567,34 @@ impl State {
     fn from_msc4186(events: Vec<Raw<AnySyncStateEvent>>) -> Self {
         Self::After(events)
     }
+}
+
+/// Changed for Dirac: whether the response's timeline has a membership event
+/// that its required state does not have, for the same user. State is only
+/// taken from the required state, so the stored member is then behind.
+fn membership_only_in_timeline(room_response: &http::response::Room) -> bool {
+    use std::collections::BTreeSet as Set;
+
+    #[derive(serde::Deserialize)]
+    struct Event {
+        #[serde(rename = "type")]
+        event_type: String,
+        state_key: Option<String>,
+        event_id: Option<String>,
+    }
+    let parse = |json: &str| serde_json::from_str::<Event>(json).ok();
+    let in_state: Set<(String, Option<String>)> = room_response
+        .required_state
+        .iter()
+        .filter_map(|raw| parse(raw.json().get()))
+        .filter(|event| event.event_type == "m.room.member")
+        .filter_map(|event| event.state_key.map(|key| (key, event.event_id)))
+        .collect();
+    room_response
+        .timeline
+        .iter()
+        .filter_map(|raw| parse(raw.json().get()))
+        .filter(|event| event.event_type == "m.room.member")
+        .filter_map(|event| event.state_key.map(|key| (key, event.event_id)))
+        .any(|member| !in_state.contains(&member))
 }

@@ -61,7 +61,7 @@ impl Room {
     ///
     /// Useful in tests if we want to persuade the Room not to sync when asked
     /// about its members.
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub fn mark_members_synced(&self) {
         self.info.update(|info| {
             info.members_synced = true;

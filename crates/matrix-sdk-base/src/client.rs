@@ -1089,20 +1089,29 @@ impl BaseClient {
     /// together before a later change of the account's own membership, or
     /// for a room forgotten and known again since, would bring back what
     /// that change replaced: it is not taken in, and `false` is returned.
+    ///
+    /// `asked_at` is the store's [`SaveLockedStateStore::save_counter`] read
+    /// before the request was sent: a member event a sync saved after it is
+    /// newer than the list and is kept as it is. A list with an event that
+    /// cannot be read is incomplete and is not taken in either (`false`).
+    /// A user the store has joined or invited, whom the list does not name
+    /// at all, is removed.
     pub async fn receive_all_members_since(
         &self,
         room: &Room,
         ticket: MembershipTicket,
+        asked_at: u64,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<bool> {
-        self.receive_members(room.room_id(), Some((room, ticket)), request, response).await
+        self.receive_members(room.room_id(), Some((room, ticket, asked_at)), request, response)
+            .await
     }
 
     async fn receive_members(
         &self,
         room_id: &RoomId,
-        asked: Option<(&Room, MembershipTicket)>,
+        asked: Option<(&Room, MembershipTicket, u64)>,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<bool> {
@@ -1127,15 +1136,32 @@ impl BaseClient {
 
         let mut ambiguity_map: HashMap<DisplayName, BTreeSet<OwnedUserId>> = Default::default();
 
+        use ruma::events::room::member::MembershipState as Membership;
+
+        use crate::RoomMemberships as Memberships;
+
+        // Changed for Dirac: every user the list names, whatever their
+        // membership, see below.
+        let mut named: BTreeSet<OwnedUserId> = BTreeSet::new();
+        let mut listed_memberships: BTreeMap<String, Membership> = BTreeMap::new();
+
         for raw_event in &response.chunk {
             let member = match raw_event.deserialize() {
                 Ok(ev) => ev,
                 Err(e) => {
                     let event_id: Option<String> = raw_event.get_field("event_id").ok().flatten();
                     debug!(event_id, "Failed to deserialize member event: {e}");
+                    // Changed for Dirac: a list with a member this client
+                    // cannot read says nothing sure about that member: it is
+                    // incomplete and is not taken in.
+                    if asked.is_some() {
+                        return Ok(false);
+                    }
                     continue;
                 }
             };
+            named.insert(member.state_key().to_owned());
+            listed_memberships.insert(member.state_key().to_string(), member.membership().clone());
 
             // TODO: All the actions in this loop used to be done only when the
             // membership event was not in the store before. This was changed
@@ -1187,7 +1213,7 @@ impl BaseClient {
             // Changed for Dirac: nothing of a list put together before the
             // account's own membership changed, or asked for another room of
             // this ID, is taken in.
-            if let Some((asked, ticket)) = asked {
+            if let Some((asked, ticket, asked_at)) = asked {
                 let current = self.state_store.room(room_id).is_some_and(|current| {
                     current
                         .room_member_updates_sender
@@ -1198,6 +1224,100 @@ impl BaseClient {
                 {
                     debug!(?room_id, "The membership changed while the member list was asked for");
                     return Ok(false);
+                }
+
+                // Changed for Dirac: a member event a sync saved after the
+                // list was asked for is newer than the list's: it stays.
+                let newer: Vec<String> = named
+                    .iter()
+                    .map(|user| user.to_string())
+                    .filter(|key| self.state_store.member_saved_since(room_id, key, asked_at))
+                    .collect();
+                if !newer.is_empty() {
+                    // Which of the two came first is not known: where they
+                    // disagree on the membership, the list is not taken in,
+                    // and a later one decides.
+                    #[derive(serde::Deserialize)]
+                    struct Stored {
+                        content: StoredContent,
+                    }
+                    #[derive(serde::Deserialize)]
+                    struct StoredContent {
+                        membership: Membership,
+                    }
+                    let keys: Vec<&str> = newer.iter().map(String::as_str).collect();
+                    let stored = self
+                        .state_store
+                        .get_state_events_for_keys(room_id, StateEventType::RoomMember, &keys)
+                        .await?;
+                    let mut stored_memberships = BTreeMap::new();
+                    for raw in stored {
+                        let json = match &raw {
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Sync(raw) => raw.json().get(),
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(raw) => raw.json().get(),
+                        };
+                        let key = match &raw {
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Sync(raw) => {
+                                raw.get_field::<String>("state_key").ok().flatten()
+                            }
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(raw) => {
+                                raw.get_field::<String>("state_key").ok().flatten()
+                            }
+                        };
+                        if let (Some(key), Ok(event)) = (key, serde_json::from_str::<Stored>(json))
+                        {
+                            stored_memberships.insert(key, event.content.membership);
+                        }
+                    }
+                    if newer.iter().any(|key| stored_memberships.get(key) != listed_memberships.get(key))
+                    {
+                        debug!(
+                            ?room_id,
+                            "A sync changed a membership while the member list was asked for"
+                        );
+                        return Ok(false);
+                    }
+                    debug!(?room_id, ?newer, "Keeping member events newer than the member list");
+                    if let Some(members) = context
+                        .state_changes
+                        .state
+                        .get_mut(room_id)
+                        .and_then(|events| events.get_mut(&StateEventType::RoomMember))
+                    {
+                        for key in &newer {
+                            members.remove(key);
+                        }
+                    }
+                    if let Some(profiles) = context.state_changes.profiles.get_mut(room_id) {
+                        profiles.retain(|user, _| !newer.contains(&user.to_string()));
+                    }
+                    if let Some(profiles) =
+                        context.state_changes.profiles_to_delete.get_mut(room_id)
+                    {
+                        profiles.retain(|user| !newer.contains(&user.to_string()));
+                    }
+                }
+
+                // Changed for Dirac: the list names everyone with a
+                // membership in the room; a user stored as joined or invited
+                // whom it does not name at all is no member any more, unless
+                // a sync saved them since it was asked for.
+                let gone: Vec<OwnedUserId> = self
+                    .state_store
+                    .get_user_ids(room_id, Memberships::ACTIVE)
+                    .await?
+                    .into_iter()
+                    .filter(|user| !named.contains(user))
+                    .filter(|user| !self.state_store.member_saved_since(room_id, user.as_str(), asked_at))
+                    .collect();
+                if !gone.is_empty() {
+                    debug!(?room_id, ?gone, "Removing members the full member list does not name");
+                    context
+                        .state_changes
+                        .members_to_remove
+                        .entry(room_id.to_owned())
+                        .or_default()
+                        .extend(gone);
                 }
             }
 
@@ -1230,14 +1350,17 @@ impl BaseClient {
             // With the introduction of MSC4268, it is no longer sufficient to
             // check for changes to session recipients when we send a message,
             // since we may miss join/leave pairs in our view of the room state.
+            // Instead, we should rotate the room key whenever we fully reload
+            // the member list as a precaution.
             //
-            // Changed for Dirac: unless the reload finds every member the key
-            // was last shared for, see
-            // `OlmMachine::discard_room_key_after_reload()`.
-            match olm.discard_room_key_after_reload(room_id, &user_ids).await {
-                Ok(true) => tracing::debug!("Rotating room key due to full member list reload"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!("Error discarding room key: {e:?}"),
+            // Changed for Dirac: kept as upstream has it. A full reload only
+            // follows a member list left incomplete (a sync gap, a new
+            // subscription, a membership the client could not follow), and
+            // the final list cannot show who joined, got the key's history and
+            // left in between.
+            tracing::debug!("Rotating room key due to full member list reload");
+            if let Err(e) = olm.discard_room_key(room_id).await {
+                tracing::warn!("Error discarding room key: {e:?}");
             }
         }
 
@@ -1307,15 +1430,7 @@ impl BaseClient {
                     return Err(Error::EncryptionNotEnabled);
                 };
 
-                // Don't share the group session with members that are invited
-                // if the history visibility is set to `Joined`
-                let filter = if history_visibility == HistoryVisibility::Joined {
-                    RoomMemberships::JOIN
-                } else {
-                    RoomMemberships::ACTIVE
-                };
-
-                let members = self.state_store.get_user_ids(room_id, filter).await?;
+                let members = self.room_key_recipients(&room).await?;
 
                 let Some(settings) = EncryptionSettings::from_possibly_redacted(
                     room_encryption_event,
@@ -1329,6 +1444,22 @@ impl BaseClient {
             }
             None => panic!("Olm machine wasn't started"),
         }
+    }
+
+    /// Changed for Dirac: the users a room key of the room goes to now, as
+    /// [`BaseClient::share_room_key`] shares it: the joined members, and the
+    /// invited ones too unless the history is visible to joined members
+    /// only. Olm sessions are made with these users' devices only.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn room_key_recipients(&self, room: &Room) -> Result<Vec<OwnedUserId>> {
+        // Don't share the group session with members that are invited
+        // if the history visibility is set to `Joined`
+        let filter = if room.history_visibility_or_default() == HistoryVisibility::Joined {
+            RoomMemberships::JOIN
+        } else {
+            RoomMemberships::ACTIVE
+        };
+        Ok(self.state_store.get_user_ids(room.room_id(), filter).await?)
     }
 
     /// Get the room with the given room id.

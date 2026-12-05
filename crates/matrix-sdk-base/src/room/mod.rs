@@ -123,11 +123,10 @@ impl Room {
         self.store.room_state_epoch(self.room_id())
     }
 
-    /// Changed for Dirac: makes [`Room::state_epoch`] move on for member
-    /// events only when one changes who is joined or invited, see
-    /// `SaveLockedStateStore::watch_room_state()`.
-    pub fn watch_state_epoch(&self) {
-        self.store.watch_room_state(self.room_id())
+    /// Changed for Dirac: the store's count of state saves so far, see
+    /// `SaveLockedStateStore::save_counter()`.
+    pub fn state_save_counter(&self) -> u64 {
+        self.store.save_counter()
     }
 
     pub(crate) fn new(

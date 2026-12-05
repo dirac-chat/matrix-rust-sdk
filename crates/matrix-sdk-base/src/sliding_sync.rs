@@ -1026,6 +1026,54 @@ mod tests {
         assert!(users.contains(alice));
     }
 
+    /// Changed for Dirac: a change of the member counts, or a membership
+    /// event in the timeline whose state did not come with it, leaves the
+    /// member list to be loaded again before a room key goes out.
+    #[async_test]
+    async fn test_a_count_change_or_a_membership_only_in_the_timeline_makes_members_missing() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let alice = user_id!("@alice:e.uk");
+        let process = |room: http::response::Room| {
+            let client = &client;
+            async move {
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+            }
+        };
+
+        let mut room = http::response::Room::new();
+        room.joined_count = Some(uint!(2));
+        process(room).await;
+        let client_room = client.get_room(room_id).expect("No room found");
+        client_room.mark_members_synced();
+
+        // The same count: nothing to load again.
+        let mut room = http::response::Room::new();
+        room.joined_count = Some(uint!(2));
+        process(room).await;
+        assert!(client_room.are_members_synced());
+
+        // Another count, with no member event: someone joined or left.
+        let mut room = http::response::Room::new();
+        room.joined_count = Some(uint!(3));
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "the count changed");
+
+        // A membership in the timeline only.
+        client_room.mark_members_synced();
+        let mut room = http::response::Room::new();
+        room.timeline.push(make_membership_event(alice, MembershipState::Leave));
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "a membership came in the timeline only");
+    }
+
     #[async_test]
     async fn test_room_with_unspecified_state_is_added_to_client_and_joined_list() {
         // Given a logged-in client
