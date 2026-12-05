@@ -895,16 +895,7 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // Changed for Dirac: one at a time per room, each doing all of it (see
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
-    let lock = room
-        .client
-        .locks()
-        .room_encryption_ready_locks
-        .lock()
-        .unwrap()
-        .entry(room.room_id().to_owned())
-        .or_default()
-        .clone();
-    let _ready = lock.lock().await;
+    let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
 
     if !room.are_members_synced() {
         room.sync_members().await?;

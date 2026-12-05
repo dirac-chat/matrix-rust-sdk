@@ -3305,6 +3305,30 @@ impl Room {
         Ok(true)
     }
 
+    /// Changed for Dirac: learns the devices of the room's members whose
+    /// devices are not known or are out of date, as v1.9.3 did as soon as it
+    /// had loaded the members of an encrypted room, so that a message written
+    /// later, or the preparation for it, does not wait for that. Shares
+    /// nothing. Does nothing in a room that is not joined or not known to be
+    /// encrypted. Goes by the members stored, also when the list has been
+    /// marked incomplete since it was loaded (a room's first subscription
+    /// answer does that): a send loads them again and asks about any member
+    /// that is new then.
+    #[cfg(feature = "e2e-encryption")]
+    #[instrument(skip_all, fields(room_id = ?self.room_id()))]
+    pub async fn query_member_devices(&self) -> Result<()> {
+        if self.state() != RoomState::Joined
+            || !self.encryption_state().is_encrypted()
+            || self.client.olm_machine().await.is_none()
+        {
+            return Ok(());
+        }
+        // One at a time with a preparation or a send, which then finds the
+        // devices known.
+        let _ready = self.client.room_encryption_ready_lock(self.room_id()).await;
+        self.query_keys_for_untracked_or_dirty_users().await
+    }
+
     /// Share a room key with users in the given room.
     ///
     /// This will create Olm sessions with all the users/device pairs in the

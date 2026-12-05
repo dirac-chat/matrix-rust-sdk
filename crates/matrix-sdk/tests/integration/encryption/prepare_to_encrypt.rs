@@ -375,3 +375,78 @@ async fn test_a_reload_of_the_same_members_keeps_the_key() {
     assert_eq!(shares.lock().unwrap().len(), 1, "the same key, shared with nobody again");
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
+
+/// Learning the devices of the members, as the room's member list loads,
+/// asks the homeserver for the keys of members whose devices are not known
+/// and shares nothing; the preparation after it shares the key without
+/// asking for those keys again.
+#[async_test]
+async fn test_querying_the_member_devices_shares_nothing() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let alice_id = user_id!("@alice:localhost");
+    let bob_id = user_id!("@bob:localhost");
+    let dan_id = user_id!("@dan:localhost");
+    let alice = server
+        .client_builder_for_crypto_end_to_end(alice_id, device_id!("ALICEDEVICE"))
+        .build()
+        .await;
+    let bob =
+        server.client_builder_for_crypto_end_to_end(bob_id, device_id!("BOBDEVICE")).build().await;
+    server.exchange_e2ee_identities(&alice, &bob).await;
+    // Dan's device has keys on the homeserver, and Alice has never seen it.
+    let dan =
+        server.client_builder_for_crypto_end_to_end(dan_id, device_id!("DANDEVICE")).build().await;
+    server.mock_sync().ok_and_run(&dan, |_| {}).await;
+
+    let room_id = room_id!("!hall:localhost");
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_id).sender(alice_id))
+                    .add_state_event(f.member(bob_id).sender(bob_id))
+                    .add_state_event(f.room_encryption().sender(alice_id)),
+            );
+        })
+        .await;
+    server
+        .mock_get_members()
+        .expect_any_access_token()
+        .ok([alice_id, bob_id, dan_id]
+            .iter()
+            .map(|member| f.member(*member).sender(*member).into_raw())
+            .collect())
+        .mount()
+        .await;
+    let shares = record_shares(&server, Default::default()).await;
+    let room = alice.get_room(room_id).expect("Alice should know the room");
+    let dan_queries = || async {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.url.path().ends_with("/keys/query")
+                    && String::from_utf8_lossy(&request.body).contains(dan_id.as_str())
+            })
+            .count()
+    };
+
+    room.sync_members().await.expect("the members should load");
+    assert_eq!(dan_queries().await, 0);
+    room.query_member_devices().await.expect("the devices should be learned");
+    assert_eq!(dan_queries().await, 1, "Dan's keys are asked for");
+    assert!(shares.lock().unwrap().is_empty(), "nothing is shared");
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(dan_queries().await, 1, "Dan's keys are not asked for again");
+    assert_eq!(
+        *shares.lock().unwrap(),
+        vec![devices(&[(bob_id, "BOBDEVICE"), (dan_id, "DANDEVICE")])]
+    );
+}

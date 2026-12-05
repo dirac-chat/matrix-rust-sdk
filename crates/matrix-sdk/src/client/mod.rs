@@ -4415,6 +4415,24 @@ impl Client {
         })
     }
 
+    /// Changed for Dirac: takes the room's lock of
+    /// `ClientLocks::room_encryption_ready_locks`.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) async fn room_encryption_ready_lock(
+        &self,
+        room_id: &RoomId,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = self
+            .locks()
+            .room_encryption_ready_locks
+            .lock()
+            .unwrap()
+            .entry(room_id.to_owned())
+            .or_default()
+            .clone();
+        lock.lock_owned().await
+    }
+
     /// Get the current, if any, sync token of the client. This will be None if
     /// the client didn't sync at least once.
     pub(crate) async fn sync_token(&self) -> Option<String> {
