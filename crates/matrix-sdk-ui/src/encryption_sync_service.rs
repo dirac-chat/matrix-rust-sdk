@@ -310,6 +310,12 @@ impl EncryptionSyncService {
     pub(crate) async fn expire_sync_session(&self) {
         self.sliding_sync.expire_session().await;
     }
+
+    /// Changed for Dirac: [`Self::expire_sync_session`], which fails when the
+    /// reset position could not be written to the stores.
+    pub(crate) async fn try_expire_sync_session(&self) -> Result<(), Error> {
+        self.sliding_sync.try_expire_session().await.map_err(Error::SlidingSync)
+    }
 }
 
 /// Errors for the [`EncryptionSyncService`].

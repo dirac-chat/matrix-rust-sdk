@@ -889,6 +889,20 @@ impl SyncService {
         self.inner.lock().await.encryption_sync_service.expire_sync_session().await;
     }
 
+    /// Changed for Dirac: [`Self::expire_sessions`], which fails when either
+    /// reset position could not be written to the stores. Both are reset in
+    /// memory all the same, and both are tried.
+    #[instrument(skip_all)]
+    pub async fn try_expire_sessions(&self) -> Result<(), Error> {
+        self.stop().await;
+        let room_list = self.room_list_service.try_expire_sync_session().await;
+        let encryption =
+            self.inner.lock().await.encryption_sync_service.try_expire_sync_session().await;
+        room_list?;
+        encryption?;
+        Ok(())
+    }
+
     /// Attempt to get a permit to use an `EncryptionSyncService` at a given
     /// time.
     ///

@@ -408,7 +408,18 @@ impl RoomListService {
     /// running!
     pub(crate) async fn expire_sync_session(&self) {
         self.sliding_sync.expire_session().await;
+        self.terminated_to_error();
+    }
 
+    /// Changed for Dirac: [`Self::expire_sync_session`], which fails when the
+    /// reset position could not be written to the stores.
+    pub(crate) async fn try_expire_sync_session(&self) -> Result<(), Error> {
+        let stored = self.sliding_sync.try_expire_session().await.map_err(Error::SlidingSync);
+        self.terminated_to_error();
+        stored
+    }
+
+    fn terminated_to_error(&self) {
         // Usually, when the session expires, it leads the state to be `Error`,
         // thus some actions (like refreshing the lists) are executed. However,
         // if the sync loop has been stopped manually, the state is

@@ -910,6 +910,18 @@ impl SlidingSync {
     /// This method **MUST** be called when the sync loop is stopped.
     #[doc(hidden)]
     pub async fn expire_session(&self) {
+        if let Err(err) = self.try_expire_session().await {
+            warn!("Failed to invalidate cached sliding sync state: {err}");
+        }
+    }
+
+    /// Changed for Dirac: [`Self::expire_session`], which fails when the reset
+    /// `pos` could not be written to the stores. Everything in memory is reset
+    /// all the same.
+    ///
+    /// This method **MUST** be called when the sync loop is stopped.
+    #[doc(hidden)]
+    pub async fn try_expire_session(&self) -> Result<()> {
         info!("Session expired; resetting `pos`");
 
         {
@@ -922,7 +934,7 @@ impl SlidingSync {
         }
 
         // Remove the cached sliding sync state as well.
-        {
+        let stored = {
             let mut position = self.inner.position.lock().await;
 
             // Invalidate in memory.
@@ -931,16 +943,16 @@ impl SlidingSync {
 
             // Propagate to disk. Note: this propagates both the sliding sync
             // state and the cached lists' state to disk.
-            if let Err(err) = self.cache_to_storage(&position).await {
-                warn!("Failed to invalidate cached sliding sync state: {err}");
-            }
-        }
+            self.cache_to_storage(&position).await
+        };
 
         {
             // Clear all room subscriptions: we don't want to resend all room
             // subscriptions when the session will restart.
             self.inner.room_subscriptions.write().unwrap().clear();
         }
+
+        stored
     }
 }
 
@@ -2304,6 +2316,43 @@ mod tests {
             let (request, _, _) = sliding_sync.generate_sync_request().await?;
             assert!(request.pos.is_none());
         }
+
+        Ok(())
+    }
+
+    /// Changed for Dirac: a checked expiry resets the stored position, and
+    /// says it did.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_try_expire_session_resets_the_stored_position() -> Result<()> {
+        let server = MockServer::start().await;
+        let _mock_guard = Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "pos": "7" })))
+            .mount_as_scoped(&server)
+            .await;
+
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client
+            .sliding_sync("elephant-sync")?
+            .share_pos()
+            .add_cached_list(SlidingSyncList::builder("all"))
+            .await?
+            .build()
+            .await?;
+        sliding_sync.sync_once().await?;
+        let stored = restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key)
+            .await?
+            .expect("must have restored fields");
+        assert_eq!(stored.pos.as_deref(), Some("7"));
+
+        sliding_sync.try_expire_session().await?;
+
+        let stored = restore_sliding_sync_state(&client, &sliding_sync.inner.storage_key)
+            .await?
+            .expect("must have restored fields");
+        assert_eq!(stored.pos, None);
+        let again = client.sliding_sync("elephant-sync")?.share_pos().build().await?;
+        assert!(again.inner.position.lock().await.pos.is_none());
 
         Ok(())
     }
