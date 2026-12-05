@@ -1,8 +1,10 @@
 `Client::ask_own_membership()` asks the homeserver for the account's own
-membership of one room, with a `/sync` request filtered to that room and its
-member events, which Synapse, Tuwunel and Continuwuity answer for every
-membership; when the answer leaves out the account's own member event, it
-is read on its own. `Room::settle_own_membership()` records the answer with the
+membership of one room without a classic `/sync`, which on some homeservers
+takes the messages queued for the device: the account's own member event, read
+on its own; then a sliding sync of the room alone, on a connection of its own and
+without extensions; then, for a room whose history a former member may read, the
+latest of the account's member events in it. A room none of them shows is left,
+without the event. `Room::settle_own_membership()` records the answer with the
 `Client::own_membership_ticket()` taken before asking. Joining, leaving and
 knocking take such a ticket before their request, and every sliding sync
 request position keeps the time it was first sent, so that a response that

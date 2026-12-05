@@ -32,6 +32,7 @@ use eyeball::{SharedObservable, Subscriber};
 use eyeball_im::{Vector, VectorDiff};
 use futures_core::Stream;
 use futures_util::{StreamExt, future::OptionFuture, join};
+use http::StatusCode;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::crypto::{
     DecryptionSettings, store::LockableCryptoStore, store::types::RoomPendingKeyBundleDetails,
@@ -64,10 +65,14 @@ use ruma::{
             device::{self, delete_devices, get_devices, update_device},
             directory::{get_public_rooms, get_public_rooms_filtered},
             discovery::{discover_homeserver, get_supported_versions},
-            filter::{FilterDefinition, create_filter::v3::Request as FilterUploadRequest},
+            filter::{
+                FilterDefinition, RoomEventFilter,
+                create_filter::v3::Request as FilterUploadRequest,
+            },
             knock::knock_room,
             media,
             membership::{join_room_by_id, join_room_by_id_or_alias},
+            message::get_message_events,
             presence::{get_presence, set_presence as set_presence_status},
             retention::get_retention_configuration,
             room::create_room,
@@ -90,6 +95,7 @@ use ruma::{
     events::{
         AnySyncStateEvent, AnyToDeviceEvent, StateEventType, ToDeviceEventType,
         beacon_info::OriginalSyncBeaconInfoEvent, direct::DirectUserIdentifier,
+        room::history_visibility::HistoryVisibility,
     },
     presence::PresenceState,
     push::Ruleset,
@@ -251,6 +257,12 @@ pub(crate) struct ClientLocks {
     /// [`Account::set_image_pack_enabled_globally()`] method for a more
     /// detailed explanation.
     pub(crate) image_pack_rooms_lock: Mutex<()>,
+
+    /// Changed for Dirac: lock ensuring that a single sliding sync asks
+    /// about the account's own membership of a room at a time
+    /// ([`Client::ask_own_membership`]): each starts the same connection
+    /// anew.
+    pub(crate) membership_question_lock: Mutex<()>,
 
     /// Lock ensuring that only a single secret store is getting opened at the
     /// same time.
@@ -2311,57 +2323,43 @@ impl Client {
     }
 
     /// Asks the homeserver what the account's membership of a room is now,
-    /// outside the sliding sync: joined, invited, knocking, left, banned or
-    /// none, with the account's own member event or the invitation's
-    /// stripped state where the answer has them.
+    /// outside the room list's sliding sync: joined, invited, knocking, left,
+    /// banned, with the account's own member event or the invitation's
+    /// stripped state where the homeserver gives them.
     ///
-    /// Synapse, Tuwunel and Continuwuity all answer this one request, a
-    /// `/sync` of the room alone without `since`, for every membership; their
-    /// room summary and the account's own member event each leave some
-    /// memberships out. The request tells the account's presence as the
-    /// sliding sync does, so that asking changes nothing on homeservers that
-    /// take presence from it, and carries a filter of its own each time, so
-    /// that no cached answer to an earlier question comes back (Synapse keeps
-    /// answers to the same request for a while). It acknowledges nothing:
-    /// without `since`, no to-device message is taken off the homeserver.
+    /// No classic `/sync`: on Continuwuity a classic sync from this device
+    /// takes the messages queued for it, room keys among them, off the
+    /// homeserver before the encryption sync reads them. Instead, in this
+    /// order, until one answers:
     ///
-    /// It is sent once, without the client's retries: a caller that asks
-    /// again later decides when, and sees a rate limit as it came.
+    /// 1. The account's own member event, read on its own. Synapse gives it
+    ///    for a joined or left room, Tuwunel also for a banned one,
+    ///    Continuwuity for a joined room, or any room whose history is world
+    ///    readable.
+    /// 2. A sliding sync of the room alone, on a connection of its own
+    ///    (`chat.dirac.membership`), without extensions, so that
+    ///    nothing queued for the device is taken. Synapse and Tuwunel serve a
+    ///    room the account is in, invited to, knocking on, left or banned
+    ///    from; Continuwuity only one it is in, invited to or knocking on.
+    /// 3. The account's latest member event in the room's history, for a room
+    ///    whose history the account could read only while it was a member
+    ///    (`joined` or `invited` history visibility): Continuwuity shows a
+    ///    former member the events of that time, its leave or ban among them,
+    ///    and nothing at all of a room whose history is `shared`.
+    ///
+    /// When none answers, the account is neither in the room, invited, nor
+    /// knocking, and the homeserver tells nothing more: the answer is
+    /// [`ServerMembership::Left`] without an event, which may also be a ban,
+    /// or a room forgotten on another device.
+    ///
+    /// Each request is sent once, without the client's retries: a caller that
+    /// asks again later decides when, and sees a rate limit as it came. The
+    /// sliding sync tells the account's presence as the room list's does.
     pub async fn ask_own_membership(&self, room_id: &RoomId) -> Result<ServerMembership> {
         let own_user_id = self.user_id().ok_or(Error::AuthenticationRequired)?.to_owned();
-        let question = format!("chat.dirac.membership_question.{}", ruma::TransactionId::new());
-        let filter: FilterDefinition = serde_json::from_value(serde_json::json!({
-            "room": {
-                "rooms": [room_id],
-                "timeline": { "limit": 1, "not_types": [question] },
-                "state": { "types": ["m.room.member"], "lazy_load_members": true },
-                "ephemeral": { "types": [] },
-                "account_data": { "types": [] },
-                "include_leave": true,
-            },
-            "presence": { "types": [] },
-            "account_data": { "types": [] },
-        }))?;
-        let request = assign!(sync_events::v3::Request::new(), {
-            filter: Some(sync_events::v3::Filter::FilterDefinition(filter)),
-            set_presence: self.sync_presence(),
-            timeout: Some(Duration::ZERO),
-        });
-        let response =
-            self.send(request).with_request_config(RequestConfig::new().disable_retry()).await?;
-        let said = own_membership_in(response.rooms, room_id, &own_user_id);
+        let once = || RequestConfig::new().disable_retry();
 
-        // An answer without the account's own member event (a lazy-loaded
-        // one) would leave the event stored for the room saying another
-        // membership: the event is read on its own, when the homeserver has
-        // it. For a room left, that is the room's state when the account left
-        // it.
-        let wanted: &[&str] = match &said {
-            ServerMembership::Joined(None) => &["join"],
-            ServerMembership::Left(None) => &["leave", "ban"],
-            ServerMembership::Banned(None) => &["ban"],
-            _ => return Ok(said),
-        };
+        // 1. The account's own member event.
         let request = assign!(
             get_state_event_for_key::v3::Request::new(
                 room_id.to_owned(),
@@ -2370,40 +2368,85 @@ impl Client {
             ),
             { format: get_state_event_for_key::v3::StateEventFormat::Event }
         );
-        let event = match self
-            .send(request)
-            .with_request_config(RequestConfig::new().disable_retry())
-            .await
-        {
-            Ok(response) => Some(response.into_event().cast_unchecked::<AnySyncStateEvent>()),
-            Err(error) => {
-                debug!(?room_id, ?error, "Could not read the account's own member event");
-                None
+        match self.send(request).with_request_config(once()).await {
+            Ok(response) => {
+                let event = response.into_event().cast_unchecked::<AnySyncStateEvent>();
+                if let Some(said) = own_member_answer(Some(event), &own_user_id) {
+                    return Ok(said);
+                }
             }
-        };
-        let membership = |raw: &Raw<AnySyncStateEvent>| {
-            raw.get_field::<serde_json::Value>("content")
-                .ok()
-                .flatten()
-                .and_then(|content| content["membership"].as_str().map(ToOwned::to_owned))
-        };
-        let event = event.filter(|raw| {
-            raw.get_field::<String>("event_id").ok().flatten().is_some()
-                && raw.get_field::<String>("state_key").ok().flatten().as_deref()
-                    == Some(own_user_id.as_str())
-                && membership(raw).is_some_and(|membership| wanted.contains(&membership.as_str()))
+            Err(error) if not_shown(&error) => {
+                debug!(?room_id, "The account's own member event is not shown to it");
+            }
+            Err(error) => return Err(error.into()),
+        }
+
+        // 2. A sliding sync of the room alone.
+        let mut request = assign!(sync_events::msc4186::Request::new(), {
+            conn_id: Some(MEMBERSHIP_QUESTION_CONNECTION.to_owned()),
+            timeout: Some(Duration::ZERO),
+            set_presence: self.sync_presence(),
         });
-        Ok(match said {
-            ServerMembership::Joined(_) => ServerMembership::Joined(event),
-            ServerMembership::Left(_)
-                if event.as_ref().and_then(membership).as_deref() == Some("ban") =>
-            {
-                ServerMembership::Banned(event)
+        request.room_subscriptions.insert(
+            room_id.to_owned(),
+            assign!(sync_events::msc4186::request::RoomSubscription::default(), {
+                required_state: vec![(StateEventType::RoomMember, "$ME".to_owned())],
+                timeline_limit: UInt::from(1u32),
+            }),
+        );
+        let mut response = {
+            let _one_at_a_time = self.inner.locks.membership_question_lock.lock().await;
+            self.send(request).with_request_config(once()).await?
+        };
+        if let Some(room) = response.rooms.remove(room_id) {
+            return Ok(own_membership_in(room, &own_user_id));
+        }
+
+        // 3. The account's latest member event in the room's history.
+        let readable_while_member = self.get_room(room_id).is_some_and(|room| {
+            matches!(
+                room.history_visibility(),
+                Some(HistoryVisibility::Joined | HistoryVisibility::Invited)
+            )
+        });
+        if readable_while_member {
+            match self.own_leave_in_history(room_id, &own_user_id).await {
+                Ok(Some(said)) => return Ok(said),
+                Ok(None) => {}
+                Err(error) => {
+                    debug!(?room_id, ?error, "Could not read the room's history");
+                }
             }
-            ServerMembership::Left(_) => ServerMembership::Left(event),
-            ServerMembership::Banned(_) => ServerMembership::Banned(event),
-            said => said,
-        })
+        }
+        Ok(ServerMembership::Left(None))
+    }
+
+    /// The account's leave or ban, as the latest of its member events in the
+    /// room's history (step 3 of [`Self::ask_own_membership`]). The events of
+    /// the room after the account left are not shown to it, so the latest
+    /// member event shown is the account's leave or ban, or none.
+    async fn own_leave_in_history(
+        &self,
+        room_id: &RoomId,
+        own_user_id: &UserId,
+    ) -> HttpResult<Option<ServerMembership>> {
+        let request = assign!(get_message_events::v3::Request::backward(room_id.to_owned()), {
+            limit: UInt::from(5u32),
+            filter: assign!(RoomEventFilter::default(), {
+                types: Some(vec![StateEventType::RoomMember.to_string()]),
+            }),
+        });
+        let response =
+            self.send(request).with_request_config(RequestConfig::new().disable_retry()).await?;
+        let event = response.chunk.into_iter().find_map(|event| {
+            let event = event.cast_unchecked::<AnySyncStateEvent>();
+            (event.get_field::<String>("state_key").ok().flatten().as_deref()
+                == Some(own_user_id.as_str()))
+            .then_some(event)
+        });
+        Ok(own_member_answer(event, own_user_id).filter(|said| {
+            matches!(said, ServerMembership::Left(Some(_)) | ServerMembership::Banned(Some(_)))
+        }))
     }
 
     /// Search the homeserver's directory of public rooms.
@@ -4945,63 +4988,97 @@ struct PreJoinRoomInfo {
 
 /// The account's own membership of `room_id` in the rooms of a `/sync`
 /// answer.
+/// The connection of the sliding sync that asks about one room
+/// ([`Client::ask_own_membership`]), apart from the room list's and the
+/// encryption's: asked without a position each time, it changes neither.
+const MEMBERSHIP_QUESTION_CONNECTION: &str = "chat.dirac.membership";
+
+/// Whether a refusal says only that the account may not see what it asked
+/// for in the room: Synapse answers `403`, Tuwunel and Continuwuity `404`.
+fn not_shown(error: &HttpError) -> bool {
+    error.as_client_api_error().is_some_and(|error| {
+        matches!(error.status_code, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+            && !matches!(error.error_kind(), Some(ErrorKind::LimitExceeded(_)))
+    })
+}
+
+/// What one of the account's own member events says: joined, left or banned
+/// with it, or nothing for an invitation or a knock, whose stripped state
+/// comes from elsewhere, and for an event that is not the account's own
+/// member event.
+fn own_member_answer(
+    event: Option<Raw<AnySyncStateEvent>>,
+    own_user_id: &UserId,
+) -> Option<ServerMembership> {
+    let event = event.filter(|raw| {
+        raw.get_field::<String>("event_id").ok().flatten().is_some()
+            && raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
+            && raw.get_field::<String>("state_key").ok().flatten().as_deref()
+                == Some(own_user_id.as_str())
+    })?;
+    match membership_of(&event)?.as_str() {
+        "join" => Some(ServerMembership::Joined(Some(event))),
+        "leave" => Some(ServerMembership::Left(Some(event))),
+        "ban" => Some(ServerMembership::Banned(Some(event))),
+        _ => None,
+    }
+}
+
+/// The `membership` of a member event's content.
+fn membership_of<T>(raw: &Raw<T>) -> Option<String> {
+    raw.get_field::<serde_json::Value>("content")
+        .ok()
+        .flatten()
+        .and_then(|content| content["membership"].as_str().map(ToOwned::to_owned))
+}
+
+/// The account's membership of a room a sliding sync served
+/// (step 2 of [`Client::ask_own_membership`]).
 fn own_membership_in(
-    mut rooms: sync_events::v3::Rooms,
-    room_id: &RoomId,
+    room: sync_events::msc4186::response::Room,
     own_user_id: &UserId,
 ) -> ServerMembership {
-    use ruma::events::AnySyncTimelineEvent;
-
-    // The last of the account's own member events: state first, then the
-    // timeline, which comes after it.
-    let own_event = |events: Vec<Raw<AnySyncStateEvent>>| {
-        events.into_iter().rev().find(|raw| {
+    if let Some(stripped) = room.invite_state {
+        // A knock comes as stripped state too, with the account's knock in it.
+        let knocking = stripped.iter().any(|raw| {
             raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
                 && raw.get_field::<String>("state_key").ok().flatten().as_deref()
                     == Some(own_user_id.as_str())
-        })
-    };
-    let timeline_state = |events: Vec<Raw<AnySyncTimelineEvent>>| {
-        events
-            .into_iter()
-            .filter(|raw| raw.get_field::<String>("state_key").ok().flatten().is_some())
-            .map(Raw::cast_unchecked)
-            .collect::<Vec<Raw<AnySyncStateEvent>>>()
-    };
-    let state_events = |state: sync_events::v3::State| match state {
-        sync_events::v3::State::Before(state) => state.events,
-        sync_events::v3::State::After(state) => state.events,
-        _ => Vec::new(),
-    };
-
-    if let Some(joined) = rooms.join.remove(room_id) {
-        let mut events = state_events(joined.state);
-        events.extend(timeline_state(joined.timeline.events));
-        return ServerMembership::Joined(own_event(events));
-    }
-    if let Some(invited) = rooms.invite.remove(room_id) {
-        return ServerMembership::Invited(invited.invite_state.events);
-    }
-    if let Some(knocked) = rooms.knock.remove(room_id) {
-        return ServerMembership::Knocked(knocked.knock_state.events);
-    }
-    if let Some(left) = rooms.leave.remove(room_id) {
-        let mut events = state_events(left.state);
-        events.extend(timeline_state(left.timeline.events));
-        let event = own_event(events);
-        let banned = event.as_ref().is_some_and(|raw| {
-            raw.get_field::<serde_json::Value>("content")
-                .ok()
-                .flatten()
-                .is_some_and(|content| content["membership"] == "ban")
+                && membership_of(raw).as_deref() == Some("knock")
         });
-        return if banned {
-            ServerMembership::Banned(event)
+        return if knocking {
+            ServerMembership::Knocked(stripped)
         } else {
-            ServerMembership::Left(event)
+            ServerMembership::Invited(stripped)
         };
     }
-    ServerMembership::None
+    // The last of the account's own member events: state first, then the
+    // timeline, which comes after it.
+    let own_event = room
+        .required_state
+        .into_iter()
+        .chain(
+            room.timeline
+                .into_iter()
+                .filter(|raw| raw.get_field::<String>("state_key").ok().flatten().is_some())
+                .map(Raw::cast_unchecked),
+        )
+        .rev()
+        .find(|raw| {
+            raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
+                && raw.get_field::<String>("state_key").ok().flatten().as_deref()
+                    == Some(own_user_id.as_str())
+        });
+    match own_event.as_ref().and_then(membership_of).as_deref() {
+        Some("leave") => ServerMembership::Left(own_event),
+        Some("ban") => ServerMembership::Banned(own_event),
+        Some("knock") => ServerMembership::Knocked(Vec::new()),
+        Some("invite") => ServerMembership::Invited(Vec::new()),
+        // Served with its timeline and state, without stripped state: the
+        // account is in the room.
+        Some(_) => ServerMembership::Joined(own_event),
+        None => ServerMembership::Joined(None),
+    }
 }
 
 // The http mocking library is not supported for wasm32
@@ -7700,159 +7777,302 @@ mod own_membership_tests {
         })
     }
 
-    /// Answers every `/sync` with `rooms`, and keeps the query of each.
-    async fn answer_syncs(server: &MatrixMockServer, rooms: Value) -> Arc<Mutex<Vec<String>>> {
-        let queries = Arc::new(Mutex::new(Vec::new()));
-        let seen = queries.clone();
+    const STATE_PATH: &str = r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/.+$";
+    const SLIDING_SYNC_PATH: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
+
+    fn not_shown(status: u16) -> (u16, Value) {
+        (status, json!({ "errcode": "M_NOT_FOUND", "error": "not shown" }))
+    }
+
+    /// Answers the read of the account's own member event with `state`, and
+    /// each sliding sync with `room` as the one room in it, if any. Keeps the
+    /// query and body of each sliding sync. A classic `/sync` fails the test.
+    async fn answer_questions(
+        server: &MatrixMockServer,
+        state: (u16, Value),
+        room: Option<Value>,
+    ) -> Arc<Mutex<Vec<(String, Value)>>> {
         Mock::given(method("GET"))
             .and(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(STATE_PATH))
+            .and(query_param("format", "event"))
+            .respond_with(ResponseTemplate::new(state.0).set_body_json(state.1))
+            .mount(server.server())
+            .await;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        Mock::given(method("POST"))
+            .and(path(SLIDING_SYNC_PATH))
             .respond_with(move |request: &Request| {
-                seen.lock().unwrap().push(request.url.query().unwrap_or_default().to_owned());
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({ "next_batch": "s1", "rooms": rooms.clone() }))
+                seen.lock().unwrap().push((
+                    request.url.query().unwrap_or_default().to_owned(),
+                    serde_json::from_slice(&request.body).unwrap(),
+                ));
+                let rooms = room
+                    .clone()
+                    .map(|room| json!({ "!hall:localhost": room }))
+                    .unwrap_or_else(|| json!({}));
+                ResponseTemplate::new(200).set_body_json(json!({ "pos": "0", "rooms": rooms }))
             })
             .mount(server.server())
             .await;
-        queries
+        requests
+    }
+
+    fn event_id(raw: &Option<Raw<ruma::events::AnySyncStateEvent>>) -> String {
+        raw.as_ref()
+            .and_then(|raw| raw.get_field::<String>("event_id").ok().flatten())
+            .unwrap_or_default()
+    }
+
+    fn shown(said: ServerMembership) -> String {
+        match said {
+            ServerMembership::Joined(event) => format!("joined {}", event_id(&event)),
+            ServerMembership::Invited(events) => format!("invited {}", events.len()),
+            ServerMembership::Knocked(events) => format!("knocked {}", events.len()),
+            ServerMembership::Left(event) => format!("left {}", event_id(&event)),
+            ServerMembership::Banned(event) => format!("banned {}", event_id(&event)),
+            ServerMembership::None => "none".to_owned(),
+        }
+    }
+
+    fn stripped(membership: &str) -> Value {
+        json!({ "invite_state": [
+            { "type": "m.room.name", "sender": "@frank:localhost", "state_key": "",
+              "content": { "name": "Hall" } },
+            { "type": "m.room.member", "sender": ME, "state_key": ME,
+              "content": { "membership": membership } },
+        ] })
     }
 
     #[async_test]
     async fn test_each_answer_is_read() {
-        let room = "!hall:localhost";
+        let message = json!({
+            "type": "m.room.message", "sender": "@frank:localhost",
+            "event_id": "$m", "origin_server_ts": 2,
+            "content": { "msgtype": "m.text", "body": "hi" },
+        });
         let cases = [
+            // The account's own member event, read on its own: a joined room
+            // anywhere, a left room on Synapse, a banned one on Tuwunel.
+            ((200, member("$join", "join", ME)), None, "joined $join"),
+            ((200, member("$kick", "leave", "@frank:localhost")), None, "left $kick"),
+            ((200, member("$ban", "ban", "@frank:localhost")), None, "banned $ban"),
+            // Not shown: the sliding sync of the room says.
+            (not_shown(403), Some(stripped("invite")), "invited 2"),
+            (not_shown(404), Some(stripped("knock")), "knocked 2"),
+            // Synapse shows a world-readable room's state to the invited.
             (
-                json!({ "join": { room: {
-                    "state": { "events": [member("$join", "join", ME)] },
-                    "timeline": { "events": [{
-                        "type": "m.room.message", "sender": "@frank:localhost",
-                        "event_id": "$m", "origin_server_ts": 2,
-                        "content": { "msgtype": "m.text", "body": "hi" },
-                    }] },
-                } } }),
-                "joined $join",
+                (200, member("$invite", "invite", "@frank:localhost")),
+                Some(stripped("invite")),
+                "invited 2",
             ),
             (
-                json!({ "invite": { room: { "invite_state": { "events": [{
-                    "type": "m.room.member", "sender": "@frank:localhost", "state_key": ME,
-                    "content": { "membership": "invite" },
-                }] } } } }),
-                "invited 1",
+                not_shown(403),
+                Some(json!({ "required_state": [member("$ban", "ban", "@frank:localhost")] })),
+                "banned $ban",
             ),
             (
-                json!({ "leave": { room: {
-                    "state": { "events": [member("$join", "join", ME)] },
-                    "timeline": { "events": [member("$kick", "leave", "@frank:localhost")] },
-                } } }),
+                not_shown(404),
+                Some(json!({
+                    "required_state": [member("$join", "join", ME)],
+                    "timeline": [member("$kick", "leave", "@frank:localhost")],
+                })),
                 "left $kick",
             ),
             (
-                json!({ "leave": { room: {
-                    "timeline": { "events": [member("$ban", "ban", "@frank:localhost")] },
-                } } }),
-                "banned $ban",
+                not_shown(404),
+                Some(json!({ "required_state": [member("$join", "join", ME)] })),
+                "joined $join",
             ),
-            (json!({ "join": { "!other:localhost": {} } }), "none"),
+            // Continuwuity: a joined room without member state.
+            (not_shown(404), Some(json!({ "timeline": [message] })), "joined "),
+            // Continuwuity: neither in the room, invited, nor knocking.
+            (not_shown(404), None, "left "),
+            // Another account's event is no answer.
+            ((200, json!({ "membership": "join" })), None, "left "),
         ];
-        for (rooms, expected) in cases {
+        for (state, room, expected) in cases {
             let server = MatrixMockServer::new().await;
             let client = server.client_builder().build().await;
-            answer_syncs(&server, rooms).await;
-            let id = |raw: &Option<Raw<ruma::events::AnySyncStateEvent>>| {
-                raw.as_ref()
-                    .and_then(|raw| raw.get_field::<String>("event_id").ok().flatten())
-                    .unwrap_or_default()
-            };
-            let said = match client.ask_own_membership(room_id!("!hall:localhost")).await.unwrap() {
-                ServerMembership::Joined(event) => format!("joined {}", id(&event)),
-                ServerMembership::Invited(events) => format!("invited {}", events.len()),
-                ServerMembership::Left(event) => format!("left {}", id(&event)),
-                ServerMembership::Banned(event) => format!("banned {}", id(&event)),
-                ServerMembership::Knocked(_) => "knocked".to_owned(),
-                ServerMembership::None => "none".to_owned(),
-            };
-            assert_eq!(said, expected);
+            answer_questions(&server, state, room).await;
+            let said = client.ask_own_membership(room_id!("!hall:localhost")).await.unwrap();
+            assert_eq!(shown(said), expected);
         }
     }
 
     #[async_test]
-    async fn test_an_answer_without_the_own_member_event_reads_it_on_its_own() {
-        let room = "!hall:localhost";
-        let joined_without = json!({ "join": { room: {
-            "timeline": { "events": [{
-                "type": "m.room.message", "sender": "@frank:localhost",
-                "event_id": "$m", "origin_server_ts": 2,
-                "content": { "msgtype": "m.text", "body": "hi" },
-            }] },
-        } } });
-        let left_without = json!({ "leave": { room: {} } });
+    async fn test_a_refusal_that_is_not_about_the_room_fails_the_question() {
+        let limit = || json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "slow down" });
         let cases = [
-            (joined_without.clone(), (200, member("$state", "join", ME)), "joined $state"),
-            (left_without.clone(), (200, member("$ban", "ban", "@frank:localhost")), "banned $ban"),
-            (left_without, (200, member("$kick", "leave", "@frank:localhost")), "left $kick"),
-            // Not had, or not the event: the answer stays without it.
-            (
-                joined_without.clone(),
-                (404, json!({ "errcode": "M_NOT_FOUND", "error": "no" })),
-                "joined ",
-            ),
-            (joined_without.clone(), (200, json!({ "membership": "join" })), "joined "),
-            (joined_without, (200, member("$old", "leave", ME)), "joined "),
+            ((500, json!({ "errcode": "M_UNKNOWN", "error": "down" })), 200),
+            ((429, limit()), 200),
+            ((403, limit()), 200),
+            (not_shown(404), 500),
+            (not_shown(404), 429),
         ];
-        for (rooms, (status, state), expected) in cases {
+        for (state, sliding) in cases {
             let server = MatrixMockServer::new().await;
             let client = server.client_builder().build().await;
-            answer_syncs(&server, rooms).await;
             Mock::given(method("GET"))
-                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/.+$"))
-                .and(query_param("format", "event"))
-                .respond_with(ResponseTemplate::new(status).set_body_json(state))
+                .and(path_regex(STATE_PATH))
+                .respond_with(ResponseTemplate::new(state.0).set_body_json(state.1.clone()))
                 .mount(server.server())
                 .await;
-            let id = |raw: &Option<Raw<ruma::events::AnySyncStateEvent>>| {
-                raw.as_ref()
-                    .and_then(|raw| raw.get_field::<String>("event_id").ok().flatten())
-                    .unwrap_or_default()
-            };
-            let said = match client.ask_own_membership(room_id!("!hall:localhost")).await.unwrap() {
-                ServerMembership::Joined(event) => format!("joined {}", id(&event)),
-                ServerMembership::Left(event) => format!("left {}", id(&event)),
-                ServerMembership::Banned(event) => format!("banned {}", id(&event)),
-                other => format!("{other:?}"),
-            };
-            assert_eq!(said, expected);
+            Mock::given(method("POST"))
+                .and(path(SLIDING_SYNC_PATH))
+                .respond_with(ResponseTemplate::new(sliding).set_body_json(if sliding == 200 {
+                    json!({ "pos": "0" })
+                } else {
+                    limit()
+                }))
+                .mount(server.server())
+                .await;
+            client
+                .ask_own_membership(room_id!("!hall:localhost"))
+                .await
+                .expect_err(&format!("{state:?} then {sliding}"));
         }
     }
 
     #[async_test]
-    async fn test_asking_tells_the_syncs_presence_and_is_never_the_same_request() {
+    async fn test_asking_takes_nothing_queued_for_the_device() {
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
         client.set_presence(PresenceState::Unavailable, None, false).await.unwrap();
-        let queries = answer_syncs(&server, json!({})).await;
+        let requests = answer_questions(&server, not_shown(404), None).await;
 
         let hall = room_id!("!hall:localhost");
         client.ask_own_membership(hall).await.unwrap();
         client.ask_own_membership(hall).await.unwrap();
 
-        let queries = queries.lock().unwrap().clone();
-        assert_eq!(queries.len(), 2);
-        let params = |query: &str| -> Vec<(String, String)> {
-            url::form_urlencoded::parse(query.as_bytes()).into_owned().collect()
-        };
-        let (first, second) = (params(&queries[0]), params(&queries[1]));
-        for params in [&first, &second] {
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        for (query, body) in requests {
+            let params: Vec<(String, String)> =
+                url::form_urlencoded::parse(query.as_bytes()).into_owned().collect();
             let get = |key: &str| params.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
             assert_eq!(get("set_presence").as_deref(), Some("unavailable"));
             assert_eq!(get("timeout").as_deref(), Some("0"));
-            assert_eq!(get("since"), None);
-            let filter: Value = serde_json::from_str(&get("filter").unwrap()).unwrap();
-            assert_eq!(filter["room"]["rooms"], json!([hall]));
-            assert_eq!(filter["room"]["include_leave"], json!(true));
+            // A connection of its own, started anew: the room list's and the
+            // encryption's positions are not touched.
+            assert_eq!(get("pos"), None);
+            assert_eq!(body["conn_id"], "chat.dirac.membership");
+            assert_eq!(body.get("pos"), None);
+            // No extension: nothing queued for the device is taken.
+            assert!(
+                body.get("extensions").is_none_or(|extensions| extensions.as_object().is_none_or(
+                    |extensions| extensions
+                        .values()
+                        .all(|e| e.get("enabled") != Some(&json!(true)))
+                )),
+                "{body}"
+            );
+            assert!(body.get("lists").is_none_or(|lists| lists == &json!({})), "{body}");
+            assert_eq!(body["room_subscriptions"].as_object().unwrap().len(), 1);
+            assert_eq!(
+                body["room_subscriptions"][hall.as_str()]["required_state"],
+                json!([["m.room.member", "$ME"]])
+            );
         }
-        let filter = |params: &[(String, String)]| {
-            params.iter().find(|(k, _)| k == "filter").unwrap().1.clone()
+    }
+
+    #[async_test]
+    async fn test_one_sliding_sync_asks_at_a_time() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        Mock::given(method("GET"))
+            .and(path_regex(STATE_PATH))
+            .respond_with(ResponseTemplate::new(404).set_body_json(not_shown(404).1))
+            .mount(server.server())
+            .await;
+        let (now, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (counting, highest) = (now.clone(), most.clone());
+        Mock::given(method("POST"))
+            .and(path(SLIDING_SYNC_PATH))
+            .respond_with(move |_: &Request| {
+                let in_flight = counting.fetch_add(1, Ordering::SeqCst) + 1;
+                highest.fetch_max(in_flight, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(100));
+                counting.fetch_sub(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(json!({ "pos": "0" }))
+            })
+            .mount(server.server())
+            .await;
+
+        let (first, second) = tokio::join!(
+            client.ask_own_membership(room_id!("!hall:localhost")),
+            client.ask_own_membership(room_id!("!yard:localhost")),
+        );
+        first.unwrap();
+        second.unwrap();
+        assert_eq!(most.load(Ordering::SeqCst), 1);
+    }
+
+    #[async_test]
+    async fn test_a_former_members_history_gives_its_leave_where_it_may_read_it() {
+        let hall = owned_room_id!("!hall:localhost");
+        let history = |visibility: &str| {
+            let mut response = own_member_response(&hall, "join");
+            let room = response.rooms.get_mut(&hall).unwrap();
+            room.required_state.push(
+                Raw::new(&json!({
+                    "type": "m.room.history_visibility", "sender": "@frank:localhost",
+                    "state_key": "", "event_id": "$visibility", "origin_server_ts": 1,
+                    "content": { "history_visibility": visibility },
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            );
+            response
         };
-        assert_ne!(filter(&first), filter(&second));
+        let chunk = json!({ "chunk": [
+            dict_with_room(member_of("@grace:localhost", "$grace", "join")),
+            dict_with_room(member("$ban", "ban", "@frank:localhost")),
+        ], "start": "s9" });
+        let cases = [
+            ("joined", (200, chunk.clone()), "banned $ban", 1),
+            ("invited", (200, chunk.clone()), "banned $ban", 1),
+            // A room whose history is shared shows a former member nothing.
+            ("shared", (200, chunk), "left ", 0),
+            ("joined", (200, json!({ "chunk": [], "start": "s9" })), "left ", 1),
+            ("joined", (500, json!({ "errcode": "M_UNKNOWN", "error": "down" })), "left ", 1),
+        ];
+        for (visibility, messages, expected, asked) in cases {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            process(&client, &history(visibility)).await;
+            answer_questions(&server, not_shown(404), None).await;
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/messages$"))
+                .and(query_param("dir", "b"))
+                .respond_with(ResponseTemplate::new(messages.0).set_body_json(messages.1))
+                .expect(asked)
+                .mount(server.server())
+                .await;
+            let said = client.ask_own_membership(&hall).await.unwrap();
+            assert_eq!(shown(said), expected, "{visibility}");
+        }
+    }
+
+    fn member_of(user: &str, event_id: &str, membership: &str) -> Value {
+        json!({
+            "type": "m.room.member", "sender": user, "state_key": user,
+            "event_id": event_id, "origin_server_ts": 1,
+            "content": { "membership": membership },
+        })
+    }
+
+    fn dict_with_room(mut event: Value) -> Value {
+        event["room_id"] = json!("!hall:localhost");
+        event
     }
 
     fn invitation(hall: &ruma::RoomId, inviter: &str) -> http::Response {
@@ -8250,7 +8470,6 @@ mod own_membership_tests {
     async fn test_a_kick_answered_without_the_member_event_stays_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let hall = owned_room_id!("!hall:localhost");
-        let rooms = json!({ "leave": { "!hall:localhost": {} } });
         {
             let server = MatrixMockServer::new().await;
             let client = server
@@ -8262,17 +8481,9 @@ mod own_membership_tests {
             let room = client.get_room(&hall).unwrap();
             assert!(room.joined_user_ids().await.unwrap().iter().any(|user| user.as_str() == ME));
 
-            // Kicked, by an answer without the member event, and the
-            // homeserver does not give it on its own.
-            answer_syncs(&server, rooms).await;
-            Mock::given(method("GET"))
-                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state/m\.room\.member/.+$"))
-                .respond_with(
-                    ResponseTemplate::new(500)
-                        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "down" })),
-                )
-                .mount(server.server())
-                .await;
+            // Kicked on Continuwuity: its member event is not shown, and the
+            // room is no longer served.
+            answer_questions(&server, not_shown(404), None).await;
             let ticket = client.own_membership_ticket();
             let said = client.ask_own_membership(&hall).await.unwrap();
             assert!(matches!(said, ServerMembership::Left(None)));
