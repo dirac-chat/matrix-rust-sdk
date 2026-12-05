@@ -905,13 +905,29 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // the one to use, and the members, their devices and the room are
     // neither read nor asked about again. Anything that changed makes the
     // whole check run again.
+    //
+    // A member list a sync gap left incomplete is loaded again first: if the
+    // reload finds the same members, it changes nothing the check went by.
     let stamp = room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
-    if let Some(stamp) = stamp
-        && stamp.stands(room, olm).await
-    {
-        room.client.locks().room_key_stamps.lock().unwrap().insert(room.room_id().to_owned(), stamp);
-        return Ok(());
+    if let Some(stamp) = stamp {
+        if !room.are_members_synced() {
+            room.sync_members().await?;
+        }
+        if stamp.stands(room, olm).await {
+            room.client
+                .locks()
+                .room_key_stamps
+                .lock()
+                .unwrap()
+                .insert(room.room_id().to_owned(), stamp);
+            return Ok(());
+        }
     }
+
+    // Changed for Dirac: from now on the room's state epoch moves on only
+    // for a change of who is joined or invited, so that a stamp left below
+    // survives syncs that bring the same members again.
+    room.watch_state_epoch();
 
     if !room.are_members_synced() {
         room.sync_members().await?;

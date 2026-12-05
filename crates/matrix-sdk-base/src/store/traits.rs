@@ -1742,6 +1742,10 @@ pub struct SaveLockedStateStore<T = Arc<DynStateStore>> {
     lock: Arc<Mutex<()>>,
     /// Changed for Dirac: see [`SaveLockedStateStore::room_state_epoch`].
     state_epochs: Arc<std::sync::Mutex<HashMap<OwnedRoomId, u64>>>,
+    /// Changed for Dirac: the rooms whose epoch moves on only for a change
+    /// of who is joined or invited, see
+    /// [`SaveLockedStateStore::watch_room_state`].
+    watched: Arc<std::sync::Mutex<BTreeSet<OwnedRoomId>>>,
 }
 
 /// An error type that represents a scenario where a [`MutexGuard`] provided to
@@ -1760,7 +1764,12 @@ impl From<IncorrectMutexGuardError> for StoreError {
 impl<T> SaveLockedStateStore<T> {
     /// Creates a new [`SaveLockedStateStore`] with the provided store.
     pub fn new(store: T) -> Self {
-        Self { store, lock: Arc::new(Mutex::new(())), state_epochs: Default::default() }
+        Self {
+            store,
+            lock: Arc::new(Mutex::new(())),
+            state_epochs: Default::default(),
+            watched: Default::default(),
+        }
     }
 
     /// Changed for Dirac: a number that changes, after it is saved, with any
@@ -1771,10 +1780,22 @@ impl<T> SaveLockedStateStore<T> {
         self.state_epochs.lock().unwrap().get(room_id).copied().unwrap_or_default()
     }
 
+    /// Changed for Dirac: from now on, the room's epoch moves on for its
+    /// member events only when one changes who is joined or invited (a room
+    /// key goes by them), not whenever member events are saved: a sync
+    /// that brings the members' events again, or a full reload of the member
+    /// list that finds the same members, leaves it as it is. That takes a
+    /// read of the stored member events at each save that has some, so it
+    /// is only for the rooms a room key was prepared for.
+    pub fn watch_room_state(&self, room_id: &RoomId) {
+        self.watched.lock().unwrap().insert(room_id.to_owned());
+    }
+
     /// Changed for Dirac: moves on the epoch of each room `changes` touched
     /// as [`SaveLockedStateStore::room_state_epoch`] says, once they are
-    /// saved.
-    fn note_saved(&self, changes: &StateChanges) {
+    /// saved, but those of `quiet` (see
+    /// `SaveLockedStateStore::quiet_rooms()`).
+    fn note_saved(&self, changes: &StateChanges, quiet: &BTreeSet<OwnedRoomId>) {
         let relevant = |event_type: &StateEventType| {
             matches!(
                 event_type,
@@ -1799,7 +1820,9 @@ impl<T> SaveLockedStateStore<T> {
             .chain(changes.members_to_remove.keys())
             .chain(changes.stripped_state_to_remove.iter());
         for room_id in touched {
-            *epochs.entry(room_id.clone()).or_default() += 1;
+            if !quiet.contains(room_id) {
+                *epochs.entry(room_id.clone()).or_default() += 1;
+            }
         }
     }
 
@@ -1811,6 +1834,76 @@ impl<T> SaveLockedStateStore<T> {
 }
 
 impl<T: StateStore> SaveLockedStateStore<T> {
+    /// Changed for Dirac: the watched rooms (see
+    /// [`SaveLockedStateStore::watch_room_state`]) whose relevant changes in
+    /// `changes` are only member events that leave each member joined,
+    /// invited, or neither, as the store has them. Read before `changes` are
+    /// saved, under the save lock.
+    async fn quiet_rooms(&self, changes: &StateChanges) -> BTreeSet<OwnedRoomId> {
+        #[derive(serde::Deserialize)]
+        struct Member {
+            state_key: String,
+            content: MemberContent,
+        }
+        #[derive(serde::Deserialize)]
+        struct MemberContent {
+            membership: Option<String>,
+        }
+        fn status(membership: Option<&str>) -> &'static str {
+            match membership {
+                Some("join") => "join",
+                Some("invite") => "invite",
+                _ => "",
+            }
+        }
+
+        let watched: Vec<OwnedRoomId> = self.watched.lock().unwrap().iter().cloned().collect();
+        let mut quiet = BTreeSet::new();
+        for room_id in watched {
+            let Some(events) = changes.state.get(&room_id) else { continue };
+            let Some(members) = events.get(&StateEventType::RoomMember) else { continue };
+            if events.contains_key(&StateEventType::RoomHistoryVisibility)
+                || events.contains_key(&StateEventType::RoomEncryption)
+                || changes.members_to_remove.contains_key(&room_id)
+                || changes.stripped_state.contains_key(&room_id)
+                || changes.stripped_state_to_remove.contains(&room_id)
+            {
+                continue;
+            }
+            let keys: Vec<&str> = members.keys().map(String::as_str).collect();
+            let Ok(stored) =
+                self.store.get_state_events_for_keys(&room_id, StateEventType::RoomMember, &keys).await
+            else {
+                continue;
+            };
+            let mut stored_status = BTreeMap::new();
+            for raw in stored {
+                let member = match raw {
+                    RawAnySyncOrStrippedState::Sync(raw) => {
+                        serde_json::from_str::<Member>(raw.json().get())
+                    }
+                    RawAnySyncOrStrippedState::Stripped(raw) => {
+                        serde_json::from_str::<Member>(raw.json().get())
+                    }
+                };
+                if let Ok(member) = member {
+                    stored_status.insert(member.state_key, status(member.content.membership.as_deref()));
+                }
+            }
+            let same = members.iter().all(|(state_key, raw)| {
+                let Ok(member) = serde_json::from_str::<Member>(raw.json().get()) else {
+                    return false;
+                };
+                status(member.content.membership.as_deref())
+                    == stored_status.get(state_key).copied().unwrap_or("")
+            });
+            if same {
+                quiet.insert(room_id);
+            }
+        }
+        quiet
+    }
+
     /// Provides a means of calling [`StateStore::save_changes`] when the caller
     /// has already acquired the underlying [`Mutex`]. Returns an error if the
     /// [`MutexGuard`] provided does not reference the underlying [`Mutex`].
@@ -1822,8 +1915,9 @@ impl<T: StateStore> SaveLockedStateStore<T> {
         if !std::ptr::eq(MutexGuard::mutex(guard), self.lock()) {
             Err(IncorrectMutexGuardError.into())
         } else {
+            let quiet = self.quiet_rooms(changes).await;
             self.store.save_changes(changes).await.map_err(Into::into)?;
-            self.note_saved(changes);
+            self.note_saved(changes, &quiet);
             Ok(())
         }
     }
@@ -1870,8 +1964,9 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
 
     async fn save_changes(&self, changes: &StateChanges) -> Result<(), Self::Error> {
         let _guard = self.lock.lock().await;
+        let quiet = self.quiet_rooms(changes).await;
         self.store.save_changes(changes).await?;
-        self.note_saved(changes);
+        self.note_saved(changes, &quiet);
         Ok(())
     }
 

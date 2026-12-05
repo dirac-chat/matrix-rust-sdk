@@ -587,3 +587,46 @@ async fn test_a_member_who_joined_after_preparing_gets_the_key() {
     assert_eq!(shares[1], devices(&[(&carl_id, carl_device.as_str())]), "only Carl gets the key");
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
+
+/// A sync with a gap after the preparation, which brings the members' events
+/// again and leaves the member list to be loaded again: the message loads it
+/// again, finds the same members, and goes on what the preparation found,
+/// asking nothing else and sharing nothing.
+#[async_test]
+async fn test_a_gap_that_finds_the_same_members_keeps_the_preparation() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert!(room.encryption_ready_unchanged().await);
+    let before = recipient_requests(&server).await;
+
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("gap_token".to_owned())
+                    .add_state_event(f.member(bob_id).sender(bob_id))
+                    .add_state_event(f.member(alice_id).sender(alice_id)),
+            );
+        })
+        .await;
+    assert!(!room.are_members_synced(), "the gap leaves the member list to load again");
+
+    room.send(RoomMessageEventContent::text_plain("still us"))
+        .await
+        .expect("the message should be sent");
+    let after = recipient_requests(&server).await;
+    assert_eq!(after.len(), before.len() + 1, "{after:?}");
+    assert!(after.last().unwrap().ends_with("/members"), "only the member list again: {after:?}");
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+    assert_eq!(messages.lock().unwrap().len(), 1);
+    assert!(room.encryption_ready_unchanged().await);
+}
