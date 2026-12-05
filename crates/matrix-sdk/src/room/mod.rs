@@ -3399,11 +3399,38 @@ impl Room {
     async fn share_room_key(&self) -> Result<()> {
         self.ensure_room_joined()?;
 
+        // Changed for Dirac: what the recipients were collected from. Each
+        // packet goes out only while the room is still as it was then (its
+        // members, history visibility, encryption settings, the members'
+        // devices): one superseded by a change (a device deleted, the history
+        // visibility tightened) is dropped with those after it, and the key
+        // is discarded, so that the next check collects again and shares a
+        // new one.
+        let olm = self.client.olm_machine().await.clone();
+        let olm = olm.as_ref().expect("Olm machine wasn't started");
+        let dispatch_state = || {
+            (
+                self.state_epoch(),
+                olm.recipients_epoch(),
+                self.are_members_synced(),
+                format!("{:?} {:?}", self.history_visibility_or_default(), self.encryption_settings()),
+            )
+        };
+        let mut collected = dispatch_state();
+
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
         for request in requests {
+            if dispatch_state() != collected {
+                warn!("The room changed while its key was being shared, dropping the rest");
+                olm.discard_room_key(self.room_id()).await?;
+                return Err(Error::RoomKeyRecipientsUnsettled);
+            }
             let response = self.client.send_to_device(&request).await?;
             self.client.mark_request_as_sent(&request.txn_id, &response).await?;
+            // What this client saved for the packet itself (a device told the
+            // key is withheld) is no change of the room.
+            collected = dispatch_state();
         }
 
         Ok(())

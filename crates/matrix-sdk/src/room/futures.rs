@@ -508,10 +508,22 @@ async fn prepare_message_like_event<'a>(
             // runs again. A key changed or invalidated meanwhile, or a member,
             // device or setting that changed, is never encrypted for.
             let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+            // The crypto store's lease, checked against the store's
+            // generation, is held from the check through the encryption: no
+            // other owner of the store changes the key or the devices in
+            // between.
+            let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
             let mut attempts = 0;
             let result = loop {
                 attempts += 1;
-                let readiness = ensure_ready_locked(room).await?;
+                // A check whose room changed while it shared the key (a
+                // device deleted, the history visibility changed) leaves no
+                // key to encrypt with: it runs again, and collects again.
+                let readiness = match ensure_ready_locked(room).await {
+                    Ok(readiness) => readiness,
+                    Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => continue,
+                    Err(error) => return Err(error),
+                };
                 let olm = room.client.olm_machine().await.clone();
                 let olm = olm.as_ref().expect("Olm machine wasn't started");
                 let encrypted = match readiness.session_id.as_deref() {
@@ -526,8 +538,10 @@ async fn prepare_message_like_event<'a>(
                         .ok(),
                     _ => None,
                 };
+                // After the encryption the key may have reached its limit of
+                // messages: that is for its next use, not for this message.
                 if let Some(result) = encrypted
-                    && readiness.holds(room, olm).await
+                    && readiness.still_holds_after_encrypting(room, olm).await
                 {
                     break result;
                 }
@@ -998,8 +1012,12 @@ pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
     let session_id = olm.shared_room_key(room.room_id()).await;
     let reached_all = olm.usable_room_key(room.room_id()).await.is_some();
     let up_to_date = up_to_date && room.recipients_not_up_to_date().await?.is_empty();
-    let readiness = Readiness { snapshot: after, session_id, olm: olm.clone() };
-    if up_to_date && reached_all && readiness.session_id.is_some() && before == readiness.snapshot
+    // What the check goes by is the room as it was before the key was
+    // shared: a change during the share, or while the room is read again
+    // after it, makes the room differ from it, and the send checks again.
+    let unchanged = before == after;
+    let readiness = Readiness { snapshot: before, session_id, olm: olm.clone() };
+    if up_to_date && reached_all && readiness.session_id.is_some() && unchanged
     {
         room.client
             .locks()
@@ -1072,6 +1090,25 @@ impl Readiness {
             return false;
         }
         let current = olm.shared_room_key(room.room_id()).await;
+        current.as_deref() == Some(session_id) && RoomSnapshot::take(room, olm).await == self.snapshot
+    }
+
+    /// [`Readiness::holds`] after an event was encrypted with the key: the
+    /// key may have reached its limit with that event, which is for its
+    /// next use; it must still be the room's key, shared and not invalidated.
+    pub(crate) async fn still_holds_after_encrypting(
+        &self,
+        room: &Room,
+        olm: &matrix_sdk_base::crypto::OlmMachine,
+    ) -> bool {
+        if !self.olm.same_machine(olm) || !self.snapshot.members_synced {
+            return false;
+        }
+        let Some(session_id) = self.session_id.as_deref() else { return false };
+        if RoomSnapshot::take(room, olm).await != self.snapshot {
+            return false;
+        }
+        let current = olm.unrevoked_room_key(room.room_id()).await;
         current.as_deref() == Some(session_id) && RoomSnapshot::take(room, olm).await == self.snapshot
     }
 }

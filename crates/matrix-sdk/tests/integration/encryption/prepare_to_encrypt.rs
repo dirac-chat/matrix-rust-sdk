@@ -804,3 +804,150 @@ async fn test_an_invited_user_who_gets_no_key_keeps_their_one_time_keys() {
         .any(|request| String::from_utf8_lossy(&request.body).contains(carl_id.as_str()));
     assert!(!claimed_for_carl, "no one-time key of Carl's is claimed");
 }
+
+/// Records the room key shares as `record_shares` does, answering the first
+/// one only after `delay`, so that a test can change the room while it is
+/// being shared.
+async fn record_shares_slowly(server: &MatrixMockServer, delay: Duration) -> Shares {
+    let shares = Shares::default();
+    let recorded = shares.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/.*/sendToDevice/m.room.encrypted/.*"))
+        .respond_with(move |request: &Request| {
+            let body: Value = request.body_json().unwrap();
+            let devices: BTreeSet<_> = body["messages"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .flat_map(|(user, devices)| {
+                    devices.as_object().unwrap().keys().map(move |device| {
+                        (UserId::parse(user.as_str()).unwrap(), OwnedDeviceId::from(device.as_str()))
+                    })
+                })
+                .collect();
+            let mut recorded = recorded.lock().unwrap();
+            recorded.push(devices);
+            let response = ResponseTemplate::new(200).set_body_json(json!({}));
+            if recorded.len() == 1 { response.set_delay(delay) } else { response }
+        })
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    shares
+}
+
+/// A device deleted while the message's key is being shared does not read
+/// the message: the send checks the room again, collects again and sends
+/// with a new key, which the deleted device does not get.
+#[async_test]
+async fn test_a_device_deleted_during_the_share_does_not_get_the_message() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let _phone = server
+        .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
+        .await;
+    let shares = record_shares_slowly(&server, Duration::from_millis(500)).await;
+    let messages = record_messages(&server).await;
+
+    let send = {
+        let room = room.clone();
+        tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("the plan")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE"), (bob_id, "BOBPHONE")])]);
+    server.delete_device_keys(bob_id, device_id!("BOBPHONE"));
+    server.mock_sync().ok_and_run(&alice, |builder| {
+        builder.add_change_device(bob_id);
+    }).await;
+    send.await.unwrap().expect("the message should be sent");
+
+    let shares = shares.lock().unwrap().clone();
+    assert_eq!(shares.len(), 2, "a new key after the deletion: {shares:?}");
+    assert_eq!(shares[1], devices(&[(bob_id, "BOBDEVICE")]), "not for the deleted phone");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// A history visibility tightened to joined members while the key is being
+/// shared with an invited user: the message goes with a new key, which the
+/// invited user does not get.
+#[async_test]
+async fn test_a_visibility_tightened_during_the_share_keeps_the_message_from_an_invitee() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let carl_device = carl.device_id().unwrap().to_owned();
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(alice_id).invited(carl_id.clone())),
+            );
+        })
+        .await;
+    let _roster =
+        serve_members(&server, &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "invite")]).await;
+    let shares = record_shares_slowly(&server, Duration::from_millis(500)).await;
+    let messages = record_messages(&server).await;
+
+    let send = {
+        let room = room.clone();
+        tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("members only")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        shares.lock().unwrap()[0].contains(&(carl_id.clone(), carl_device.clone())),
+        "the first key goes to the invitee"
+    );
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(
+                f.room_history_visibility(HistoryVisibility::Joined).sender(alice_id),
+            ));
+        })
+        .await;
+    send.await.unwrap().expect("the message should be sent");
+
+    let shares = shares.lock().unwrap().clone();
+    assert_eq!(shares.len(), 2, "a new key after the change: {shares:?}");
+    assert_eq!(shares[1], devices(&[(bob_id, "BOBDEVICE")]), "not for the invitee");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// A room whose key may encrypt one message only sends every message, each
+/// with a key of its own.
+#[async_test]
+async fn test_a_room_with_one_message_per_key_sends() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let f = EventFactory::new().room(room_id);
+    let mut content =
+        ruma::events::room::encryption::RoomEncryptionEventContent::with_recommended_defaults();
+    content.rotation_period_msgs = Some(ruma::uint!(1));
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.event(content.clone()).state_key("").sender(alice_id)),
+            );
+        })
+        .await;
+    let _shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    room.send(RoomMessageEventContent::text_plain("one")).await.expect("the first message");
+    room.send(RoomMessageEventContent::text_plain("two")).await.expect("the second message");
+    let messages = messages.lock().unwrap().clone();
+    assert_eq!(messages.len(), 2);
+    assert_ne!(messages[0]["session_id"], messages[1]["session_id"], "a key each");
+}
