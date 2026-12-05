@@ -1479,14 +1479,14 @@ impl_crypto_store! {
         )
         .await;
         let mut all = BTreeMap::new();
+        // A row that cannot be read is an error, not a device less: the
+        // devices of a user are taken as all there are.
         for (user_id, found) in users.iter().zip(found) {
-            let devices = found?
-                .filter_map(Result::ok)
-                .filter_map(|d| {
-                    let d: DeviceData = self.serializer.deserialize_value(d).ok()?;
-                    Some((d.device_id().to_owned(), d))
-                })
-                .collect::<HashMap<_, _>>();
+            let mut devices = HashMap::new();
+            for row in found? {
+                let device: DeviceData = self.serializer.deserialize_value(row?)?;
+                devices.insert(device.device_id().to_owned(), device);
+            }
             all.insert((*user_id).to_owned(), devices);
         }
         Ok(all)
