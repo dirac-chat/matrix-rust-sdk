@@ -807,6 +807,30 @@ mod tests {
         };
     }
 
+    /// Changed for Dirac: a last step smaller than half a batch comes with
+    /// the one before it, as for the room list, which grows after a first
+    /// selective request has given the number of rooms.
+    #[test]
+    fn test_generator_growing_takes_a_short_last_step_at_once() {
+        let grown_after_selective = |rooms: u32| {
+            let (sender, _receiver) = channel(1);
+            let mut list = SlidingSyncList::builder("testing")
+                .sync_mode(SlidingSyncMode::new_selective().range(0..=19))
+                .build(sender);
+            let _ = list.next_request().unwrap();
+            let _ = list.update(Some(rooms));
+            list.set_sync_mode(SlidingSyncMode::new_growing(100));
+            list.next_request().unwrap().ranges
+        };
+
+        // The 4 rooms beyond a batch come with it.
+        assert_eq!(grown_after_selective(104), [(uint!(0), uint!(103))]);
+        assert_eq!(grown_after_selective(149), [(uint!(0), uint!(148))]);
+        // Half a batch or more is a step of its own.
+        assert_eq!(grown_after_selective(150), [(uint!(0), uint!(99))]);
+        assert_eq!(grown_after_selective(250), [(uint!(0), uint!(99))]);
+    }
+
     #[test]
     fn test_generator_growing_full_sync_with_a_maximum_number_of_rooms_to_fetch() {
         let (sender, _receiver) = channel(1);

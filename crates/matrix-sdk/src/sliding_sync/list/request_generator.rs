@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! The logic to generate Sliding Sync list requests.
 //!
 //! Depending on the [`SlidingSyncMode`], the generated requests aren't the
@@ -180,7 +181,17 @@ impl SlidingSyncListRequestGenerator {
                 // is growing by adding `batch_size` to the previous number of
                 // fetched rooms.
                 let range_start = 0;
-                let range_desired_size = number_of_fetched_rooms.saturating_add(*batch_size);
+                let mut range_desired_size = number_of_fetched_rooms.saturating_add(*batch_size);
+
+                // Changed for Dirac: what would be left for a last step smaller
+                // than half a batch comes with this one. A list a little longer
+                // than a batch otherwise took one more request, and one more
+                // response processed, before its last rooms showed.
+                if let Some(maximum_number_of_rooms) = maximum_number_of_rooms
+                    && maximum_number_of_rooms.saturating_sub(range_desired_size) < *batch_size / 2
+                {
+                    range_desired_size = range_desired_size.max(maximum_number_of_rooms);
+                }
 
                 // Create a new range, and use it as the current range.
                 let next_range = create_range(

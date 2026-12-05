@@ -455,7 +455,8 @@ async fn test_sync_all_states() -> Result<(), Error> {
             "conn_id": "room-list",
             "lists": {
                 ALL_ROOMS: {
-                    "ranges": [[0, 199]],
+                    // Changed for Dirac: the last 20 rooms come with this step.
+                    "ranges": [[0, 219]],
                     "timeline_limit": 1,
                 },
             },
@@ -477,9 +478,9 @@ async fn test_sync_all_states() -> Result<(), Error> {
         [server, room_list, sync]
         states = Running => Running,
         assert pos Some("2"),
-        // Still no long-polling because the list isn't fully-loaded, but it's
-        // about to be!
-        assert timeout Some(0),
+        // Changed for Dirac: the list is fully-loaded already, we can start
+        // long-polling.
+        assert timeout Some(30000),
         assert request >= {
             "conn_id": "room-list",
             "lists": {
@@ -859,7 +860,8 @@ async fn test_sync_resumes_from_error() -> Result<(), Error> {
             "lists": {
                 ALL_ROOMS: {
                     // The sync-mode is still growing, and the range has made progress.
-                    "ranges": [[0, 199]],
+                    // Changed for Dirac: the last 10 rooms come with this step.
+                    "ranges": [[0, 209]],
                     "timeline_limit": 1,
                 },
             },
@@ -930,7 +932,8 @@ async fn test_sync_resumes_from_error() -> Result<(), Error> {
             "lists": {
                 ALL_ROOMS: {
                     // No error. The range is making progress.
-                    "ranges": [[0, 199]],
+                    // Changed for Dirac: the last 10 rooms come with this step.
+                    "ranges": [[0, 209]],
                     "timeline_limit": 1,
                 },
             },
