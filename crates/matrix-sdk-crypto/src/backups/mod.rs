@@ -383,12 +383,21 @@ impl BackupMachine {
         if let RoomKeyBackupInfo::MegolmBackupV1Curve25519AesSha2(data) = backup_info {
             let canonical_json = data.to_canonical_json()?;
 
-            let private_identity = self.store.private_identity();
-            let identity = private_identity.lock().await;
-
-            if let Some(key_id) = identity.master_key_id().await
-                && let Ok(signature) = identity.sign(&canonical_json).await
-            {
+            // Changed for Dirac: the identity's lock is let go before the
+            // store's cache is taken: an answer to a key query holds the cache
+            // while it waits for the identity, and a store write queued
+            // between them would leave both waiting for good.
+            let by_identity = {
+                let private_identity = self.store.private_identity();
+                let identity = private_identity.lock().await;
+                match identity.master_key_id().await {
+                    Some(key_id) => {
+                        identity.sign(&canonical_json).await.ok().map(|signature| (key_id, signature))
+                    }
+                    None => None,
+                }
+            };
+            if let Some((key_id, signature)) = by_identity {
                 data.signatures.add_signature(self.store.user_id().to_owned(), key_id, signature);
             }
 
