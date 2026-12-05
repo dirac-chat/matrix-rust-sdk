@@ -627,6 +627,12 @@ mod test {
         test_utils::mocks::{MatrixMockServer, oauth::MockServerMetadataBuilder},
     };
 
+    // Changed for Dirac: acknowledge the full initial upload. Reporting fewer
+    // keys makes the client replenish them during the login flow.
+    async fn mock_initial_keys_upload(server: &MatrixMockServer) {
+        server.mock_upload_keys().ok_with_signed_curve_key_count(50).expect(1).mount().await;
+    }
+
     #[test]
     fn test_supports_device_authorization_grant() {
         let metadata = MockServerMetadataBuilder::new("https://auth.local/")
@@ -1292,7 +1298,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -1461,7 +1467,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -1607,7 +1613,7 @@ mod test {
 
         let login_server = MatrixMockServer::new().await;
 
-        login_server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&login_server).await;
         login_server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -1731,7 +1737,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -1861,7 +1867,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -1981,7 +1987,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2112,7 +2118,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2245,7 +2251,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2539,7 +2545,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2670,7 +2676,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2787,7 +2793,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -2932,7 +2938,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3055,7 +3061,7 @@ mod test {
         .await;
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3134,7 +3140,7 @@ mod test {
         .await;
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3216,7 +3222,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3340,7 +3346,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3511,7 +3517,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3661,7 +3667,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3795,7 +3801,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -3950,7 +3956,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -4079,7 +4085,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -4205,7 +4211,7 @@ mod test {
         );
         debug!("Set up rendezvous server mock at {}", rendezvous_server.rendezvous_url);
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -4327,7 +4333,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
@@ -4483,7 +4489,7 @@ mod test {
             .unwrap(),
         };
 
-        server.mock_upload_keys().ok().expect(1).named("upload_keys").mount().await;
+        mock_initial_keys_upload(&server).await;
         server
             .mock_upload_cross_signing_keys()
             .ok()
