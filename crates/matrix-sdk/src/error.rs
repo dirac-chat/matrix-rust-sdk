@@ -94,6 +94,19 @@ pub enum HttpError {
     #[error(transparent)]
     RefreshToken(RefreshTokenError),
 
+    /// Changed for Dirac: not sent: right before it would have been handed
+    /// to the transport, its dispatch guard refused it (see
+    /// [`crate::http_client::DispatchGuard`]).
+    #[error("not sent: what allowed it no longer holds")]
+    DispatchRefused,
+
+    /// Changed for Dirac: the request was rejected for its access token, the
+    /// token was refreshed, and the request was not sent again (see
+    /// [`crate::config::RequestConfig::no_replay()`]). Deciding again and
+    /// sending it anew can succeed.
+    #[error("the access token was refreshed; the request was not sent again")]
+    RefreshedNotReplayed,
+
     /// Error while fetching data that is cached.
     ///
     /// This variant is present for convenience because cached data wraps
@@ -171,6 +184,9 @@ impl HttpError {
                 FromHttpResponseError::Server(api_error) => RetryKind::from_api_error(api_error),
                 _ => RetryKind::Permanent,
             },
+
+            // Changed for Dirac: sent anew, after a new decision.
+            HttpError::RefreshedNotReplayed => RetryKind::Transient { retry_after: None },
 
             HttpError::RefreshToken(error) => {
                 if error.session_rejection().is_some() {
@@ -576,7 +592,12 @@ impl Error {
 
 impl From<HttpError> for Error {
     fn from(error: HttpError) -> Self {
-        Error::Http(Box::new(error))
+        match error {
+            // Changed for Dirac: what made a plaintext dispatch allowed no
+            // longer holds; nothing went out, and deciding again settles it.
+            HttpError::DispatchRefused => Error::EncryptionHeld(crate::EncryptionHold::Waiting),
+            error => Error::Http(Box::new(error)),
+        }
     }
 }
 

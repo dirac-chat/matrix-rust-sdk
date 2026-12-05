@@ -33,7 +33,7 @@ use crate::{
     Error, RefreshTokenError, TransmissionProgress,
     config::RequestConfig,
     error::{HttpError, HttpResult},
-    http_client::{SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{DispatchGuard, SupportedAuthScheme, SupportedPathBuilder},
     media::MediaError,
 };
 
@@ -47,6 +47,8 @@ pub struct SendRequest<R> {
     /// Changed for Dirac: whether the request is sent again after an
     /// access token refresh.
     pub(crate) replay: bool,
+    /// Changed for Dirac: see [`SendRequest::with_dispatch_guard`].
+    pub(crate) guard: Option<DispatchGuard>,
 }
 
 impl<R> SendRequest<R> {
@@ -57,6 +59,16 @@ impl<R> SendRequest<R> {
     pub fn once(mut self) -> Self {
         self.config = Some(self.config.unwrap_or_default().disable_retry());
         self.replay = false;
+        self
+    }
+
+    /// Changed for Dirac: checks `guard` right before the request's body is
+    /// handed to the transport, after every wait that precedes it (the
+    /// homeserver's versions, the upload limit, the client's concurrency
+    /// limit, a token refresh), and again before any retry: the request
+    /// fails with [`HttpError::DispatchRefused`] when it refuses.
+    pub(crate) fn with_dispatch_guard(mut self, guard: Option<DispatchGuard>) -> Self {
+        self.guard = guard;
         self
     }
 
@@ -175,22 +187,29 @@ where
             true
         }
 
-        let Self { client, request, config, send_progress, replay } = self;
+        let Self { client, request, config, send_progress, replay, guard } = self;
 
         Box::pin(async move {
-            let res =
-                Box::pin(client.send_inner(request.clone(), config, send_progress.clone())).await;
+            let res = Box::pin(client.send_inner(
+                request.clone(),
+                config,
+                send_progress.clone(),
+                guard.clone(),
+            ))
+            .await;
 
             if let Err(e) = &res
                 && let RetryRequest::Yes = handle_unknown_token_error(e, &client).await?
                 && replay
             {
                 // Changed for Dirac: a request sent once is not sent again,
-                // see `RequestConfig::no_replay()`.
+                // see `RequestConfig::no_replay()`. One whose dispatch its
+                // caller decides (it has a dispatch guard) hears that it can
+                // be decided and sent anew; any other gets its error back.
                 if config.is_some_and(|config| config.no_replay) {
-                    return res;
+                    return if guard.is_some() { Err(HttpError::RefreshedNotReplayed) } else { res };
                 }
-                return Box::pin(client.send_inner(request, config, send_progress)).await;
+                return Box::pin(client.send_inner(request, config, send_progress, guard)).await;
             }
 
             res
@@ -207,6 +226,12 @@ pub struct SendMediaUploadRequest {
 }
 
 impl SendMediaUploadRequest {
+    /// Changed for Dirac: see [`SendRequest::with_dispatch_guard`].
+    pub(crate) fn with_dispatch_guard(mut self, guard: Option<DispatchGuard>) -> Self {
+        self.send_request = self.send_request.with_dispatch_guard(guard);
+        self
+    }
+
     pub fn new(request: SendRequest<media::create_content::v3::Request>) -> Self {
         Self { send_request: request }
     }

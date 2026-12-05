@@ -92,6 +92,12 @@ pub use avatar_cache::AvatarCache;
 pub use self::integration_tests::StateStoreIntegrationTests;
 #[cfg(feature = "unstable-msc4274")]
 pub use self::send_queue::{AccumulatedSentMediaInfo, FinishGalleryItemInfo};
+
+/// Changed for Dirac: the key of the store's record of what a room requires
+/// of its encryption (`matrix_sdk`'s encryption guards keep it).
+pub fn room_protection_key(room_id: &RoomId) -> Vec<u8> {
+    [b"dirac.room_encryption.".as_slice(), room_id.as_bytes()].concat()
+}
 pub use self::{
     memory_store::MemoryStore,
     send_queue::{
@@ -475,6 +481,30 @@ impl BaseStateStore {
         Ok(())
     }
 
+    /// Changed for Dirac: writes that the room must be encrypted into its
+    /// record (see [`room_protection_key`]), keeping what else it says. A
+    /// record of an older form, or one that cannot be read, already means
+    /// so, and is left as it is.
+    async fn keep_encryption_required(&self, room_id: &RoomId) -> Result<()> {
+        let key = room_protection_key(room_id);
+        let record = match self.inner.get_custom_value(&key).await? {
+            None => serde_json::json!({ "v": 2, "required": true }),
+            Some(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(serde_json::Value::Object(mut record)) if record.get("v") == Some(&2.into()) => {
+                    if record.get("required") == Some(&true.into()) {
+                        return Ok(());
+                    }
+                    record.insert("required".to_owned(), true.into());
+                    serde_json::Value::Object(record)
+                }
+                _ => return Ok(()),
+            },
+        };
+        let bytes = serde_json::to_vec(&record).map_err(StoreError::Json)?;
+        self.inner.set_custom_value(&key, bytes).await?;
+        Ok(())
+    }
+
     /// [`Self::forget_room`], for a caller that holds the lock.
     pub(crate) async fn forget_room_with_guard(
         &self,
@@ -485,6 +515,19 @@ impl BaseStateStore {
         // bring the room back unasked. The forget is saved before the room
         // goes: one cut short is finished when the store loads
         // (`OwnMemberships::forget_unfinished`), never lost.
+        //
+        // Changed for Dirac: a room seen encrypted here stays required to be
+        // encrypted after it goes (see `room_protection_key`): what its info
+        // says now, under the lock its writes take, is kept first.
+        let seen_encrypted = self.room(room_id).is_some_and(|room| room.encryption_ever_seen())
+            || self
+                .inner
+                .get_state_event(room_id, StateEventType::RoomEncryption, "")
+                .await?
+                .is_some();
+        if seen_encrypted {
+            self.keep_encryption_required(room_id).await?;
+        }
         let (tombstone, tombstones) = self.own_memberships.lock().bury(room_id);
         self.inner.set_custom_value(OwnMemberships::TOMBSTONES_KEY, tombstones).await?;
         self.own_memberships.lock().buried(room_id, tombstone);

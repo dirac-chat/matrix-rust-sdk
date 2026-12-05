@@ -51,6 +51,16 @@ pub use native::HttpSettings;
 
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Changed for Dirac: decides, synchronously and right before a request's
+/// body is handed to the transport, whether it may still go; `false` refuses
+/// it with [`HttpError::DispatchRefused`] (see
+/// [`crate::client::futures::SendRequest::with_dispatch_guard`]).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) type DispatchGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Changed for Dirac: see the other definition; the web runs on one thread.
+#[cfg(target_family = "wasm")]
+pub(crate) type DispatchGuard = Arc<dyn Fn() -> bool>;
+
 #[derive(Clone, Debug)]
 struct MaybeSemaphore(Arc<Option<Semaphore>>);
 
@@ -178,6 +188,7 @@ impl HttpClient {
         access_token: Option<&str>,
         path_builder_input: <R::PathBuilder as path_builder::PathBuilder>::Input<'_>,
         send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<DispatchGuard>,
     ) -> impl Future<Output = Result<R::IncomingResponse, HttpError>>
     where
         R: OutgoingRequest + Debug,
@@ -190,7 +201,8 @@ impl HttpClient {
             let request = self
                 .serialize_request(request, config, homeserver, access_token, path_builder_input)
                 .map_err(HttpError::IntoHttp)?;
-            self.send_http_request::<R::IncomingResponse>(request, config, send_progress).await
+            self.send_http_request::<R::IncomingResponse>(request, config, send_progress, guard)
+                .await
         }
         .instrument(make_span(self, &config))
     }
@@ -211,8 +223,9 @@ impl HttpClient {
         let config = config.unwrap_or(self.request_config);
 
         async move {
-            let response =
-                self.send_http_request::<RawResponse>(request, config, Default::default()).await?;
+            let response = self
+                .send_http_request::<RawResponse>(request, config, Default::default(), None)
+                .await?;
             Ok(response.0)
         }
         .instrument(make_span(self, &config))
@@ -223,6 +236,7 @@ impl HttpClient {
         request: http::Request<Bytes>,
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<DispatchGuard>,
     ) -> Result<R, HttpError>
     where
         R: IncomingResponse,
@@ -274,7 +288,7 @@ impl HttpClient {
         // There's a bunch of state in send_request, factor out a pinned
         // inner future to reduce the size of futures that await this
         // function.
-        match Box::pin(self.send_request::<R>(request, config, send_progress)).await {
+        match Box::pin(self.send_request::<R>(request, config, send_progress, guard)).await {
             Ok(response) => {
                 log_got_response();
                 Ok(response)

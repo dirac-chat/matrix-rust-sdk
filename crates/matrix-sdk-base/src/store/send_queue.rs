@@ -263,13 +263,26 @@ pub enum EncryptionHold {
     /// The room must be encrypted (this device created it so, turned
     /// encryption on, or saw it encrypted), and its encryption is not known
     /// here as usable yet.
-    #[serde(alias = "Finishing", alias = "NotOn")]
+    #[serde(alias = "Finishing", alias = "NotOn", alias = "Unresolved")]
     #[error("the room must be encrypted, and its encryption is not known yet")]
     Waiting,
     /// The room must be encrypted, and the homeserver refused to turn its
     /// encryption on: it goes once the room is encrypted.
     #[error("the homeserver refused to turn encryption on")]
     Refused,
+    /// The room must be encrypted now, and the message refers to a file this
+    /// client uploaded unencrypted before that was known: it never goes so.
+    /// The only one not tried again by itself: the file must be attached
+    /// again.
+    #[error("the file went up unencrypted, and the room must be encrypted")]
+    Reattach,
+}
+
+impl EncryptionHold {
+    /// Whether the send queue tries again by itself.
+    pub fn is_recoverable(self) -> bool {
+        !matches!(self, Self::Reattach)
+    }
 }
 
 /// The specific user intent that characterizes a [`DependentQueuedRequest`].
@@ -639,6 +652,21 @@ mod tests {
                     deserialized
             );
             assert_eq!(deserialized, reason);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dirac_hold_tests {
+    use super::EncryptionHold;
+
+    // Changed for Dirac: the names older builds wrote for a hold are read
+    // as what they mean now, so that a queue holding them can be read.
+    #[test]
+    fn older_hold_names_are_read() {
+        for name in ["Finishing", "NotOn", "Unresolved"] {
+            let hold: EncryptionHold = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(hold, EncryptionHold::Waiting);
         }
     }
 }

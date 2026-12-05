@@ -113,6 +113,7 @@ impl RoomInfoV1 {
             // Changed for Dirac: never stored.
             encryption_state_confirmed_at: None,
             encryption_confirmation_dropped_at: 0,
+            first_seen_ms: None,
             latest_event_value: LatestEventValue::None,
             read_receipts: Default::default(),
             base_info: base_info.migrate(create),

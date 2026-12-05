@@ -761,7 +761,7 @@ impl Media {
         request_config: Option<RequestConfig>,
     ) -> Result<(MediaSource, Option<(MediaSource, Box<ThumbnailInfo>)>)> {
         let upload_thumbnail =
-            self.upload_thumbnail(thumbnail, send_progress.clone(), request_config);
+            self.upload_thumbnail(thumbnail, send_progress.clone(), request_config, None);
 
         let upload_attachment = async move {
             let request_config =
@@ -783,6 +783,8 @@ impl Media {
         thumbnail: Option<Thumbnail>,
         send_progress: SharedObservable<TransmissionProgress>,
         request_config: Option<RequestConfig>,
+        // Changed for Dirac: see `SendRequest::with_dispatch_guard`.
+        guard: Option<crate::http_client::DispatchGuard>,
     ) -> Result<Option<(MediaSource, Box<ThumbnailInfo>)>> {
         let Some(thumbnail) = thumbnail else {
             return Ok(None);
@@ -795,6 +797,7 @@ impl Media {
         let response = self
             .upload(&content_type, data, request_config)
             .with_send_progress_observable(send_progress)
+            .with_dispatch_guard(guard)
             .await?;
         let url = response.content_uri;
 

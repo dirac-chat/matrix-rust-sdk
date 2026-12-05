@@ -43,6 +43,7 @@ impl HttpClient {
         request: http::Request<Bytes>,
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<super::DispatchGuard>,
     ) -> HttpResult<R>
     where
         R: IncomingResponse,
@@ -80,12 +81,14 @@ impl HttpClient {
             timeout: Option<Duration>,
             retry_count: &AtomicU64,
             send_progress: SharedObservable<TransmissionProgress>,
+            guard: Option<super::DispatchGuard>,
         ) -> HttpResult<http::Response<Bytes>> {
             let num_attempt = retry_count.fetch_add(1, Ordering::SeqCst);
             debug!(num_attempt, "Sending request");
             let before = ruma::time::Instant::now();
 
-            let response = execute_request(http_client, request, timeout, send_progress).await?;
+            let response =
+                execute_request(http_client, request, timeout, send_progress, guard).await?;
 
             let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
 
@@ -148,6 +151,7 @@ impl HttpClient {
 
         let send_request = || {
             let send_progress = send_progress.clone();
+            let guard = guard.clone();
             async {
                 let response = send_request_inner(
                     self.client_for(&request),
@@ -155,6 +159,7 @@ impl HttpClient {
                     config.timeout,
                     &retry_count,
                     send_progress,
+                    guard,
                 )
                 .await?;
                 let (parts, body) = response.into_parts();
@@ -264,7 +269,12 @@ impl HttpSettings {
             // https://github.com/matrix-org/matrix-rust-sdk/issues/7542
             .http2_keep_alive_interval(HTTP2_KEEP_ALIVE_INTERVAL)
             .http2_keep_alive_timeout(HTTP2_KEEP_ALIVE_TIMEOUT)
-            .http2_keep_alive_while_idle(true);
+            .http2_keep_alive_while_idle(true)
+            // Changed for Dirac: a request goes again only when the SDK
+            // decides so (`RequestConfig`), never by reqwest's own retry of
+            // a refused HTTP/2 stream, which would send a body again after
+            // its caller has decided it must not go.
+            .retry(reqwest::retry::never());
 
         if let Some(timeout) = self.timeout {
             http_client = http_client.timeout(timeout);
@@ -300,6 +310,7 @@ pub(super) async fn execute_request(
     request: &http::Request<Bytes>,
     timeout: Option<Duration>,
     send_progress: SharedObservable<TransmissionProgress>,
+    guard: Option<super::DispatchGuard>,
 ) -> Result<http::Response<Bytes>, HttpError> {
     use std::convert::Infallible;
 
@@ -340,6 +351,11 @@ pub(super) async fn execute_request(
         request
     };
 
+    // Changed for Dirac: the last check before the body is handed to the
+    // transport, after every wait above (see `DispatchGuard`).
+    if guard.is_some_and(|guard| !guard()) {
+        return Err(HttpError::DispatchRefused);
+    }
     let response = client.execute(request).await?;
     Ok(response_to_http_response(response).await?)
 }

@@ -1419,7 +1419,7 @@ impl RoomSendQueue {
                         // Changed for Dirac: the room's encryption is not
                         // settled yet; nothing went out, and deciding again
                         // later settles it (see `EncryptionHold`).
-                        crate::Error::EncryptionHeld(_) => true,
+                        crate::Error::EncryptionHeld(hold) => hold.is_recoverable(),
 
                         // As of 2024-06-27, all other error types are considered unrecoverable.
                         _ => false,
@@ -1589,12 +1589,18 @@ impl RoomSendQueue {
                             .no_replay()
                             .timeout(Media::reasonable_upload_timeout(&data));
                         room.check_plain_dispatch()?;
-                        let mut req =
-                            room.client().media().upload(&mime, data, Some(request_config));
+                        let mut req = room
+                            .client()
+                            .media()
+                            .upload(&mime, data, Some(request_config))
+                            .with_dispatch_guard(Some(room.plain_dispatch_guard()));
                         if let Some(progress) = progress {
                             req = req.with_send_progress_observable(progress);
                         }
                         let res = req.await?;
+                        room.client
+                            .record_plain_upload(room.room_id(), res.content_uri.as_str())
+                            .await;
 
                         MediaSource::Plain(res.content_uri)
                     };

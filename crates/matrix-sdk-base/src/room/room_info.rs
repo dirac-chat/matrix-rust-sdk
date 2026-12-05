@@ -662,6 +662,12 @@ pub struct RoomInfo {
     #[serde(skip)]
     pub(crate) encryption_confirmation_dropped_at: u64,
 
+    /// Changed for Dirac: when this client first knew the room, in
+    /// milliseconds of this device's clock; unknown for a room an older
+    /// version stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) first_seen_ms: Option<u64>,
+
     /// The latest event value of this room.
     #[serde(default)]
     pub(crate) latest_event_value: LatestEventValue,
@@ -738,6 +744,7 @@ impl RoomInfo {
             encryption_state_synced: false,
             encryption_state_confirmed_at: None,
             encryption_confirmation_dropped_at: 0,
+            first_seen_ms: Some(ruma::MilliSecondsSinceUnixEpoch::now().get().into()),
             latest_event_value: LatestEventValue::default(),
             read_receipts: Default::default(),
             base_info: Box::new(BaseRoomInfo::new()),
@@ -943,6 +950,12 @@ impl RoomInfo {
         if event.is_some() || self.base_info.encryption.is_none() {
             self.base_info.encryption = event;
         }
+    }
+
+    /// Changed for Dirac: when this client first knew the room, in
+    /// milliseconds of this device's clock, if known.
+    pub fn first_seen_ms(&self) -> Option<u64> {
+        self.first_seen_ms
     }
 
     /// Changed for Dirac: whether this room was ever seen encrypted here, in
@@ -1718,6 +1731,7 @@ mod tests {
             encryption_state_synced: true,
             encryption_state_confirmed_at: None,
             encryption_confirmation_dropped_at: 0,
+            first_seen_ms: None,
             latest_event_value: LatestEventValue::None,
             base_info: Box::new(
                 assign!(BaseRoomInfo::new(), { pinned_events: Some(RoomPinnedEventsEventContent::new(vec![owned_event_id!("$a")]).into()) }),

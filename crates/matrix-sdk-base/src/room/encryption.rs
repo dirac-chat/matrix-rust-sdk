@@ -50,6 +50,12 @@ impl Room {
     pub fn encryption_ever_seen(&self) -> bool {
         self.info.read().encryption_ever_seen()
     }
+
+    /// Changed for Dirac: when this client first knew the room (see
+    /// [`crate::RoomInfo::first_seen_ms`]).
+    pub fn first_seen_ms(&self) -> Option<u64> {
+        self.info.read().first_seen_ms()
+    }
 }
 
 /// Changed for Dirac: a room's encryption state and whether the homeserver

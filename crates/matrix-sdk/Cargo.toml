@@ -195,8 +195,16 @@ tokio = { workspace = true, features = ["macros"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures = "0.4.80"
 web-sys = { workspace = true, features = [
+    "AbortController",
+    "AbortSignal",
     "Event",
     "EventTarget",
+    "Headers",
+    "Request",
+    "RequestCache",
+    "RequestInit",
+    "RequestRedirect",
+    "Response",
     "ProgressEvent",
     "XmlHttpRequest",
     "XmlHttpRequestEventTarget",

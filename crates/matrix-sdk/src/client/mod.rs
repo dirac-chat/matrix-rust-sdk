@@ -842,7 +842,12 @@ impl Client {
         use ruma::api::federation::discovery::get_server_version;
 
         let res = self
-            .send_inner(get_server_version::v1::Request::new(), request_config, Default::default())
+            .send_inner(
+                get_server_version::v1::Request::new(),
+                request_config,
+                Default::default(),
+                None,
+            )
             .await?;
 
         // Extract server info, using defaults if fields are missing.
@@ -2572,9 +2577,12 @@ impl Client {
         // from this client, from the moment its ID is known (see
         // `Client::require_room_encryption`); any room created here waits for
         // its settle time before a "not encrypted" is taken.
-        if encrypted && let Err(error) = self.require_room_encryption(&response.room_id).await {
-            // Held in memory; stored again before the next send.
-            warn!(%error, "could not store that the new room must be encrypted");
+        // The creation is reported only once the store keeps that: a room
+        // reported created and not kept could get plaintext after a
+        // restart. Memory holds it either way, and tries to store it again
+        // before each send.
+        if encrypted {
+            self.require_room_encryption(&response.room_id).await?;
         }
         if let Err(error) = self.room_created_here(&response.room_id).await {
             warn!(%error, "could not store when the new room was created");
@@ -2750,6 +2758,7 @@ impl Client {
             config: None,
             send_progress: Default::default(),
             replay: true,
+            guard: None,
         }
     }
 
@@ -2758,6 +2767,7 @@ impl Client {
         request: Request,
         config: Option<RequestConfig>,
         send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<crate::http_client::DispatchGuard>,
     ) -> HttpResult<Request::IncomingResponse>
     where
         Request: OutgoingRequest + Debug,
@@ -2783,6 +2793,7 @@ impl Client {
                 access_token.as_deref(),
                 path_builder_input,
                 send_progress,
+                guard,
             )
             .await;
 
@@ -2850,6 +2861,7 @@ impl Client {
                     Some(&access_token),
                     (),
                     Default::default(),
+                    None,
                 )
                 .await;
 
@@ -2876,6 +2888,7 @@ impl Client {
                 None,
                 (),
                 Default::default(),
+                None,
             )
             .await
     }
@@ -2950,6 +2963,7 @@ impl Client {
                 None,
                 (),
                 Default::default(),
+                None,
             )
             .await;
 
@@ -6679,6 +6693,7 @@ pub(crate) mod tests {
             config: None,
             send_progress: SharedObservable::new(TransmissionProgress::default()),
             replay: true,
+            guard: None,
         };
         let media_request = SendMediaUploadRequest::new(request);
 
@@ -7560,9 +7575,10 @@ pub(crate) mod tests {
         assert_eq!(kept["required"], true);
     }
 
-    // Changed for Dirac: a room created encrypted is created also when the
-    // store cannot keep that it must be encrypted: memory holds it, and its
-    // sends wait for the store, then for its encryption, never in plaintext.
+    // Changed for Dirac: a room created encrypted when the store cannot keep
+    // that it must be encrypted is not reported created: memory holds it,
+    // and its sends wait for the store, then for its encryption, never in
+    // plaintext.
     #[cfg(feature = "e2e-encryption")]
     #[async_test]
     async fn test_an_encrypted_room_whose_requirement_is_not_stored_is_held_in_memory() {
@@ -7584,7 +7600,7 @@ pub(crate) mod tests {
             )
             .to_raw_any(),
         ];
-        client.create_room(request).await.unwrap();
+        client.create_room(request).await.unwrap_err();
         assert!(client.requires_room_encryption(&room_id));
         let room = server.sync_joined_room(&client, room_id.clone()).await;
         assert!(matches!(
@@ -7642,6 +7658,9 @@ pub(crate) mod tests {
             |room_id: &RoomId| [b"dirac.room_encryption.".as_slice(), room_id.as_bytes()].concat();
         let creates = br#"[{"id":"x","known":[]}]"#.to_vec();
         let txn = ruma::TransactionId::new();
+        let worded = ruma::owned_room_id!("!worded:example.org");
+        let worded_txn = ruma::TransactionId::new();
+        let raw_state = ruma::owned_room_id!("!rawstate:example.org");
         {
             let client = server
                 .client_builder()
@@ -7649,13 +7668,34 @@ pub(crate) mod tests {
                 .build()
                 .await;
             let store = client.state_store();
+            // One entry of the older list cannot be read: the others count.
             store
                 .set_custom_value(
                     b"dirac.expected_room_encryption",
-                    serde_json::to_vec(&[&listed]).unwrap(),
+                    serde_json::to_vec(&serde_json::json!([listed, 42])).unwrap(),
                 )
                 .await
                 .unwrap();
+            // A room whose state holds an encryption event its info kept out,
+            // as older versions did with a redacted one.
+            server.sync_joined_room(&client, raw_state.clone()).await;
+            let mut changes = matrix_sdk_base::StateChanges::default();
+            changes
+                .state
+                .entry(raw_state.clone())
+                .or_default()
+                .entry(ruma::events::StateEventType::RoomEncryption)
+                .or_default()
+                .insert(
+                    String::new(),
+                    ruma::serde::Raw::new(&serde_json::json!({
+                        "type": "m.room.encryption", "state_key": "", "content": {},
+                        "event_id": "$e", "sender": "@a:example.org", "origin_server_ts": 1,
+                    }))
+                    .unwrap()
+                    .cast_unchecked(),
+                );
+            store.save_changes(&changes).await.unwrap();
             store
                 .set_custom_value(
                     &room_key(&writing),
@@ -7687,6 +7727,32 @@ pub(crate) mod tests {
                 )
                 .await
                 .unwrap();
+            // An even older version wedged it as text.
+            let content = SerializableEventContent::new(&AnyMessageLikeEventContent::RoomMessage(
+                RoomMessageEventContent::text_plain("worded"),
+            ))
+            .unwrap();
+            store
+                .save_send_queue_request(
+                    &worded,
+                    worded_txn.clone(),
+                    ruma::MilliSecondsSinceUnixEpoch::now(),
+                    QueuedRequestKind::from(content),
+                    0,
+                )
+                .await
+                .unwrap();
+            store
+                .update_send_queue_request_status(
+                    &worded,
+                    &worded_txn,
+                    Some(QueueWedgeError::GenericApiError {
+                        msg: "the room's encryption is not on: encryption was being turned on"
+                            .to_owned(),
+                    }),
+                )
+                .await
+                .unwrap();
         }
 
         let client = server
@@ -7698,20 +7764,21 @@ pub(crate) mod tests {
         client.prepare_encryption_protection().await.unwrap();
         let store = client.state_store();
         assert!(store.get_custom_value(b"dirac.expected_room_encryption").await.unwrap().is_none());
-        assert_eq!(
-            store.get_custom_value(b"dirac.encrypted_creates").await.unwrap(),
-            Some(creates)
-        );
-        for room_id in [&listed, &writing] {
+        // Older records of encrypted creations name no room: removed.
+        let _ = creates;
+        assert!(store.get_custom_value(b"dirac.encrypted_creates").await.unwrap().is_none());
+        for room_id in [&listed, &writing, &raw_state] {
             let kept = store.get_custom_value(&room_key(room_id)).await.unwrap().unwrap();
             let kept: serde_json::Value = serde_json::from_slice(&kept).unwrap();
             assert_eq!(kept["v"], 2);
             assert_eq!(kept["required"], true);
         }
         assert_eq!(client.rooms_with_encryption_writes().await.unwrap(), vec![writing.clone()]);
-        let requests = store.load_send_queue_requests(&queued).await.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert!(requests[0].error.is_none());
+        for room_id in [&queued, &worded] {
+            let requests = store.load_send_queue_requests(room_id).await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].error.is_none(), "{room_id}");
+        }
     }
 }
 

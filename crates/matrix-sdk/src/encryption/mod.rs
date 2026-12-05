@@ -1372,8 +1372,7 @@ impl Client {
                 // dropped.
                 if !self.signs_for_served_identity().await? {
                     warn!("Dropping signatures made by keys that no longer sign for us");
-                    let response =
-                        ruma::api::client::keys::upload_signatures::v3::Response::new();
+                    let response = ruma::api::client::keys::upload_signatures::v3::Response::new();
                     self.mark_request_as_sent(r.request_id(), &response).await?;
                     return Ok(());
                 }
@@ -1680,6 +1679,7 @@ impl Client {
                         ruma_request,
                         Some(RequestConfig::new().disable_retry()),
                         Default::default(),
+                        None,
                     )
                     .await;
                 if sent.is_ok() {
@@ -3870,7 +3870,12 @@ impl Encryption {
 
             let send_result = self
                 .client
-                .send_inner(ruma_request, Some(RequestConfig::short_retry()), Default::default())
+                .send_inner(
+                    ruma_request,
+                    Some(RequestConfig::short_retry()),
+                    Default::default(),
+                    None,
+                )
                 .await;
 
             // If the sending failed we need to collect the failures to report

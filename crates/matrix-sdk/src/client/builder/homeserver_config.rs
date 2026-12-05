@@ -211,6 +211,7 @@ async fn discover_homeserver(
             None,
             (),
             Default::default(),
+            None,
         )
         .await
         .map_err(|e| match e {
@@ -235,6 +236,7 @@ pub(super) async fn get_supported_versions(
             None,
             (),
             Default::default(),
+            None,
         )
         .await
 }

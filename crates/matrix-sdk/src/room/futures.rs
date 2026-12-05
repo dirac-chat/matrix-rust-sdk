@@ -273,7 +273,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
         let fut = async move {
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
-            let request_config = plain_dispatch(room, plain, request_config)?;
+            let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
 
             let request = send_message_event::v3::Request::new_raw(
                 room.room_id().to_owned(),
@@ -284,7 +284,12 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             #[cfg(feature = "unstable-msc4354")]
             let request = assign!(request, { sticky_duration_ms: sticky_duration });
 
-            let response = room.client.send(request).with_request_config(request_config).await?;
+            let response = room
+                .client
+                .send(request)
+                .with_request_config(request_config)
+                .with_dispatch_guard(guard)
+                .await?;
 
             Span::current().record("event_id", tracing::field::debug(&response.event_id));
             info!("Sent event in room");
@@ -343,7 +348,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
         let fut = async move {
             let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _, plain } =
                 prepare_message_like_event(room, event_type, content, transaction_id).await?;
-            let request_config = plain_dispatch(room, plain, request_config)?;
+            let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
 
             let request = send_delayed_event::msc4140::Request::new_raw(
                 event_type.into(),
@@ -356,7 +361,12 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
             #[cfg(feature = "unstable-msc4354")]
             let request = assign!(request, { sticky_duration_ms: sticky_duration });
 
-            let response = room.client.send(request).with_request_config(request_config).await?;
+            let response = room
+                .client
+                .send(request)
+                .with_request_config(request_config)
+                .with_dispatch_guard(guard)
+                .await?;
 
             info!(delay_id = response.delay_id, "Scheduled delayed event in room");
 
@@ -389,12 +399,16 @@ fn plain_dispatch(
     room: &Room,
     plain: bool,
     request_config: Option<RequestConfig>,
-) -> Result<Option<RequestConfig>> {
+) -> Result<(Option<RequestConfig>, Option<crate::http_client::DispatchGuard>)> {
     if !plain {
-        return Ok(request_config);
+        return Ok((request_config, None));
     }
     room.check_plain_dispatch()?;
-    Ok(Some(request_config.unwrap_or_else(|| room.client.request_config()).no_replay()))
+    Ok((
+        Some(request_config.unwrap_or_else(|| room.client.request_config()).no_replay()),
+        // Checked once more by the transport, right before the body goes.
+        Some(room.plain_dispatch_guard()),
+    ))
 }
 
 /// The steps shared by every way of sending a message-like event: check that
@@ -450,6 +464,14 @@ async fn prepare_message_like_event<'a>(
                 room_id = ?room.room_id(),
                 "Sending encrypted event because the room is encrypted.",
             );
+
+            // Changed for Dirac: a file this client uploaded unencrypted,
+            // before the room was known to need encryption, is never
+            // published in an encrypted event: it is attached again.
+            let value: serde_json::Value = serde_json::from_str(content.json().get())?;
+            if room.client.refers_to_plain_upload(room.room_id(), &value).await? {
+                return Err(crate::Error::EncryptionHeld(crate::EncryptionHold::Reattach));
+            }
 
             ensure_room_encryption_ready(room).await?;
 

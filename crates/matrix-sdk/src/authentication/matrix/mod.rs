@@ -535,7 +535,7 @@ impl MatrixAuth {
         };
 
         let request = refresh_token::v3::Request::new(refresh_token);
-        let res = self.client.send_inner(request, None, Default::default()).await;
+        let res = self.client.send_inner(request, None, Default::default(), None).await;
 
         match res {
             Ok(res) => {
@@ -935,7 +935,7 @@ async fn confirm_unknown_access_token(client: &Client) -> Option<HttpError> {
     let config = RequestConfig::new().disable_retry().timeout(PROBE_TIMEOUT);
     // Not through `Client::send()`, which would try to refresh again.
     let error = client
-        .send_inner(whoami::v3::Request::new(), Some(config), Default::default())
+        .send_inner(whoami::v3::Request::new(), Some(config), Default::default(), None)
         .await
         .err()?;
     if client.access_token().as_deref() != Some(asked_about.as_str()) {

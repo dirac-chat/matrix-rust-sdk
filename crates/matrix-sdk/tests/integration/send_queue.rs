@@ -2077,6 +2077,46 @@ async fn test_unwedge_unrecoverable_errors() {
     assert_update!((global_watch, watch) => sent { txn=txn1, event_id=event_id!("$42") });
 }
 
+// Changed for Dirac: a message in plaintext rejected for its access token is
+// not sent again by the token refresh that follows, but the refresh's success
+// makes it a recoverable failure: the queue decides again (asking whether the
+// room is encrypted) and sends it, never wedged.
+#[async_test]
+async fn test_a_plaintext_send_refused_for_its_token_goes_after_the_refresh() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client
+        .matrix_auth()
+        .restore_session(
+            MatrixSession { meta: mock_session_meta(), tokens: mock_session_tokens_with_refresh() },
+            RoomLoadSettings::default(),
+        )
+        .await
+        .unwrap();
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    mock.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "5678" })))
+        .mount(mock.server())
+        .await;
+    mock.mock_room_send().error_unknown_token(false).mock_once().mount().await;
+    let q = room.send_queue();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+    let mut global_watch = client.send_queue().subscribe();
+    q.send(RoomMessageEventContent::text_plain("hello").into()).await.unwrap();
+    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "hello" });
+    assert_update!((global_watch, watch) => error { recoverable = true, txn = txn });
+    mock.mock_room_send().expect_any_access_token().ok(event_id!("$42")).mock_once().mount().await;
+    q.set_enabled(true);
+    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$42") });
+}
+
 #[async_test]
 async fn test_request_wedged_by_a_rejected_token_is_unwedged_on_refresh() {
     let mock = MatrixMockServer::new().await;

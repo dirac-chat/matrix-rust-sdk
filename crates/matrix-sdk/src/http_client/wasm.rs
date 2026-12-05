@@ -32,6 +32,7 @@ impl HttpClient {
         request: http::Request<Bytes>,
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<super::DispatchGuard>,
     ) -> Result<R, HttpError>
     where
         R: IncomingResponse,
@@ -41,25 +42,47 @@ impl HttpClient {
 
         let before = ruma::time::Instant::now();
 
-        // `fetch` can't report how much of a request body was sent, so a
-        // request whose sending progress someone watches (a media upload)
-        // goes through `XMLHttpRequest` instead.
-        let response = if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
-            send_with_xhr(request, config.timeout, send_progress).await?
-        } else {
-            let request = if config.uncached {
-                // Changed for Dirac: see `RequestConfig::uncached()`.
-                let (parts, body) = request.into_parts();
-                self.inner
-                    .request(parts.method, parts.uri.to_string())
-                    .headers(parts.headers)
-                    .body(body)
-                    .fetch_cache_no_store()
-                    .build()?
+        // Changed for Dirac: the last check before the body is handed to the
+        // browser, after every wait that preceded it (see `DispatchGuard`).
+        if guard.is_some_and(|guard| !guard()) {
+            return Err(HttpError::DispatchRefused);
+        }
+
+        let send = async {
+            // Changed for Dirac: a request sent once (`RequestConfig::no_replay`)
+            // goes through a `fetch` that refuses redirects: the browser would
+            // otherwise send its body again where the redirect points, also
+            // after its caller decided it must not go.
+            if config.no_replay {
+                send_without_redirects(request, &send_progress).await
+            } else if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
+                // `fetch` can't report how much of a request body was sent,
+                // so a request whose sending progress someone watches (a
+                // media upload) goes through `XMLHttpRequest` instead.
+                send_with_xhr(request, config.timeout, send_progress.clone()).await
             } else {
-                reqwest::Request::try_from(request)?
-            };
-            response_to_http_response(self.inner.execute(request).await?).await?
+                let request = if config.uncached {
+                    // Changed for Dirac: see `RequestConfig::uncached()`.
+                    let (parts, body) = request.into_parts();
+                    self.inner
+                        .request(parts.method, parts.uri.to_string())
+                        .headers(parts.headers)
+                        .body(body)
+                        .fetch_cache_no_store()
+                        .build()?
+                } else {
+                    reqwest::Request::try_from(request)?
+                };
+                Ok(response_to_http_response(self.inner.execute(request).await?).await?)
+            }
+        };
+        // Changed for Dirac: the browser's `fetch` has no timeout of its own;
+        // the request's is applied here (dropping it aborts it).
+        let response = match config.timeout {
+            Some(limit) => matrix_sdk_common::timeout::timeout(send, limit)
+                .await
+                .map_err(|_| HttpError::Transport("the request timed out".to_owned()))??,
+            None => send.await?,
         };
 
         let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
@@ -75,6 +98,89 @@ impl HttpClient {
         let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
         Ok(R::try_from_http_response(response)?)
     }
+}
+
+/// Changed for Dirac: sends the request with the browser's `fetch`, refusing
+/// any redirect (`redirect: "error"`) and never answering from a cache. Its
+/// progress, if someone watches it, is reported when the body is handed over
+/// and when the answer arrives.
+async fn send_without_redirects(
+    request: http::Request<Bytes>,
+    send_progress: &SharedObservable<TransmissionProgress>,
+) -> Result<http::Response<Bytes>, HttpError> {
+    let total = request.body().len();
+    let init = web_sys::RequestInit::new();
+    init.set_method(request.method().as_str());
+    init.set_redirect(web_sys::RequestRedirect::Error);
+    init.set_cache(web_sys::RequestCache::NoStore);
+    let headers = web_sys::Headers::new().map_err(js_error)?;
+    for (name, value) in request.headers() {
+        if let Ok(value) = value.to_str() {
+            headers.append(name.as_str(), value).map_err(js_error)?;
+        }
+    }
+    init.set_headers(&headers);
+    if !request.body().is_empty() {
+        let body = js_sys::Uint8Array::from(request.body().as_ref());
+        init.set_body(&body);
+    }
+    let abort = web_sys::AbortController::new().map_err(js_error)?;
+    init.set_signal(Some(&abort.signal()));
+    let js_request = web_sys::Request::new_with_str_and_init(&request.uri().to_string(), &init)
+        .map_err(js_error)?;
+    // A dropped send aborts the request, as a cancelled one should.
+    struct AbortFetch(web_sys::AbortController, bool);
+    impl Drop for AbortFetch {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.abort();
+            }
+        }
+    }
+    let mut aborting = AbortFetch(abort, false);
+    let global = js_sys::global();
+    let fetch: js_sys::Function = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+        .map_err(js_error)?
+        .dyn_into()
+        .map_err(js_error)?;
+    if send_progress.subscriber_count() > 0 {
+        send_progress.set(TransmissionProgress { current: 0, total });
+    }
+    let promise: js_sys::Promise =
+        fetch.call1(&global, &js_request).map_err(js_error)?.dyn_into().map_err(js_error)?;
+    let response: web_sys::Response = JsFuture::from(promise)
+        .await
+        .map_err(|_| {
+            HttpError::Transport(
+                "the request failed at the network level, or was redirected".to_owned(),
+            )
+        })?
+        .dyn_into()
+        .map_err(js_error)?;
+    let buffer =
+        JsFuture::from(response.array_buffer().map_err(js_error)?).await.map_err(js_error)?;
+    aborting.1 = true;
+    if send_progress.subscriber_count() > 0 {
+        send_progress.set(TransmissionProgress { current: total, total });
+    }
+    let mut builder = http::Response::builder().status(response.status());
+    if let Some(map) = builder.headers_mut() {
+        let entries = js_sys::try_iter(&response.headers()).map_err(js_error)?;
+        for entry in entries.into_iter().flatten() {
+            let entry = entry.map_err(js_error)?;
+            let pair = js_sys::Array::from(&entry);
+            if let (Some(name), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string())
+                && let (Ok(name), Ok(value)) = (
+                    http::header::HeaderName::from_bytes(name.as_bytes()),
+                    http::header::HeaderValue::from_str(&value),
+                )
+            {
+                map.append(name, value);
+            }
+        }
+    }
+    let body = Bytes::from(js_sys::Uint8Array::new(&buffer).to_vec());
+    builder.body(body).map_err(|error| HttpError::Transport(error.to_string()))
 }
 
 /// Aborts the request if its future is dropped before the request ended,
