@@ -488,7 +488,7 @@ impl Recovery {
     /// that an exit interrupted.
     #[instrument(skip_all)]
     pub async fn stage_key(&self, passphrase: Option<&str>) -> Result<StagedKey> {
-        self.stage(passphrase, true).await
+        self.stage(passphrase, true, None).await
     }
 
     /// Changed for Dirac: [`Recovery::stage_key()`] for the new identity of
@@ -499,10 +499,28 @@ impl Recovery {
     /// confirmed.
     #[instrument(skip_all)]
     pub async fn stage_key_after_reset(&self, passphrase: Option<&str>) -> Result<StagedKey> {
-        self.stage(passphrase, false).await
+        self.stage(passphrase, false, None).await
     }
 
-    async fn stage(&self, passphrase: Option<&str>, compare_backup: bool) -> Result<StagedKey> {
+    /// Changed for Dirac: [`Recovery::stage_key_after_reset()`] for the
+    /// identity with the master key `master`, unpadded base64: the new key's
+    /// store holds that identity's keys, read in one step, or nothing is
+    /// staged, as when another identity was put in use meanwhile.
+    #[instrument(skip_all)]
+    pub async fn stage_key_after_reset_for(
+        &self,
+        master: &str,
+        passphrase: Option<&str>,
+    ) -> Result<StagedKey> {
+        self.stage(passphrase, false, Some(master)).await
+    }
+
+    async fn stage(
+        &self,
+        passphrase: Option<&str>,
+        compare_backup: bool,
+        identity: Option<&str>,
+    ) -> Result<StagedKey> {
         let _guard = self.client.locks().recovery_key_change_lock.lock().await;
         self.resume_key_change_locked().await?;
 
@@ -538,7 +556,11 @@ impl Recovery {
         self.save_key_change(Some(&change)).await?;
         *self.client.inner.e2ee.staged_recovery_key.lock() = Some(key.clone());
 
-        let store = secret_storage.create_secret_store().with_key(&key).staged().await?;
+        let mut create = secret_storage.create_secret_store().with_key(&key).staged();
+        if let Some(identity) = identity {
+            create = create.for_identity(identity);
+        }
+        let store = create.await?;
 
         Ok(StagedKey { key_id: change.new, recovery_key: store.secret_storage_key() })
     }

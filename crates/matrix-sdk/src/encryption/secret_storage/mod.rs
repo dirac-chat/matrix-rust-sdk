@@ -339,7 +339,7 @@ impl SecretStorage {
     /// # anyhow::Ok(()) };
     /// ```
     pub fn create_secret_store(&self) -> CreateStore<'_> {
-        CreateStore { secret_storage: self, key: KeyOrPassphrase::None, staged: false }
+        CreateStore { secret_storage: self, key: KeyOrPassphrase::None, staged: false, identity: None }
     }
 
     /// Changed for Dirac: makes the key with the given ID the default one,

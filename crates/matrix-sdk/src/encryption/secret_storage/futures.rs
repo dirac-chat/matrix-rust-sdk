@@ -36,6 +36,9 @@ pub struct CreateStore<'a> {
     /// Changed for Dirac: whether the new key is left beside the default one
     /// rather than made the default.
     pub(super) staged: bool,
+    /// Changed for Dirac: the master key of the identity whose keys the new
+    /// store is to hold, see [`CreateStore::for_identity()`].
+    pub(super) identity: Option<&'a str>,
 }
 
 impl<'a> CreateStore<'a> {
@@ -45,6 +48,16 @@ impl<'a> CreateStore<'a> {
     /// new one.
     pub fn staged(mut self) -> Self {
         self.staged = true;
+
+        self
+    }
+
+    /// Changed for Dirac: the new store holds the cross-signing keys of the
+    /// identity with the master key `master`, unpadded base64, or the
+    /// creation fails: one that replaced it meanwhile is not stored in its
+    /// place.
+    pub fn for_identity(mut self, master: &'a str) -> Self {
+        self.identity = Some(master);
 
         self
     }
@@ -78,7 +91,7 @@ impl<'a> IntoFuture for CreateStore<'a> {
     type IntoFuture = Pin<Box<dyn Future<Output = Self::Output> + Send + 'a>>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let Self { secret_storage, key, staged } = self;
+        let Self { secret_storage, key, staged, identity } = self;
 
         Box::pin(async move {
             // Prevent multiple simultaneous calls to this method.
@@ -99,7 +112,7 @@ impl<'a> IntoFuture for CreateStore<'a> {
             secret_storage.client.account().set_account_data(content).await?;
 
             let store = SecretStore { client: secret_storage.client.to_owned(), key: new_key };
-            store.export_secrets().await?;
+            store.export_secrets_of(identity).await?;
 
             if staged {
                 return Ok(store);

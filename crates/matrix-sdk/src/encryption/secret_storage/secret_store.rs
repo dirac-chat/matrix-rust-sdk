@@ -554,10 +554,28 @@ impl SecretStore {
     /// of the necessary secrets for device and identity verification and key
     /// storage (if enabled).
     pub async fn export_secrets(&self) -> Result<()> {
+        self.export_secrets_of(None).await
+    }
+
+    /// Changed for Dirac: [`SecretStore::export_secrets()`], refusing when
+    /// `identity` is given and the cross-signing keys in use, read in one
+    /// step, are not that identity's, by its master key, unpadded base64:
+    /// what is stored is then the keys of the identity the caller means, or
+    /// nothing.
+    pub(crate) async fn export_secrets_of(&self, identity: Option<&str>) -> Result<()> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(crate::Error::NoOlmMachine)?;
 
-        if let Some(cross_signing_keys) = olm_machine.export_cross_signing_keys().await? {
+        let exported = olm_machine.export_cross_signing_keys_with_master().await?;
+        if let Some(identity) = identity
+            && exported.as_ref().and_then(|(master, _)| master.as_deref()) != Some(identity)
+        {
+            return Err(crate::Error::UnknownError(
+                "the identity in use is not the one these secrets were meant for".into(),
+            )
+            .into());
+        }
+        if let Some((_, cross_signing_keys)) = exported {
             self.put_cross_signing_keys(cross_signing_keys).await?;
         }
 
