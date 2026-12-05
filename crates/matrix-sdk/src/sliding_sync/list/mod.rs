@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 mod builder;
 mod frozen;
 mod request_generator;
@@ -92,6 +93,12 @@ impl SlidingSyncList {
         let request_generator = &*self.inner.request_generator.read().unwrap();
 
         (self.inner.requires_timeout)(request_generator)
+    }
+
+    /// Changed for Dirac: a subscriber to the loading state, which, unlike
+    /// [`SlidingSyncList::state_stream`], does not borrow the list.
+    pub fn state_subscriber(&self) -> Subscriber<SlidingSyncListLoadingState> {
+        self.inner.state.subscribe()
     }
 
     /// Get a stream of state updates.

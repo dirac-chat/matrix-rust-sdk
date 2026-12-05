@@ -57,14 +57,16 @@ mod room_list;
 pub mod sorters;
 mod state;
 
-use std::{pin::pin, sync::Arc, time::Duration};
+use std::{future::ready, pin::pin, sync::Arc, time::Duration};
 
 use async_stream::stream;
 use eyeball::Subscriber;
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     Client, Error as SlidingSyncError, Room, SlidingSync, SlidingSyncList, SlidingSyncMode,
-    event_cache::EventCacheError, sliding_sync::PollTimeout, timeout::timeout,
+    event_cache::EventCacheError,
+    sliding_sync::{PollTimeout, SlidingSyncListLoadingState},
+    timeout::timeout,
 };
 pub use room_list::*;
 use ruma::{
@@ -579,6 +581,25 @@ impl RoomListService {
                 false
             }
             State::SettingUp | State::Running => true,
+        }
+    }
+
+    /// Changed for Dirac: waits until the list of all the rooms has grown to
+    /// all of them ([`SlidingSyncListLoadingState::FullyLoaded`]), where
+    /// [`RoomList::loading_state`] says `Loaded` as soon as the first part of
+    /// it is there. Returns at once if there is no such list.
+    pub async fn wait_until_all_rooms_fully_loaded(&self) {
+        let Some(mut states) = self
+            .sliding_sync
+            .on_list(ALL_ROOMS_LIST_NAME, |list| ready(list.state_subscriber()))
+            .await
+        else {
+            return;
+        };
+        while !matches!(states.get(), SlidingSyncListLoadingState::FullyLoaded) {
+            if states.next().await.is_none() {
+                return;
+            }
         }
     }
 
