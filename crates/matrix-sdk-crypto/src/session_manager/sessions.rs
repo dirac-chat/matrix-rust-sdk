@@ -226,6 +226,18 @@ impl SessionManager {
 
         let mut failed_devices_by_user: BTreeMap<_, UserFailedDeviceInfo> = BTreeMap::new();
 
+        // Changed for Dirac: the sessions with all these devices loaded at
+        // once, not each in a store transaction of its own.
+        let sender_keys: Vec<String> = devices_by_user
+            .values()
+            .flat_map(|devices| devices.values())
+            .filter(|device| device.supports_olm())
+            .filter_map(|device| device.curve25519_key())
+            .map(|key| key.to_base64())
+            .collect();
+        let sender_keys: Vec<&str> = sender_keys.iter().map(String::as_str).collect();
+        self.store.load_sessions_of_senders(&sender_keys).await?;
+
         for (user_id, user_devices) in devices_by_user {
             for (device_id, device) in user_devices {
                 if !device.supports_olm() {
@@ -502,30 +514,36 @@ impl SessionManager {
         let mut new_sessions: BTreeMap<&UserId, BTreeMap<&DeviceId, SessionInfo>> = BTreeMap::new();
         let mut store_transaction = self.store.transaction().await;
 
+        // Changed for Dirac: the devices, and our own, read once for all of
+        // them, not each in a store transaction of its own.
+        let users: Vec<&UserId> = response.one_time_keys.keys().map(|user| &**user).collect();
+        let mut devices = match self.store.get_device_data_for_users(&users).await {
+            Ok(devices) => devices,
+            Err(e) => {
+                warn!(
+                    error = ?e,
+                    "Tried to create Olm sessions, but we can't fetch the devices from the store",
+                );
+                BTreeMap::new()
+            }
+        };
+        let device_keys = self.store.get_own_device().await?.as_device_keys().clone();
+
         for (user_id, user_devices) in &response.one_time_keys {
             for (device_id, key_map) in user_devices {
-                let device = match self.store.get_device_data(user_id, device_id).await {
-                    Ok(Some(d)) => d,
-                    Ok(None) => {
-                        warn!(
-                            ?user_id,
-                            ?device_id,
-                            "Tried to create an Olm session but the device is unknown",
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        warn!(
-                            ?user_id, ?device_id, error = ?e,
-                            "Tried to create an Olm session, but we can't \
-                            fetch the device from the store",
-                        );
-                        continue;
-                    }
+                let Some(device) =
+                    devices.get_mut(user_id).and_then(|devices| devices.remove(device_id))
+                else {
+                    warn!(
+                        ?user_id,
+                        ?device_id,
+                        "Tried to create an Olm session but the device is unknown",
+                    );
+                    continue;
                 };
 
                 let account = store_transaction.account().await?;
-                let device_keys = self.store.get_own_device().await?.as_device_keys().clone();
+                let device_keys = device_keys.clone();
                 let session = match account.create_outbound_session(&device, key_map, device_keys) {
                     Ok(s) => s,
                     Err(e) => {

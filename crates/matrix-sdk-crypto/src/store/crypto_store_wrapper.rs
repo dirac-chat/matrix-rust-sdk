@@ -430,6 +430,25 @@ impl CryptoStoreWrapper {
         Ok(sessions)
     }
 
+    /// Changed for Dirac: loads the Olm sessions with those of `sender_keys`
+    /// not loaded yet, all at once (see
+    /// `CryptoStore::get_sessions_of_senders()`), so that
+    /// [`CryptoStoreWrapper::get_sessions`] then finds each of them loaded.
+    pub async fn load_sessions_of_senders(&self, sender_keys: &[&str]) -> store::Result<()> {
+        let mut entries = self.sessions.entries.write().await;
+        let missing: Vec<&str> =
+            sender_keys.iter().copied().filter(|key| !entries.contains_key(*key)).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut loaded = self.store.get_sessions_of_senders(&missing).await?;
+        for sender_key in missing {
+            let sessions = loaded.remove(sender_key).unwrap_or_default();
+            entries.insert(sender_key.to_owned(), Arc::new(Mutex::new(sessions)));
+        }
+        Ok(())
+    }
+
     /// Save a list of inbound group sessions to the store.
     ///
     /// # Arguments

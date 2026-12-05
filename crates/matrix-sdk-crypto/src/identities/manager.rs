@@ -415,13 +415,14 @@ impl IdentityManager {
         Ok((devices, identities))
     }
 
-    async fn update_or_create_device(
-        store: Store,
+    /// Changed for Dirac: given the device as stored (`old_device`), read
+    /// with the others of the answer at once, see
+    /// [`IdentityManager::handle_devices_from_key_query`].
+    fn update_or_create_device(
+        store: &Store,
         device_keys: DeviceKeys,
+        old_device: Option<DeviceData>,
     ) -> StoreResult<DeviceChange> {
-        let old_device =
-            store.get_device_data(&device_keys.user_id, &device_keys.device_id).await?;
-
         if let Some(mut device) = old_device {
             match device.update_device(&device_keys) {
                 Err(e) => {
@@ -485,10 +486,14 @@ impl IdentityManager {
         }
     }
 
-    async fn update_user_devices(
+    /// Changed for Dirac: given the user's devices as stored
+    /// (`stored_devices`), read with the others of the answer at once, see
+    /// [`IdentityManager::handle_devices_from_key_query`].
+    fn update_user_devices(
         store: Store,
         user_id: OwnedUserId,
         device_map: BTreeMap<OwnedDeviceId, Raw<ruma::encryption::DeviceKeys>>,
+        stored_devices: HashMap<OwnedDeviceId, DeviceData>,
     ) -> StoreResult<DeviceChanges> {
         let own_device_id = store.static_account().device_id().to_owned();
 
@@ -496,46 +501,36 @@ impl IdentityManager {
 
         let current_devices: HashSet<OwnedDeviceId> = device_map.keys().cloned().collect();
 
-        let tasks = device_map.into_iter().filter_map(|(device_id, device_keys)| match device_keys
-            .deserialize_as::<DeviceKeys>(
-        ) {
-            Ok(device_keys) => {
-                if user_id != device_keys.user_id || device_id != device_keys.device_id {
-                    warn!(
-                        ?user_id,
-                        ?device_id,
-                        device_key_user = ?device_keys.user_id,
-                        device_key_device_id = ?device_keys.device_id,
-                        "Mismatch in the device keys payload",
-                    );
-                    None
-                } else {
-                    Some(spawn(Self::update_or_create_device(store.clone(), device_keys)))
+        for (device_id, device_keys) in device_map {
+            match device_keys.deserialize_as::<DeviceKeys>() {
+                Ok(device_keys) => {
+                    if user_id != device_keys.user_id || device_id != device_keys.device_id {
+                        warn!(
+                            ?user_id,
+                            ?device_id,
+                            device_key_user = ?device_keys.user_id,
+                            device_key_device_id = ?device_keys.device_id,
+                            "Mismatch in the device keys payload",
+                        );
+                    } else {
+                        let old_device = stored_devices.get(&device_id).cloned();
+                        match Self::update_or_create_device(&store, device_keys, old_device)? {
+                            DeviceChange::New(d) => changes.new.push(d),
+                            DeviceChange::Updated(d) => changes.changed.push(d),
+                            DeviceChange::None => (),
+                        }
+                    }
                 }
-            }
-            Err(e) => {
-                warn!(
-                    ?user_id, ?device_id, error = ?e,
-                    "Device keys failed to deserialize",
-                );
-                None
-            }
-        });
-
-        let results = join_all(tasks).await;
-
-        for device in results {
-            let device = device.expect("Creating or updating a device panicked")?;
-
-            match device {
-                DeviceChange::New(d) => changes.new.push(d),
-                DeviceChange::Updated(d) => changes.changed.push(d),
-                DeviceChange::None => (),
+                Err(e) => {
+                    warn!(
+                        ?user_id, ?device_id, error = ?e,
+                        "Device keys failed to deserialize",
+                    );
+                }
             }
         }
 
         let current_devices: HashSet<&OwnedDeviceId> = current_devices.iter().collect();
-        let stored_devices = store.get_device_data_for_user(&user_id).await?;
         let stored_devices_set: HashSet<&OwnedDeviceId> = stored_devices.keys().collect();
         let deleted_devices_set = stored_devices_set.difference(&current_devices);
 
@@ -578,8 +573,18 @@ impl IdentityManager {
     ) -> StoreResult<DeviceChanges> {
         let mut changes = DeviceChanges::default();
 
+        // Changed for Dirac: the stored devices of all these users read at
+        // once, not each device and each user in a store transaction of its
+        // own (a room of 500 members took seconds on the web).
+        let users: Vec<&UserId> = device_keys_map.keys().map(|user| &**user).collect();
+        let mut stored = self.store.get_device_data_for_users(&users).await?;
+
         let tasks = device_keys_map.into_iter().map(|(user_id, device_keys_map)| {
-            spawn(Self::update_user_devices(self.store.clone(), user_id, device_keys_map))
+            let stored_devices = stored.remove(&user_id).unwrap_or_default();
+            let store = self.store.clone();
+            spawn(async move {
+                Self::update_user_devices(store, user_id, device_keys_map, stored_devices)
+            })
         });
 
         let results = join_all(tasks).await;
@@ -920,6 +925,8 @@ impl IdentityManager {
     ///   verification status of updated identity.
     /// - `key_set_info` - The identity info as returned by the `/keys/query`
     ///   response.
+    /// - `stored` - Changed for Dirac: the user's identity as stored, read
+    ///   with the others of the answer at once.
     #[instrument(skip_all, fields(user_id))]
     async fn update_or_create_identity(
         &self,
@@ -928,11 +935,12 @@ impl IdentityManager {
         changed_private_identity: &mut Option<PrivateCrossSigningIdentity>,
         maybe_verified_own_identity: Option<&OwnUserIdentity>,
         key_set_info: KeySetInfo,
+        stored: Option<UserIdentityData>,
     ) -> StoreResult<()> {
         let KeySetInfo { user_id, master_key, self_signing } = key_set_info;
         if master_key.user_id() != user_id || self_signing.user_id() != user_id {
             warn!(?user_id, "User ID mismatch in one of the cross signing keys");
-        } else if let Some(i) = self.store.get_user_identity(&user_id).await? {
+        } else if let Some(i) = stored {
             // an identity we knew about before, which is being updated
             match self
                 .handle_changed_identity(
@@ -1015,6 +1023,11 @@ impl IdentityManager {
             .and_then(UserIdentity::own)
             .filter(|own| own.is_verified());
 
+        // Changed for Dirac: the stored identities of all these users read at
+        // once, not each in a store transaction of its own.
+        let users: Vec<&UserId> = response.master_keys.keys().map(|user| &**user).collect();
+        let mut stored = self.store.get_identities_of_users(&users).await?;
+
         for (user_id, master_key) in &response.master_keys {
             // Changed for Dirac: our identity as an answer asked for before
             // our own reset serves it is left out, see
@@ -1040,6 +1053,7 @@ impl IdentityManager {
                 &mut changed_identity,
                 maybe_own_verified_identity.as_ref(),
                 key_set_info,
+                stored.remove(user_id),
             )
             .await?;
         }
@@ -1488,7 +1502,42 @@ impl IdentityManager {
         &self,
         device_changes: &DeviceChanges,
     ) -> Result<(), CryptoStoreError> {
-        for device in device_changes.new.iter().chain(device_changes.changed.iter()) {
+        // Changed for Dirac: which devices sent sessions in either state, and
+        // the identities of their owners, are looked up for all of them at
+        // once, not each in store transactions of its own (a room of 500
+        // members took seconds on the web). Only the devices that sent such
+        // sessions are then looked at one by one.
+        let devices: Vec<&DeviceData> =
+            device_changes.new.iter().chain(device_changes.changed.iter()).collect();
+        if devices.is_empty() {
+            return Ok(());
+        }
+        let curve_keys: Vec<_> = devices.iter().filter_map(|d| d.curve25519_key()).collect();
+        let unknown = self
+            .store
+            .senders_of_inbound_group_sessions(&curve_keys, SenderDataType::UnknownDevice)
+            .await?;
+        let device_info = self
+            .store
+            .senders_of_inbound_group_sessions(&curve_keys, SenderDataType::DeviceInfo)
+            .await?;
+        let owners: BTreeSet<&UserId> = devices
+            .iter()
+            .filter(|d| {
+                d.curve25519_key().is_some_and(|k| unknown.contains(&k) || device_info.contains(&k))
+            })
+            .map(|d| d.user_id())
+            .collect();
+        let owners: Vec<&UserId> = owners.into_iter().collect();
+        let identities = if owners.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.store.get_identities_of_users(&owners).await?
+        };
+
+        for device in devices {
+            let Some(curve_key) = device.curve25519_key() else { continue };
+            let had_unknown = unknown.contains(&curve_key);
             // 1. Look for InboundGroupSessions from the device whose
             //    sender_data is UnknownDevice. For such sessions, we now have
             //    the device, and can update the sender_data accordingly.
@@ -1497,8 +1546,18 @@ impl IdentityManager {
             // I'm a bit worried about races leading us to getting stuck in the
             // UnknownDevice state, so we'll paper over that by doing this check
             // on device updates too.
-            self.update_sender_data_for_sessions_for_device(device, SenderDataType::UnknownDevice)
+            if had_unknown {
+                self.update_sender_data_for_sessions_for_device(
+                    device,
+                    SenderDataType::UnknownDevice,
+                )
                 .await?;
+            }
+            // Changed for Dirac: step 1 may have turned sessions into
+            // DeviceInfo ones, which step 2 then looks at too.
+            if !had_unknown && !device_info.contains(&curve_key) {
+                continue;
+            }
 
             // 2. If, and only if, the device is now correctly cross-signed (ie,
             //    device.is_cross_signed_by_owner() is true, and we have the
@@ -1510,8 +1569,8 @@ impl IdentityManager {
             // In theory, we can skip a couple of steps of the SenderDataFinder
             // algorithm, because we're doing the cross-signing check here. In
             // practice, it's _way_ easier just to use the same logic.
-            let device_owner_identity = self.store.get_user_identity(device.user_id()).await?;
-            if device_owner_identity.is_some_and(|id| device.is_cross_signed_by_owner(&id)) {
+            let device_owner_identity = identities.get(device.user_id());
+            if device_owner_identity.is_some_and(|id| device.is_cross_signed_by_owner(id)) {
                 self.update_sender_data_for_sessions_for_device(device, SenderDataType::DeviceInfo)
                     .await?;
             }

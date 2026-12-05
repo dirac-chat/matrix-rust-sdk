@@ -698,6 +698,20 @@ impl Store {
         self.inner.store.get_sessions(sender_key).await
     }
 
+    /// Changed for Dirac: see `CryptoStoreWrapper::load_sessions_of_senders()`.
+    pub(crate) async fn load_sessions_of_senders(&self, sender_keys: &[&str]) -> Result<()> {
+        self.inner.store.load_sessions_of_senders(sender_keys).await
+    }
+
+    /// Changed for Dirac: [`Store::get_device_data_for_user`] for many users
+    /// at once, see `CryptoStore::get_devices_of_users()`.
+    pub(crate) async fn get_device_data_for_users(
+        &self,
+        users: &[&UserId],
+    ) -> Result<BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>>> {
+        self.inner.store.get_devices_of_users(users).await
+    }
+
     pub(crate) async fn save_changes(&self, changes: Changes) -> Result<()> {
         self.inner.store.save_changes(changes).await
     }
@@ -752,18 +766,6 @@ impl Store {
             .get_device(self.user_id(), self.device_id())
             .await?
             .and_then(|d| d.display_name().map(|d| d.to_owned())))
-    }
-
-    /// Get the device data for the given [`UserId`] and [`DeviceId`].
-    ///
-    /// _Note_: This method will include our own device which is always present
-    /// in the store.
-    pub(crate) async fn get_device_data(
-        &self,
-        user_id: &UserId,
-        device_id: &DeviceId,
-    ) -> Result<Option<DeviceData>> {
-        self.inner.store.get_device(user_id, device_id).await
     }
 
     /// Get the device data for the given [`UserId`] and [`DeviceId`].
