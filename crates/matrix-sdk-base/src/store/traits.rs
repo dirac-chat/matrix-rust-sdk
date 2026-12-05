@@ -1782,8 +1782,9 @@ impl<T> SaveLockedStateStore<T> {
 
     /// Changed for Dirac: from now on, the room's epoch moves on for its
     /// member events only when one changes who is joined or invited (a room
-    /// key goes by them), not whenever member events are saved: a sync
-    /// that brings the members' events again, or a full reload of the member
+    /// key goes by them), and for its history visibility and encryption
+    /// events only when their content changes, not whenever such events are
+    /// saved: a sync that brings them again, or a full reload of the member
     /// list that finds the same members, leaves it as it is. That takes a
     /// read of the stored member events at each save that has some, so it
     /// is only for the rooms a room key was prepared for.
@@ -1836,8 +1837,8 @@ impl<T> SaveLockedStateStore<T> {
 impl<T: StateStore> SaveLockedStateStore<T> {
     /// Changed for Dirac: the watched rooms (see
     /// [`SaveLockedStateStore::watch_room_state`]) whose relevant changes in
-    /// `changes` are only member events that leave each member joined,
-    /// invited, or neither, as the store has them. Read before `changes` are
+    /// `changes` leave each member joined, invited, or neither, and the
+    /// history visibility and encryption settings, as the store has them. Read before `changes` are
     /// saved, under the save lock.
     async fn quiet_rooms(&self, changes: &StateChanges) -> BTreeSet<OwnedRoomId> {
         #[derive(serde::Deserialize)]
@@ -1848,6 +1849,10 @@ impl<T: StateStore> SaveLockedStateStore<T> {
         #[derive(serde::Deserialize)]
         struct MemberContent {
             membership: Option<String>,
+        }
+        #[derive(serde::Deserialize, PartialEq)]
+        struct Content {
+            content: serde_json::Value,
         }
         fn status(membership: Option<&str>) -> &'static str {
             match membership {
@@ -1861,15 +1866,39 @@ impl<T: StateStore> SaveLockedStateStore<T> {
         let mut quiet = BTreeSet::new();
         for room_id in watched {
             let Some(events) = changes.state.get(&room_id) else { continue };
-            let Some(members) = events.get(&StateEventType::RoomMember) else { continue };
-            if events.contains_key(&StateEventType::RoomHistoryVisibility)
-                || events.contains_key(&StateEventType::RoomEncryption)
-                || changes.members_to_remove.contains_key(&room_id)
+            if changes.members_to_remove.contains_key(&room_id)
                 || changes.stripped_state.contains_key(&room_id)
                 || changes.stripped_state_to_remove.contains(&room_id)
             {
                 continue;
             }
+            // The history visibility and the encryption settings count only
+            // if their content changes: a sync brings them again with the
+            // members.
+            let mut same_settings = true;
+            for event_type in [StateEventType::RoomHistoryVisibility, StateEventType::RoomEncryption] {
+                let Some(new) = events.get(&event_type).and_then(|events| events.get("")) else {
+                    continue;
+                };
+                let stored = match self.store.get_state_event(&room_id, event_type, "").await {
+                    Ok(Some(RawAnySyncOrStrippedState::Sync(raw))) => {
+                        serde_json::from_str::<Content>(raw.json().get()).ok()
+                    }
+                    _ => None,
+                };
+                let new = serde_json::from_str::<Content>(new.json().get()).ok();
+                if stored.is_none() || stored != new {
+                    same_settings = false;
+                    break;
+                }
+            }
+            if !same_settings {
+                continue;
+            }
+            let Some(members) = events.get(&StateEventType::RoomMember) else {
+                quiet.insert(room_id);
+                continue;
+            };
             let keys: Vec<&str> = members.keys().map(String::as_str).collect();
             let Ok(stored) =
                 self.store.get_state_events_for_keys(&room_id, StateEventType::RoomMember, &keys).await

@@ -588,8 +588,8 @@ async fn test_a_member_who_joined_after_preparing_gets_the_key() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
-/// A sync with a gap after the preparation, which brings the members' events
-/// again and leaves the member list to be loaded again: the message loads it
+/// A sync with a gap after the preparation, which brings the members' and the
+/// encryption events again and leaves the member list to be loaded again: the message loads it
 /// again, finds the same members, and goes on what the preparation found,
 /// asking nothing else and sharing nothing.
 #[async_test]
@@ -614,11 +614,18 @@ async fn test_a_gap_that_finds_the_same_members_keeps_the_preparation() {
                     .set_timeline_limited()
                     .set_timeline_prev_batch("gap_token".to_owned())
                     .add_state_event(f.member(bob_id).sender(bob_id))
-                    .add_state_event(f.member(alice_id).sender(alice_id)),
+                    .add_state_event(f.member(alice_id).sender(alice_id))
+                    .add_state_event(f.room_encryption().sender(alice_id)),
             );
         })
         .await;
     assert!(!room.are_members_synced(), "the gap leaves the member list to load again");
+    assert!(!room.encryption_ready_unchanged().await, "not before the members are loaded again");
+    room.sync_members().await.expect("the members should load again");
+    assert!(
+        room.encryption_ready_unchanged().await,
+        "the same members, and the same encryption settings, change nothing"
+    );
 
     room.send(RoomMessageEventContent::text_plain("still us"))
         .await
