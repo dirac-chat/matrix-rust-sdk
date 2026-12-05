@@ -25,7 +25,8 @@ use matrix_sdk::{
     encryption::{
         BackupDownloadStrategy, EncryptionSettings,
         backups::{
-            BackupRestore, BackupState, RestoreError, UploadState, futures::SteadyStateError,
+            BackupRestore, BackupState, RestoreError, RestorePolicy, UploadState,
+            futures::SteadyStateError,
         },
         secret_storage::{SecretStorageError, SecretStore},
     },
@@ -1757,9 +1758,21 @@ async fn mock_download_session_from_key_backup(
 /// for the backup [`mock_query_key_backup`] serves, without fetching any room
 /// key yet.
 async fn client_holding_the_backup_key() -> (Client, wiremock::MockServer) {
+    client_holding_the_backup_key_in(None).await
+}
+
+/// Changed for Dirac: [`client_holding_the_backup_key`], with its stores in
+/// SQLite in `dir` when given.
+async fn client_holding_the_backup_key_in(
+    dir: Option<&std::path::Path>,
+) -> (Client, wiremock::MockServer) {
     const KEY_ID: &str = "yJWwBm2Ts8jHygTBslKpABFyykavhhfA";
     let user_id = user_id!("@example2:morpheus.localhost");
     let (builder, server) = test_client_builder_with_server().await;
+    let builder = match dir {
+        Some(dir) => builder.sqlite_store(dir, None),
+        None => builder,
+    };
     let client =
         builder.request_config(RequestConfig::new().disable_retry()).build().await.unwrap();
     client.restore_session(matrix_session_example2()).await.unwrap();
@@ -1825,59 +1838,43 @@ async fn mock_backup_room_keys(server: &wiremock::MockServer) {
         .await;
 }
 
-/// Changed for Dirac: a restore fetches every room key of the backup, also
-/// of rooms the client isn't in, and says what it took in, what it held
-/// already and what it could not read, with progress by room key.
-#[async_test]
-async fn test_restore_takes_every_key_of_the_backup() {
-    let (client, server) = client_holding_the_backup_key().await;
-    mock_backup_room_keys(&server).await;
-    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
-    let session_id = "64H7XKokIx0ASkYDHZKlT5zd/Zccz/cQspPNdvnNULA";
-
-    let seen = std::sync::Mutex::new(Vec::new());
-    let restore = client
-        .encryption()
-        .backups()
-        .restore_current(|done, total| seen.lock().unwrap().push((done, total)))
-        .await
-        .unwrap();
-    assert_eq!(
-        restore,
-        BackupRestore { version: "6".to_owned(), total: 2, imported: 1, skipped: 0, failed: 1 }
-    );
-    let seen = seen.into_inner().unwrap();
-    assert_eq!(seen.first(), Some(&(0, 2)));
-    assert_eq!(seen.last(), Some(&(2, 2)));
-
-    let olm = client.olm_machine_for_testing().await;
-    let store = olm.as_ref().unwrap().store();
-    let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
-    assert!(session.is_some(), "the room key should be in the store");
-    drop(olm);
-
-    let again = client.encryption().backups().restore_current(|_, _| {}).await.unwrap();
-    assert_eq!(
-        again,
-        BackupRestore { version: "6".to_owned(), total: 2, imported: 0, skipped: 1, failed: 1 }
-    );
+/// Changed for Dirac: the backup [`mock_query_key_backup`] serves, as
+/// `GET room_keys/version/6` gives it, with `auth_data` as given.
+async fn mock_version_6(server: &wiremock::MockServer, auth_data: Value) {
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": auth_data,
+            "count": 1,
+            "etag": "1",
+            "version": "6"
+        })))
+        .mount(server)
+        .await;
 }
 
-/// Changed for Dirac: a large backup is restored in batches, each stored and
-/// announced on its own, and the other tasks of the thread run between them.
-#[async_test]
-async fn test_restore_goes_by_batches() {
-    let (client, server) = client_holding_the_backup_key().await;
+/// Changed for Dirac: the `auth_data` of [`mock_query_key_backup`].
+fn auth_data_6() -> Value {
+    json!({ "public_key": "hdx5rSn94rBuvJI5cwnhKAVmFyZgfJjk7vwEBD6mIHc", "signatures": {} })
+}
+
+/// Changed for Dirac: `count` room keys of one room, encrypted for the backup
+/// the client holds the key of, by session ID.
+async fn backup_sessions(
+    client: &Client,
+    room_id: &RoomId,
+    count: usize,
+) -> serde_json::Map<String, Value> {
     let key = client.encryption().backups().decryption_key().await.unwrap().unwrap();
     let backup_key = key.megolm_v1_public_key();
-    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
     let signing_key = Ed25519SecretKey::new().public_key();
     let sender_keys = IdentityKeys {
         ed25519: signing_key,
         curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
     };
     let mut sessions = serde_json::Map::new();
-    for _ in 0..450 {
+    for _ in 0..count {
         let outbound = OutboundGroupSession::new(
             owned_device_id!("KIUVQQSDTM"),
             Arc::new(sender_keys),
@@ -1890,13 +1887,84 @@ async fn test_restore_goes_by_batches() {
         let data = backup_key.encrypt(inbound).await.unwrap();
         sessions.insert(outbound.session_id().to_owned(), serde_json::to_value(data).unwrap());
     }
+    sessions
+}
+
+/// Changed for Dirac: serves `sessions` as every room key of the backup.
+async fn mock_backup_keys(
+    server: &wiremock::MockServer,
+    room_id: &RoomId,
+    sessions: &serde_json::Map<String, Value>,
+) {
     Mock::given(method("GET"))
         .and(path_regex(r"room_keys/keys$"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "rooms": { room_id.as_str(): { "sessions": sessions } }
         })))
-        .mount(&server)
+        .mount(server)
         .await;
+}
+
+/// Changed for Dirac: a restore fetches every room key of the backup, also
+/// of rooms the client isn't in, and says what it took in, what it held
+/// already and what it could not read, with progress by room key.
+#[async_test]
+async fn test_restore_takes_every_key_of_the_backup() {
+    let (client, server) = client_holding_the_backup_key().await;
+    mock_backup_room_keys(&server).await;
+    mock_version_6(&server, auth_data_6()).await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let session_id = "64H7XKokIx0ASkYDHZKlT5zd/Zccz/cQspPNdvnNULA";
+
+    let seen = std::sync::Mutex::new(Vec::new());
+    let restore = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |done, total| {
+            seen.lock().unwrap().push((done, total))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        restore,
+        BackupRestore { version: "6".to_owned(), total: 2, imported: 1, skipped: 0, failed: 1 }
+    );
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.first().map(|(done, _)| *done), Some(0));
+    assert_eq!(seen.last(), Some(&(2, 2)));
+
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+    assert!(session.is_some(), "the room key should be in the store");
+    drop(olm);
+
+    let again = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        BackupRestore { version: "6".to_owned(), total: 2, imported: 0, skipped: 1, failed: 1 }
+    );
+}
+
+/// Changed for Dirac: a large backup is restored in batches, each stored and
+/// announced on its own, and the other tasks of the thread run between them.
+/// An entry whose session ID is not that of its key is counted as failed,
+/// and the rest goes on.
+#[async_test]
+async fn test_restore_goes_by_batches() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let mut sessions = backup_sessions(&client, room_id, 450).await;
+    let (_, some_entry) =
+        sessions.iter().next().map(|(id, data)| (id.clone(), data.clone())).unwrap();
+    sessions.insert("not+its+session+id".to_owned(), some_entry);
+    mock_backup_keys(&server, room_id, &sessions).await;
+    mock_version_6(&server, auth_data_6()).await;
 
     // Counts the turns another task of the thread gets.
     let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1914,7 +1982,7 @@ async fn test_restore_goes_by_batches() {
     let restore = client
         .encryption()
         .backups()
-        .restore_current(|done, total| {
+        .restore_current(RestorePolicy::MatchingKey, |done, total| {
             seen.lock().unwrap().push((
                 done,
                 total,
@@ -1926,7 +1994,7 @@ async fn test_restore_goes_by_batches() {
     ticker.abort();
     assert_eq!(
         restore,
-        BackupRestore { version: "6".to_owned(), total: 450, imported: 450, skipped: 0, failed: 0 }
+        BackupRestore { version: "6".to_owned(), total: 451, imported: 450, skipped: 0, failed: 1 }
     );
 
     // Three batches, each announced with its own keys.
@@ -1941,7 +2009,7 @@ async fn test_restore_goes_by_batches() {
     // The ticker ran between the batches.
     let seen = seen.into_inner().unwrap();
     let turns_at = |done: usize| seen.iter().find(|(d, _, _)| *d == done).unwrap().2;
-    assert_eq!(seen.last().map(|(done, total, _)| (*done, *total)), Some((450, 450)));
+    assert_eq!(seen.last().map(|(done, total, _)| (*done, *total)), Some((451, 451)));
     assert!(turns_at(200) < turns_at(201), "the ticker never ran after the first batch");
     assert!(turns_at(400) < turns_at(401), "the ticker never ran after the second batch");
 }
@@ -1973,9 +2041,260 @@ async fn test_restore_refuses_a_backup_the_key_does_not_open() {
         .mount(&server)
         .await;
 
-    let refused = client.encryption().backups().restore_current(|_, _| {}).await;
+    let refused =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
     assert_matches!(refused, Err(RestoreError::WrongKey));
     let current = client.encryption().backups().current_backup().await.unwrap().unwrap();
     assert_eq!(current.version, "7");
     assert_eq!(current.key_matches, Some(false));
+}
+
+/// Changed for Dirac: a restore that only takes a trusted backup refuses one
+/// the key opens but nobody trusted signed, and fetches nothing from it.
+#[async_test]
+async fn test_trusted_restore_refuses_an_unsigned_backup() {
+    let (client, server) = client_holding_the_backup_key().await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "rooms": {} })))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let refused =
+        client.encryption().backups().restore_current(RestorePolicy::Trusted, |_, _| {}).await;
+    assert_matches!(refused, Err(RestoreError::Untrusted));
+}
+
+/// Changed for Dirac: the version restored must still be there as it was
+/// checked once its keys arrived: other signatures with the same key, or
+/// another key, stop the restore before anything is stored, and so does a
+/// version deleted meanwhile.
+#[async_test]
+async fn test_restore_stops_when_the_checked_version_changed() {
+    for changed in [
+        Some(json!({
+            "public_key": "hdx5rSn94rBuvJI5cwnhKAVmFyZgfJjk7vwEBD6mIHc",
+            "signatures": { "@example2:morpheus.localhost": { "ed25519:OTHER": "c2lnbmF0dXJl" } }
+        })),
+        Some(
+            json!({ "public_key": "3f3HZ0yI1k1nNzpMmxGSmQ3ZRoaIvbkyXgsIQ8ADK2o", "signatures": {} }),
+        ),
+        None,
+    ] {
+        let (client, server) = client_holding_the_backup_key().await;
+        let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+        let sessions = backup_sessions(&client, room_id, 3).await;
+        mock_backup_keys(&server, room_id, &sessions).await;
+        match &changed {
+            Some(auth_data) => mock_version_6(&server, auth_data.clone()).await,
+            None => {
+                Mock::given(method("GET"))
+                    .and(path_regex(r"room_keys/version/6$"))
+                    .respond_with(ResponseTemplate::new(404).set_body_json(
+                        json!({ "errcode": "M_NOT_FOUND", "error": "Unknown backup version" }),
+                    ))
+                    .mount(&server)
+                    .await
+            }
+        }
+
+        let stopped = client
+            .encryption()
+            .backups()
+            .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+            .await;
+        assert_matches!(stopped, Err(RestoreError::Changed), "{changed:?}");
+        let olm = client.olm_machine_for_testing().await;
+        let store = olm.as_ref().unwrap().store();
+        for session_id in sessions.keys() {
+            let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+            assert!(session.is_none(), "nothing is stored from a changed backup");
+        }
+    }
+}
+
+/// Changed for Dirac: a version that changes while its keys are stored stops
+/// the restore at the next check; what was stored stays.
+#[async_test]
+async fn test_restore_reports_a_change_while_storing() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let sessions = backup_sessions(&client, room_id, 3).await;
+    mock_backup_keys(&server, room_id, &sessions).await;
+    // As checked once the keys arrived, then deleted before the end.
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": auth_data_6(),
+            "count": 1,
+            "etag": "1",
+            "version": "6"
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(
+            ResponseTemplate::new(404).set_body_json(
+                json!({ "errcode": "M_NOT_FOUND", "error": "Unknown backup version" }),
+            ),
+        )
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let stopped =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
+    assert_matches!(stopped, Err(RestoreError::Changed));
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    for session_id in sessions.keys() {
+        let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+        assert!(session.is_some(), "what was stored before the change stays");
+    }
+}
+
+/// Changed for Dirac: an answer cut short fails the restore, and the keys of
+/// the entries read before the cut are stored, for a later restore to skip.
+#[async_test]
+async fn test_restore_of_a_cut_answer_keeps_what_it_read() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let sessions = backup_sessions(&client, room_id, 2).await;
+    let body = serde_json::to_string(&json!({
+        "rooms": { room_id.as_str(): { "sessions": sessions } }
+    }))
+    .unwrap();
+    let cut = &body[..body.len() - 40];
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(cut.to_owned(), "application/json"))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+
+    let failed =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
+    assert_matches!(failed, Err(RestoreError::Malformed(_)));
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    let first = sessions.keys().next().unwrap();
+    assert!(store.get_inbound_group_session(room_id, first).await.unwrap().is_some());
+}
+
+/// Changed for Dirac: keys stored after the backup in use was replaced are
+/// not counted as backed up, so that they are uploaded to the new one; keys
+/// stored before are reset with the rest when it is replaced.
+#[async_test]
+async fn test_keys_restored_across_a_backup_rotation_are_uploaded_again() {
+    // SQLite, like the apps: it keeps one backed-up flag per key, whatever the
+    // version.
+    let dir = tempdir().unwrap();
+    let (client, server) = client_holding_the_backup_key_in(Some(dir.path())).await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let sessions = backup_sessions(&client, room_id, 450).await;
+    mock_backup_keys(&server, room_id, &sessions).await;
+    mock_version_6(&server, auth_data_6()).await;
+
+    // Once the first batch is stored, another backup replaces the one in
+    // use, as when another device set one up.
+    let mut stored = Box::pin(client.encryption().backups().room_keys_for_room_stream(room_id));
+    let rotating = client.clone();
+    let rotation = spawn(async move {
+        stored.next().await;
+        let olm = rotating.olm_machine_for_testing().await;
+        let backup_machine = olm.as_ref().unwrap().backup_machine();
+        backup_machine.disable_backup().await.unwrap();
+        let other = BackupDecryptionKey::new().megolm_v1_public_key();
+        other.set_version("7".to_owned());
+        backup_machine.enable_backup_v1(other).await.unwrap();
+    });
+    client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    rotation.await.unwrap();
+
+    let olm = client.olm_machine_for_testing().await;
+    let counts = olm.as_ref().unwrap().backup_machine().room_key_counts().await.unwrap();
+    assert_eq!(counts.total, 450);
+    assert_eq!(counts.backed_up, 0, "every restored key waits to go to the new backup");
+}
+
+/// Changed for Dirac: not a test. Measures how long a restore of a large
+/// backup keeps the other tasks of its thread waiting, at most, on one
+/// thread as in the browser's worker, with the stores in SQLite. Run it
+/// alone with `--ignored --nocapture`; the number of room keys is
+/// `DIRAC_MEASURE_SESSIONS` (100000 if unset), over 100 rooms.
+#[async_test]
+#[ignore]
+async fn test_measure_the_longest_wait_during_a_large_restore() {
+    use std::time::Instant;
+
+    let count: usize = std::env::var("DIRAC_MEASURE_SESSIONS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(100_000);
+    let dir = tempdir().unwrap();
+    let (client, server) = client_holding_the_backup_key_in(Some(dir.path())).await;
+    let made = Instant::now();
+    let mut rooms = serde_json::Map::new();
+    for room in 0..100 {
+        let room_id =
+            ruma::OwnedRoomId::try_from(format!("!measure{room}:morpheus.localhost")).unwrap();
+        let sessions = backup_sessions(&client, &room_id, count / 100).await;
+        rooms.insert(room_id.to_string(), json!({ "sessions": sessions }));
+    }
+    let body = serde_json::to_vec(&json!({ "rooms": rooms })).unwrap();
+    eprintln!("MEASURE made {count} keys, {} bytes, in {:?}", body.len(), made.elapsed());
+    drop(rooms);
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+
+    // The longest time between two turns of another task of the thread, and
+    // when it ended.
+    let started = Instant::now();
+    let longest = Arc::new(std::sync::Mutex::new((Duration::ZERO, Duration::ZERO)));
+    let ticker = {
+        let longest = longest.clone();
+        spawn(async move {
+            let mut last = Instant::now();
+            loop {
+                tokio::task::yield_now().await;
+                let now = Instant::now();
+                let mut longest = longest.lock().unwrap();
+                if now - last > longest.0 {
+                    *longest = (now - last, now - started);
+                }
+                last = now;
+            }
+        })
+    };
+    let first_batch = std::sync::Mutex::new(None);
+    let restore = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {
+            first_batch.lock().unwrap().get_or_insert_with(|| started.elapsed());
+        })
+        .await
+        .unwrap();
+    let took = started.elapsed();
+    ticker.abort();
+    let (longest, ended) = *longest.lock().unwrap();
+    eprintln!(
+        "MEASURE restored {restore:?} in {took:?}; longest wait of another task: {longest:?}, \
+         ended {ended:?} after the start; the keys were there after {:?}",
+        first_batch.into_inner().unwrap()
+    );
 }

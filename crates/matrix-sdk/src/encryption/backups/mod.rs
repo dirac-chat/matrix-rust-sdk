@@ -56,6 +56,9 @@ use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{Span, error, info, instrument, trace, warn};
 use zeroize::Zeroize as _;
 
+// Changed for Dirac.
+mod download;
+pub use self::download::Malformed;
 pub mod futures;
 pub(crate) mod types;
 
@@ -101,6 +104,22 @@ pub struct BackupRestore {
 /// and stores before it lets other tasks run.
 const RESTORE_BATCH: usize = 200;
 
+/// Changed for Dirac: how many batches [`Backups::restore_current()`] stores
+/// before it asks the homeserver again whether the version it restores is
+/// still the one it checked.
+const RESTORE_CHECK_EVERY: usize = 25;
+
+/// Changed for Dirac: which backups [`Backups::restore_current()`] restores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestorePolicy {
+    /// Any backup the key this device holds opens, as when the user asks.
+    MatchingKey,
+    /// Only one the key opens that is also trusted: signed by this device,
+    /// by the account's verified identity, or by a verified device of the
+    /// account. For a restore nobody asked for.
+    Trusted,
+}
+
 /// Changed for Dirac: gives the other tasks on this thread their turn. In a
 /// browser, only a timer lets the page's own events in as well.
 async fn let_others_run() {
@@ -122,6 +141,18 @@ pub enum RestoreError {
     /// The backup key this device holds doesn't open the current backup.
     #[error("the key this device holds does not open the current key backup")]
     WrongKey,
+    /// The current backup is not trusted, and only a trusted one may be
+    /// restored.
+    #[error("the current key backup is not trusted")]
+    Untrusted,
+    /// The version being restored was deleted or changed meanwhile; what was
+    /// stored before stays.
+    #[error("the key backup changed while it was being restored")]
+    Changed,
+    /// The homeserver's answer is not the list of room keys it should be;
+    /// what was read before stays.
+    #[error(transparent)]
+    Malformed(#[from] Malformed),
     /// The homeserver or the store failed.
     #[error(transparent)]
     Sdk(#[from] Error),
@@ -650,16 +681,25 @@ impl Backups {
 
     /// Changed for Dirac: fetch every room key the homeserver's current
     /// backup holds and import the ones this device lacks, after checking
-    /// that the backup key this device holds opens that backup.
+    /// that the backup key this device holds opens that backup, and with
+    /// [`RestorePolicy::Trusted`] that the backup is trusted.
+    ///
+    /// The version checked is the one restored: the request names it, and
+    /// the homeserver is asked again, right after the keys arrived, every
+    /// few batches and at the end, that it still has that version as it was
+    /// checked. When it does not, the restore stops with
+    /// [`RestoreError::Changed`], keeping what it stored. The keys are read
+    /// from the answer, decrypted and stored in batches, each announced like
+    /// keys downloaded otherwise, with the other tasks of the thread let in
+    /// between batches; an entry that cannot be read is counted and skipped.
+    /// Unlike [`Backups::download_room_keys_for_room()`], this covers the
+    /// rooms the account is no longer in as well.
     ///
     /// `progress` is told how many of the backup's room keys were handled,
-    /// and how many it holds, as the import goes on. The keys are read and
-    /// stored in batches, each announced like keys downloaded otherwise, with
-    /// the other tasks of the thread let in between batches. Unlike
-    /// [`Backups::download_room_keys_for_room()`], this covers the rooms the
-    /// account is no longer in as well.
+    /// and how many it holds, as the import goes on.
     pub async fn restore_current(
         &self,
+        policy: RestorePolicy,
         progress: impl Fn(usize, usize),
     ) -> Result<BackupRestore, RestoreError> {
         let current = self.get_current_version().await?.ok_or(RestoreError::NoBackup)?;
@@ -680,56 +720,86 @@ impl Backups {
         if !decryption_key.backup_key_matches(&info) {
             return Err(RestoreError::WrongKey);
         }
-
+        if policy == RestorePolicy::Trusted
+            && !olm_machine
+                .backup_machine()
+                .verify_backup(info, false)
+                .await
+                .map_err(Error::from)?
+                .trusted()
+        {
+            return Err(RestoreError::Untrusted);
+        }
+        let checked = current.algorithm.deserialize_as::<serde_json::Value>().ok();
         let version = current.version;
-        let request = get_backup_keys::v3::Request::new(version.clone());
-        let response = self.client.send(request).await.map_err(Error::from)?;
 
-        let sessions: Vec<_> = response
-            .rooms
-            .into_iter()
-            .flat_map(|(room_id, backup)| {
-                backup
-                    .sessions
-                    .into_iter()
-                    .map(move |(session_id, room_key)| (room_id.clone(), session_id, room_key))
-            })
-            .collect();
-        let total = sessions.len();
+        let request = download::whole_backup::Request { version: version.clone() };
+        let body = self.client.send(request).await.map_err(Error::from)?.body;
+        self.ensure_unchanged(&version, checked.as_ref()).await?;
+
+        let mut total = usize::try_from(u64::from(current.count)).unwrap_or(usize::MAX);
         let mut restore = BackupRestore { version, total, ..Default::default() };
         let mut done = 0;
         progress(done, total);
 
-        // A batch at a time, with a pause between batches: reading a room key
-        // takes a key agreement, and on a single thread a large backup read in
-        // one go would hold up everything else for seconds. Each batch is
-        // stored, and announced, as soon as it is read.
-        let mut sessions = sessions.into_iter().peekable();
-        while sessions.peek().is_some() {
+        let mut entries = download::Entries::new(&body);
+        let mut batches = 0;
+        loop {
+            // One batch: read, decrypt and stored together. Whatever cannot
+            // be read is counted as failed and the rest goes on.
             let mut room_keys = Vec::new();
             let mut read = 0;
-            for (room_id, session_id, room_key) in sessions.by_ref().take(RESTORE_BATCH) {
+            // An answer cut short: what was read before is stored first.
+            let mut cut = None;
+            while read < RESTORE_BATCH {
+                let entry = match entries.next_entry() {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(malformed) => {
+                        cut = Some(malformed);
+                        break;
+                    }
+                };
                 read += 1;
-                let room_key = room_key
-                    .deserialize()
-                    .ok()
-                    .and_then(|key| decryption_key.decrypt_session_data(key.session_data).ok());
+                let room_key =
+                    OwnedRoomId::try_from(entry.room_id.as_str()).ok().and_then(|room_id| {
+                        let key =
+                            serde_json::from_slice::<ruma::api::client::backup::KeyBackupData>(
+                                entry.data,
+                            )
+                            .ok()?;
+                        let key = decryption_key.decrypt_session_data(key.session_data).ok()?;
+                        Some(ExportedRoomKey::from_backed_up_room_key(
+                            room_id,
+                            entry.session_id.clone(),
+                            key,
+                        ))
+                    });
                 match room_key {
-                    Some(room_key) => room_keys.push(ExportedRoomKey::from_backed_up_room_key(
-                        room_id, session_id, room_key,
-                    )),
+                    Some(room_key) => room_keys.push(room_key),
                     None => {
-                        warn!(%room_id, session_id, "Couldn't read a room key from the backup");
+                        warn!(
+                            room_id = entry.room_id,
+                            session_id = entry.session_id,
+                            "Couldn't read a room key from the backup"
+                        );
                         restore.failed += 1;
                     }
                 }
             }
+            if read == 0 {
+                match cut {
+                    Some(malformed) => return Err(malformed.into()),
+                    None => break,
+                }
+            }
+            total = total.max(done + read);
 
             let decrypted = room_keys.len();
             let base = done + read - decrypted;
             let result = olm_machine
-                .store()
-                .import_room_keys(room_keys, Some(&restore.version), |imported, _| {
+                .backup_machine()
+                .import_room_keys_from_backup(room_keys, &restore.version, |imported, _| {
                     progress(base + imported, total)
                 })
                 .await
@@ -742,13 +812,49 @@ impl Backups {
             restore.skipped += result.total_count - result.imported_count;
             restore.failed += decrypted - result.total_count;
             let _ = self.client.inner.e2ee.backup_state.room_keys_broadcaster.send(result);
-
-            if sessions.peek().is_some() {
-                let_others_run().await;
+            if let Some(malformed) = cut {
+                return Err(malformed.into());
             }
+
+            batches += 1;
+            if batches % RESTORE_CHECK_EVERY == 0 {
+                self.ensure_unchanged(&restore.version, checked.as_ref()).await?;
+            }
+            let_others_run().await;
         }
 
+        self.ensure_unchanged(&restore.version, checked.as_ref()).await?;
+        restore.total = done;
+        progress(done, done);
         Ok(restore)
+    }
+
+    /// Changed for Dirac: fails with [`RestoreError::Changed`] unless the
+    /// homeserver still has `version`, with the algorithm and auth data that
+    /// were checked.
+    async fn ensure_unchanged(
+        &self,
+        version: &str,
+        checked: Option<&serde_json::Value>,
+    ) -> Result<(), RestoreError> {
+        let request =
+            ruma::api::client::backup::get_backup_info::v3::Request::new(version.to_owned());
+        match self.client.send(request).await {
+            Ok(now) => {
+                let now = now.algorithm.deserialize_as::<serde_json::Value>().ok();
+                if now.is_some() && now.as_ref() == checked && checked.is_some() {
+                    Ok(())
+                } else {
+                    warn!(version, "The key backup changed while it was being restored");
+                    Err(RestoreError::Changed)
+                }
+            }
+            Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+                warn!(version, "The key backup was deleted while it was being restored");
+                Err(RestoreError::Changed)
+            }
+            Err(error) => Err(Error::from(error).into()),
+        }
     }
 
     /// Download a single room key from the server-side key backup.
@@ -866,9 +972,10 @@ impl Backups {
             }
         }
 
+        // Changed for Dirac: backed up only while that version is in use.
         let result = olm_machine
-            .store()
-            .import_room_keys(decrypted_room_keys, Some(backup_version), |_, _| {})
+            .backup_machine()
+            .import_room_keys_from_backup(decrypted_room_keys, backup_version, |_, _| {})
             .await?;
 
         // Since we can't use the usual room keys stream from the `OlmMachine`
