@@ -214,6 +214,29 @@ impl GroupSessionManager {
         self.sessions.get(room_id)
     }
 
+    /// Changed for Dirac: [`GroupSessionManager::encrypt`] with the room key
+    /// `session_id` only: if the room's current key is another one, or no
+    /// longer one to use (invalidated, not shared with everyone yet,
+    /// expired), nothing is encrypted and `MissingRoomKey` is returned.
+    pub async fn encrypt_with_session(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+    ) -> MegolmResult<OutboundGroupSessionEncryptionResult> {
+        let usable = self.sessions.get_or_load(room_id).await.is_some_and(|session| {
+            session.session_id() == session_id
+                && session.shared()
+                && !session.invalidated()
+                && !session.expired()
+        });
+        if !usable {
+            return Err(crate::error::MegolmError::MissingRoomKey(None));
+        }
+        self.encrypt(room_id, event_type, content).await
+    }
+
     pub async fn encrypt(
         &self,
         room_id: &RoomId,
@@ -748,7 +771,10 @@ impl GroupSessionManager {
                 &outbound,
             )
             .await?;
-        let should_rotate = should_rotate || members_left;
+        // Changed for Dirac: limits the room lowered since apply to the
+        // current session too.
+        let should_rotate =
+            should_rotate || members_left || outbound.expired_under(&encryption_settings);
 
         let outbound = self
             .maybe_rotate_group_session(
@@ -1307,6 +1333,111 @@ mod tests {
         assert!(outbound.pending_requests().is_empty());
 
         machine
+    }
+
+    /// Changed for Dirac: an event is encrypted with the room key a check of
+    /// the room left only: once that key is invalidated, or the room's key is
+    /// another one, nothing is encrypted.
+    #[async_test]
+    async fn test_encrypting_with_a_given_key_refuses_another_or_an_invalidated_one() {
+        use ruma::{events::AnyMessageLikeEventContent, serde::Raw};
+
+        let machine = machine_with_shared_room_key_test_helper().await;
+        let room_id = room_id!("!test:localhost");
+        let outbound =
+            machine.inner.group_session_manager.get_outbound_group_session(room_id).unwrap();
+        let session_id = outbound.session_id().to_owned();
+        let content: Raw<AnyMessageLikeEventContent> =
+            Raw::new(&json!({ "msgtype": "m.text", "body": "hi" })).unwrap().cast_unchecked();
+
+        assert!(
+            machine
+                .encrypt_room_event_raw_with(room_id, &session_id, "m.room.message", &content)
+                .await
+                .is_ok()
+        );
+        assert!(
+            machine
+                .encrypt_room_event_raw_with(room_id, "another", "m.room.message", &content)
+                .await
+                .is_err()
+        );
+        machine.discard_room_key(room_id).await.unwrap();
+        assert!(
+            machine
+                .encrypt_room_event_raw_with(room_id, &session_id, "m.room.message", &content)
+                .await
+                .is_err(),
+            "an invalidated key encrypts nothing"
+        );
+    }
+
+    /// Changed for Dirac: limits the room lowered since its key was made
+    /// apply to that key: one used past them is rotated.
+    #[async_test]
+    async fn test_lowered_rotation_limits_rotate_a_key_used_past_them() {
+        use ruma::{events::AnyMessageLikeEventContent, serde::Raw};
+
+        let machine = machine_with_shared_room_key_test_helper().await;
+        let room_id = room_id!("!test:localhost");
+        let first = machine
+            .inner
+            .group_session_manager
+            .get_outbound_group_session(room_id)
+            .unwrap()
+            .session_id()
+            .to_owned();
+        let content: Raw<AnyMessageLikeEventContent> =
+            Raw::new(&json!({ "msgtype": "m.text", "body": "hi" })).unwrap().cast_unchecked();
+        for _ in 0..5 {
+            machine.encrypt_room_event_raw(room_id, "m.room.message", &content).await.unwrap();
+        }
+        let users = keys_claim_response();
+        let users = users.one_time_keys.keys().map(Deref::deref);
+        let settings = EncryptionSettings { rotation_period_msgs: 3, ..Default::default() };
+        machine.share_room_key(room_id, users, settings).await.unwrap();
+        let now = machine
+            .inner
+            .group_session_manager
+            .get_outbound_group_session(room_id)
+            .unwrap()
+            .session_id()
+            .to_owned();
+        assert_ne!(first, now, "five messages are past a limit of three");
+    }
+
+    /// Changed for Dirac: a device that got the room key under one Curve25519
+    /// key and is now known under another, with the same device ID, is
+    /// another device: the room key is rotated.
+    #[async_test]
+    async fn test_a_device_known_under_a_new_key_rotates_the_room_key() {
+        use crate::olm::ShareInfo;
+
+        let machine = machine_with_shared_room_key_test_helper().await;
+        let room_id = room_id!("!test:localhost");
+        let outbound =
+            machine.inner.group_session_manager.get_outbound_group_session(room_id).unwrap();
+        let (user_id, device_id) = {
+            let view = outbound.sharing_view();
+            let (user_id, device_id, _) = view
+                .iter_shares(None, None)
+                .find(|(_, _, info)| matches!(info, ShareInfo::Shared(_)))
+                .expect("the key went to a device");
+            (user_id.to_owned(), device_id.to_owned())
+        };
+        let replacement =
+            DeviceData::from_account(&Account::with_device_id(&user_id, &device_id));
+        machine.store().save_device_data(&[replacement]).await.unwrap();
+
+        let users = keys_claim_response();
+        let users = users.one_time_keys.keys().map(Deref::deref);
+        let CollectRecipientsResult { should_rotate, .. } = machine
+            .inner
+            .group_session_manager
+            .collect_session_recipients(users, &EncryptionSettings::default(), &outbound)
+            .await
+            .unwrap();
+        assert!(should_rotate, "the device that got the key is gone");
     }
 
     #[async_test]

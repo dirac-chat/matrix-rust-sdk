@@ -23,6 +23,7 @@ use matrix_sdk_common::deserialized_responses::WithheldCode;
 use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, instrument, trace};
+use vodozemac::Curve25519PublicKey;
 
 use super::OutboundGroupSession;
 #[cfg(feature = "experimental-x509-identity-verification")]
@@ -469,8 +470,13 @@ fn is_session_overshared_for_user(
     recipient_devices: &[DeviceData],
 ) -> bool {
     // Device IDs that should receive this session
-    let recipient_device_ids: BTreeSet<&DeviceId> =
-        recipient_devices.iter().map(|d| d.device_id()).collect();
+    //
+    // Changed for Dirac: with their Curve25519 keys: a device that got the
+    // session under one key and is now known under another (deleted and
+    // signed in again under the same ID, say) is another device; the one
+    // that got the session is gone, so the session is rotated.
+    let recipient_device_keys: BTreeMap<&DeviceId, Option<Curve25519PublicKey>> =
+        recipient_devices.iter().map(|d| (d.device_id(), d.curve25519_key())).collect();
 
     let view = outbound_session.sharing_view();
     let newly_deleted_or_blacklisted: BTreeSet<&DeviceId> = view
@@ -479,10 +485,10 @@ fn is_session_overshared_for_user(
             // If a devices who we've shared the session with before is not in
             // the list of devices that should receive the session, we need to
             // rotate. We also collect all of those device IDs to log them out.
-            if matches!(info, ShareInfo::Shared(_)) && !recipient_device_ids.contains(device_id) {
-                Some(device_id)
-            } else {
-                None
+            let ShareInfo::Shared(shared) = info else { return None };
+            match recipient_device_keys.get(device_id) {
+                Some(Some(key)) if *key == shared.sender_key => None,
+                _ => Some(device_id),
             }
         })
         .collect();

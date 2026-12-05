@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     time::Duration,
 };
@@ -235,7 +235,9 @@ impl SessionManager {
             .filter_map(|device| device.curve25519_key())
             .map(|key| key.to_base64())
             .collect();
-        let sender_keys: Vec<&str> = sender_keys.iter().map(String::as_str).collect();
+        let mut sender_keys: Vec<&str> = sender_keys.iter().map(String::as_str).collect();
+        sender_keys.sort_unstable();
+        sender_keys.dedup();
         self.store.load_sessions_of_senders(&sender_keys).await?;
 
         for (user_id, user_devices) in devices_by_user {
@@ -517,14 +519,37 @@ impl SessionManager {
         // Changed for Dirac: the devices, and our own, read once for all of
         // them, not each in a store transaction of its own.
         let users: Vec<&UserId> = response.one_time_keys.keys().map(|user| &**user).collect();
+        // If reading them together fails, each claimed device is read on its
+        // own, so that one that cannot be read does not cost the sessions of
+        // all the others, whose one-time keys this answer used up.
         let mut devices = match self.store.get_device_data_for_users(&users).await {
             Ok(devices) => devices,
             Err(e) => {
                 warn!(
                     error = ?e,
-                    "Tried to create Olm sessions, but we can't fetch the devices from the store",
+                    "Couldn't read the claimed devices together, reading them one by one",
                 );
-                BTreeMap::new()
+                let mut devices: BTreeMap<OwnedUserId, HashMap<OwnedDeviceId, DeviceData>> =
+                    BTreeMap::new();
+                for (user_id, user_devices) in &response.one_time_keys {
+                    for device_id in user_devices.keys() {
+                        match self.store.crypto_store().get_device(user_id, device_id).await {
+                            Ok(Some(device)) => {
+                                devices
+                                    .entry(user_id.clone())
+                                    .or_default()
+                                    .insert(device_id.clone(), device);
+                            }
+                            Ok(None) => {}
+                            Err(e) => warn!(
+                                ?user_id, ?device_id, error = ?e,
+                                "Tried to create an Olm session, but we can't \
+                                fetch the device from the store",
+                            ),
+                        }
+                    }
+                }
+                devices
             }
         };
         let device_keys = self.store.get_own_device().await?.as_device_keys().clone();

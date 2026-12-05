@@ -436,8 +436,12 @@ impl CryptoStoreWrapper {
     /// [`CryptoStoreWrapper::get_sessions`] then finds each of them loaded.
     pub async fn load_sessions_of_senders(&self, sender_keys: &[&str]) -> store::Result<()> {
         let mut entries = self.sessions.entries.write().await;
-        let missing: Vec<&str> =
+        // Each key once: a key named twice would take its sessions on the
+        // first and leave an empty list over them on the second.
+        let mut missing: Vec<&str> =
             sender_keys.iter().copied().filter(|key| !entries.contains_key(*key)).collect();
+        missing.sort_unstable();
+        missing.dedup();
         if missing.is_empty() {
             return Ok(());
         }

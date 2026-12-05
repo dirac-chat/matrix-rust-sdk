@@ -153,43 +153,74 @@ struct KeysQueryRequestDetails {
 
 /// Changed for Dirac: the order of the `/keys/query` requests, so that an
 /// answer never undoes a newer one, see `IdentityManager::query_order()`.
+/// Every request this manager builds is numbered in the order it was built
+/// (`ordinal`); for each user, the number of the request whose answer about
+/// them was last taken in is kept, and an answer to an older request leaves
+/// that user out.
 #[derive(Debug, Default)]
 struct QueryOrder {
-    /// The requests in flight that this manager built, with the sequence
-    /// number of the last change of devices it knew of then, and whether
-    /// the request was built out of band (`build_tracked_key_query()`).
+    /// The number of the last request built.
+    built: u64,
+    /// The requests in flight that this manager built.
     in_flight: HashMap<OwnedTransactionId, InFlight>,
-    /// For each user, the sequence number of the newest request whose answer
-    /// was taken in.
-    taken: HashMap<OwnedUserId, SequenceNumber>,
+    /// For each user, the number of the request whose answer about them was
+    /// last taken in (0 for an answer to a request not known here).
+    taken: HashMap<OwnedUserId, u64>,
 }
 
 /// Changed for Dirac: a `/keys/query` request in flight, see [`QueryOrder`].
 #[derive(Debug)]
 struct InFlight {
-    sequence_number: SequenceNumber,
+    /// The order it was built in, see [`QueryOrder`].
+    ordinal: u64,
+    /// For a request whose answer marks its users up to date: the sequence
+    /// number of the last change of devices it knew of then.
+    sequence_number: Option<SequenceNumber>,
+    /// Built out of band (`build_tracked_key_query()` or
+    /// `build_key_query_for_users()`), not for the sync's batch.
     out_of_band: bool,
+    users: BTreeSet<OwnedUserId>,
+}
+
+/// Changed for Dirac: who an answer to a `/keys/query` request is taken in
+/// for, recorded in [`QueryOrder`] once what it brought is saved.
+#[derive(Debug)]
+struct QueryCommit {
+    ordinal: u64,
     users: BTreeSet<OwnedUserId>,
 }
 
 impl QueryOrder {
     /// The most requests remembered in flight: one that never got an answer
-    /// is forgotten once there are more.
+    /// is forgotten once there are more, and its answer, if one still comes,
+    /// is taken in as an unknown request's.
     const REMEMBERED: usize = 1024;
 
     fn note(
         &mut self,
         request_id: &TransactionId,
-        sequence_number: SequenceNumber,
+        sequence_number: Option<SequenceNumber>,
         out_of_band: bool,
         request: &KeysQueryRequest,
     ) {
         if self.in_flight.len() >= Self::REMEMBERED {
             self.in_flight.clear();
         }
+        self.built += 1;
         let users = request.device_keys.keys().cloned().collect();
-        self.in_flight
-            .insert(request_id.to_owned(), InFlight { sequence_number, out_of_band, users });
+        self.in_flight.insert(
+            request_id.to_owned(),
+            InFlight { ordinal: self.built, sequence_number, out_of_band, users },
+        );
+    }
+
+    fn commit(&mut self, commit: QueryCommit) {
+        for user in commit.users {
+            let taken = self.taken.entry(user).or_insert(commit.ordinal);
+            if *taken < commit.ordinal {
+                *taken = commit.ordinal;
+            }
+        }
     }
 }
 
@@ -331,7 +362,7 @@ impl IdentityManager {
         // longer in flight once this returns.
         let _answered = Answered { manager: self, request_id };
         // Changed for Dirac: see `IdentityManager::query_order()`.
-        let (ordered, out_of_band) = self.query_order(request_id, response);
+        let (ordered, out_of_band, commit) = self.query_order(request_id, response);
         let response = ordered.as_ref().unwrap_or(response);
         let devices = self.handle_devices_from_key_query(response.device_keys.clone()).await?;
         // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
@@ -350,6 +381,8 @@ impl IdentityManager {
         };
 
         self.store.save_changes(changes).await?;
+        // Changed for Dirac: the order moves on with what was saved only.
+        self.query_order.lock().unwrap().commit(commit);
         drop(writes);
 
         // Update the sender data on any existing inbound group sessions based
@@ -1092,13 +1125,17 @@ impl IdentityManager {
         &self,
         request_id: &TransactionId,
         response: &KeysQueryResponse,
-    ) -> (Option<KeysQueryResponse>, Option<SequenceNumber>) {
-        let mut order = self.query_order.lock().unwrap();
-        let Some((sequence_number, out_of_band)) =
-            order.in_flight.get(request_id).map(|f| (f.sequence_number, f.out_of_band))
-        else {
-            return (None, None);
-        };
+    ) -> (Option<KeysQueryResponse>, Option<SequenceNumber>, QueryCommit) {
+        let order = self.query_order.lock().unwrap();
+        // An answer to a request not known here (forgotten, or built
+        // elsewhere) counts as older than every request built here: it is
+        // taken in only for users whose last answer taken in was to such a
+        // request too, or who have none.
+        let (ordinal, out_of_band) = order
+            .in_flight
+            .get(request_id)
+            .map(|f| (f.ordinal, f.sequence_number.filter(|_| f.out_of_band)))
+            .unwrap_or((0, None));
         let answered: BTreeSet<OwnedUserId> = response
             .device_keys
             .keys()
@@ -1107,18 +1144,12 @@ impl IdentityManager {
             .chain(response.user_signing_keys.keys())
             .cloned()
             .collect();
-        let (stale, fresh): (BTreeSet<_>, BTreeSet<_>) = answered
-            .into_iter()
-            .partition(|user| order.taken.get(user).is_some_and(|taken| *taken > sequence_number));
-        for user in fresh {
-            let taken = order.taken.entry(user).or_insert(sequence_number);
-            if *taken < sequence_number {
-                *taken = sequence_number;
-            }
-        }
-        let out_of_band = out_of_band.then_some(sequence_number);
+        let (stale, fresh): (BTreeSet<_>, BTreeSet<_>) = answered.into_iter().partition(|user| {
+            order.taken.get(user).is_some_and(|taken| *taken > ordinal)
+        });
+        let commit = QueryCommit { ordinal, users: fresh };
         if stale.is_empty() {
-            return (None, out_of_band);
+            return (None, out_of_band, commit);
         }
         info!(?request_id, ?stale, "Leaving out of a `/keys/query` answer what a newer one set");
         let mut ordered = response.clone();
@@ -1126,7 +1157,7 @@ impl IdentityManager {
         ordered.master_keys.retain(|user, _| !stale.contains(user));
         ordered.self_signing_keys.retain(|user, _| !stale.contains(user));
         ordered.user_signing_keys.retain(|user, _| !stale.contains(user));
-        (Some(ordered), out_of_band)
+        (Some(ordered), out_of_band, commit)
     }
 
     /// Changed for Dirac: as [`IdentityManager::build_key_query_for_users`],
@@ -1145,7 +1176,7 @@ impl IdentityManager {
             self.key_query_manager.synced(&cache).await?.users_for_key_query().await.1
         };
         let (request_id, request) = self.build_key_query_for_users(users);
-        self.query_order.lock().unwrap().note(&request_id, sequence_number, true, &request);
+        self.query_order.lock().unwrap().note(&request_id, Some(sequence_number), true, &request);
         Ok((request_id, request))
     }
 
@@ -1200,6 +1231,8 @@ impl IdentityManager {
         let request = KeysQueryRequest::new(users.into_iter().map(|u| u.to_owned()));
         // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
         self.note_own_query(&request_id, &request);
+        // Changed for Dirac: see `IdentityManager::query_order()`.
+        self.query_order.lock().unwrap().note(&request_id, None, true, &request);
         (request_id, request)
     }
 
@@ -1310,7 +1343,7 @@ impl IdentityManager {
                     // Changed for Dirac: see `IdentityManager::query_order()`.
                     self.query_order.lock().unwrap().note(
                         &request_id,
-                        sequence_number,
+                        Some(sequence_number),
                         false,
                         &request,
                     );
@@ -1491,7 +1524,13 @@ impl IdentityManager {
             UserKeyQueryResult::WasPending => {
                 Ok(Some((user_id, self.store.get_device_data_for_user_filtered(user_id).await?)))
             }
-            _ => Ok(None),
+            // Changed for Dirac: a query may also have been taken in between
+            // the read that found no device and this check: the devices are
+            // read again whatever the check found.
+            _ => {
+                let devices = self.store.get_device_data_for_user_filtered(user_id).await?;
+                Ok((!devices.is_empty()).then_some((user_id, devices)))
+            }
         }
     }
 
@@ -2514,6 +2553,48 @@ pub(crate) mod tests {
         // The old answer comes last and changes nothing.
         manager.receive_keys_query_response(&old, &other_key_query()).await.unwrap();
         assert_eq!(device_count().await, 0, "the deleted device stays deleted");
+    }
+
+    /// Changed for Dirac: the order holds for every request: one built out
+    /// of band without tracking (as verification asks), one built at the same
+    /// sequence number as a newer one, and one this manager does not know
+    /// (forgotten, or built elsewhere) never bring back a device deleted by
+    /// the answer to a newer request.
+    #[async_test]
+    async fn test_no_old_or_unknown_key_query_answer_undoes_a_newer_one() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let other = other_user_id();
+        let device_count = || async {
+            let devices = manager.store.get_user_devices(other).await.unwrap();
+            devices.devices().count()
+        };
+        let deleted: KeysQueryResponse = ruma_response_from_json(&json!({
+            "device_keys": { "@example2:localhost": {} },
+            "failures": {},
+        }));
+
+        // Out of band, without tracking, as verification asks.
+        let (plain, _) = manager.build_key_query_for_users([other]);
+        let (newer, _) = manager.build_key_query_for_users([other]);
+        manager.receive_keys_query_response(&newer, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 1);
+        let (newest, _) = manager.build_key_query_for_users([other]);
+        manager.receive_keys_query_response(&newest, &deleted).await.unwrap();
+        assert_eq!(device_count().await, 0);
+        manager.receive_keys_query_response(&plain, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 0, "an older plain answer brings nothing back");
+
+        // Two tracked requests built at the same sequence number.
+        let (same_first, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        let (same_second, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        manager.receive_keys_query_response(&same_second, &deleted).await.unwrap();
+        manager.receive_keys_query_response(&same_first, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 0, "the first built is the older one");
+
+        // A request not known here.
+        let unknown = TransactionId::new();
+        manager.receive_keys_query_response(&unknown, &other_key_query()).await.unwrap();
+        assert_eq!(device_count().await, 0, "an unknown answer is older than every known one");
     }
 
     /// Changed for Dirac: a room waits for a request in flight about its

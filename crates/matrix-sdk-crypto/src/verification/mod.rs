@@ -197,6 +197,29 @@ impl VerificationStore {
         self.inner.save_changes(changes).await
     }
 
+    /// Changed for Dirac: sets a device's local trust on the device as it is
+    /// stored, under the lock a `/keys/query` answer is taken in under: an
+    /// answer read before the change cannot save its older copy over it, and
+    /// the change does not save an older copy over the answer's.
+    pub(crate) async fn set_local_trust(
+        &self,
+        device: &DeviceData,
+        trust_state: LocalTrust,
+    ) -> Result<(), CryptoStoreError> {
+        let _writes = self.inner.lock_identity_writes().await;
+        let stored = self
+            .inner
+            .get_device(device.user_id(), device.device_id())
+            .await?
+            .unwrap_or_else(|| device.clone());
+        stored.set_trust_state(trust_state);
+        let changes = Changes {
+            devices: crate::store::types::DeviceChanges { changed: vec![stored], ..Default::default() },
+            ..Default::default()
+        };
+        self.inner.save_changes(changes).await
+    }
+
     pub async fn get_user_devices(
         &self,
         user_id: &UserId,

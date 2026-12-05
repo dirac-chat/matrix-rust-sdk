@@ -715,6 +715,30 @@ impl OutboundGroupSession {
         count >= rotation_period_msgs || self.elapsed()
     }
 
+    /// Changed for Dirac: [`OutboundGroupSession::expired`] by the tighter of
+    /// this session's limits and `settings`' (the room's now): a room that
+    /// lowered its limits has a session past them rotated, though the limits
+    /// it was made with still allow it.
+    pub(crate) fn expired_under(&self, settings: &EncryptionSettings) -> bool {
+        let count = self.message_count.load(Ordering::SeqCst);
+        let rotation_period_msgs = self
+            .settings
+            .rotation_period_msgs
+            .min(settings.rotation_period_msgs)
+            .clamp(1, 10_000);
+        // As `safe_rotation_period()`: never less than an hour.
+        let period = self.settings.rotation_period.min(settings.rotation_period);
+        let period = if cfg!(feature = "_disable-minimum-rotation-period-ms") {
+            period
+        } else {
+            max(period, ONE_HOUR)
+        };
+        let creation_time = Duration::from_secs(self.creation_time.get().into());
+        let now = Duration::from_secs(SecondsSinceUnixEpoch::now().get().into());
+        count >= rotation_period_msgs
+            || now.checked_sub(creation_time).is_none_or(|elapsed| elapsed >= period)
+    }
+
     /// Has the session been invalidated.
     pub fn invalidated(&self) -> bool {
         self.invalidated.load(Ordering::Relaxed)

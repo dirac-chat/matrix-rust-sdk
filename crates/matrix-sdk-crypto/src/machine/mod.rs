@@ -16,7 +16,7 @@
 #[cfg(feature = "experimental-encrypted-state-events")]
 use std::borrow::Borrow;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -760,6 +760,14 @@ impl OlmMachine {
     /// Changed for Dirac: the id of the room's current room key, if the next
     /// message can be encrypted with it as it is: shared, not expired, not
     /// invalidated.
+    pub async fn shared_room_key(&self, room_id: &RoomId) -> Option<String> {
+        let session = self.inner.group_session_manager.outbound_session(room_id).await?;
+        (session.shared() && !session.expired() && !session.invalidated())
+            .then(|| session.session_id().to_owned())
+    }
+
+    /// Changed for Dirac: [`OlmMachine::shared_room_key`], if its last share
+    /// also reached every device it was meant for.
     pub async fn usable_room_key(&self, room_id: &RoomId) -> Option<String> {
         let session = self.inner.group_session_manager.outbound_session(room_id).await?;
         (session.shared()
@@ -1618,6 +1626,33 @@ impl OlmMachine {
         })
     }
 
+    /// Changed for Dirac: [`OlmMachine::encrypt_room_event_raw`] with the
+    /// room key `session_id` only; `MissingRoomKey` if the room's key is
+    /// another one now or no longer one to use.
+    pub async fn encrypt_room_event_raw_with(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        event_type: &str,
+        content: &Raw<AnyMessageLikeEventContent>,
+    ) -> MegolmResult<RawEncryptionResult> {
+        self.inner
+            .group_session_manager
+            .encrypt_with_session(room_id, session_id, event_type, content)
+            .await
+            .map(|result| RawEncryptionResult {
+                content: result.content,
+                encryption_info: self
+                    .own_encryption_info(result.algorithm, result.session_id.to_string()),
+            })
+    }
+
+    /// Changed for Dirac: whether `other` is this same machine, not one built
+    /// again from the store since (another process changed it, say).
+    pub fn same_machine(&self, other: &OlmMachine) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     fn own_encryption_info(
         &self,
         algorithm: EventEncryptionAlgorithm,
@@ -1723,30 +1758,6 @@ impl OlmMachine {
     /// to invalidate.
     pub async fn discard_room_key(&self, room_id: &RoomId) -> StoreResult<bool> {
         self.inner.group_session_manager.invalidate_group_session(room_id).await
-    }
-
-    /// Changed for Dirac: discards the room's current room key after a full
-    /// reload of its member list, unless every member the key was last shared
-    /// for is among `members`, the joined and invited members the reload
-    /// gives: someone may have left without the sync saying so, and joins and
-    /// leaves the sync did not bring may have happened. A reload that finds
-    /// them all keeps the key, as v1.9.3 did: opening a room reloads its
-    /// members, and changing the key at each open shared a new key with every
-    /// device. A key not shared since this client loaded it is discarded, as
-    /// before. A send still checks the members, their devices and the room's
-    /// settings before it uses the key, and changes it on any of the rules.
-    pub async fn discard_room_key_after_reload(
-        &self,
-        room_id: &RoomId,
-        members: &BTreeSet<OwnedUserId>,
-    ) -> StoreResult<bool> {
-        let unchanged = self
-            .inner
-            .group_session_manager
-            .outbound_session(room_id)
-            .await
-            .is_some_and(|session| session.members_left(members) == Some(false));
-        if unchanged { Ok(false) } else { self.discard_room_key(room_id).await }
     }
 
     /// Get to-device requests to share a room key with users in a room.
