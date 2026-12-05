@@ -3266,14 +3266,55 @@ impl Room {
         self.enable_encryption_inner(true).await
     }
 
+    /// Changed for Dirac: gets an encrypted room ready for the next message,
+    /// as sending one does first: its members loaded if they are not known,
+    /// the devices of members whose devices are not known or out of date
+    /// queried, Olm sessions made with the devices that lack one, and the
+    /// room key shared with every device the rules give it to.
+    ///
+    /// In a room with many devices that takes seconds; done while the user
+    /// writes, the message goes out without that wait. The message's own send
+    /// still does all of this again when it runs (after a preparation still
+    /// running), so a device that appeared since gets the key, and a member
+    /// who left or a device that was deleted makes the key change, as without
+    /// a preparation.
+    ///
+    /// Only for a room joined and known to be encrypted from what this client
+    /// already has: anything else returns `false` at once, asks the
+    /// homeserver nothing and shares nothing. Shares nothing either when
+    /// every device has the current room key.
+    #[cfg(feature = "e2e-encryption")]
+    #[instrument(skip_all, fields(room_id = ?self.room_id()))]
+    pub async fn prepare_to_encrypt(&self) -> Result<bool> {
+        if self.state() != RoomState::Joined || !self.encryption_state().is_encrypted() {
+            return Ok(false);
+        }
+        if self.client.olm_machine().await.is_none() {
+            return Ok(false);
+        }
+        // A room just opened gets its first answer for its subscription about
+        // now, which asks for its members to be loaded again (see
+        // `Room::mark_members_missing()`): if that came while this ran, it is
+        // done again, so that the message does not wait for it.
+        for _ in 0..3 {
+            Box::pin(futures::ensure_room_encryption_ready(self)).await?;
+            if self.are_members_synced() {
+                break;
+            }
+        }
+        Ok(true)
+    }
+
     /// Share a room key with users in the given room.
     ///
     /// This will create Olm sessions with all the users/device pairs in the
     /// room if necessary and share a room key that can be shared with them.
     ///
     /// Does nothing if no room key needs to be shared.
-    // TODO: expose this publicly so people can pre-share a group session if
-    // e.g. a user starts to type a message for a room.
+    ///
+    /// Changed for Dirac: the caller holds the room's lock in
+    /// `ClientLocks::room_encryption_ready_locks` (or is a test), in place
+    /// of the deduplicating handler that let a caller take another's result.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all, fields(room_id = ?self.room_id()))]
     async fn preshare_room_key(&self) -> Result<()> {
@@ -3282,34 +3323,28 @@ impl Room {
         // Take and release the lock on the store, if needs be.
         let _guard = self.client.encryption().spin_lock_store(Some(60000)).await?;
 
-        self.client
-            .locks()
-            .group_session_deduplicated_handler
-            .run(self.room_id().to_owned(), async move {
-                {
-                    let members = self
-                        .client
-                        .state_store()
-                        .get_user_ids(self.room_id(), RoomMemberships::ACTIVE)
-                        .await?;
-                    self.client.claim_one_time_keys(members.iter().map(Deref::deref)).await?;
-                };
+        {
+            let members = self
+                .client
+                .state_store()
+                .get_user_ids(self.room_id(), RoomMemberships::ACTIVE)
+                .await?;
+            self.client.claim_one_time_keys(members.iter().map(Deref::deref)).await?;
+        };
 
-                let response = self.share_room_key().await;
+        let response = self.share_room_key().await;
 
-                // If one of the responses failed invalidate the group session
-                // as using it would end up in undecryptable messages.
-                if let Err(r) = response {
-                    let machine = self.client.olm_machine().await;
-                    if let Some(machine) = machine.as_ref() {
-                        machine.discard_room_key(self.room_id()).await?;
-                    }
-                    return Err(r);
-                }
+        // If one of the responses failed invalidate the group session
+        // as using it would end up in undecryptable messages.
+        if let Err(r) = response {
+            let machine = self.client.olm_machine().await;
+            if let Some(machine) = machine.as_ref() {
+                machine.discard_room_key(self.room_id()).await?;
+            }
+            return Err(r);
+        }
 
-                Ok(())
-            })
-            .await
+        Ok(())
     }
 
     /// Share a group session for a room.

@@ -1,6 +1,8 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 mod backups;
 mod cross_signing;
 mod dehydrated_devices;
+mod prepare_to_encrypt;
 mod recovery;
 mod secret_storage;
 mod shared_history;

@@ -297,10 +297,14 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) backup_upload_lock: Mutex<()>,
 
-    /// Handler making sure we only have one group session sharing request in
-    /// flight per room.
+    /// Changed for Dirac: one lock per room, held while a room is made ready
+    /// for an encrypted event (members, device keys, Olm sessions, the room
+    /// key shared). Whoever takes it next does the whole check again for
+    /// itself, so a send that comes during a preparation still goes by the
+    /// room's members and devices as they are when it runs, and a
+    /// preparation that failed does not fail the send.
     #[cfg(feature = "e2e-encryption")]
-    pub(crate) group_session_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
+    pub(crate) room_encryption_ready_locks: StdMutex<BTreeMap<OwnedRoomId, Arc<Mutex<()>>>>,
 
     /// Lock making sure we're only doing one key claim request at a time.
     #[cfg(feature = "e2e-encryption")]
