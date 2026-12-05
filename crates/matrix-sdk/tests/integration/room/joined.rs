@@ -637,7 +637,7 @@ async fn test_room_message_send() {
 
 // Changed for Dirac: a room that a sync listed without its `m.room.encryption`
 // event, as a new room can be before the rest of its initial state is in, is
-// asked about before a message goes out in plaintext; once only.
+// asked about before each message that would go out in plaintext.
 #[cfg(feature = "e2e-encryption")]
 #[async_test]
 async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
@@ -669,7 +669,7 @@ async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
     assert_matches!(room.encryption_state(), EncryptionState::NotEncrypted);
 
     // Another room listed the same way that the homeserver says is not
-    // encrypted: it is asked about once, and then the messages go out.
+    // encrypted: it is asked about before each message, which goes out.
     let other_id = room_id!("!plain:example.com");
     let mut response = msc4186::Response::new("1".to_owned());
     response.rooms.insert(other_id.to_owned(), msc4186::response::Room::default());
@@ -687,7 +687,7 @@ async fn test_room_message_send_asks_whether_a_listed_room_is_encrypted() {
         )
         .await;
     let other = client.get_room(other_id).unwrap();
-    server.mock_room_state_encryption().plain().expect(1).mount().await;
+    server.mock_room_state_encryption().plain().expect(2).mount().await;
     server.mock_room_send().ok(event_id!("$sent:example.com")).expect(2).mount().await;
     other.send(RoomMessageEventContent::text_plain("Hello")).await.unwrap();
     other.send(RoomMessageEventContent::text_plain("again")).await.unwrap();

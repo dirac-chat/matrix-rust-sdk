@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -110,7 +111,8 @@ async fn test_retry_order() {
 
     // When trying to send an event, return with a 500 error, which is
     // interpreted as a transient error.
-    let scoped_faulty_send = server.mock_room_send().error500().expect(3).mount_as_scoped().await;
+    // Changed for Dirac: a message in plaintext goes once; the queue decides again.
+    let scoped_faulty_send = server.mock_room_send().error500().expect(1).mount_as_scoped().await;
 
     // Send two messages without mocking the server response. It will respond
     // with a 500, resulting in a failed-to-send state.

@@ -2948,17 +2948,20 @@ impl Room {
             if encrypted_state_events {
                 content = content.with_encrypted_state();
             }
-            // Changed for Dirac: nothing goes out in plaintext from here on
-            // until the homeserver confirms the encryption, and a failed write
-            // that may have been taken keeps it so.
-            let writing = self
-                .client
-                .begin_encryption_write(
-                    self.room_id(),
-                    serde_json::to_value(&content).map_err(crate::StoreError::Json)?,
-                )
-                .await?;
-            match self.send_state_event(content).await {
+            // Changed for Dirac: nothing goes out in plaintext from here on,
+            // and the write is kept with that until it is known to have
+            // arrived (see `Client::begin_encryption_write`).
+            let content = serde_json::to_value(&content).map_err(crate::StoreError::Json)?;
+            let writing =
+                self.client.begin_encryption_write(self.room_id(), content.clone()).await?;
+            // Sent once: one that may not have arrived is finished by
+            // `Room::finish_encryption_write`, never repeated blindly.
+            let config = self.client.request_config().no_replay();
+            match self
+                .send_state_event_raw("m.room.encryption", "", content)
+                .with_request_config(config)
+                .await
+            {
                 Ok(_) => writing.succeeded().await,
                 Err(error) => {
                     writing.failed(&error).await;
@@ -7343,6 +7346,63 @@ mod tests {
         assert!(matches!(
             room.encryption_state_for_sending().await,
             Err(Error::EncryptionHeld(crate::EncryptionHold::Refused))
+        ));
+    }
+
+    // Changed for Dirac: writes of one room's encryption go one at a time,
+    // and how one ends never lifts the room's requirement: a refusal that
+    // comes after a write was taken, or after another write began, leaves
+    // the room required to be encrypted, and three writes with the same
+    // content at once end with none left on its way.
+    #[async_test]
+    async fn test_overlapping_encryption_writes_never_lift_the_requirement() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+        // A refusal, as the homeserver answers it.
+        let refused = {
+            let _refusing =
+                server
+                    .mock_set_room_state_encryption()
+                    .respond_with(ResponseTemplate::new(403).set_body_json(
+                        serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "no" }),
+                    ))
+                    .mount_as_scoped()
+                    .await;
+            room.send_state_event_raw("m.room.encryption", "", content.clone())
+                .with_request_config(RequestConfig::new().no_replay())
+                .await
+                .unwrap_err()
+        };
+        assert!(crate::encryption_write_refused(&refused));
+
+        let first = client.begin_encryption_write(room.room_id(), content.clone()).await.unwrap();
+        let second = {
+            let client = client.clone();
+            let room_id = room.room_id().to_owned();
+            let content = content.clone();
+            tokio::spawn(async move { client.begin_encryption_write(&room_id, content).await })
+        };
+        let third = {
+            let client = client.clone();
+            let room_id = room.room_id().to_owned();
+            let content = content.clone();
+            tokio::spawn(async move { client.begin_encryption_write(&room_id, content).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!second.is_finished() && !third.is_finished(), "the writes did not take turns");
+        first.succeeded().await;
+        second.await.unwrap().unwrap().failed(&refused).await;
+        assert!(client.requires_room_encryption(room.room_id()));
+        third.await.unwrap().unwrap().succeeded().await;
+        assert!(client.rooms_with_encryption_writes().await.unwrap().is_empty());
+        let protection = client.room_protection(room.room_id()).await.unwrap();
+        assert!(protection.required && !protection.refused && protection.pending.is_none());
+        assert!(matches!(
+            room.encryption_state_for_sending().await,
+            Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))
         ));
     }
 
