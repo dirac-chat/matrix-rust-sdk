@@ -118,6 +118,11 @@ pub struct Room {
 }
 
 impl Room {
+    /// Changed for Dirac: see `SaveLockedStateStore::room_state_epoch()`.
+    pub fn state_epoch(&self) -> u64 {
+        self.store.room_state_epoch(self.room_id())
+    }
+
     pub(crate) fn new(
         own_user_id: &UserId,
         store: SaveLockedStateStore,

@@ -3266,6 +3266,15 @@ impl Room {
         self.enable_encryption_inner(true).await
     }
 
+    /// Changed for Dirac, for tests: whether the next encrypted event of this
+    /// room goes out on the last check's result, without reading or asking
+    /// about the members and their devices again.
+    #[cfg(all(feature = "e2e-encryption", feature = "testing"))]
+    #[doc(hidden)]
+    pub async fn encryption_ready_unchanged(&self) -> bool {
+        futures::encryption_ready_unchanged(self).await
+    }
+
     /// Changed for Dirac: gets an encrypted room ready for the next message,
     /// as sending one does first: its members loaded if they are not known,
     /// the devices of members whose devices are not known or out of date
@@ -3274,10 +3283,14 @@ impl Room {
     ///
     /// In a room with many devices that takes seconds; done while the user
     /// writes, the message goes out without that wait. The message's own send
-    /// still does all of this again when it runs (after a preparation still
-    /// running), so a device that appeared since gets the key, and a member
-    /// who left or a device that was deleted makes the key change, as without
-    /// a preparation.
+    /// waits for a preparation still running, then uses its result if nothing
+    /// it went by changed since: the room's members, history visibility and
+    /// encryption, what is known of the members' devices and identities (a
+    /// sync that says a user's devices changed marks them out of date), and
+    /// a member list kept complete by every sync since. Anything that changed
+    /// makes the send do all of this again, so a device that appeared since
+    /// gets the key, and a member who left or a device that was deleted makes
+    /// the key change, as without a preparation.
     ///
     /// Only for a room joined and known to be encrypted from what this client
     /// already has: anything else returns `false` at once, asks the

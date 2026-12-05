@@ -750,6 +750,25 @@ impl OlmMachine {
         self.inner.identity_manager.build_tracked_key_query(users).await
     }
 
+    /// Changed for Dirac: a number that moves on with any change of what is
+    /// known of users' devices and identities, see
+    /// `CryptoStoreWrapper::recipients_epoch()`.
+    pub fn recipients_epoch(&self) -> u64 {
+        self.inner.store.crypto_store().recipients_epoch()
+    }
+
+    /// Changed for Dirac: the id of the room's current room key, if the next
+    /// message can be encrypted with it as it is: shared, not expired, not
+    /// invalidated.
+    pub async fn usable_room_key(&self, room_id: &RoomId) -> Option<String> {
+        let session = self.inner.group_session_manager.outbound_session(room_id).await?;
+        (session.shared()
+            && session.reached_all()
+            && !session.expired()
+            && !session.invalidated())
+            .then(|| session.session_id().to_owned())
+    }
+
     /// Changed for Dirac: waits, for at most `timeout`, until no
     /// `/keys/query` request in flight asks about any of `users`.
     pub async fn wait_for_key_queries_about(&self, users: &[&UserId], timeout: Duration) {

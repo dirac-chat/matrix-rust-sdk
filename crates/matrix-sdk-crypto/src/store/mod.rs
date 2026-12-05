@@ -281,6 +281,10 @@ impl SyncedKeyQueryManager<'_> {
                 }
             }
         }
+        // Changed for Dirac: see `CryptoStoreWrapper::recipients_epoch()`.
+        if !store_updates.is_empty() {
+            self.cache.store.note_recipients_change();
+        }
 
         self.cache.store.save_tracked_users(&store_updates).await
     }
@@ -306,6 +310,10 @@ impl SyncedKeyQueryManager<'_> {
                     store_updates.push((user_id, true));
                 }
             }
+        }
+        // Changed for Dirac: see `CryptoStoreWrapper::recipients_epoch()`.
+        if !store_updates.is_empty() {
+            self.cache.store.note_recipients_change();
         }
 
         self.cache.store.save_tracked_users(&store_updates).await
@@ -369,6 +377,8 @@ impl SyncedKeyQueryManager<'_> {
     pub async fn mark_user_as_changed(&self, user: &UserId) -> Result<()> {
         self.manager.users_for_key_query.lock().await.insert_user(user);
         self.cache.tracked_users.write().insert(user.to_owned());
+        // Changed for Dirac: see `CryptoStoreWrapper::recipients_epoch()`.
+        self.cache.store.note_recipients_change();
 
         self.cache.store.save_tracked_users(&[(user, true)]).await
     }

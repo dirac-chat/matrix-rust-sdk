@@ -369,6 +369,15 @@ impl MatrixMockServer {
         switch
     }
 
+    /// Changed for Dirac: forget the keys of one device, as a homeserver does
+    /// when the device is deleted. Other clients learn of it on their next
+    /// sync that says the user's devices changed.
+    pub fn delete_device_keys(&self, user_id: &UserId, device_id: &DeviceId) {
+        if let Some(devices) = self.keys.lock().unwrap().device.get_mut(user_id) {
+            devices.remove(device_id.as_str());
+        }
+    }
+
     /// Changed for Dirac: answer `/keys/query` with the keys the server has
     /// now, as long as the switch lives, as a homeserver that is slow to serve
     /// the keys it is given.

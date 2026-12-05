@@ -897,6 +897,22 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
 
+    let olm = room.client.olm_machine().await.clone();
+    let olm = olm.as_ref().expect("Olm machine wasn't started");
+
+    // Changed for Dirac: when nothing the last check went by has changed
+    // since (see `KeyStamp`), its result stands: the room key it shared is
+    // the one to use, and the members, their devices and the room are
+    // neither read nor asked about again. Anything that changed makes the
+    // whole check run again.
+    let stamp = room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
+    if let Some(stamp) = stamp
+        && stamp.stands(room, olm).await
+    {
+        room.client.locks().room_key_stamps.lock().unwrap().insert(room.room_id().to_owned(), stamp);
+        return Ok(());
+    }
+
     if !room.are_members_synced() {
         room.sync_members().await?;
     }
@@ -908,7 +924,58 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // query their keys ever.
     room.query_keys_for_untracked_or_dirty_users().await?;
 
+    // Changed for Dirac: what the recipients are collected from, as it is
+    // before they are; a change while they are invalidates the stamp.
+    let before = (room.state_epoch(), olm.recipients_epoch(), room.are_members_synced());
+
     room.preshare_room_key().await?;
 
+    if before == (room.state_epoch(), olm.recipients_epoch(), true)
+        && let Some(session_id) = olm.usable_room_key(room.room_id()).await
+    {
+        room.client.locks().room_key_stamps.lock().unwrap().insert(
+            room.room_id().to_owned(),
+            KeyStamp { state_epoch: before.0, recipients_epoch: before.1, session_id },
+        );
+    }
+
     Ok(())
+}
+
+/// Changed for Dirac: what a check of a room before an encrypted event went
+/// by, see `ensure_room_encryption_ready()`: the room's members, history
+/// visibility and encryption state (`Room::state_epoch()`), what was known
+/// of their devices and identities (`OlmMachine::recipients_epoch()`), and
+/// the room key it left shared. The room's member list must also still be
+/// complete (no gap in the sync since it was loaded).
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug)]
+pub(crate) struct KeyStamp {
+    state_epoch: u64,
+    recipients_epoch: u64,
+    session_id: String,
+}
+
+#[cfg(feature = "e2e-encryption")]
+impl KeyStamp {
+    /// Whether nothing the check went by changed since.
+    pub(crate) async fn stands(&self, room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine) -> bool {
+        room.are_members_synced()
+            && self.state_epoch == room.state_epoch()
+            && self.recipients_epoch == olm.recipients_epoch()
+            && olm.usable_room_key(room.room_id()).await.as_deref() == Some(&*self.session_id)
+    }
+}
+
+/// Changed for Dirac, for tests: whether the next encrypted event of the room
+/// can go out on the last check's result, without checking again.
+#[cfg(all(feature = "e2e-encryption", feature = "testing"))]
+pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
+    let olm = room.client.olm_machine().await.clone();
+    let Some(olm) = olm.as_ref() else { return false };
+    let stamp = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
+    match stamp {
+        Some(stamp) => stamp.stands(room, olm).await,
+        None => false,
+    }
 }

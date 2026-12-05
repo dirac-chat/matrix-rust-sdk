@@ -217,6 +217,10 @@ pub struct OutboundGroupSession {
     /// last share of this session, while this client runs (not kept in the
     /// store), see [`OutboundGroupSession::members_left`].
     members: Arc<StdRwLock<Option<BTreeSet<OwnedUserId>>>>,
+    /// Changed for Dirac: whether the last share of this session, while this
+    /// client runs, reached every device it was meant for (none lacked an
+    /// Olm session), see [`OutboundGroupSession::reached_all`].
+    reached_all: Arc<AtomicBool>,
 }
 
 /// A a map of userid/device it to a `ShareInfo`.
@@ -397,6 +401,7 @@ impl OutboundGroupSession {
             shared_with_set: Default::default(),
             to_share_with_set: Default::default(),
             members: Default::default(),
+            reached_all: Default::default(),
         })
     }
 
@@ -404,6 +409,20 @@ impl OutboundGroupSession {
     /// a share of this session.
     pub(crate) fn note_members(&self, members: BTreeSet<OwnedUserId>) {
         *self.members.write() = Some(members);
+    }
+
+    /// Changed for Dirac: notes whether a share of this session reached
+    /// every device it was meant for.
+    pub(crate) fn note_reached_all(&self, reached_all: bool) {
+        self.reached_all.store(reached_all, Ordering::SeqCst);
+    }
+
+    /// Changed for Dirac: whether the last share of this session, while this
+    /// client runs, reached every device it was meant for. False when a
+    /// device lacked an Olm session (a later share tries it again), and
+    /// before any share since this client loaded the session.
+    pub(crate) fn reached_all(&self) -> bool {
+        self.reached_all.load(Ordering::SeqCst)
     }
 
     /// Changed for Dirac: whether one of the room's members as of the last
@@ -855,6 +874,7 @@ impl OutboundGroupSession {
             shared_with_set: Arc::new(StdRwLock::new(pickle.shared_with_set)),
             to_share_with_set: Arc::new(StdRwLock::new(pickle.requests)),
             members: Default::default(),
+            reached_all: Default::default(),
         })
     }
 

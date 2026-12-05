@@ -1740,6 +1740,8 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
 pub struct SaveLockedStateStore<T = Arc<DynStateStore>> {
     store: T,
     lock: Arc<Mutex<()>>,
+    /// Changed for Dirac: see [`SaveLockedStateStore::room_state_epoch`].
+    state_epochs: Arc<std::sync::Mutex<HashMap<OwnedRoomId, u64>>>,
 }
 
 /// An error type that represents a scenario where a [`MutexGuard`] provided to
@@ -1758,7 +1760,47 @@ impl From<IncorrectMutexGuardError> for StoreError {
 impl<T> SaveLockedStateStore<T> {
     /// Creates a new [`SaveLockedStateStore`] with the provided store.
     pub fn new(store: T) -> Self {
-        Self { store, lock: Arc::new(Mutex::new(())) }
+        Self { store, lock: Arc::new(Mutex::new(())), state_epochs: Default::default() }
+    }
+
+    /// Changed for Dirac: a number that changes, after it is saved, with any
+    /// change to the room's members, history visibility or encryption
+    /// state. A room key prepared for the room goes by the members as they
+    /// were at one value; at another, the members are looked at again.
+    pub fn room_state_epoch(&self, room_id: &RoomId) -> u64 {
+        self.state_epochs.lock().unwrap().get(room_id).copied().unwrap_or_default()
+    }
+
+    /// Changed for Dirac: moves on the epoch of each room `changes` touched
+    /// as [`SaveLockedStateStore::room_state_epoch`] says, once they are
+    /// saved.
+    fn note_saved(&self, changes: &StateChanges) {
+        let relevant = |event_type: &StateEventType| {
+            matches!(
+                event_type,
+                StateEventType::RoomMember
+                    | StateEventType::RoomHistoryVisibility
+                    | StateEventType::RoomEncryption
+            )
+        };
+        let mut epochs = self.state_epochs.lock().unwrap();
+        let touched = changes
+            .state
+            .iter()
+            .filter(|(_, events)| events.keys().any(relevant))
+            .map(|(room_id, _)| room_id)
+            .chain(
+                changes
+                    .stripped_state
+                    .iter()
+                    .filter(|(_, events)| events.keys().any(relevant))
+                    .map(|(room_id, _)| room_id),
+            )
+            .chain(changes.members_to_remove.keys())
+            .chain(changes.stripped_state_to_remove.iter());
+        for room_id in touched {
+            *epochs.entry(room_id.clone()).or_default() += 1;
+        }
     }
 
     /// Returns a reference to the underlying [`Mutex`] used to synchronize
@@ -1780,7 +1822,9 @@ impl<T: StateStore> SaveLockedStateStore<T> {
         if !std::ptr::eq(MutexGuard::mutex(guard), self.lock()) {
             Err(IncorrectMutexGuardError.into())
         } else {
-            self.store.save_changes(changes).await.map_err(Into::into)
+            self.store.save_changes(changes).await.map_err(Into::into)?;
+            self.note_saved(changes);
+            Ok(())
         }
     }
 
@@ -1826,7 +1870,9 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
 
     async fn save_changes(&self, changes: &StateChanges) -> Result<(), Self::Error> {
         let _guard = self.lock.lock().await;
-        self.store.save_changes(changes).await
+        self.store.save_changes(changes).await?;
+        self.note_saved(changes);
+        Ok(())
     }
 
     async fn get_presence_event(

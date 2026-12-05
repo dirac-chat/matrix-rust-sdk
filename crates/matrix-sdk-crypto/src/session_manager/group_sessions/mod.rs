@@ -791,6 +791,7 @@ impl GroupSessionManager {
         // Instead they get returned by the method.
         let unable_to_encrypt_devices =
             self.encrypt_for_devices(devices, &outbound, &mut changes).await?;
+        outbound.note_reached_all(unable_to_encrypt_devices.is_empty());
 
         // Merge the withheld recipients.
         withheld_devices.extend(unable_to_encrypt_devices);

@@ -193,9 +193,11 @@ async fn test_a_device_that_appears_after_preparing_gets_the_key() {
     assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
     assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
 
+    assert!(room.encryption_ready_unchanged().await);
     let _second = server
         .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
         .await;
+    assert!(!room.encryption_ready_unchanged().await, "Bob's devices changed");
 
     room.send(RoomMessageEventContent::text_plain("welcome, phone"))
         .await
@@ -247,6 +249,7 @@ async fn test_a_member_who_left_after_preparing_does_not_get_the_key() {
             );
         })
         .await;
+    assert!(!room.encryption_ready_unchanged().await, "the members changed");
 
     room.send(RoomMessageEventContent::text_plain("just us now"))
         .await
@@ -458,4 +461,129 @@ async fn test_querying_the_member_devices_shares_nothing() {
         *shares.lock().unwrap(),
         vec![devices(&[(bob_id, "BOBDEVICE"), (dan_id, "DANDEVICE")])]
     );
+}
+
+/// The requests the homeserver received to learn or reach the room's
+/// devices: member lists, key queries and claims, and to-device messages.
+async fn recipient_requests(server: &MatrixMockServer) -> Vec<String> {
+    server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .filter(|path| {
+            path.ends_with("/members")
+                || path.ends_with("/keys/query")
+                || path.ends_with("/keys/claim")
+                || path.contains("/sendToDevice/")
+        })
+        .collect()
+}
+
+/// When nothing changed since the preparation, the message uses what the
+/// preparation found: it asks the homeserver nothing about the members or
+/// their devices, and shares nothing.
+#[async_test]
+async fn test_a_message_after_preparing_asks_the_homeserver_nothing() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (_alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert!(room.encryption_ready_unchanged().await, "the message can go on the preparation");
+    let before = recipient_requests(&server).await;
+
+    room.send(RoomMessageEventContent::text_plain("first"))
+        .await
+        .expect("the message should be sent");
+    room.send(RoomMessageEventContent::text_plain("second"))
+        .await
+        .expect("the message should be sent");
+    assert_eq!(recipient_requests(&server).await, before, "nothing asked after the preparation");
+    assert!(room.encryption_ready_unchanged().await);
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+    assert_eq!(messages.lock().unwrap().len(), 2);
+}
+
+/// A device deleted between the preparation and the message does not get the
+/// key of the message: its user's devices are asked for again, and a new key
+/// goes to the devices still there.
+#[async_test]
+async fn test_a_device_deleted_after_preparing_does_not_get_the_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let _phone = server
+        .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
+        .await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(
+        *shares.lock().unwrap(),
+        vec![devices(&[(bob_id, "BOBDEVICE"), (bob_id, "BOBPHONE")])]
+    );
+
+    server.delete_device_keys(bob_id, device_id!("BOBPHONE"));
+    server.mock_sync().ok_and_run(&alice, |builder| {
+        builder.add_change_device(bob_id);
+    }).await;
+    assert!(!room.encryption_ready_unchanged().await, "Bob's devices changed");
+
+    room.send(RoomMessageEventContent::text_plain("phone gone"))
+        .await
+        .expect("the message should be sent");
+    let shares = shares.lock().unwrap().clone();
+    assert_eq!(shares.len(), 2, "{shares:?}");
+    assert_eq!(shares[1], devices(&[(bob_id, "BOBDEVICE")]), "a new key, not for the phone");
+    assert!(
+        alice.encryption().get_device(bob_id, device_id!("BOBPHONE")).await.unwrap().is_none(),
+        "the deleted device is forgotten"
+    );
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// A member who joins between the preparation and the message gets the key
+/// with the message, and nobody else is asked about again.
+#[async_test]
+async fn test_a_member_who_joined_after_preparing_gets_the_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let carl_device = carl.device_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(carl_id.clone()).sender(&*carl_id)),
+            );
+        })
+        .await;
+    assert!(!room.encryption_ready_unchanged().await, "the members changed");
+
+    room.send(RoomMessageEventContent::text_plain("welcome, Carl"))
+        .await
+        .expect("the message should be sent");
+    let shares = shares.lock().unwrap().clone();
+    assert_eq!(shares.len(), 2, "{shares:?}");
+    assert_eq!(shares[1], devices(&[(&carl_id, carl_device.as_str())]), "only Carl gets the key");
+    assert_eq!(messages.lock().unwrap().len(), 1);
 }

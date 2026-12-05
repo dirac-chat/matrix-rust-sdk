@@ -73,6 +73,8 @@ pub(crate) struct CryptoStoreWrapper {
     /// Changed for Dirac: how many uploads of new identity keys await their
     /// answer, see [`CryptoStoreWrapper::reset_epoch()`].
     identity_uploads: std::sync::atomic::AtomicU64,
+    /// Changed for Dirac: see [`CryptoStoreWrapper::recipients_epoch()`].
+    recipients_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -87,6 +89,20 @@ pub const IDENTITIES_BROADCASTER_CAPACITY: usize = 20;
 pub const HISTORIC_ROOM_KEY_BUNDLES_BROADCASTER_CAPACITY: usize = 10;
 
 impl CryptoStoreWrapper {
+    /// Changed for Dirac: a number that moves on, once it is in effect, with
+    /// any change of what is known of users' devices and identities: a
+    /// device or an identity saved, a user newly tracked, or a user's
+    /// devices said to have changed. What a room key was shared for at one
+    /// value is looked at again at another.
+    pub(crate) fn recipients_epoch(&self) -> u64 {
+        self.recipients_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Changed for Dirac: see [`CryptoStoreWrapper::recipients_epoch()`].
+    pub(crate) fn note_recipients_change(&self) {
+        self.recipients_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn new(user_id: &UserId, device_id: &DeviceId, store: impl IntoCryptoStore) -> Self {
         let room_keys_received_sender = broadcast::Sender::new(ROOM_KEYS_RECEIVED_CAPACITY);
         let room_keys_withheld_received_sender =
@@ -114,6 +130,7 @@ impl CryptoStoreWrapper {
             archive_clock_offset: Default::default(),
             reset_epoch: Default::default(),
             identity_uploads: Default::default(),
+            recipients_epoch: Default::default(),
         }
     }
 
@@ -258,7 +275,11 @@ impl CryptoStoreWrapper {
             }
         }
 
+        let recipients_changed = !devices.is_empty() || !identities.is_empty();
         self.store.save_changes(changes).await?;
+        if recipients_changed {
+            self.note_recipients_change();
+        }
 
         // If we updated our own public identity, log it for debugging purposes
         if tracing::level_enabled!(tracing::Level::DEBUG) {

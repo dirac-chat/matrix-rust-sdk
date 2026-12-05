@@ -306,6 +306,11 @@ pub(crate) struct ClientLocks {
     #[cfg(feature = "e2e-encryption")]
     pub(crate) room_encryption_ready_locks: StdMutex<BTreeMap<OwnedRoomId, Arc<Mutex<()>>>>,
 
+    /// Changed for Dirac: what the last check of each room before an
+    /// encrypted event went by, see `room::futures::KeyStamp`.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) room_key_stamps: StdMutex<BTreeMap<OwnedRoomId, crate::room::futures::KeyStamp>>,
+
     /// Lock making sure we're only doing one key claim request at a time.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) key_claim_lock: Mutex<()>,
