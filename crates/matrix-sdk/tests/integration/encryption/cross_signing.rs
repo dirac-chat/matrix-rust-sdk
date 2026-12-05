@@ -2007,6 +2007,50 @@ async fn test_setup_asked_for_the_password_uploads_the_same_keys() {
     assert!(holds_its_identity(&client).await);
 }
 
+/// The first identity's upload goes out and its answer is lost: a gateway
+/// answers in place of the homeserver. Started again, the device asks for
+/// its keys, and the homeserver serves none; the setup that runs on its own
+/// at the start does not upload the keys again: only an answer to the
+/// homeserver's question, or the user's own setup, sends them. Once the
+/// homeserver serves them, they are put in use without another upload.
+#[async_test]
+async fn test_unanswered_setup_is_not_uploaded_again_on_its_own() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = alice_on_disk(&server, dir.path()).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+
+    {
+        let unreachable = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(unreachable.matcher())
+            .respond_with(ResponseTemplate::new(502))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+    }
+    assert_eq!(attempt(&client).await, Some(AttemptState::Dispatched));
+    let sent = uploaded_master_key(key_uploads(&server).await.last().unwrap());
+    assert_eq!(key_uploads(&server).await.len(), 1);
+    drop(client);
+
+    // Started again: the homeserver serves no identity of ours.
+    let client = alice_on_disk(&server, dir.path()).await;
+    client.encryption().bootstrap_cross_signing_if_needed(None).await.unwrap();
+    assert_eq!(key_uploads(&server).await.len(), 1, "nothing goes out on its own");
+    assert_eq!(attempt(&client).await, Some(AttemptState::Dispatched));
+    assert_eq!(in_use(&client).await, None);
+
+    // The user's own setup sends the same keys, as the same attempt.
+    client.encryption().bootstrap_cross_signing(None).await.unwrap();
+    assert_eq!(uploads_of(&server, &sent).await, 2);
+    assert_eq!(in_use(&client).await, Some(sent));
+    assert!(holds_its_identity(&client).await);
+}
+
 /// This device resets the identity, and an outdated answer serving the old
 /// one sets the new one aside. Another device resets the identity next: its
 /// answer retires the set-aside identity too, which was in use here until

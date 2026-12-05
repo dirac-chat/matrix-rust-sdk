@@ -946,23 +946,31 @@ impl OlmMachine {
     ///
     /// With an installed identity, it is archived as in use and uploaded
     /// again, as upstream does, and no handle is returned.
+    ///
+    /// `None` when the open attempt whose keys were to go out again was
+    /// closed meanwhile, as when the user gave up on it: nothing is to be
+    /// uploaded then, neither its keys nor new ones.
     pub async fn bootstrap_cross_signing_uploading_first(
         &self,
     ) -> Result<
-        (Option<UncommittedCrossSigningReset>, CrossSigningBootstrapRequests),
+        Option<(Option<UncommittedCrossSigningReset>, CrossSigningBootstrapRequests)>,
         BootstrapCrossSigningError,
     > {
         let identity = self.own_identity_copy().await?;
 
         let (handle, mut requests) = if identity.is_empty().await {
-            let handle = match kept::open_attempt_identity(&self.inner.store).await? {
+            let handle = match self.open_attempt_handle().await? {
                 Some(open) => {
                     info!("Uploading the keys of the open attempt again");
-                    self.uncommitted_reset_of(open).await?
+                    open
                 }
                 None => self.reset_cross_signing().await?,
             };
-            handle.keep().await?;
+            // The open attempt's keys go out again only while it is still
+            // that same attempt, decided under the archive's lock.
+            if handle.keep().await?.is_none() {
+                return Ok(None);
+            }
             let requests = CrossSigningBootstrapRequests {
                 upload_signing_keys_req: handle.upload_signing_keys_req().clone(),
                 upload_keys_req: None,
@@ -985,7 +993,23 @@ impl OlmMachine {
         requests.upload_keys_req =
             self.upload_device_keys().await?.map(|(_, request)| OutgoingRequest::from(request));
 
-        Ok((handle, requests))
+        Ok(Some((handle, requests)))
+    }
+
+    /// Changed for Dirac: a handle on uploading the keys of the open attempt
+    /// again, bound to that attempt by its number: once it is closed, the
+    /// handle's [`UncommittedCrossSigningReset::keep()`] says so, and its
+    /// keys are not recorded as a new attempt. None if no attempt is open.
+    pub(crate) async fn open_attempt_handle(
+        &self,
+    ) -> Result<Option<UncommittedCrossSigningReset>, BootstrapCrossSigningError> {
+        let Some((identity, generation)) = kept::open_attempt_identity(&self.inner.store).await?
+        else {
+            return Ok(None);
+        };
+        let handle = self.uncommitted_reset_of(identity).await?;
+        *handle.attempt.lock().unwrap() = Some(generation);
+        Ok(Some(handle))
     }
 
     /// Changed for Dirac: a handle on uploading `identity`, made earlier, as
@@ -1197,6 +1221,22 @@ impl OlmMachine {
         signs_for_served_identity(&self.inner.store).await
     }
 
+    /// Changed for Dirac: whether the signatures that `request` carries for
+    /// our account may go out now: each is made by this device's own key, or
+    /// by a cross-signing key of the identity installed now, which the
+    /// homeserver serves as ours with that key in the same place. Checked
+    /// just before a request goes out: one made by keys that stopped being
+    /// ours since, as when a reset installed another identity while it
+    /// waited, is not to be sent, see `identities::kept`. Unlike
+    /// [`OlmMachine::signs_for_served_identity()`], this binds the request
+    /// to the keys that made it, not to whichever identity is installed.
+    pub async fn signed_by_served_identity(
+        &self,
+        request: &UploadSignaturesRequest,
+    ) -> Result<bool, CryptoStoreError> {
+        signed_by_served_identity(&self.inner.store, request).await
+    }
+
     /// Changed for Dirac: the request that uploads the signatures of the
     /// identity a reset committed, if the homeserver may not have them yet.
     ///
@@ -1204,9 +1244,12 @@ impl OlmMachine {
     /// before the reset is committed, and
     /// [`OlmMachine::reset_signatures_uploaded()`] once they went out. Owed
     /// signatures of an identity that is not ours anymore are forgotten.
+    ///
+    /// Returned with the master key, unpadded base64, of the identity that
+    /// owes them, which [`OlmMachine::reset_signatures_uploaded()`] is given.
     pub async fn owed_reset_signatures(
         &self,
-    ) -> Result<Option<UploadSignaturesRequest>, CryptoStoreError> {
+    ) -> Result<Option<(String, UploadSignaturesRequest)>, CryptoStoreError> {
         let Some(owed) = self.inner.store.get_custom_value(kept::SIGNATURES_OWED).await? else {
             return Ok(None);
         };
@@ -1218,10 +1261,10 @@ impl OlmMachine {
             .and_then(|key| key.get_first_key())
             .map(|key| key.to_base64());
 
-        if own.as_deref().map(str::as_bytes) == Some(owed.as_slice()) {
+        if let Some(own) = own.filter(|own| own.as_bytes() == owed.as_slice()) {
             let account = self.inner.store.static_account();
             match identity.sign_account(account).await {
-                Ok(request) => Ok(Some(request)),
+                Ok(request) => Ok(Some((own, request))),
                 Err(error) => {
                     warn!("Couldn't sign this device again for a reset: {error:?}");
                     Ok(None)
@@ -1232,17 +1275,22 @@ impl OlmMachine {
             // signatures stay owed until then.
             let owed_key = String::from_utf8_lossy(&owed).into_owned();
             if !kept::contains(&self.inner.store, &owed_key).await? {
-                self.inner.store.remove_custom_value(kept::SIGNATURES_OWED).await?;
+                kept::signatures_paid(&self.inner.store, &owed_key).await?;
             }
             Ok(None)
         }
     }
 
-    /// Changed for Dirac: note that the signatures
-    /// [`OlmMachine::owed_reset_signatures()`] returns went out, or that the
-    /// homeserver refused them.
-    pub async fn reset_signatures_uploaded(&self) -> Result<(), CryptoStoreError> {
-        self.inner.store.remove_custom_value(kept::SIGNATURES_OWED).await
+    /// Changed for Dirac: note that the signatures of the identity with the
+    /// master key `master_key`, unpadded base64, which
+    /// [`OlmMachine::owed_reset_signatures()`] returned, went out, or that
+    /// the homeserver refused them. Signatures noted as owed by another
+    /// identity meanwhile stay owed.
+    pub async fn reset_signatures_uploaded(
+        &self,
+        master_key: &str,
+    ) -> Result<(), CryptoStoreError> {
+        kept::signatures_paid(&self.inner.store, master_key).await
     }
 
     /// Upload the device keys for this [`OlmMachine`].
@@ -3907,6 +3955,48 @@ pub(crate) async fn signs_for_served_identity(store: &Store) -> Result<bool, Cry
         .and_then(|key| key.get_first_key())
         .map(|key| key.to_base64());
     Ok(installed.as_deref() == Some(served.as_str()))
+}
+
+/// Changed for Dirac: see [`OlmMachine::signed_by_served_identity()`].
+pub(crate) async fn signed_by_served_identity(
+    store: &Store,
+    request: &UploadSignaturesRequest,
+) -> Result<bool, CryptoStoreError> {
+    let user_id = store.user_id();
+    let device_id = store.device_id();
+    let installed = kept::Parts::of(&*store.private_identity().lock().await).await;
+    let served = store
+        .get_identity(user_id)
+        .await?
+        .and_then(|identity| identity.own())
+        .map(|identity| kept::Parts::served(&identity));
+    if let Some(served) = &served
+        && installed.master() != served.master()
+    {
+        return Ok(false);
+    }
+    for signed in request.signed_keys.values() {
+        for (_, raw) in signed.iter() {
+            let value: Value = serde_json::from_str(raw.get())?;
+            let Some(signatures) = value
+                .get("signatures")
+                .and_then(|signatures| signatures.get(user_id.as_str()))
+                .and_then(Value::as_object)
+            else {
+                continue;
+            };
+            for key_id in signatures.keys() {
+                let Some(key) = key_id.strip_prefix("ed25519:") else { return Ok(false) };
+                if key == device_id.as_str() {
+                    continue;
+                }
+                if !installed.holds_served(served.as_ref(), key) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// A handle to a cross-signing reset that has not yet been committed.

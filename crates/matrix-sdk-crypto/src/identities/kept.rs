@@ -305,6 +305,18 @@ impl Parts {
     pub(crate) fn master(&self) -> Option<&str> {
         self.master.as_deref()
     }
+
+    /// Whether `key`, unpadded base64, is one of these private keys, and the
+    /// `served` identity, if one is served, has it in the same place.
+    pub(crate) fn holds_served(&self, served: Option<&Parts>, key: &str) -> bool {
+        let held = |own: &Option<String>, theirs: Option<&Option<String>>| {
+            own.as_deref() == Some(key)
+                && theirs.is_none_or(|theirs| theirs.as_deref() == Some(key))
+        };
+        held(&self.master, served.map(|served| &served.master))
+            || held(&self.self_signing, served.map(|served| &served.self_signing))
+            || held(&self.user_signing, served.map(|served| &served.user_signing))
+    }
 }
 
 /// What an answer decided, see [`decide()`].
@@ -585,13 +597,16 @@ pub(crate) async fn begin_attempt(
     Ok(Some(generation))
 }
 
-/// The keys of the open attempt, to upload again: a setup asked for the
-/// homeserver's question goes on with the keys whose upload may have gone
-/// out, rather than making new ones. None if no attempt is open, or its
-/// keys cannot be read.
+/// The keys of the open attempt and its number, to upload again: a setup
+/// asked for the homeserver's question goes on with the keys whose upload
+/// may have gone out, rather than making new ones. The number binds the
+/// upload to this attempt: once it is closed, by the user giving up or by
+/// anything else, its keys are not recorded again as a new attempt, see
+/// [`begin_attempt()`]. None if no attempt is open, or its keys cannot be
+/// read.
 pub(crate) async fn open_attempt_identity(
     store: &Store,
-) -> Result<Option<PrivateCrossSigningIdentity>, CryptoStoreError> {
+) -> Result<Option<(PrivateCrossSigningIdentity, u64)>, CryptoStoreError> {
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let mut archive = load(&wrapper).await?;
@@ -612,7 +627,8 @@ pub(crate) async fn open_attempt_identity(
         .iter()
         .zip(&all)
         .find(|(entry, parts)| entry.origin == own && **parts == attempt.expected)
-        .and_then(|(entry, _)| read(entry)))
+        .and_then(|(entry, _)| read(entry))
+        .map(|identity| (identity, attempt.generation)))
 }
 
 /// Closes the open attempt whose keys have the master key `master` for
@@ -1050,7 +1066,25 @@ pub(crate) async fn owe_signatures(
     store: &Store,
     master_key: &str,
 ) -> Result<(), CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
     store.set_custom_value(SIGNATURES_OWED, master_key.as_bytes().to_vec()).await
+}
+
+/// Note that the signatures the identity with the master key `master_key`
+/// owed are settled: the note is removed only if it is still that
+/// identity's, under the archive's lock, so that a debt noted for another
+/// identity meanwhile stays.
+pub(crate) async fn signatures_paid(
+    store: &Store,
+    master_key: &str,
+) -> Result<(), CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
+    if store.get_custom_value(SIGNATURES_OWED).await?.as_deref() == Some(master_key.as_bytes()) {
+        store.remove_custom_value(SIGNATURES_OWED).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1153,6 +1187,49 @@ mod tests {
         let served_other = other.to_public_identity().await.unwrap();
         assert!(matches!(decide(store, &served_other, &new).await.unwrap(), Decision::Clear));
         assert!(matches!(decide(store, &served_new, &empty).await.unwrap(), Decision::Clear));
+    }
+
+    /// The answer to one identity's owed signatures settles that identity's
+    /// debt only: a debt noted for another identity meanwhile stays.
+    #[async_test]
+    async fn test_only_the_identity_whose_signatures_went_out_is_settled() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        super::owe_signatures(store, "first").await.unwrap();
+        super::owe_signatures(store, "second").await.unwrap();
+
+        super::signatures_paid(store, "first").await.unwrap();
+        assert_eq!(
+            store.get_custom_value(super::SIGNATURES_OWED).await.unwrap().as_deref(),
+            Some(b"second".as_slice())
+        );
+        super::signatures_paid(store, "second").await.unwrap();
+        assert_eq!(store.get_custom_value(super::SIGNATURES_OWED).await.unwrap(), None);
+    }
+
+    /// The keys of an open attempt go out again only as that attempt: one
+    /// closed between reading them and recording their upload, as when the
+    /// user gives up on it meanwhile, is not opened again as a new attempt,
+    /// and nothing is to be uploaded.
+    #[async_test]
+    async fn test_an_attempt_closed_before_its_keys_go_out_again_stays_closed() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let (first, _) = machine.bootstrap_cross_signing_uploading_first().await.unwrap().unwrap();
+        let first = first.expect("an attempt for new keys");
+        let generation = machine.identity_archive_state().await.unwrap().generation;
+
+        let again = machine.open_attempt_handle().await.unwrap().expect("the open attempt");
+        assert_eq!(again.master_key(), first.master_key());
+        machine.cancel_identity_attempt().await.unwrap();
+
+        assert_eq!(again.keep().await.unwrap(), None, "a closed attempt is not reopened");
+        let state = machine.identity_archive_state().await.unwrap();
+        assert_eq!(state.generation, generation);
+        assert_eq!(
+            state.attempt,
+            Some(super::AttemptState::Ended { why: super::Ended::Cancelled })
+        );
+        assert!(machine.bootstrap_cross_signing_uploading_first().await.unwrap().is_some());
     }
 
     /// Keys the archive retired but that are still installed, as after an app

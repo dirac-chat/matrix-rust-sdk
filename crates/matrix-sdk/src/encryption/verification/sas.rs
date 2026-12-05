@@ -86,14 +86,10 @@ impl SasVerification {
             self.client.send_verification_request(request).await?;
         }
 
-        // Changed for Dirac: not once our keys stopped being the identity
-        // served, see `OlmMachine::signs_for_served_identity()`.
+        // Changed for Dirac: not once the keys that made them stopped being
+        // the identity served, see `Client::send_own_signatures()`.
         if let Some(s) = signature {
-            if self.client.signs_for_served_identity().await? {
-                self.client.send(s).await?;
-            } else {
-                tracing::warn!("Not sending signatures made by keys that no longer sign for us");
-            }
+            self.client.send_own_signatures(s).await?;
         }
 
         Ok(())
