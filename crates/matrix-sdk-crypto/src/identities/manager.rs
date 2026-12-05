@@ -124,6 +124,11 @@ pub(crate) struct IdentityManager {
     /// Changed for Dirac: see `IdentityManager::query_order()`.
     query_order: Arc<std::sync::Mutex<QueryOrder>>,
 
+    /// Changed for Dirac: woken when the answer to a request in flight has
+    /// been taken in, or the request failed, see
+    /// `IdentityManager::wait_for_queries_about()`.
+    query_answered: Arc<tokio::sync::Notify>,
+
     /// The current X.509 signature re-upload request, if any.
     ///
     /// We check whether we need to re-sign when
@@ -153,10 +158,18 @@ struct QueryOrder {
     /// The requests in flight that this manager built, with the sequence
     /// number of the last change of devices it knew of then, and whether
     /// the request was built out of band (`build_tracked_key_query()`).
-    in_flight: HashMap<OwnedTransactionId, (SequenceNumber, bool)>,
+    in_flight: HashMap<OwnedTransactionId, InFlight>,
     /// For each user, the sequence number of the newest request whose answer
     /// was taken in.
     taken: HashMap<OwnedUserId, SequenceNumber>,
+}
+
+/// Changed for Dirac: a `/keys/query` request in flight, see [`QueryOrder`].
+#[derive(Debug)]
+struct InFlight {
+    sequence_number: SequenceNumber,
+    out_of_band: bool,
+    users: BTreeSet<OwnedUserId>,
 }
 
 impl QueryOrder {
@@ -164,11 +177,32 @@ impl QueryOrder {
     /// is forgotten once there are more.
     const REMEMBERED: usize = 1024;
 
-    fn note(&mut self, request_id: &TransactionId, sequence_number: SequenceNumber, own: bool) {
+    fn note(
+        &mut self,
+        request_id: &TransactionId,
+        sequence_number: SequenceNumber,
+        out_of_band: bool,
+        request: &KeysQueryRequest,
+    ) {
         if self.in_flight.len() >= Self::REMEMBERED {
             self.in_flight.clear();
         }
-        self.in_flight.insert(request_id.to_owned(), (sequence_number, own));
+        let users = request.device_keys.keys().cloned().collect();
+        self.in_flight
+            .insert(request_id.to_owned(), InFlight { sequence_number, out_of_band, users });
+    }
+}
+
+/// Changed for Dirac: ends a request's time in flight when dropped, see
+/// `IdentityManager::query_ended()`.
+struct Answered<'a> {
+    manager: &'a IdentityManager,
+    request_id: &'a TransactionId,
+}
+
+impl Drop for Answered<'_> {
+    fn drop(&mut self) {
+        self.manager.query_ended(self.request_id);
     }
 }
 
@@ -192,6 +226,7 @@ impl IdentityManager {
             keys_query_request_details: keys_query_request_details.into(),
             own_queries: Default::default(),
             query_order: Default::default(),
+            query_answered: Default::default(),
             #[cfg(feature = "experimental-x509-identity-verification")]
             x509_signature_upload_request: Arc::new(Mutex::new(
                 X509SignatureUploadRequest::Unknown,
@@ -292,6 +327,9 @@ impl IdentityManager {
         // `CryptoStoreWrapper::lock_identity_writes()`.
         let wrapper = self.store.crypto_store();
         let writes = wrapper.lock_identity_writes().await;
+        // Changed for Dirac: whatever happens below, the request is no
+        // longer in flight once this returns.
+        let _answered = Answered { manager: self, request_id };
         // Changed for Dirac: see `IdentityManager::query_order()`.
         let (ordered, out_of_band) = self.query_order(request_id, response);
         let response = ordered.as_ref().unwrap_or(response);
@@ -1042,7 +1080,9 @@ impl IdentityManager {
         response: &KeysQueryResponse,
     ) -> (Option<KeysQueryResponse>, Option<SequenceNumber>) {
         let mut order = self.query_order.lock().unwrap();
-        let Some((sequence_number, out_of_band)) = order.in_flight.remove(request_id) else {
+        let Some((sequence_number, out_of_band)) =
+            order.in_flight.get(request_id).map(|f| (f.sequence_number, f.out_of_band))
+        else {
             return (None, None);
         };
         let answered: BTreeSet<OwnedUserId> = response
@@ -1091,8 +1131,42 @@ impl IdentityManager {
             self.key_query_manager.synced(&cache).await?.users_for_key_query().await.1
         };
         let (request_id, request) = self.build_key_query_for_users(users);
-        self.query_order.lock().unwrap().note(&request_id, sequence_number, true);
+        self.query_order.lock().unwrap().note(&request_id, sequence_number, true, &request);
         Ok((request_id, request))
+    }
+
+    /// Changed for Dirac: the request is no longer in flight: its answer was
+    /// taken in, or it failed.
+    pub(crate) fn query_ended(&self, request_id: &TransactionId) {
+        self.query_order.lock().unwrap().in_flight.remove(request_id);
+        self.query_answered.notify_waiters();
+    }
+
+    /// Changed for Dirac: waits, for at most `timeout`, until no request in
+    /// flight asks about any of `users`: a room about to be encrypted for
+    /// takes in the answer of the sync's request, or of another room's,
+    /// rather than asking about the same users again while that answer is
+    /// being taken in, which for hundreds of users took about a second.
+    pub(crate) async fn wait_for_queries_about(&self, users: &[&UserId], timeout: Duration) {
+        let wait = async {
+            loop {
+                let notified = self.query_answered.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                let pending = self
+                    .query_order
+                    .lock()
+                    .unwrap()
+                    .in_flight
+                    .values()
+                    .any(|request| users.iter().any(|user| request.users.contains(*user)));
+                if !pending {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        let _ = matrix_sdk_common::timeout::timeout(wait, timeout).await;
     }
 
     pub(crate) fn build_key_query_for_users<'a>(
@@ -1200,6 +1274,10 @@ impl IdentityManager {
             // for such users for a certain amount of time.
             let users = users.into_iter().filter(|u| !self.failures.contains(u.server_name()));
 
+            // Changed for Dirac: the requests of an earlier batch are
+            // forgotten, as their details are above.
+            self.query_order.lock().unwrap().in_flight.retain(|_, request| request.out_of_band);
+
             // We don't want to create a single `/keys/query` request with an
             // infinite amount of users. Some servers will likely bail out after
             // a certain amount of users and the responses will be large. In the
@@ -1216,7 +1294,12 @@ impl IdentityManager {
                     // Changed for Dirac: see `IdentityManager::asked_before_reset()`.
                     self.note_own_query(&request_id, &request);
                     // Changed for Dirac: see `IdentityManager::query_order()`.
-                    self.query_order.lock().unwrap().note(&request_id, sequence_number, false);
+                    self.query_order.lock().unwrap().note(
+                        &request_id,
+                        sequence_number,
+                        false,
+                        &request,
+                    );
 
                     debug!(?request_id, users = ?request.device_keys.keys(), "Created a /keys/query request");
 
@@ -2372,6 +2455,47 @@ pub(crate) mod tests {
         // The old answer comes last and changes nothing.
         manager.receive_keys_query_response(&old, &other_key_query()).await.unwrap();
         assert_eq!(device_count().await, 0, "the deleted device stays deleted");
+    }
+
+    /// Changed for Dirac: a room waits for a request in flight about its
+    /// members, until its answer is taken in or it fails, instead of asking
+    /// again.
+    #[async_test]
+    async fn test_a_query_in_flight_is_waited_for() {
+        use std::time::Duration;
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let other = other_user_id();
+        let others = [other];
+        let long = Duration::from_secs(30);
+
+        // Nothing in flight: no wait.
+        tokio::time::timeout(Duration::from_secs(1), manager.wait_for_queries_about(&others, long))
+            .await
+            .expect("nothing to wait for");
+
+        // In flight: the wait ends once the answer is taken in.
+        let (request_id, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        let mut waiting = pin!(manager.wait_for_queries_about(&others, long));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err(),
+            "the wait goes on while the request is out"
+        );
+        // A request about someone else is not waited for.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.wait_for_queries_about(&[user_id()], long),
+        )
+        .await
+        .expect("not about this user");
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("the answer ends it");
+
+        // A request that failed ends the wait too.
+        let (request_id, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        let mut waiting = pin!(manager.wait_for_queries_about(&others, long));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err());
+        manager.query_ended(&request_id);
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("the failure ends it");
     }
 
     #[async_test]

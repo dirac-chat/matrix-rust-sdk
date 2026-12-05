@@ -750,6 +750,19 @@ impl OlmMachine {
         self.inner.identity_manager.build_tracked_key_query(users).await
     }
 
+    /// Changed for Dirac: waits, for at most `timeout`, until no
+    /// `/keys/query` request in flight asks about any of `users`.
+    pub async fn wait_for_key_queries_about(&self, users: &[&UserId], timeout: Duration) {
+        self.inner.identity_manager.wait_for_queries_about(users, timeout).await
+    }
+
+    /// Changed for Dirac: a `/keys/query` request from
+    /// [`OlmMachine::query_keys_for_users_tracked`] that failed, so that
+    /// nothing waits for its answer.
+    pub fn key_query_failed(&self, request_id: &TransactionId) {
+        self.inner.identity_manager.query_ended(request_id)
+    }
+
     /// Mark the request with the given request id as sent.
     ///
     /// # Arguments

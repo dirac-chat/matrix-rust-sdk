@@ -3494,22 +3494,38 @@ impl Room {
 
         // Changed for Dirac: from memory, see
         // `OlmMachine::tracked_and_outdated_users()`.
-        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
-
         // A member has no unknown devices iff it was tracked _and_ the tracking
         // is not considered dirty.
-        let members_with_unknown_devices = members
+        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
+        let members_with_unknown_devices: Vec<&UserId> = members
             .iter()
-            .filter(|member| !tracked.contains(*member) || outdated.contains(*member));
+            .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
+            .map(|member| member.borrow())
+            .collect();
+        if members_with_unknown_devices.is_empty() {
+            return Ok(());
+        }
+
+        // Changed for Dirac: a request already in flight about them, the
+        // sync's or another room's, is waited for rather than sent again.
+        olm.wait_for_key_queries_about(&members_with_unknown_devices, Duration::from_secs(10))
+            .await;
+        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
+        let members_with_unknown_devices: Vec<&UserId> = members_with_unknown_devices
+            .into_iter()
+            .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
+            .collect();
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
-        let (req_id, request) = olm
-            .query_keys_for_users_tracked(members_with_unknown_devices.map(|owned| owned.borrow()))
-            .await?;
+        let (req_id, request) =
+            olm.query_keys_for_users_tracked(members_with_unknown_devices.iter().copied()).await?;
 
-        if !request.device_keys.is_empty() {
-            self.client.keys_query(&req_id, request.device_keys).await?;
+        if !request.device_keys.is_empty()
+            && let Err(error) = self.client.keys_query(&req_id, request.device_keys).await
+        {
+            olm.key_query_failed(&req_id);
+            return Err(error);
         }
 
         Ok(())
