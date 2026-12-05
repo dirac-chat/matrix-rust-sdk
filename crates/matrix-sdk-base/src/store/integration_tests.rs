@@ -101,6 +101,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_custom_storage(&self) -> TestResult;
     /// Test that every global account data event is read back at once.
     async fn test_every_account_data_event(&self) -> TestResult;
+    /// Test that every account data event of one room is read back at once.
+    async fn test_every_room_account_data_event(&self) -> TestResult;
     /// Test whether the store says it holds something of a room.
     async fn test_holds_room_state(&self) -> TestResult;
     /// Test stripped and non-stripped room member saving.
@@ -1225,6 +1227,76 @@ impl StateStoreIntegrationTests for DynStateStore {
                 ("org.example.second".to_owned(), json!({ "n": 3 })),
             ]
         );
+
+        Ok(())
+    }
+
+    async fn test_every_room_account_data_event(&self) -> TestResult {
+        // The second ID starts with the first: a read of the first room must
+        // not take the second's events for its own.
+        let room = room_id!("!every_room_account_data:localhost");
+        let other = room_id!("!every_room_account_data:localhost.example");
+        let event = |event_type: &str, content: serde_json::Value| {
+            Raw::<AnyRoomAccountDataEvent>::from_json_string(
+                json!({ "type": event_type, "content": content }).to_string(),
+            )
+            .unwrap()
+        };
+        let types = |events: Vec<Raw<AnyRoomAccountDataEvent>>| {
+            let mut found: Vec<(String, serde_json::Value)> = events
+                .iter()
+                .map(|raw| {
+                    let value: serde_json::Value = raw.deserialize_as_unchecked().unwrap();
+                    (value["type"].as_str().unwrap().to_owned(), value["content"].clone())
+                })
+                .collect();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            found
+        };
+
+        assert!(self.get_room_account_data_events(room).await?.is_empty());
+
+        let mut changes = StateChanges::default();
+        for (room_id, event_type, content) in [
+            (room, "org.example.first", json!({ "n": 1 })),
+            (room, "org.example.second", json!({ "n": 2 })),
+            (other, "org.example.other", json!({ "n": 4 })),
+        ] {
+            changes
+                .room_account_data
+                .entry(room_id.to_owned())
+                .or_default()
+                .insert(event_type.into(), event(event_type, content));
+        }
+        self.save_changes(&changes).await?;
+
+        // A later save replaces an event of the same type and keeps the rest.
+        let mut changes = StateChanges::default();
+        changes
+            .room_account_data
+            .entry(room.to_owned())
+            .or_default()
+            .insert("org.example.second".into(), event("org.example.second", json!({ "n": 3 })));
+        self.save_changes(&changes).await?;
+
+        assert_eq!(
+            types(self.get_room_account_data_events(room).await?),
+            vec![
+                ("org.example.first".to_owned(), json!({ "n": 1 })),
+                ("org.example.second".to_owned(), json!({ "n": 3 })),
+            ]
+        );
+        assert_eq!(
+            types(self.get_room_account_data_events(other).await?),
+            vec![("org.example.other".to_owned(), json!({ "n": 4 }))]
+        );
+        // Global account data is a store of its own.
+        assert!(self.get_account_data_events().await?.is_empty());
+
+        // A room the store forgets takes its account data with it.
+        self.remove_room(room).await?;
+        assert!(self.get_room_account_data_events(room).await?.is_empty());
+        assert_eq!(self.get_room_account_data_events(other).await?.len(), 1);
 
         Ok(())
     }
@@ -3082,6 +3154,12 @@ macro_rules! statestore_integration_tests {
             async fn test_every_account_data_event() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_every_account_data_event().await
+            }
+
+            #[async_test]
+            async fn test_every_room_account_data_event() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_every_room_account_data_event().await
             }
 
             #[async_test]

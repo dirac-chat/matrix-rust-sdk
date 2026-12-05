@@ -291,6 +291,16 @@ pub trait StateStore: AsyncTraitDeps {
         event_type: RoomAccountDataEventType,
     ) -> Result<Option<Raw<AnyRoomAccountDataEvent>>, Self::Error>;
 
+    /// Dirac: every event of a room's account data store, in no particular
+    /// order.
+    ///
+    /// For a reader that lists the types a room holds, which
+    /// [`Self::get_room_account_data_event`] cannot do.
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>, Self::Error>;
+
     /// Get a user's read receipt for a given room and receipt type and thread.
     ///
     /// # Arguments
@@ -739,6 +749,13 @@ impl<T: StateStore> StateStore for &T {
         (*self).get_account_data_events().await
     }
 
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>, Self::Error> {
+        (*self).get_room_account_data_events(room_id).await
+    }
+
     async fn get_room_account_data_event(
         &self,
         room_id: &RoomId,
@@ -1083,6 +1100,13 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
         &self,
     ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.deref().get_account_data_events().await
+    }
+
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>, Self::Error> {
+        self.deref().get_room_account_data_events(room_id).await
     }
 
     async fn get_room_account_data_event(
@@ -1443,6 +1467,13 @@ impl<T: StateStore> StateStore for EraseStateStoreError<T> {
         &self,
     ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.0.get_account_data_events().await.map_err(Into::into)
+    }
+
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>, Self::Error> {
+        self.0.get_room_account_data_events(room_id).await.map_err(Into::into)
     }
 
     async fn get_room_account_data_event(
@@ -1871,6 +1902,13 @@ impl<T: StateStore> StateStore for SaveLockedStateStore<T> {
         &self,
     ) -> Result<Vec<Raw<AnyGlobalAccountDataEvent>>, Self::Error> {
         self.store.get_account_data_events().await
+    }
+
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>, Self::Error> {
+        self.store.get_room_account_data_events(room_id).await
     }
 
     async fn get_room_account_data_event(

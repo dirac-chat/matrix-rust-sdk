@@ -1080,6 +1080,20 @@ impl StateStore for MemoryStore {
             .cloned())
     }
 
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>> {
+        Ok(self
+            .inner
+            .read()
+            .unwrap()
+            .room_account_data
+            .get(room_id)
+            .map(|events| events.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
     async fn get_user_room_receipt_event(
         &self,
         room_id: &RoomId,

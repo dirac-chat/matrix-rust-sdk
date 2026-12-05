@@ -1682,6 +1682,24 @@ impl_state_store!({
             .transpose()
     }
 
+    async fn get_room_account_data_events(
+        &self,
+        room_id: &RoomId,
+    ) -> Result<Vec<Raw<AnyRoomAccountDataEvent>>> {
+        let range = self.encode_to_range(keys::ROOM_ACCOUNT_DATA, room_id);
+        self.inner
+            .transaction(keys::ROOM_ACCOUNT_DATA)
+            .with_mode(TransactionMode::Readonly)
+            .build()?
+            .object_store(keys::ROOM_ACCOUNT_DATA)?
+            .get_all()
+            .with_query(&range)
+            .await?
+            .filter_map(Result::ok)
+            .map(|value| self.deserialize_value(&value))
+            .collect()
+    }
+
     async fn get_user_room_receipt_event(
         &self,
         room_id: &RoomId,
