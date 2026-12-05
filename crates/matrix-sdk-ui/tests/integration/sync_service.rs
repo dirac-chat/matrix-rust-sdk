@@ -73,6 +73,23 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
     let guard =
         setup_mocking_sliding_sync_server(&server, encryption_pos.clone(), room_pos.clone()).await;
 
+    // The supervisor runs separate jobs for the two connections. Wait for
+    // both to reach the mock server without requiring them to keep pace.
+    let wait_for_syncs = async |expected_encryption_pos, expected_room_pos| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let encryption_ready = *encryption_pos.lock().unwrap() >= expected_encryption_pos;
+                let room_ready = *room_pos.lock().unwrap() >= expected_room_pos;
+                if encryption_ready && room_ready {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both sync connections should make progress");
+    };
+
     let sync_service = SyncService::builder(client).build().await.unwrap();
 
     let mut state_stream = sync_service.state();
@@ -95,8 +112,7 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
     assert!(sync_service.is_supervisor_running().await);
     assert!(sync_service.try_get_encryption_sync_permit().is_none());
 
-    // Let the server respond a few times.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    wait_for_syncs(2, 2).await;
 
     // The permit is still held while the encryption sync is running.
     assert!(sync_service.try_get_encryption_sync_permit().is_none());
@@ -139,10 +155,6 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
 
     assert!(num_encryption_sync_requests > 0);
     assert!(num_room_list_requests > 0);
-    assert!(
-        (num_encryption_sync_requests - num_room_list_requests).abs() <= 1,
-        "encryption:{num_encryption_sync_requests} / room_list:{num_room_list_requests}"
-    );
     assert!(latest_room_list_pos.is_some());
 
     // Now reset the server, wait for a bit that it doesn't receive extra
@@ -156,14 +168,16 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
 
     assert!(server.received_requests().await.unwrap().is_empty());
 
-    // When restarting and waiting a bit, the server gets new requests, starting
-    // at the same position than just before being stopped.
+    // When restarting, both connections make requests again. The room-list
+    // connection starts from its last processed position.
+    let next_encryption_pos = *encryption_pos.lock().unwrap() + 1;
+    let next_room_pos = *room_pos.lock().unwrap() + 1;
     sync_service.start().await;
     assert_next_matches!(state_stream, State::Running);
     assert!(sync_service.is_supervisor_running().await);
     assert!(sync_service.try_get_encryption_sync_permit().is_none());
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_syncs(next_encryption_pos, next_room_pos).await;
 
     num_encryption_sync_requests = 0;
     num_room_list_requests = 0;
@@ -204,10 +218,6 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
 
     assert!(num_encryption_sync_requests > 0);
     assert!(num_room_list_requests > 0);
-    assert!(
-        (num_encryption_sync_requests - num_room_list_requests).abs() <= 1,
-        "encryption:{num_encryption_sync_requests} / room_list:{num_room_list_requests}"
-    );
 
     assert_pending!(state_stream);
 
