@@ -667,14 +667,10 @@ impl IdentityManager {
                 return None;
             }
             Ok(kept::Decision::Install { identity: archived, owe }) => {
+                // What it owes was noted with its activation, see
+                // `kept::decide()`.
                 let master_key = kept::Parts::of(&archived).await.master().map(ToOwned::to_owned);
-                if owe
-                    && let Some(master_key) = master_key.as_deref()
-                    && let Err(error) = kept::owe_signatures(&self.store, master_key).await
-                {
-                    warn!(?error, "Couldn't note the signatures an archived identity owes");
-                }
-                info!(?master_key, "Putting archived keys of the served identity in use");
+                info!(?master_key, owe, "Putting archived keys of the served identity in use");
                 *private_identity = archived;
                 if private_identity.has_master_key().await && !identity.is_verified() {
                     identity.mark_as_verified();

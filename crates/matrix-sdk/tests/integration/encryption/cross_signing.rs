@@ -1439,12 +1439,12 @@ async fn test_an_invalid_answer_changes_nothing() {
     assert_eq!(status(&client, &old_key).await, Some(Status::Retired { by: RetiredBy::OwnReset }));
 }
 
-/// A reset's attempt can be put in use by an answer for 90 days. The app
-/// stops while the homeserver takes its keys, and asks for them only 91 days
-/// later: the answer that serves them no longer puts them in use, and they
-/// stay archived. Only a verification puts them in use.
+/// The app stops while the homeserver takes a reset's keys, and asks for
+/// them only 91 days later, when the attempt expired: the answer that serves
+/// exactly its keys still puts them in use, as this device holds every key of
+/// the identity the homeserver serves, which it made. Nothing is uploaded.
 #[async_test]
-async fn test_age_ends_only_the_automatic_use_of_an_attempt() {
+async fn test_an_answer_serving_an_expired_attempt_s_keys_puts_them_in_use() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1458,14 +1458,15 @@ async fn test_age_ends_only_the_automatic_use_of_an_attempt() {
     assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Expired }));
 
     drop(silent);
+    let uploads = key_uploads(&server).await.len();
     ask(&client).await;
     assert_eq!(own_master_key(&client).await, new_key);
-    assert_eq!(in_use(&client).await, None);
-    assert_eq!(status(&client, &new_key).await, Some(Status::Pending));
-    assert_eq!(
-        status(&client, &old_key).await,
-        Some(Status::Retired { by: RetiredBy::OtherIdentity })
-    );
+    assert_eq!(in_use(&client).await, Some(new_key.clone()));
+    assert_eq!(status(&client, &new_key).await, Some(Status::Active));
+    assert_eq!(status(&client, &old_key).await, Some(Status::Retired { by: RetiredBy::OwnReset }));
+    assert_eq!(attempt(&client).await, Some(AttemptState::Activated));
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(key_uploads(&server).await.len(), uploads, "nothing is uploaded");
 }
 
 /// The homeserver serves the identity a reset replaced for more than 90 days:
@@ -1530,11 +1531,11 @@ async fn test_setup_makes_a_new_identity_beside_the_archived_ones() {
 
 /// The user approves a reset, the homeserver takes its keys and a gateway
 /// answers with an error, and the homeserver serves the new keys only later.
-/// The app cancels the reset that seemed to fail, which ends its attempt:
-/// once the homeserver serves the new identity, its keys stay archived and
-/// are not put in use, and the device needs verification.
+/// The app cancels the reset that seemed to fail, which ends its attempt.
+/// Once the homeserver serves the new identity, exactly the keys this device
+/// holds, they are put in use: the reset happened after all.
 #[async_test]
-async fn test_cancelled_reset_whose_upload_arrived_needs_verification() {
+async fn test_cancelled_reset_whose_upload_arrived_is_put_in_use() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1575,9 +1576,10 @@ async fn test_cancelled_reset_whose_upload_arrived_needs_verification() {
     assert_ne!(new_key, old_key);
     ask(&client).await;
     assert_eq!(own_master_key(&client).await, new_key);
-    assert_eq!(in_use(&client).await, None);
-    assert_eq!(status(&client, &new_key).await, Some(Status::Pending));
-    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Cancelled }));
+    assert_eq!(in_use(&client).await, Some(new_key.clone()));
+    assert_eq!(status(&client, &new_key).await, Some(Status::Active));
+    assert_eq!(attempt(&client).await, Some(AttemptState::Activated));
+    assert!(holds_its_identity(&client).await);
 }
 
 /// The user gives the password, the homeserver takes the keys and the answer
@@ -1601,10 +1603,12 @@ async fn test_approved_reset_whose_answer_was_lost_is_done() {
 }
 
 /// The app cancels a reset while the upload of its keys is under way, and
-/// the homeserver takes them. The cancellation ends the attempt: the new
-/// keys stay archived, and are not put in use when served.
+/// the homeserver takes them. The cancellation waits for that upload's
+/// answer: an upload that went out is never taken back, and the homeserver
+/// took the keys, which this device holds; served, they are in use. No upload
+/// goes out after the cancellation.
 #[async_test]
-async fn test_reset_cancelled_while_its_keys_go_out_is_archived() {
+async fn test_reset_cancelled_while_its_keys_go_out_is_in_use_once_served() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1628,11 +1632,13 @@ async fn test_reset_cancelled_while_its_keys_go_out_is_archived() {
     drop(late);
     drop(handle);
 
+    let uploads = key_uploads(&server).await.len();
     let new_key = first_key(&served_keys(&server).await, "master_keys");
     assert_ne!(new_key, old_key);
     ask(&client).await;
-    assert_eq!(in_use(&client).await, None);
-    assert_eq!(status(&client, &new_key).await, Some(Status::Pending));
+    assert_eq!(in_use(&client).await, Some(new_key.clone()));
+    assert_eq!(status(&client, &new_key).await, Some(Status::Active));
+    assert_eq!(key_uploads(&server).await.len(), uploads, "nothing went out after the cancel");
 }
 
 /// The app stops while a reset waits for the password: the homeserver took
@@ -1824,21 +1830,13 @@ async fn test_every_caller_waits_for_the_initialization_tasks() {
     assert_eq!(own_master_key(&client).await, master_key);
 }
 
-/// The uploads of signatures the homeserver received.
-async fn signature_uploads(server: &MatrixMockServer) -> usize {
-    let requests = server.server().received_requests().await.unwrap();
-    let signatures = |request: &&Request| {
-        request.url.path().ends_with("/keys/signatures/upload")
-    };
-    requests.iter().filter(signatures).count()
-}
-
-/// The homeserver takes a reset's keys, but its answer comes only after the
-/// user cancelled the reset, which ended the attempt. The late success puts
-/// nothing in use and sends no signature by the new keys: they stay
-/// archived, and only a verification puts them in use.
+/// The user cancels while a reset's upload waits for its answer: the
+/// cancellation waits for that answer, which says the homeserver took the
+/// keys, so the reset is done, with this device signed by the new keys; the
+/// cancellation then has no attempt left to close. Nothing goes out after
+/// it.
 #[async_test]
-async fn test_upload_answered_after_a_cancellation_puts_nothing_in_use() {
+async fn test_a_cancellation_waits_for_the_upload_under_way() {
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
     let dir = tempfile::tempdir().unwrap();
@@ -1860,13 +1858,11 @@ async fn test_upload_answered_after_a_cancellation_puts_nothing_in_use() {
     assert_ne!(our_key, old_key);
 
     client.encryption().cancel_identity_attempt().await.unwrap();
-    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Cancelled }));
-    let signatures = signature_uploads(&server).await;
-
-    assert!(!auth.await.unwrap().unwrap(), "the late answer completes nothing");
-    assert_eq!(in_use(&client).await, Some(old_key));
-    assert_eq!(status(&client, &our_key).await, Some(Status::Pending));
-    assert_eq!(signature_uploads(&server).await, signatures, "nothing is signed by the new keys");
+    assert!(auth.await.unwrap().unwrap(), "the answer that came completes the reset");
+    assert_eq!(attempt(&client).await, Some(AttemptState::Activated));
+    assert_eq!(in_use(&client).await, Some(our_key));
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(key_uploads(&server).await.len(), before + 1, "nothing went out after it");
 }
 
 /// An answer to a key query sent while the reset's upload awaited its answer
@@ -2049,6 +2045,88 @@ async fn test_unanswered_setup_is_not_uploaded_again_on_its_own() {
     assert_eq!(uploads_of(&server, &sent).await, 2);
     assert_eq!(in_use(&client).await, Some(sent));
     assert!(holds_its_identity(&client).await);
+}
+
+/// The answer to the homeserver's question to a first setup's upload sends
+/// that attempt's keys, and only while it is still that open attempt: after
+/// the attempt was closed, or for the number of another one, nothing goes
+/// out, and no new keys are made.
+#[async_test]
+async fn test_an_answer_continues_only_the_attempt_it_was_asked_for() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = alice_on_disk(&server, dir.path()).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+
+    let approval = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+        .and(approval.matcher())
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "flows": [{ "stages": ["m.login.password"] }],
+            "params": {},
+            "session": "dummy",
+        })))
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+    drop(approval);
+    let asked = client.encryption().identity_archive_state().await.unwrap().generation;
+    let uploads = key_uploads(&server).await.len();
+    let answer = || {
+        uiaa::AuthData::Password(uiaa::Password::new(
+            uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new("alice".to_owned())),
+            "1234".to_owned(),
+        ))
+    };
+
+    // The number of another attempt: nothing.
+    assert!(
+        !client.encryption().continue_cross_signing_setup(asked + 1, answer()).await.unwrap()
+    );
+    // The attempt closed meanwhile: nothing, and no new keys either.
+    client.encryption().cancel_identity_attempt().await.unwrap();
+    assert!(!client.encryption().continue_cross_signing_setup(asked, answer()).await.unwrap());
+    assert_eq!(key_uploads(&server).await.len(), uploads);
+    assert_eq!(client.encryption().identity_archive_state().await.unwrap().generation, asked);
+    assert_eq!(in_use(&client).await, None);
+}
+
+/// A first setup whose upload went out and was never answered, older than
+/// the archive's age limit: the setup a start or a login runs on its own
+/// uploads nothing, neither those keys nor new ones. Only the user's own
+/// setup does.
+#[async_test]
+async fn test_an_old_unanswered_setup_is_not_replaced_on_its_own() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let client = alice_on_disk(&server, dir.path()).await;
+    server.mock_sync().ok_and_run(&client, |_| {}).await;
+    {
+        let unreachable = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/device_signing/upload"))
+            .and(unreachable.matcher())
+            .respond_with(ResponseTemplate::new(502))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        client.encryption().bootstrap_cross_signing(None).await.unwrap_err();
+    }
+    days_pass(&client, 91).await;
+    assert_eq!(attempt(&client).await, Some(AttemptState::Ended { why: Ended::Expired }));
+
+    client.encryption().bootstrap_cross_signing_if_needed(None).await.unwrap();
+    let password = uiaa::AuthData::Password(uiaa::Password::new(
+        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new("alice".to_owned())),
+        "1234".to_owned(),
+    ));
+    client.encryption().bootstrap_cross_signing_if_needed(Some(password)).await.unwrap();
+    assert_eq!(key_uploads(&server).await.len(), 1, "nothing went out on its own");
+    assert_eq!(in_use(&client).await, None);
 }
 
 /// This device resets the identity, and an outdated answer serving the old

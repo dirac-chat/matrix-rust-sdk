@@ -211,6 +211,10 @@ struct Attempt {
     /// When it was recorded, just before its upload went out.
     dispatched: u64,
     state: AttemptState,
+    /// What the caller that began it named it by, as a reset of the app's
+    /// own records, so that it acts on its own attempt only.
+    #[serde(default)]
+    tag: Option<u64>,
 }
 
 /// One archived identity.
@@ -240,6 +244,31 @@ struct Archive {
     /// began.
     #[serde(default)]
     superseded: Vec<String>,
+    /// The master keys of the identities whose signature of this device is
+    /// owed to the homeserver: written with the activation that owes it,
+    /// and kept per identity until it went out.
+    #[serde(default)]
+    owed: Vec<String>,
+    /// Signatures of the account's own keys to send, made by a verification
+    /// or a manual verification: kept until the homeserver took them, and
+    /// sent only while the keys that made them are the ones in use and
+    /// served, see `OlmMachine::flush_own_signatures()`.
+    #[serde(default)]
+    pending: Vec<PendingSignatures>,
+    /// The number of the latest entry of `pending`.
+    #[serde(default)]
+    pending_id: u64,
+}
+
+/// Signatures waiting to go out, see [`Archive::pending`].
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingSignatures {
+    id: u64,
+    /// The `signed_keys` of the upload request, as JSON.
+    signed_keys: serde_json::Value,
+    /// How many times the homeserver answered it with a failure.
+    #[serde(default)]
+    failures: u32,
 }
 
 /// The public keys of the private keys an identity holds, unpadded base64.
@@ -355,6 +384,8 @@ pub struct ArchiveState {
     /// in use, and no identity is active since: the device needs to be
     /// verified again.
     pub replaced: bool,
+    /// The tag of the latest attempt, if its caller gave it one.
+    pub attempt_tag: Option<u64>,
 }
 
 /// The time on the archive's clock, in milliseconds since the Unix epoch.
@@ -398,6 +429,16 @@ async fn load(db: &CryptoStoreWrapper) -> Result<Archive, CryptoStoreError> {
             status: Status::Retired { by: RetiredBy::OtherIdentity },
         }));
         save(db, &archive).await?;
+    }
+    // The debt of signatures, noted apart before: moved in, then removed. A
+    // stop in between moves it in again, once.
+    if let Some(value) = db.get_custom_value(SIGNATURES_OWED).await? {
+        let master = String::from_utf8_lossy(&value).into_owned();
+        if !archive.owed.contains(&master) {
+            archive.owed.push(master);
+        }
+        save(db, &archive).await?;
+        db.remove_custom_value(SIGNATURES_OWED).await?;
     }
     for earlier in [
         EARLIER_KEPT_IDENTITIES,
@@ -498,12 +539,28 @@ fn activate(
         }
     }
     if let Some(attempt) = archive.attempt.as_mut()
-        && attempt.state == AttemptState::Dispatched
+        && put_in_use_when_served(attempt.state)
         && attempt.expected.master() == Some(master)
     {
         info!(generation = attempt.generation, "The reset's identity is established");
         attempt.state = AttemptState::Activated;
     }
+}
+
+/// Whether an attempt in `state` is put in use by an answer that serves
+/// exactly its keys: while it is open, and also once it is closed when
+/// nothing showed that another identity came after it: it expired, the user
+/// cancelled it, or its upload was refused. The device holds every private
+/// key of the identity the homeserver serves, which this device made. Not
+/// once an answer served another identity after it (`Conflict`), nor once a
+/// newer attempt of this device replaced it (`Superseded`): the answer that
+/// serves it again is then probably outdated.
+fn put_in_use_when_served(state: AttemptState) -> bool {
+    matches!(
+        state,
+        AttemptState::Dispatched
+            | AttemptState::Ended { why: Ended::Expired | Ended::Cancelled | Ended::Refused }
+    )
 }
 
 /// Closes the open attempt for `why`.
@@ -542,6 +599,7 @@ pub(crate) async fn begin_attempt(
     identity: &PrivateCrossSigningIdentity,
     served_master: Option<String>,
     continuing: Option<u64>,
+    tag: Option<u64>,
 ) -> Result<Option<u64>, CryptoStoreError> {
     let parts = Parts::of(identity).await;
     let wrapper = store.crypto_store();
@@ -591,6 +649,7 @@ pub(crate) async fn begin_attempt(
         expected: parts,
         dispatched: now(&wrapper),
         state: AttemptState::Dispatched,
+        tag,
     });
     info!(generation, "Recorded a reset attempt before its upload");
     save(&wrapper, &archive).await?;
@@ -679,6 +738,10 @@ pub(crate) async fn complete(
             upsert(&wrapper, &mut archive, &mut all, installed, Origin::Installed, retired).await;
         }
         activate(&wrapper, &mut archive, &all, master, RetiredBy::OwnReset);
+        // This device's signature by it is owed from the same write on.
+        if !archive.owed.iter().any(|owed| owed == master) {
+            archive.owed.push(master.to_owned());
+        }
     } else {
         info!(master_key = master, "An upload was answered after its attempt was closed");
     }
@@ -816,9 +879,10 @@ pub(crate) async fn decide(
     let oldest = now.saturating_sub(MAX_AGE.as_millis() as u64);
     let a_serves = a.count() > 0 && a.serve(&served);
 
-    // The open attempt's keys are served: they are established.
+    // The attempt's keys are served, while it is open or after it closed
+    // without anything newer showing: they are established.
     let attempt = archive.attempt.clone().filter(|attempt| {
-        attempt.state == AttemptState::Dispatched && attempt.expected == served
+        put_in_use_when_served(attempt.state) && attempt.expected == served
     });
     if let Some(attempt) = attempt {
         let master = attempt.expected.master().unwrap_or_default().to_owned();
@@ -833,6 +897,10 @@ pub(crate) async fn decide(
                     let retired = Some(Status::Retired { by: RetiredBy::OwnReset });
                     upsert(&wrapper, &mut archive, &mut all, installed, Origin::Installed, retired)
                         .await;
+                }
+                // Owed with the activation, in the same write.
+                if !archive.owed.contains(&master) {
+                    archive.owed.push(master.clone());
                 }
                 Decision::Install { identity, owe: true }
             }
@@ -996,10 +1064,12 @@ pub(crate) async fn awaiting(
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let archive = load(&wrapper).await?;
-    let open = archive
-        .attempt
-        .as_ref()
-        .is_some_and(|attempt| attempt.state == AttemptState::Dispatched);
+    // An open attempt, or a closed one whose keys an answer would still put
+    // in use and are not in use yet.
+    let open = archive.attempt.as_ref().is_some_and(|attempt| {
+        attempt.state == AttemptState::Dispatched
+            || (put_in_use_when_served(attempt.state) && attempt.expected.master() != installed)
+    });
     let all = parts_of(&archive).await;
     let set_aside = archive
         .entries
@@ -1028,17 +1098,26 @@ pub(crate) async fn state(store: &Store) -> Result<ArchiveState, CryptoStoreErro
             .as_ref()
             .and_then(|attempt| attempt.expected.master().map(ToOwned::to_owned)),
         replaced: replaced && !active,
+        attempt_tag: archive.attempt.as_ref().and_then(|attempt| attempt.tag),
     })
 }
 
-/// Closes the open attempt, whichever keys it uploads, as cancelled by the
-/// user: its keys stay archived, and only a verification puts them in use.
-pub(crate) async fn cancel_attempt(store: &Store) -> Result<(), CryptoStoreError> {
+/// Closes the open attempt as cancelled by the user: with `tag`, only one
+/// that its caller began with that tag, otherwise whichever is open. Its keys
+/// stay archived; an answer that serves them later still puts them in use,
+/// see [`put_in_use_when_served()`].
+pub(crate) async fn cancel_attempt(
+    store: &Store,
+    tag: Option<u64>,
+    why: Ended,
+) -> Result<(), CryptoStoreError> {
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
     let mut archive = load(&wrapper).await?;
-    if archive.attempt.as_ref().is_some_and(|attempt| attempt.state == AttemptState::Dispatched) {
-        close(&mut archive, Ended::Cancelled);
+    if archive.attempt.as_ref().is_some_and(|attempt| {
+        attempt.state == AttemptState::Dispatched && (tag.is_none() || attempt.tag == tag)
+    }) {
+        close(&mut archive, why);
         save(&wrapper, &archive).await?;
     }
     Ok(())
@@ -1068,23 +1147,119 @@ pub(crate) async fn owe_signatures(
 ) -> Result<(), CryptoStoreError> {
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
-    store.set_custom_value(SIGNATURES_OWED, master_key.as_bytes().to_vec()).await
+    let mut archive = load(&wrapper).await?;
+    if !archive.owed.iter().any(|owed| owed == master_key) {
+        archive.owed.push(master_key.to_owned());
+        save(&wrapper, &archive).await?;
+    }
+    Ok(())
+}
+
+/// The master keys of the identities whose signature of this device is
+/// owed, see [`Archive::owed`].
+pub(crate) async fn owed(store: &Store) -> Result<Vec<String>, CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
+    Ok(load(&wrapper).await?.owed)
 }
 
 /// Note that the signatures the identity with the master key `master_key`
-/// owed are settled: the note is removed only if it is still that
-/// identity's, under the archive's lock, so that a debt noted for another
-/// identity meanwhile stays.
+/// owed are settled: its debt alone is removed, under the archive's lock,
+/// and one noted for another identity stays.
 pub(crate) async fn signatures_paid(
     store: &Store,
     master_key: &str,
 ) -> Result<(), CryptoStoreError> {
     let wrapper = store.crypto_store();
     let _lock = wrapper.lock_kept_identities().await;
-    if store.get_custom_value(SIGNATURES_OWED).await?.as_deref() == Some(master_key.as_bytes()) {
-        store.remove_custom_value(SIGNATURES_OWED).await?;
+    let mut archive = load(&wrapper).await?;
+    let before = archive.owed.len();
+    archive.owed.retain(|owed| owed != master_key);
+    if archive.owed.len() != before {
+        save(&wrapper, &archive).await?;
     }
     Ok(())
+}
+
+/// Keeps signatures of the account's own keys to send, see
+/// [`Archive::pending`]. Returns their number, for
+/// [`unqueue_signatures()`].
+pub(crate) async fn queue_signatures(
+    db: &CryptoStoreWrapper,
+    signed_keys: serde_json::Value,
+) -> Result<u64, CryptoStoreError> {
+    let _lock = db.lock_kept_identities().await;
+    let mut archive = load(db).await?;
+    archive.pending_id += 1;
+    let id = archive.pending_id;
+    archive.pending.push(PendingSignatures { id, signed_keys, failures: 0 });
+    save(db, &archive).await?;
+    Ok(id)
+}
+
+/// Removes the signatures with the number `id`: they went out, or are not to.
+pub(crate) async fn unqueue_signatures(
+    db: &CryptoStoreWrapper,
+    id: u64,
+) -> Result<(), CryptoStoreError> {
+    let _lock = db.lock_kept_identities().await;
+    let mut archive = load(db).await?;
+    let before = archive.pending.len();
+    archive.pending.retain(|pending| pending.id != id);
+    if archive.pending.len() != before {
+        save(db, &archive).await?;
+    }
+    Ok(())
+}
+
+/// How many times in a row the homeserver may answer queued signatures with
+/// a failure before they are given up.
+const MAX_SIGNATURE_FAILURES: u32 = 5;
+
+/// Notes that the homeserver answered the signatures with the number `id`
+/// with a failure; they are given up after [`MAX_SIGNATURE_FAILURES`].
+/// Says whether they were.
+pub(crate) async fn signatures_failed(
+    db: &CryptoStoreWrapper,
+    id: u64,
+) -> Result<bool, CryptoStoreError> {
+    let _lock = db.lock_kept_identities().await;
+    let mut archive = load(db).await?;
+    let mut given_up = false;
+    if let Some(pending) = archive.pending.iter_mut().find(|pending| pending.id == id) {
+        pending.failures += 1;
+        given_up = pending.failures >= MAX_SIGNATURE_FAILURES;
+    }
+    if given_up {
+        archive.pending.retain(|pending| pending.id != id);
+    }
+    save(db, &archive).await?;
+    Ok(given_up)
+}
+
+/// The signatures waiting to go out, by number, oldest first.
+pub(crate) async fn queued_signatures(
+    db: &CryptoStoreWrapper,
+) -> Result<Vec<(u64, serde_json::Value)>, CryptoStoreError> {
+    let _lock = db.lock_kept_identities().await;
+    let archive = load(db).await?;
+    Ok(archive.pending.into_iter().map(|pending| (pending.id, pending.signed_keys)).collect())
+}
+
+/// Whether one of `keys`, unpadded base64, belongs to an identity the
+/// archive has as active: one an outdated answer may have set aside, which
+/// can be put back in use.
+pub(crate) async fn held_by_active(
+    store: &Store,
+    keys: &[String],
+) -> Result<bool, CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
+    let archive = load(&wrapper).await?;
+    let all = parts_of(&archive).await;
+    Ok(archive.entries.iter().zip(&all).any(|(entry, parts)| {
+        entry.status == Status::Active && keys.iter().any(|key| parts.holds_served(None, key))
+    }))
 }
 
 #[cfg(test)]
@@ -1152,7 +1327,7 @@ mod tests {
         let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
         let empty = PrivateCrossSigningIdentity::empty(machine.user_id());
         imported(store, &old).await.unwrap();
-        begin_attempt(store, &new, Some(master(&old).await), None).await.unwrap();
+        begin_attempt(store, &new, Some(master(&old).await), None, None).await.unwrap();
         let served_new = new.to_public_identity().await.unwrap();
         let served_old = old.to_public_identity().await.unwrap();
 
@@ -1199,12 +1374,91 @@ mod tests {
         super::owe_signatures(store, "second").await.unwrap();
 
         super::signatures_paid(store, "first").await.unwrap();
-        assert_eq!(
-            store.get_custom_value(super::SIGNATURES_OWED).await.unwrap().as_deref(),
-            Some(b"second".as_slice())
-        );
+        assert_eq!(super::owed(store).await.unwrap(), ["second"]);
         super::signatures_paid(store, "second").await.unwrap();
+        assert!(super::owed(store).await.unwrap().is_empty());
+    }
+
+    /// The debt an earlier version noted apart is moved into the archive,
+    /// once, and the value it was in goes.
+    #[async_test]
+    async fn test_an_earlier_debt_is_moved_in() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        store.set_custom_value(super::SIGNATURES_OWED, b"earlier".to_vec()).await.unwrap();
+        assert_eq!(super::owed(store).await.unwrap(), ["earlier"]);
         assert_eq!(store.get_custom_value(super::SIGNATURES_OWED).await.unwrap(), None);
+        assert_eq!(super::owed(store).await.unwrap(), ["earlier"]);
+    }
+
+    /// An attempt whose upload was answered with success is active and owes
+    /// this device's signature from the same write of the archive on: a stop
+    /// right after it cannot leave the identity in use without the debt.
+    #[async_test]
+    async fn test_activation_and_its_debt_are_one_write() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        let empty = PrivateCrossSigningIdentity::empty(machine.user_id());
+        begin_attempt(store, &new, None, None, None).await.unwrap();
+
+        assert!(super::complete(store, &empty, &master(&new).await).await.unwrap());
+        assert_eq!(super::owed(store).await.unwrap(), [master(&new).await]);
+    }
+
+    /// Cancelling the attempt a caller began with its tag closes that one
+    /// only: an attempt anything else began stays open.
+    #[async_test]
+    async fn test_a_tagged_cancel_closes_its_own_attempt_only() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        begin_attempt(store, &new, None, None, Some(7)).await.unwrap();
+
+        super::cancel_attempt(store, Some(8), super::Ended::Cancelled).await.unwrap();
+        let state = super::state(store).await.unwrap();
+        assert_eq!(state.attempt, Some(super::AttemptState::Dispatched));
+        assert_eq!(state.attempt_tag, Some(7));
+
+        super::cancel_attempt(store, Some(7), super::Ended::Cancelled).await.unwrap();
+        assert_eq!(
+            super::state(store).await.unwrap().attempt,
+            Some(super::AttemptState::Ended { why: super::Ended::Cancelled })
+        );
+    }
+
+    /// An attempt closed without anything newer showing (cancelled, refused,
+    /// expired) is put in use when an answer serves exactly its keys: the
+    /// device holds every key of the identity the homeserver serves. One an
+    /// answer of another identity closed is not.
+    #[async_test]
+    async fn test_a_closed_attempt_whose_keys_are_served_is_put_in_use() {
+        let machine = OlmMachine::new(user_id!("@alice:example.org"), device_id!("ALICE")).await;
+        let store = machine.store();
+        let empty = PrivateCrossSigningIdentity::empty(machine.user_id());
+        for why in [super::Ended::Cancelled, super::Ended::Refused, super::Ended::Expired] {
+            let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+            begin_attempt(store, &new, None, None, None).await.unwrap();
+            super::end_attempt(store, &master(&new).await, why).await.unwrap();
+            let served = new.to_public_identity().await.unwrap();
+            assert!(
+                matches!(
+                    decide(store, &served, &empty).await.unwrap(),
+                    Decision::Install { owe: true, .. }
+                ),
+                "{why:?}"
+            );
+            assert_eq!(
+                super::state(store).await.unwrap().attempt,
+                Some(super::AttemptState::Activated)
+            );
+        }
+
+        let new = PrivateCrossSigningIdentity::new(machine.user_id().to_owned());
+        begin_attempt(store, &new, None, None, None).await.unwrap();
+        super::end_attempt(store, &master(&new).await, super::Ended::Conflict).await.unwrap();
+        let served = new.to_public_identity().await.unwrap();
+        assert!(!matches!(decide(store, &served, &empty).await.unwrap(), Decision::Install { .. }));
     }
 
     /// The keys of an open attempt go out again only as that attempt: one

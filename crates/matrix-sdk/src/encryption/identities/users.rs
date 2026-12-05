@@ -369,7 +369,9 @@ impl UserIdentity {
             CryptoUserIdentity::Other(identity) => identity.verify().await?,
         };
 
-        self.client.send(request).await?;
+        // Changed for Dirac: kept, and sent only while the keys that made it
+        // sign for us, see `Client::send_own_signatures()`.
+        self.client.send_own_signatures(request).await.map_err(Box::new)?;
 
         Ok(())
     }

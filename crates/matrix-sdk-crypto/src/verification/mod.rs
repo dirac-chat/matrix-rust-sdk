@@ -912,8 +912,30 @@ impl IdentitiesBeingVerified {
             changes.key_requests = secret_requests;
         }
 
-        // TODO: store the signature upload request as well.
-        self.store.save_changes(changes).await?;
+        // Changed for Dirac: the signatures are kept in the store before the
+        // trust is saved, so that they survive a restart and go out once the
+        // keys that made them are still in use and served, see
+        // `OlmMachine::queue_own_signatures()`. If saving the trust fails,
+        // they are dropped again: the verification ends without them.
+        let queued = match &merged_request {
+            Some(request) => Some(
+                crate::identities::kept::queue_signatures(
+                    &self.store.inner,
+                    serde_json::to_value(&request.signed_keys)?,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        if let Err(error) = self.store.save_changes(changes).await {
+            if let Some(id) = queued
+                && let Err(error) =
+                    crate::identities::kept::unqueue_signatures(&self.store.inner, id).await
+            {
+                warn!(?error, "Couldn't drop the signatures of a verification that failed");
+            }
+            return Err(error);
+        }
         if let Some(device) = &originals.0 {
             device.set_trust_state(LocalTrust::Verified);
         }

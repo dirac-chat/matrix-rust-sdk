@@ -101,6 +101,11 @@ pub enum ManualVerifyError {
     /// Error that happens when we try to sign the user or device.
     #[error(transparent)]
     Signature(#[from] matrix_sdk_base::crypto::SignatureError),
+    /// Changed for Dirac: the signature could not be kept in the store to go
+    /// out, or sending it failed otherwise, see
+    /// `Client::send_own_signatures()`.
+    #[error(transparent)]
+    Sdk(#[from] Box<crate::Error>),
 }
 
 /// Error when requesting a verification.

@@ -86,10 +86,14 @@ impl SasVerification {
             self.client.send_verification_request(request).await?;
         }
 
-        // Changed for Dirac: not once the keys that made them stopped being
-        // the identity served, see `Client::send_own_signatures()`.
-        if let Some(s) = signature {
-            self.client.send_own_signatures(s).await?;
+        // Changed for Dirac: the verification kept its signatures in the
+        // store as it finished; they go out from there, see
+        // `Client::flush_own_signatures()`. A failure to send leaves them
+        // there for the next pass.
+        if signature.is_some()
+            && let Err(error) = self.client.flush_own_signatures().await
+        {
+            tracing::warn!(?error, "Couldn't send the signatures of a verification yet");
         }
 
         Ok(())
