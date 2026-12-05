@@ -1245,7 +1245,10 @@ impl Room {
                 // of the account's own membership is not taken in. A fresh one
                 // is asked for then, a few times, so that whoever asked gets
                 // the room's members: the sync's own news of a join completing
-                // meanwhile is such a change.
+                // meanwhile is such a change. A list not taken in because a
+                // sync brought a newer member event meanwhile is not asked
+                // for again here: a later load decides, see
+                // `BaseClient::receive_all_members_since()`.
                 for _ in 0..3 {
                     let ticket = self.client.own_membership_ticket();
                     // Changed for Dirac: member events saved after this are
@@ -1274,7 +1277,12 @@ impl Room {
                         &response,
                     ))
                     .await?;
-                    if taken {
+                    if taken
+                        || !self
+                            .client
+                            .base_client()
+                            .own_membership_changed_since(self.inner.room_id(), ticket)
+                    {
                         break;
                     }
                 }

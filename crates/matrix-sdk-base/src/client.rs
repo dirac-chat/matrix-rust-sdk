@@ -570,6 +570,12 @@ impl BaseClient {
         self.state_store.own_memberships.lock().ticket()
     }
 
+    /// Changed for Dirac: whether the account's own membership of the room
+    /// changed after `ticket` was taken.
+    pub fn own_membership_changed_since(&self, room_id: &RoomId, ticket: MembershipTicket) -> bool {
+        self.state_store.own_memberships.lock().changed_since(room_id, ticket)
+    }
+
     /// Makes sure tickets taken from now on come after `ticket`, one saved
     /// before a restart.
     pub fn observe_own_membership_ticket(&self, ticket: MembershipTicket) {
