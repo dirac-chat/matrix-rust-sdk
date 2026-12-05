@@ -44,6 +44,12 @@ pub enum CryptoStoreError {
         got: (OwnedUserId, OwnedDeviceId),
     },
 
+    /// Changed for Dirac: a device handle is not the device stored under its
+    /// ID any more (deleted, or replaced by one with other keys): nothing was
+    /// written for it.
+    #[error("the device {1} of {0} is not the one stored under its ID any more")]
+    StaleDevice(OwnedUserId, OwnedDeviceId),
+
     /// An IO error occurred.
     #[error(transparent)]
     Io(#[from] IoError),

@@ -766,6 +766,14 @@ impl OlmMachine {
             .then(|| session.session_id().to_owned())
     }
 
+    /// Changed for Dirac: the id of the room's current room key if it is
+    /// shared and not invalidated, also when it has reached its limits (an
+    /// event just encrypted with it may have used the last message it allows).
+    pub async fn unrevoked_room_key(&self, room_id: &RoomId) -> Option<String> {
+        let session = self.inner.group_session_manager.outbound_session(room_id).await?;
+        (session.shared() && !session.invalidated()).then(|| session.session_id().to_owned())
+    }
+
     /// Changed for Dirac: [`OlmMachine::shared_room_key`], if its last share
     /// also reached every device it was meant for.
     pub async fn usable_room_key(&self, room_id: &RoomId) -> Option<String> {

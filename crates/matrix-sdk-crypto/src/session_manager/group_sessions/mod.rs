@@ -1440,6 +1440,41 @@ mod tests {
         assert!(should_rotate, "the device that got the key is gone");
     }
 
+    /// Changed for Dirac: a device handle whose device was replaced under
+    /// the same ID by one with other keys sets no trust on the replacement.
+    #[async_test]
+    async fn test_trust_is_not_written_to_a_device_known_under_new_keys() {
+        use crate::{LocalTrust, olm::ShareInfo, store::CryptoStoreError};
+
+        let machine = machine_with_shared_room_key_test_helper().await;
+        let room_id = room_id!("!test:localhost");
+        let outbound =
+            machine.inner.group_session_manager.get_outbound_group_session(room_id).unwrap();
+        let (user_id, device_id) = {
+            let view = outbound.sharing_view();
+            let (user_id, device_id, _) = view
+                .iter_shares(None, None)
+                .find(|(_, _, info)| matches!(info, ShareInfo::Shared(_)))
+                .expect("the key went to a device");
+            (user_id.to_owned(), device_id.to_owned())
+        };
+        let handle = machine.get_device(&user_id, &device_id, None).await.unwrap().unwrap();
+        let replacement =
+            DeviceData::from_account(&Account::with_device_id(&user_id, &device_id));
+        machine.store().save_device_data(&[replacement.clone()]).await.unwrap();
+        let stored = machine.store().get_device_data(&user_id, &device_id).await.unwrap();
+        assert_eq!(
+            stored.as_ref().and_then(|d| d.curve25519_key()),
+            replacement.curve25519_key(),
+            "the replacement is stored"
+        );
+
+        let result = handle.set_local_trust(LocalTrust::Verified).await;
+        assert!(matches!(result, Err(CryptoStoreError::StaleDevice(..))), "{result:?}");
+        let stored = machine.store().get_device_data(&user_id, &device_id).await.unwrap().unwrap();
+        assert!(!stored.is_locally_trusted(), "the replacement is not trusted");
+    }
+
     #[async_test]
     async fn test_sharing() {
         let machine = machine().await;
