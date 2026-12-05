@@ -559,6 +559,9 @@ async fn test_login_with_cross_signing_bootstrapping_already_bootstrapped() {
         .expect(1..)
         .mount()
         .await;
+    // The device keys go out first: a setup that got this far would upload
+    // its signing keys next.
+    server.mock_upload_keys().ok_with_signed_curve_key_count(50).mount().await;
     server.mock_upload_cross_signing_keys().ok().expect(0).mount().await;
 
     let client = server
@@ -590,4 +593,89 @@ async fn test_login_with_cross_signing_bootstrapping_already_bootstrapped() {
         .expect("the existing identity should be cached");
     assert_eq!(identity.master_key().get_first_key(), Some(expected_key));
     assert!(!identity.is_verified(), "this new device has not verified the existing identity");
+}
+
+#[cfg(feature = "e2e-encryption")]
+#[async_test]
+async fn test_login_with_cross_signing_bootstrapping_keeps_an_invalid_identity() {
+    use matrix_sdk_base::crypto::OlmMachine;
+    use ruma::device_id;
+
+    // Changed for Dirac: an identity whose signatures don't check out is
+    // still the account's identity, and only a reset the user asks for
+    // replaces it, not a login on another device.
+    let server = MatrixMockServer::new().await;
+    let user_id = User::Default;
+    let username = "example";
+    let password = "hunter2";
+
+    server
+        .mock_login()
+        .body_json(json!({
+            "type": "m.login.password",
+            "identifier": {
+                "type": "m.id.user",
+                "user": username,
+            },
+            "password": password,
+        }))
+        .ok()
+        .expect(1)
+        .mount()
+        .await;
+
+    let existing = OlmMachine::new(user_id.into(), device_id!("EXISTINGDEVICE")).await;
+    let keys = existing.bootstrap_cross_signing(false).await.unwrap().upload_signing_keys_req;
+    let user_signing_key = to_json_value(keys.user_signing_key.unwrap()).unwrap();
+    // The self-signing key carries the master key's signature of the
+    // user-signing key: well formed, and wrong.
+    let mut self_signing_key = to_json_value(keys.self_signing_key.unwrap()).unwrap();
+    self_signing_key["signatures"] = user_signing_key["signatures"].clone();
+    server
+        .mock_query_keys()
+        .ok_json(json!({
+            "master_keys": { user_id: keys.master_key.unwrap() },
+            "self_signing_keys": { user_id: self_signing_key },
+            "user_signing_keys": { user_id: user_signing_key },
+        }))
+        .expect(1..)
+        .mount()
+        .await;
+    // The device keys go out first: a setup that got this far would upload
+    // its signing keys next.
+    server.mock_upload_keys().ok_with_signed_curve_key_count(50).mount().await;
+    server.mock_upload_cross_signing_keys().ok().expect(0).mount().await;
+    server.mock_upload_cross_signing_signatures().ok().expect(0).mount().await;
+
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| {
+            builder.with_encryption_settings(matrix_sdk::encryption::EncryptionSettings {
+                auto_enable_cross_signing: true,
+                ..Default::default()
+            })
+        })
+        .build()
+        .await;
+
+    let auth = client.matrix_auth();
+    auth.login_username(username, password).send().await.unwrap();
+
+    assert!(client.is_active(), "Client should be active");
+    assert!(auth.logged_in(), "Client should be logged in with the MatrixAuth API");
+
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+    // What the backend of an app does after a login with a password.
+    client.encryption().bootstrap_cross_signing_if_needed(None).await.unwrap();
+
+    let me = client.user_id().expect("we are now logged in");
+    assert!(
+        client.encryption().get_user_identity(me).await.unwrap().is_none(),
+        "the invalid identity should not be taken in"
+    );
+    let status = client.encryption().cross_signing_status().await.unwrap();
+    assert!(!status.has_master, "no new identity should be in use");
+    let device = client.encryption().get_own_device().await.unwrap().unwrap();
+    assert!(!device.is_cross_signed_by_owner(), "this device should stay unverified");
 }

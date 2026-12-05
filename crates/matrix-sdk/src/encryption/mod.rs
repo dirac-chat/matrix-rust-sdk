@@ -313,6 +313,18 @@ fn is_final_refusal(error: &HttpError) -> bool {
             .is_some_and(|error| matches!(error.status_code.as_u16(), 401 | 408 | 429))
 }
 
+/// Changed for Dirac: whether an answer to a query of `user_id`'s keys says
+/// that the user has no cross-signing identity: it serves none of the user's
+/// cross-signing keys, and doesn't say that the user's homeserver failed to
+/// answer. Keys that were served and failed to validate, or only some of the
+/// keys, don't make an identity absent.
+fn serves_no_identity_of(response: &get_keys::v3::Response, user_id: &UserId) -> bool {
+    !response.master_keys.contains_key(user_id)
+        && !response.self_signing_keys.contains_key(user_id)
+        && !response.user_signing_keys.contains_key(user_id)
+        && !response.failures.contains_key(user_id.server_name().as_str())
+}
+
 /// Changed for Dirac: the request that uploads the signatures of a new
 /// cross-signing identity.
 type UploadSignaturesRequest = ruma::api::client::keys::upload_signatures::v3::Request;
@@ -2760,6 +2772,14 @@ impl Encryption {
     /// This will only create a new cross-signing identity if the user had never
     /// done it before. If the user did it before, then this is a no-op.
     ///
+    /// Changed for Dirac: only once the homeserver has answered that the user
+    /// has no cross-signing keys at all. Keys it serves that this device
+    /// can't use, such as keys whose signatures don't check out, or an answer
+    /// that says our homeserver failed to answer, are never replaced here:
+    /// that is a reset, which the user has to ask for, see
+    /// [`Self::reset_cross_signing()`]. This is a no-op then too, and the
+    /// device stays unverified.
+    ///
     /// See also the documentation of [`Self::bootstrap_cross_signing`] for the
     /// behavior of this function.
     ///
@@ -2810,13 +2830,32 @@ impl Encryption {
         // which read it again (see `ensure_initial_key_query`).
         let user_id = self.own_user_id().await?;
 
-        self.ensure_initial_key_query().await?;
-
-        if self.client.encryption().get_user_identity(&user_id).await?.is_none() {
-            self.bootstrap_cross_signing(auth_data).await?;
+        if self.get_user_identity(&user_id).await?.is_some() {
+            return Ok(());
         }
 
-        Ok(())
+        // Changed for Dirac: an empty cache says only that no identity of
+        // ours was taken in, not that there is none: the answer decides.
+        let (request_id, request) = {
+            let olm_machine = self.client.olm_machine().await;
+            let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            olm_machine.query_keys_for_users([&*user_id])
+        };
+        let response = self.client.keys_query(&request_id, request.device_keys).await?;
+
+        if self.get_user_identity(&user_id).await?.is_some() {
+            return Ok(());
+        }
+
+        if !serves_no_identity_of(&response, &user_id) {
+            warn!(
+                "The homeserver serves cross-signing keys of ours that can't be used, or couldn't \
+                 say whether it has any: not setting cross-signing up, only a reset replaces them"
+            );
+            return Ok(());
+        }
+
+        self.bootstrap_cross_signing(auth_data).await
     }
 
     /// Export E2EE keys that match the given predicate encrypting them with the
