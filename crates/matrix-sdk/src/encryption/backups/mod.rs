@@ -735,7 +735,7 @@ impl Backups {
 
         let request = download::whole_backup::Request { version: version.clone() };
         let body = self.client.send(request).await.map_err(Error::from)?.body;
-        self.ensure_unchanged(&version, checked.as_ref()).await?;
+        self.ensure_unchanged(&version, checked.as_ref(), policy, olm_machine).await?;
 
         let mut total = usize::try_from(u64::from(current.count)).unwrap_or(usize::MAX);
         let mut restore = BackupRestore { version, total, ..Default::default() };
@@ -818,12 +818,13 @@ impl Backups {
 
             batches += 1;
             if batches % RESTORE_CHECK_EVERY == 0 {
-                self.ensure_unchanged(&restore.version, checked.as_ref()).await?;
+                self.ensure_unchanged(&restore.version, checked.as_ref(), policy, olm_machine)
+                    .await?;
             }
             let_others_run().await;
         }
 
-        self.ensure_unchanged(&restore.version, checked.as_ref()).await?;
+        self.ensure_unchanged(&restore.version, checked.as_ref(), policy, olm_machine).await?;
         restore.total = done;
         progress(done, done);
         Ok(restore)
@@ -831,18 +832,37 @@ impl Backups {
 
     /// Changed for Dirac: fails with [`RestoreError::Changed`] unless the
     /// homeserver still has `version`, with the algorithm and auth data that
-    /// were checked.
+    /// were checked, and with [`RestorePolicy::Trusted`] with
+    /// [`RestoreError::Untrusted`] unless it is still trusted here: the device
+    /// or identity that signed it may have lost this device's trust since.
     async fn ensure_unchanged(
         &self,
         version: &str,
         checked: Option<&serde_json::Value>,
+        policy: RestorePolicy,
+        olm_machine: &OlmMachine,
     ) -> Result<(), RestoreError> {
         let request =
             ruma::api::client::backup::get_backup_info::v3::Request::new(version.to_owned());
         match self.client.send(request).await {
             Ok(now) => {
+                let info = now.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
                 let now = now.algorithm.deserialize_as::<serde_json::Value>().ok();
                 if now.is_some() && now.as_ref() == checked && checked.is_some() {
+                    // The signer may have lost this device's trust meanwhile.
+                    if policy == RestorePolicy::Trusted {
+                        let Some(info) = info else { return Err(RestoreError::Changed) };
+                        let trusted = olm_machine
+                            .backup_machine()
+                            .verify_backup(info, false)
+                            .await
+                            .map_err(Error::from)?
+                            .trusted();
+                        if !trusted {
+                            warn!(version, "The key backup is no longer trusted");
+                            return Err(RestoreError::Untrusted);
+                        }
+                    }
                     Ok(())
                 } else {
                     warn!(version, "The key backup changed while it was being restored");

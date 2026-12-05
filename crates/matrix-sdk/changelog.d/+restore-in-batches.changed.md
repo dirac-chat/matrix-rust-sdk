@@ -9,3 +9,6 @@ the keys are decrypted and stored in batches, each announced, with the
 thread's other tasks let in between. `BackupRestore` names the version the
 keys came from. Keys downloaded from a backup count as backed up only while
 that version is the one in use.
+With `RestorePolicy::Trusted`, each recheck also evaluates the backup's trust
+on this device again, and stops with `RestoreError::Untrusted` once the
+signer lost it.

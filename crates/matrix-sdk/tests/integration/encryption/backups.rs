@@ -2114,6 +2114,76 @@ async fn test_restore_stops_when_the_checked_version_changed() {
     }
 }
 
+/// Changed for Dirac: the rechecks of a trusted restore look at this device's
+/// trust in the signer again: a backup whose only signer loses it while the
+/// keys are stored stops the restore.
+#[async_test]
+async fn test_trusted_restore_stops_when_the_signer_loses_trust() {
+    use matrix_sdk::test_utils::mocks::MatrixMockServer;
+    use matrix_sdk_base::crypto::LocalTrust;
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let other = server
+        .set_up_new_device_for_encryption(
+            &alice,
+            owned_device_id!("ALICEOTHER").as_ref(),
+            vec![&bob],
+        )
+        .await;
+    server.mock_sync().ok_and_run(&alice, |_| {}).await;
+    let alice_id = alice.user_id().unwrap().to_owned();
+    let device = alice
+        .encryption()
+        .get_device(&alice_id, owned_device_id!("ALICEOTHER").as_ref())
+        .await
+        .unwrap()
+        .expect("Alice knows her other device");
+    device.set_local_trust(LocalTrust::Verified).await.unwrap();
+
+    // A backup only the other device signed, whose key Alice holds.
+    let decryption_key = BackupDecryptionKey::new();
+    let mut info = decryption_key.to_backup_info();
+    {
+        let olm = other.olm_machine_for_testing().await;
+        olm.as_ref().unwrap().backup_machine().sign_backup(&mut info).await.unwrap();
+    }
+    {
+        let olm = alice.olm_machine_for_testing().await;
+        let backup_machine = olm.as_ref().unwrap().backup_machine();
+        backup_machine
+            .save_decryption_key(Some(decryption_key), Some("6".to_owned()))
+            .await
+            .unwrap();
+    }
+    let mut version = serde_json::to_value(&info).unwrap();
+    version["count"] = json!(450);
+    version["etag"] = json!("1");
+    version["version"] = json!("6");
+    for path in [r"room_keys/version$", r"room_keys/version/6$"] {
+        Mock::given(method("GET"))
+            .and(path_regex(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(version.clone()))
+            .mount(server.server())
+            .await;
+    }
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let sessions = backup_sessions(&alice, room_id, 450).await;
+    mock_backup_keys(server.server(), room_id, &sessions).await;
+
+    // Once the first batch is stored, Alice stops trusting the signer.
+    let mut stored = Box::pin(alice.encryption().backups().room_keys_for_room_stream(room_id));
+    let revoking = spawn(async move {
+        stored.next().await;
+        device.set_local_trust(LocalTrust::Unset).await.unwrap();
+    });
+    let stopped =
+        alice.encryption().backups().restore_current(RestorePolicy::Trusted, |_, _| {}).await;
+    revoking.await.unwrap();
+    assert_matches!(stopped, Err(RestoreError::Untrusted));
+}
+
 /// Changed for Dirac: a version that changes while its keys are stored stops
 /// the restore at the next check; what was stored stays.
 #[async_test]
