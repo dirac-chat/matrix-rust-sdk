@@ -520,8 +520,11 @@ async fn prepare_message_like_event<'a>(
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
                 let readiness = match ensure_ready_locked(room).await {
-                    Ok(readiness) => readiness,
-                    Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => continue,
+                    Ok(Some(readiness)) => readiness,
+                    Ok(None) | Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => {
+                        continue;
+                    }
+                    Ok(None) => return Err(crate::Error::RoomKeyRecipientsUnsettled),
                     Err(error) => return Err(error),
                 };
                 let olm = room.client.olm_machine().await.clone();
@@ -939,12 +942,20 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
-    ensure_ready_locked(room).await.map(|_| ())
+    for _ in 0..3 {
+        if ensure_ready_locked(room).await?.is_some() {
+            return Ok(());
+        }
+        // A newer room or device state superseded the share. Collect the
+        // recipients again before continuing the operation that asked.
+        tracing::debug!("Rechecking recipients after a superseded key share");
+    }
+    Err(crate::Error::RoomKeyRecipientsUnsettled)
 }
 
 /// Changed for Dirac: [`ensure_room_encryption_ready`], under the room's
-/// lock, which the caller holds. Returns what the room was found as at the
-/// end, and the room key it left to use.
+/// lock, which the caller holds. Returns the room and key the check found,
+/// or `None` when a change superseded its key share.
 ///
 /// When nothing the last complete check went by has changed since (see
 /// [`Readiness::holds`]), its result stands: the members, their devices and
@@ -956,7 +967,7 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room) -> Result<()> {
 /// it went by changed while it ran, every user the key goes to is tracked
 /// and up to date, and the key reached every device it was meant for.
 #[cfg(feature = "e2e-encryption")]
-pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
+pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Option<Readiness>> {
     // Another process may have changed the crypto store: taking its lock
     // builds the Olm machine again then, which no kept result was made with.
     let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
@@ -966,7 +977,7 @@ pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
     let kept = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
     if let Some(kept) = kept {
         if kept.holds(room, olm).await {
-            return Ok(kept);
+            return Ok(Some(kept));
         }
         room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
     }
@@ -1000,12 +1011,19 @@ pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
     // at the end.
     let before = RoomSnapshot::take(room, olm).await;
 
-    room.preshare_room_key().await?;
-    // A device that had no Olm session gets one more try (a key query may
-    // have brought it only now); one that still has none is told the key is
-    // withheld, as upstream does.
-    if olm.usable_room_key(room.room_id()).await.is_none() {
+    let share = async {
         room.preshare_room_key().await?;
+        // A device that had no Olm session gets one more try (a key query may
+        // have brought it only now); one that still has none is told the key
+        // is withheld, as upstream does.
+        if olm.usable_room_key(room.room_id()).await.is_none() {
+            room.preshare_room_key().await?;
+        }
+        Ok(())
+    };
+    match share.await {
+        Err(crate::Error::RoomKeyRecipientsUnsettled) => return Ok(None),
+        result => result?,
     }
 
     let after = RoomSnapshot::take(room, olm).await;
@@ -1026,7 +1044,7 @@ pub(crate) async fn ensure_ready_locked(room: &Room) -> Result<Readiness> {
             .unwrap()
             .insert(room.room_id().to_owned(), readiness.clone());
     }
-    Ok(readiness)
+    Ok(Some(readiness))
 }
 
 /// Changed for Dirac: what a check of a room before an encrypted event

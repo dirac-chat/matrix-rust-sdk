@@ -3429,8 +3429,15 @@ impl Room {
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
         for request in requests {
-            if dispatch_state() != collected {
-                warn!("The room changed while its key was being shared, dropping the rest");
+            let current = dispatch_state();
+            if current != collected {
+                warn!(
+                    room_state_changed = current.0 != collected.0,
+                    recipient_devices_changed = current.1 != collected.1,
+                    member_list_completeness_changed = current.2 != collected.2,
+                    room_policy_changed = current.3 != collected.3,
+                    "The room changed while its key was being shared, dropping the rest"
+                );
                 olm.discard_room_key(self.room_id()).await?;
                 return Err(Error::RoomKeyRecipientsUnsettled);
             }

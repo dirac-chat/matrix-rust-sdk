@@ -165,14 +165,25 @@ impl VerificationRequest {
     /// time to encrypt and send, and to share the room key with a device that
     /// turned up meanwhile.
     async fn send_unless_ended(&self, request: OutgoingVerificationRequest) -> Result<bool> {
-        if let OutgoingVerificationRequest::InRoom(in_room) = &request
-            && let Some(room) = self.client.get_room(&in_room.room_id)
+        self.prepare_room().await?;
+        self.send_prepared_unless_ended(request).await
+    }
+
+    async fn prepare_room(&self) -> Result<()> {
+        if let Some(room) = self.room_id().and_then(|id| self.client.get_room(id))
             && room.latest_encryption_state().await?.is_encrypted()
         {
             // Boxed: the future is large, and this one is awaited deep in an
             // application's own.
             Box::pin(crate::room::futures::ensure_room_encryption_ready(&room)).await?;
         }
+        Ok(())
+    }
+
+    async fn send_prepared_unless_ended(
+        &self,
+        request: OutgoingVerificationRequest,
+    ) -> Result<bool> {
         if self.inner.is_cancelled() || self.inner.is_done() {
             debug!(
                 flow_id = self.inner.flow_id().as_str(),
@@ -196,11 +207,7 @@ impl VerificationRequest {
     ///
     /// [`accept_with_methods()`]: #method.accept_with_methods
     pub async fn accept(&self) -> Result<()> {
-        if let Some(request) = self.inner.accept() {
-            self.send_unless_ended(request).await?;
-        }
-
-        Ok(())
+        self.accept_using(|| self.inner.accept()).await
     }
 
     /// Accept the verification request signaling that our client supports the
@@ -210,10 +217,22 @@ impl VerificationRequest {
     ///
     /// - `methods` - The methods that we should advertise as supported by us.
     pub async fn accept_with_methods(&self, methods: Vec<VerificationMethod>) -> Result<()> {
-        if let Some(request) = self.inner.accept_with_methods(methods) {
-            self.send_unless_ended(request).await?;
-        }
+        self.accept_using(|| self.inner.accept_with_methods(methods)).await
+    }
 
+    async fn accept_using(
+        &self,
+        accept: impl FnOnce() -> Option<OutgoingVerificationRequest>,
+    ) -> Result<()> {
+        if !matches!(self.state(), VerificationRequestState::Requested { .. }) {
+            return Ok(());
+        }
+        // Readiness can fail without an acceptance going out. Keep showing
+        // the request in that case, so the user can decide to act again.
+        self.prepare_room().await?;
+        if let Some(request) = accept() {
+            self.send_prepared_unless_ended(request).await?;
+        }
         Ok(())
     }
 

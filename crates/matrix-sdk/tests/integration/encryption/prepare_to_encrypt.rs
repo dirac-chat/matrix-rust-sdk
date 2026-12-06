@@ -951,3 +951,60 @@ async fn test_a_room_with_one_message_per_key_sends() {
     assert_eq!(messages.len(), 2);
     assert_ne!(messages[0]["session_id"], messages[1]["session_id"], "a key each");
 }
+
+/// Accepting an in-room request to verify another user first gets the room
+/// ready to encrypt: when that fails, nothing is accepted and the request is
+/// still Requested, so that the user can accept again, which then goes out.
+#[async_test]
+async fn test_an_accept_whose_room_cannot_get_ready_leaves_the_request_requested() {
+    use matrix_sdk::encryption::verification::VerificationRequestState;
+    use ruma::{MilliSecondsSinceUnixEpoch, events::AnySyncMessageLikeEvent};
+
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, _room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let failing = Arc::new(Mutex::new(0));
+    let _shares = record_shares(&server, failing.clone()).await;
+    let messages = record_messages(&server).await;
+    let event_id = "$asked";
+    let asked: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+        "type": "m.room.message",
+        "event_id": event_id,
+        "sender": bob_id,
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "content": {
+            "msgtype": "m.key.verification.request",
+            "body": "Bob is asking to verify your key",
+            "from_device": "BOBDEVICE",
+            "methods": ["m.sas.v1"],
+            "to": alice_id,
+        },
+    }))
+    .unwrap();
+    alice.encryption().receive_room_verification_event(room_id, &asked, None).await.unwrap();
+    let request = alice
+        .encryption()
+        .get_verification_request(bob_id, event_id)
+        .await
+        .expect("Alice should know the request");
+
+    // The room key cannot be shared for now.
+    *failing.lock().unwrap() = usize::MAX;
+    request.accept().await.expect_err("the room cannot get ready");
+    assert!(
+        matches!(request.state(), VerificationRequestState::Requested { .. }),
+        "the request is still to be accepted: {:?}",
+        request.state()
+    );
+    assert!(messages.lock().unwrap().is_empty(), "nothing was sent");
+
+    *failing.lock().unwrap() = 0;
+    request.accept().await.expect("the room gets ready this time");
+    assert!(
+        matches!(request.state(), VerificationRequestState::Ready { .. }),
+        "accepted: {:?}",
+        request.state()
+    );
+    assert_eq!(messages.lock().unwrap().len(), 1, "the acceptance went out once");
+}
