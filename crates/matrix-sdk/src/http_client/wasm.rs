@@ -49,6 +49,9 @@ impl HttpClient {
             None => None,
         };
 
+        // Changed for Dirac: a deadline the browser's timer cannot hold, such
+        // as the `Duration::MAX` media downloads give for "none", is none.
+        let timeout = super::browser_deadline(config.timeout);
         let send = async {
             if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
                 // `fetch` can't report how much of a request body was sent,
@@ -56,7 +59,7 @@ impl HttpClient {
                 // media upload) goes through `XMLHttpRequest` instead. It
                 // follows a redirect the homeserver answers with, within the
                 // same request: the upload goes where the homeserver points.
-                send_with_xhr(request, config.timeout, send_progress.clone()).await
+                send_with_xhr(request, timeout, send_progress.clone()).await
             } else if config.no_replay {
                 // Changed for Dirac: any other request sent once
                 // (`RequestConfig::no_replay`) goes through a `fetch` that
@@ -80,7 +83,7 @@ impl HttpClient {
         };
         // Changed for Dirac: the browser's `fetch` has no timeout of its own;
         // the request's is applied here (dropping it aborts it).
-        let response = match config.timeout {
+        let response = match timeout {
             Some(limit) => matrix_sdk_common::timeout::timeout(send, limit)
                 .await
                 .map_err(|_| HttpError::Transport("the request timed out".to_owned()))??,

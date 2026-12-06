@@ -517,8 +517,29 @@ impl SupportedPathBuilder for path_builder::SinglePath {
     }
 }
 
+/// Changed for Dirac: the total deadline a request gets in the browser. Its
+/// timer counts milliseconds in a `u32` (some 49 days); a longer one, such as
+/// the `Duration::MAX` a media download asks for to have none, would stop the
+/// worker where the timer is made, before the request goes. It means no total
+/// deadline.
+#[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+pub(crate) fn browser_deadline(timeout: Option<Duration>) -> Option<Duration> {
+    timeout.filter(|limit| u32::try_from(limit.as_millis()).is_ok())
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    #[test]
+    fn a_deadline_the_browser_timer_cannot_hold_is_none() {
+        use super::browser_deadline;
+        assert_eq!(browser_deadline(None), None);
+        assert_eq!(browser_deadline(Some(Duration::MAX)), None);
+        let longest = Duration::from_millis(u64::from(u32::MAX));
+        assert_eq!(browser_deadline(Some(longest)), Some(longest));
+        assert_eq!(browser_deadline(Some(longest + Duration::from_millis(1))), None);
+        assert_eq!(browser_deadline(Some(Duration::from_secs(30))), Some(Duration::from_secs(30)));
+    }
+
     use std::{
         num::NonZeroUsize,
         sync::{

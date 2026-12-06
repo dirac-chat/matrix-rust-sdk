@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -47,8 +48,13 @@ where
 
     #[cfg(target_family = "wasm")]
     {
-        let timeout_future =
-            TimeoutFuture::new(u32::try_from(duration.as_millis()).expect("Overlong duration"));
+        // Changed for Dirac: a duration the browser's timer cannot count (a
+        // `u32` of milliseconds) is waited out as no timeout at all, instead
+        // of stopping the program.
+        let Ok(millis) = u32::try_from(duration.as_millis()) else {
+            return Ok(future.await);
+        };
+        let timeout_future = TimeoutFuture::new(millis);
 
         match select(std::pin::pin!(future), timeout_future).await {
             Either::Left((res, _)) => Ok(res),
