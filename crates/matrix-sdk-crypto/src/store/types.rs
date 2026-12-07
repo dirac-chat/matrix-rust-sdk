@@ -263,6 +263,9 @@ pub struct DeviceUpdates {
     pub new: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Device>>,
     /// The list of changed devices.
     pub changed: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Device>>,
+    /// Changed for Dirac: the devices that were deleted, by user: a batch
+    /// that deletes one user's device and adds another's names both.
+    pub deleted: BTreeMap<OwnedUserId, std::collections::BTreeSet<OwnedDeviceId>>,
 }
 
 /// Updates about [`UserIdentity`]s which got received over the `/keys/query`

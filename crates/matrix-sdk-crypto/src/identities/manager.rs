@@ -2705,6 +2705,51 @@ pub(crate) mod tests {
         assert!(!update.new.is_empty(), "The device update should contain some devices");
     }
 
+    /// Changed for Dirac: the devices stream names the devices an answer
+    /// deleted, by user.
+    #[async_test]
+    async fn test_devices_stream_names_deleted_devices() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let other = other_user_id();
+        let ask = || async {
+            let cache = manager.store.cache().await.unwrap();
+            let synced = manager.key_query_manager.synced(&cache).await.unwrap();
+            synced.mark_user_as_changed(other).await.unwrap();
+            drop(synced);
+            let requests = manager.users_for_key_query().await.unwrap();
+            requests
+                .into_iter()
+                .find(|(_, request)| request.device_keys.contains_key(other))
+                .expect("a request for the other user")
+                .0
+        };
+
+        let first = ask().await;
+        manager.receive_keys_query_response(&first, &other_key_query()).await.unwrap();
+        let stored: std::collections::BTreeSet<_> = manager
+            .store
+            .get_user_devices(other)
+            .await
+            .unwrap()
+            .devices()
+            .map(|device| device.device_id().to_owned())
+            .collect();
+        assert!(!stored.is_empty());
+
+        let stream = manager.store.devices_stream();
+        let mut stream = pin!(stream);
+        let second = ask().await;
+        let deleted: KeysQueryResponse = ruma_response_from_json(&json!({
+            "device_keys": { "@example2:localhost": {} },
+            "failures": {},
+        }));
+        manager.receive_keys_query_response(&second, &deleted).await.unwrap();
+
+        let update = assert_ready!(stream);
+        assert!(update.new.is_empty() && update.changed.is_empty());
+        assert_eq!(update.deleted.get(other), Some(&stored));
+    }
+
     #[async_test]
     async fn test_identities_stream() {
         let manager = manager_test_helper(user_id(), device_id()).await;

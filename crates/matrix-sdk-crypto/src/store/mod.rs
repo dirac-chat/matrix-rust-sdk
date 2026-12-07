@@ -435,7 +435,13 @@ fn collect_device_updates(
             .insert(device.device_id().to_owned(), device.to_owned());
     }
 
-    DeviceUpdates { new, changed }
+    // Changed for Dirac: see `DeviceUpdates::deleted`.
+    let mut deleted: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+    for device in devices.deleted {
+        deleted.entry(device.user_id().to_owned()).or_default().insert(device.device_id().to_owned());
+    }
+
+    DeviceUpdates { new, changed, deleted }
 }
 
 /// A temporary transaction (that implies a write) to the underlying store.

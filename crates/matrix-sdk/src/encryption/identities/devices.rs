@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -39,6 +40,9 @@ pub struct DeviceUpdates {
     pub new: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Device>>,
     /// The list of changed devices.
     pub changed: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, Device>>,
+    /// Changed for Dirac: the devices that were deleted, by user: a batch
+    /// that deletes one user's device and adds another's names both.
+    pub deleted: BTreeMap<OwnedUserId, std::collections::BTreeSet<OwnedDeviceId>>,
 }
 
 impl DeviceUpdates {
@@ -64,7 +68,7 @@ impl DeviceUpdates {
         let new = updates.new.into_iter().map(map_devices).collect();
         let changed = updates.changed.into_iter().map(map_devices).collect();
 
-        DeviceUpdates { new, changed }
+        DeviceUpdates { new, changed, deleted: updates.deleted }
     }
 }
 
