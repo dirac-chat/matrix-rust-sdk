@@ -729,6 +729,26 @@ impl EventCacheStore for IndexeddbEventCacheStore {
             .map_err(Into::into)
     }
 
+    // Changed for Dirac: a lookup reads every event of the room, whatever
+    // it filters; one read serves all the sessions, where one per session
+    // made the room keys of a restored backup cost a read of the whole room
+    // each.
+    #[instrument(skip(self, session_ids), fields(sessions = session_ids.len()))]
+    async fn get_room_events_of_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<Event>, IndexeddbEventCacheStoreError> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut events = self.get_room_events(room_id, event_type, None).await?;
+        events.retain(|event| event.kind.session_id().is_some_and(|id| session_ids.contains(id)));
+        Ok(events)
+    }
+
     #[instrument(skip(self, event))]
     async fn save_event(
         &self,

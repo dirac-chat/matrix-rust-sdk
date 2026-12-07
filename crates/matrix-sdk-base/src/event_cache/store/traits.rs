@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, sync::Arc};
+use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use matrix_sdk_common::{
@@ -201,6 +202,29 @@ pub trait EventCacheStore: AsyncTraitDeps {
         session_id: Option<&str>,
     ) -> Result<Vec<Event>, Self::Error>;
 
+    /// Changed for Dirac: get the events of this room encrypted with any of
+    /// `session_ids`, as [`Self::get_room_events`] gets those of one.
+    ///
+    /// By default, one call of [`Self::get_room_events`] per session, which
+    /// suits a store that finds the events of a session by an index. A store
+    /// that reads every event of the room for any lookup reads them once
+    /// here, so that the many room keys a restored backup brings for a room
+    /// do not each cost a read of the whole room.
+    async fn get_room_events_of_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        let mut events = Vec::new();
+
+        for session_id in session_ids {
+            events.extend(self.get_room_events(room_id, event_type, Some(session_id)).await?);
+        }
+
+        Ok(events)
+    }
+
     /// Save an event, that might or might not be part of an existing linked
     /// chunk.
     ///
@@ -363,6 +387,18 @@ impl<T: EventCacheStore> EventCacheStore for EraseEventCacheStoreError<T> {
         session_id: Option<&str>,
     ) -> Result<Vec<Event>, Self::Error> {
         self.0.get_room_events(room_id, event_type, session_id).await.map_err(Into::into)
+    }
+
+    async fn get_room_events_of_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        self.0
+            .get_room_events_of_sessions(room_id, event_type, session_ids)
+            .await
+            .map_err(Into::into)
     }
 
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {

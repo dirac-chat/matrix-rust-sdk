@@ -418,6 +418,19 @@ impl EventCacheStore for MemoryStore {
         Ok(event)
     }
 
+    // Changed for Dirac: every lookup goes through all the events of the
+    // room; one pass serves all the sessions.
+    async fn get_room_events_of_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        let mut events = self.get_room_events(room_id, event_type, None).await?;
+        events.retain(|event| event.kind.session_id().is_some_and(|id| session_ids.contains(id)));
+        Ok(events)
+    }
+
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {
         if event.event_id().is_none() {
             error!(%room_id, "Trying to save an event with no ID");

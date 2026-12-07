@@ -289,7 +289,18 @@ impl EventCacheStore for ControlledMemoryStore {
         event_type: Option<&str>,
         session_id: Option<&str>,
     ) -> Result<Vec<Event>, Self::Error> {
+        self.count("get_room_events");
         self.inner.get_room_events(room_id, event_type, session_id).await
+    }
+
+    async fn get_room_events_of_sessions(
+        &self,
+        room_id: &RoomId,
+        event_type: Option<&str>,
+        session_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<Event>, Self::Error> {
+        self.count("get_room_events_of_sessions");
+        self.inner.get_room_events_of_sessions(room_id, event_type, session_ids).await
     }
 
     async fn save_event(&self, room_id: &RoomId, event: Event) -> Result<(), Self::Error> {

@@ -2585,6 +2585,36 @@ impl EventCacheStoreIntegrationTests for DynEventCacheStore {
 
         assert_eq!(events.len(), 1);
         assert_expected_events!(events, [first_event]);
+
+        // Changed for Dirac: several sessions at once, only in this room.
+        let sessions =
+            |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<BTreeSet<_>>();
+        let events = self
+            .get_room_events_of_sessions(
+                room_id,
+                Some("m.room.encrypted"),
+                &sessions(&["session_1", "session_2", "session_3"]),
+            )
+            .await
+            .expect("failed to query for room events");
+
+        assert_eq!(events.len(), 2);
+        assert_expected_events!(events, [first_event, second_event]);
+
+        let events = self
+            .get_room_events_of_sessions(room_id, None, &sessions(&["session_2"]))
+            .await
+            .expect("failed to query for room events");
+
+        assert_eq!(events.len(), 1);
+        assert_expected_events!(events, [second_event]);
+
+        let events = self
+            .get_room_events_of_sessions(room_id, None, &sessions(&[]))
+            .await
+            .expect("failed to query for room events");
+
+        assert!(events.is_empty());
     }
 
     async fn test_get_room_events_with_event_in_room_and_thread(&self) {

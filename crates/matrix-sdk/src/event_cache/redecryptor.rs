@@ -124,7 +124,7 @@ use std::{
 
 use as_variant::as_variant;
 use futures_core::Stream;
-use futures_util::{StreamExt, future::try_join_all};
+use futures_util::{FutureExt, StreamExt, future::try_join_all};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::deserialized_responses::UnableToDecryptReason;
 #[cfg(doc)]
@@ -380,17 +380,17 @@ impl EventCacheInner {
     /// # Arguments
     ///
     /// - `room_id` - The ID of the room where the events were sent to.
-    /// - `session_id` - The unique ID of the room key that was used to encrypt
-    ///   the event.
+    /// - `session_ids` - The unique IDs of the room keys that were used to
+    ///   encrypt the events.
     async fn all_encrypted_events(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
+        session_ids: &BTreeSet<OwnedSessionId>,
     ) -> Result<Vec<EventIdAndUtd>, EventCacheError> {
         let caches = self.all_caches_for_room(room_id).await?;
 
         Ok(caches
-            .all_events_of_type(Some("m.room.encrypted"), Some(session_id))
+            .all_events_of_type(Some("m.room.encrypted"), session_ids)
             .await?
             .filter_map(filter_timeline_event_to_utd)
             .collect())
@@ -419,12 +419,12 @@ impl EventCacheInner {
     async fn all_decrypted_events(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
+        session_ids: &BTreeSet<OwnedSessionId>,
     ) -> Result<Vec<EventIdAndEvent>, EventCacheError> {
         let caches = self.all_caches_for_room(room_id).await?;
 
         Ok(caches
-            .all_events_of_type(None, Some(session_id))
+            .all_events_of_type(None, session_ids)
             .await?
             .filter_map(filter_timeline_event_to_decrypted)
             .collect())
@@ -700,16 +700,23 @@ impl EventCacheInner {
         }
     }
 
-    /// Attempt to redecrypt events after a room key with the given session ID
-    /// has been received.
-    #[instrument(skip_all, fields(room_id, session_id))]
+    /// Attempt to redecrypt events after room keys with the given session IDs
+    /// have been received.
+    ///
+    /// Changed for Dirac: all the sessions of one room at once, with one
+    /// read of the room's events.
+    #[instrument(skip_all, fields(room_id, sessions = session_ids.len()))]
     async fn retry_decryption(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
+        session_ids: &BTreeSet<OwnedSessionId>,
     ) -> Result<(), EventCacheError> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+
         // Get all the relevant UTDs.
-        let events = self.all_encrypted_events(room_id, session_id).await?;
+        let events = self.all_encrypted_events(room_id, session_ids).await?;
         self.retry_decryption_for_events(room_id, events).await
     }
 
@@ -848,12 +855,18 @@ impl EventCacheInner {
         self.on_resolved_utds(room.room_id(), updated_events).await
     }
 
-    #[instrument(skip_all, fields(room_id, session_id))]
+    /// Changed for Dirac: all the sessions of one room at once, with one
+    /// read of the room's events.
+    #[instrument(skip_all, fields(room_id, sessions = session_ids.len()))]
     async fn update_encryption_info(
         &self,
         room_id: &RoomId,
-        session_id: SessionId<'_>,
+        session_ids: &BTreeSet<OwnedSessionId>,
     ) -> Result<(), EventCacheError> {
+        if session_ids.is_empty() {
+            return Ok(());
+        }
+
         trace!("Updating encryption info");
 
         let Ok(client) = self.client() else {
@@ -865,7 +878,7 @@ impl EventCacheInner {
         };
 
         // Get all the relevant events.
-        let events = self.all_decrypted_events(room_id, session_id).await?;
+        let events = self.all_decrypted_events(room_id, session_ids).await?;
 
         if events.is_empty() {
             trace!("No relevant events found.");
@@ -906,6 +919,44 @@ impl EventCacheInner {
         self.retry_decryption_for_in_memory_events().await;
         self.retry_update_encryption_info_for_in_memory_events().await;
     }
+
+    /// Changed for Dirac: handles an explicit request, such as the one of a
+    /// timeline that was just built, with one read of the room's events for
+    /// the undecryptable ones and one for the others.
+    async fn handle_decryption_request(&self, request: DecryptionRetryRequest) {
+        trace!(?request, "Received a redecryption request");
+
+        let _ =
+            self.retry_decryption(&request.room_id, &request.utd_session_ids).await.inspect_err(
+                |e| warn!("Error redecrypting after an explicit request was received {e:?}"),
+            );
+
+        let _ = self
+            .update_encryption_info(&request.room_id, &request.refresh_info_session_ids)
+            .await
+            .inspect_err(
+                |e| warn!(room_id = %request.room_id, "Unable to update the encryption info {e:?}"),
+            );
+    }
+}
+
+/// Changed for Dirac: the sessions of `keys` grouped by room, the rooms in
+/// the order in which their first key came.
+fn sessions_by_room<'a>(
+    keys: impl Iterator<Item = (&'a RoomId, SessionId<'a>)>,
+) -> Vec<(OwnedRoomId, BTreeSet<OwnedSessionId>)> {
+    let mut rooms: Vec<(OwnedRoomId, BTreeSet<OwnedSessionId>)> = Vec::new();
+    let mut index: BTreeMap<&RoomId, usize> = BTreeMap::new();
+
+    for (room_id, session_id) in keys {
+        let at = *index.entry(room_id).or_insert_with(|| {
+            rooms.push((room_id.to_owned(), BTreeSet::new()));
+            rooms.len() - 1
+        });
+        rooms[at].1.insert(session_id.to_owned());
+    }
+
+    rooms
 }
 
 impl EventCache {
@@ -1213,23 +1264,7 @@ impl Redecryptor {
                             break;
                         };
 
-                        trace!(?request, "Received a redecryption request");
-
-                        for session_id in request.utd_session_ids {
-                            let _ = cache
-                                .retry_decryption(&request.room_id, &session_id)
-                                .await
-                                .inspect_err(|e| warn!("Error redecrypting after an explicit request was received {e:?}"));
-                        }
-
-                        for session_id in request.refresh_info_session_ids {
-                            let _ = cache.update_encryption_info(&request.room_id, &session_id).await.inspect_err(|e|
-                                warn!(
-                                    room_id = %request.room_id,
-                                    session_id = session_id,
-                                    "Unable to update the encryption info {e:?}",
-                            ));
-                        }
+                        cache.handle_decryption_request(request).await;
                 }
 
                 // The room key collation task has notified us we have room
@@ -1266,34 +1301,54 @@ impl Redecryptor {
                         break;
                     };
 
+                    // Changed for Dirac: the keys are taken room by room, all
+                    // the sessions of a room with one read of its events. A
+                    // restored backup brings thousands of keys for the rooms
+                    // of the account: one read per key kept this task busy
+                    // for minutes, and the rooms opened meanwhile, whose own
+                    // requests waited behind it, stayed unreadable.
                     if !collator.room_keys.is_empty() {
-                        trace!(?collator.room_keys, "Received new room keys");
+                        trace!(keys = collator.room_keys.len(), "Received new room keys");
 
-                        for key in collator.room_keys_iter() {
+                        let rooms = sessions_by_room(
+                            collator.room_keys_iter().map(|key| (&*key.room_id, key.session_id.as_str())),
+                        );
+
+                        for (room_id, session_ids) in &rooms {
+                            // A room the user opens meanwhile asks for its
+                            // own events: it does not wait for the others.
+                            while let Some(Some(request)) =
+                                decryption_request_stream.next().now_or_never()
+                            {
+                                cache.handle_decryption_request(request).await;
+                            }
+
                             let _ = cache
-                                .retry_decryption(&key.room_id, &key.session_id)
+                                .retry_decryption(room_id, session_ids)
                                 .await
-                                .inspect_err(|e| warn!("Error redecrypting {e:?}"));
+                                .inspect_err(|e| warn!(%room_id, "Error redecrypting {e:?}"));
                         }
 
-                        for key in collator.room_keys_iter() {
-                            let _ = cache.update_encryption_info(&key.room_id, &key.session_id).await.inspect_err(|e|
+                        for (room_id, session_ids) in &rooms {
+                            let _ = cache.update_encryption_info(room_id, session_ids).await.inspect_err(|e|
                                 warn!(
-                                    room_id = %key.room_id,
-                                    session_id = key.session_id,
+                                    %room_id,
                                     "Unable to update the encryption info {e:?}",
                                 ));
-                            }
+                        }
                     }
 
                     if !collator.withheld.is_empty() {
-                        trace!(?collator.withheld, "Received new withheld infos");
+                        trace!(withheld = collator.withheld.len(), "Received new withheld infos");
 
-                        for RoomKeyWithheldInfo { room_id, session_id, .. } in collator.withheld_iter() {
-                            let _ = cache.update_encryption_info(room_id, session_id).await.inspect_err(|e|
+                        let rooms = sessions_by_room(collator.withheld_iter().map(
+                            |RoomKeyWithheldInfo { room_id, session_id, .. }| (&**room_id, session_id.as_str()),
+                        ));
+
+                        for (room_id, session_ids) in &rooms {
+                            let _ = cache.update_encryption_info(room_id, session_ids).await.inspect_err(|e|
                                 warn!(
-                                    room_id = %room_id,
-                                    session_id = session_id,
+                                    %room_id,
                                     "Unable to update the encryption info {e:?}",
                                 ));
                         }
@@ -2473,6 +2528,83 @@ mod tests {
                 "R2D2 should not have lagged"
             );
         }
+    }
+
+    /// Changed for Dirac: the keys of a room that come together, as a
+    /// restored backup brings them, are retried with one read of the room's
+    /// events, not one read per key.
+    #[async_test]
+    async fn test_room_keys_received_together_are_retried_with_one_read() {
+        let room_id = room_id!("!test:localhost");
+
+        let (alice, bob, matrix_mock_server, store) = set_up_clients(room_id, true, true).await;
+        let store = store.unwrap();
+        store.unblock_writes();
+
+        const EVENT_COUNT: usize = 20;
+        let (events, room_keys) =
+            send_encrypted_with_unique_keys(&matrix_mock_server, &alice, room_id, EVENT_COUNT)
+                .await;
+
+        let event_cache = bob.event_cache().unwrap();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+
+        // The events come first, without their keys.
+        {
+            let _guard = matrix_mock_server
+                .mock_sync()
+                .ok(|builder| {
+                    builder
+                        .add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_bulk(events));
+                })
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+            bob.sync_once(Default::default()).await.unwrap();
+        }
+        assert_appended_as_utds(&mut subscriber, EVENT_COUNT).await;
+
+        let reads_before = store.calls_to("get_room_events_of_sessions");
+
+        // Then all their keys, in one sync.
+        {
+            let _guard = matrix_mock_server
+                .mock_sync()
+                .ok(|builder| {
+                    builder.set_one_time_keys_count(50);
+                    for key in &room_keys {
+                        builder.add_to_device_event(key.deserialize_as().unwrap());
+                    }
+                })
+                .mock_once()
+                .mount_as_scoped()
+                .await;
+            bob.sync_once(Default::default()).await.unwrap();
+        }
+
+        assert_all_decrypted(&mut subscriber, EVENT_COUNT, Duration::from_secs(2)).await;
+
+        // One read for the undecryptable events, one for the encryption
+        // info of the others; one per key would be 40.
+        let reads = store.calls_to("get_room_events_of_sessions") - reads_before;
+        assert!(reads <= 2, "{EVENT_COUNT} keys of one room took {reads} reads of its events");
+    }
+
+    #[async_test]
+    async fn test_sessions_are_grouped_by_room_in_arrival_order() {
+        let first = room_id!("!first:localhost");
+        let second = room_id!("!second:localhost");
+        let rooms = super::sessions_by_room(
+            [(second, "a"), (first, "b"), (second, "c"), (second, "a")].into_iter(),
+        );
+        assert_eq!(
+            rooms,
+            vec![
+                (second.to_owned(), BTreeSet::from(["a".to_owned(), "c".to_owned()])),
+                (first.to_owned(), BTreeSet::from(["b".to_owned()])),
+            ]
+        );
     }
 
     #[async_test]

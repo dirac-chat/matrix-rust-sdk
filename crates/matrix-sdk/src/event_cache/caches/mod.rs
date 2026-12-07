@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -549,22 +550,36 @@ impl Caches {
     /// [`Caches`].
     ///
     /// The `event_type` represents the type of the event to filter by. The
-    /// `session_id` represents the unique ID of the room key that was used to
-    /// encrypt the event
+    /// `session_ids` are the unique IDs of the room keys that were used to
+    /// encrypt the events.
+    ///
+    /// Changed for Dirac: several sessions are looked up together, so that a
+    /// store that reads the whole room for any lookup reads it once for a
+    /// batch of room keys, as a restored backup brings, not once per key.
     ///
     /// Events can be duplicated if present in different event caches.
     #[cfg(feature = "e2e-encryption")]
     pub async fn all_events_of_type(
         &self,
         event_type: Option<&str>,
-        session_id: Option<&str>,
+        session_ids: &std::collections::BTreeSet<String>,
     ) -> Result<impl Iterator<Item = Event>> {
+        if session_ids.is_empty() {
+            return Ok(Vec::new().into_iter());
+        }
+
+        let in_sessions =
+            |event: &Event| event.kind.session_id().is_some_and(|id| session_ids.contains(id));
+
         // All caches store their events in the store except one. Let's start by
         // looking inside the store.
         let mut events = {
             let state = self.internals.state.read().await?;
 
-            state.store.get_room_events(self.room.room_id(), event_type, session_id).await?
+            state
+                .store
+                .get_room_events_of_sessions(self.room.room_id(), event_type, session_ids)
+                .await?
         };
 
         // The only cache to not store its events is the event-focused cache.
@@ -579,7 +594,7 @@ impl Caches {
                         .await?
                         .into_iter()
                         .filter(|event| event_type == event.kind.event_type().as_deref())
-                        .filter(|event| session_id == event.kind.session_id()),
+                        .filter(in_sessions),
                 );
             }
         }
