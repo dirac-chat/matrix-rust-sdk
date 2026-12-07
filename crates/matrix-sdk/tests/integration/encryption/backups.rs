@@ -2547,6 +2547,110 @@ async fn test_restore_stops_when_the_checked_version_changed() {
     }
 }
 
+/// Changed for Dirac: answers the backup's version 6 as [`mock_version_6`]
+/// does, except the checks numbered in `refused` (from 1), which get a 503.
+struct RefusedChecks {
+    refused: Vec<usize>,
+    seen: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl wiremock::Respond for RefusedChecks {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        let check = self.seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        if self.refused.contains(&check) {
+            ResponseTemplate::new(503)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "down for the test" }))
+        } else {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                "auth_data": auth_data_6(),
+                "count": 1,
+                "etag": "1",
+                "version": "6"
+            }))
+        }
+    }
+}
+
+/// Changed for Dirac: serves version 6 refusing the checks in `refused`, and
+/// counts the checks.
+async fn mock_version_6_refusing(
+    server: &wiremock::MockServer,
+    refused: Vec<usize>,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(RefusedChecks { refused, seen: seen.clone() })
+        .mount(server)
+        .await;
+    seen
+}
+
+/// Changed for Dirac: a check of the version that the homeserver fails to
+/// answer once, after the download, in the middle or at the end, is asked
+/// again: the restore goes on and takes every key, where it used to end and
+/// start again from the beginning.
+#[async_test]
+async fn test_restore_asks_again_when_a_check_fails_once() {
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    // Enough keys for a check in the middle: one after the download, one
+    // after 25 batches of 200, one at the end.
+    let mut sessions = None;
+    for refused in [1, 2, 3] {
+        let (client, server) = client_holding_the_backup_key().await;
+        let sessions = match &sessions {
+            Some(sessions) => sessions,
+            None => sessions.insert(backup_sessions(&client, room_id, 5_050).await),
+        };
+        mock_backup_keys(&server, room_id, sessions).await;
+        let checks = mock_version_6_refusing(&server, vec![refused]).await;
+
+        let restore = client
+            .encryption()
+            .backups()
+            .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+            .await
+            .unwrap_or_else(|error| panic!("check {refused} refused once: {error:?}"));
+        assert_eq!(restore.imported, 5_050, "check {refused} refused once");
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 4, "check {refused}");
+    }
+}
+
+/// Changed for Dirac: a homeserver that cannot answer the last check, after
+/// every key was stored, leaves the restore over; one that cannot answer the
+/// check before anything is stored ends it, as before.
+#[async_test]
+async fn test_restore_is_over_when_only_its_last_check_goes_unanswered() {
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+
+    let (client, server) = client_holding_the_backup_key().await;
+    let sessions = backup_sessions(&client, room_id, 3).await;
+    mock_backup_keys(&server, room_id, &sessions).await;
+    // The first check passes, every later one fails.
+    mock_version_6_refusing(&server, (2..20).collect()).await;
+    let restore = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .expect("every key stored");
+    assert_eq!(restore.imported, 3);
+
+    let (client, server) = client_holding_the_backup_key().await;
+    mock_backup_keys(&server, room_id, &sessions).await;
+    mock_version_6_refusing(&server, (1..20).collect()).await;
+    let stopped =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
+    assert_matches!(stopped, Err(RestoreError::Sdk(_)));
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    for session_id in sessions.keys() {
+        let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+        assert!(session.is_none(), "nothing is stored before the first check passes");
+    }
+}
+
 /// Changed for Dirac: the rechecks of a trusted restore look at this device's
 /// trust in the signer again: a backup whose only signer loses it while the
 /// keys are stored stops the restore.

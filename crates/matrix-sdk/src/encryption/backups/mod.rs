@@ -114,6 +114,36 @@ const RESTORE_BATCH: usize = 200;
 /// still the one it checked.
 const RESTORE_CHECK_EVERY: usize = 25;
 
+/// Changed for Dirac: how long [`Backups::restore_current()`] waits before it
+/// asks again whether the version it restores is still the one it checked,
+/// after the homeserver could not be reached or asked it to wait: the first
+/// waits, and the most it waits for a homeserver that names a time.
+const RECHECK_WAITS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+const RECHECK_LONGEST: Duration = Duration::from_secs(30);
+
+/// Changed for Dirac: why a check of [`Backups::restore_current()`] did not
+/// pass.
+enum CheckFailure {
+    /// The backup changed, is gone or is no longer trusted.
+    Stop(RestoreError),
+    /// The homeserver could not say, also after asking again.
+    Unanswered(Error),
+}
+
+impl From<CheckFailure> for RestoreError {
+    fn from(failure: CheckFailure) -> Self {
+        match failure {
+            CheckFailure::Stop(error) => error,
+            CheckFailure::Unanswered(error) => error.into(),
+        }
+    }
+}
+
 /// Changed for Dirac: which backups [`Backups::restore_current()`] restores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RestorePolicy {
@@ -846,7 +876,21 @@ impl Backups {
             let_others_run().await;
         }
 
-        self.ensure_unchanged(&restore.version, checked.as_ref(), policy, olm_machine).await?;
+        // Changed for Dirac: every key was read and stored, from the version
+        // checked at the start and at every check since. A homeserver that
+        // cannot say now whether it changed does not undo that: the restore is
+        // over. One that says it changed or lost trust stops it, as before.
+        match self.check_unchanged(&restore.version, checked.as_ref(), policy, olm_machine).await {
+            Ok(()) => {}
+            Err(CheckFailure::Unanswered(error)) => {
+                warn!(
+                    version = restore.version,
+                    ?error,
+                    "Could not check the key backup again at the end of its restore; every key was stored"
+                );
+            }
+            Err(failure) => return Err(failure.into()),
+        }
         restore.total = done;
         progress(done, done);
         Ok(restore)
@@ -864,38 +908,75 @@ impl Backups {
         policy: RestorePolicy,
         olm_machine: &OlmMachine,
     ) -> Result<(), RestoreError> {
-        let request =
-            ruma::api::client::backup::get_backup_info::v3::Request::new(version.to_owned());
-        match self.client.send(request).await {
-            Ok(now) => {
-                let info = now.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
-                let now = now.algorithm.deserialize_as::<serde_json::Value>().ok();
-                if now.is_some() && now.as_ref() == checked && checked.is_some() {
-                    // The signer may have lost this device's trust meanwhile.
-                    if policy == RestorePolicy::Trusted {
-                        let Some(info) = info else { return Err(RestoreError::Changed) };
-                        let trusted = olm_machine
-                            .backup_machine()
-                            .verify_backup(info, false)
-                            .await
-                            .map_err(Error::from)?
-                            .trusted();
-                        if !trusted {
-                            warn!(version, "The key backup is no longer trusted");
-                            return Err(RestoreError::Untrusted);
+        self.check_unchanged(version, checked, policy, olm_machine).await.map_err(Into::into)
+    }
+
+    /// Changed for Dirac: [`Self::ensure_unchanged()`], telling a homeserver
+    /// that could not say apart from a backup that changed. A request that
+    /// fails for a passing reason (the network, a server error, a request
+    /// to wait) is sent again after a while, a few times: in a browser no
+    /// request is sent again by itself, and one failed check used to throw
+    /// the whole restore away.
+    async fn check_unchanged(
+        &self,
+        version: &str,
+        checked: Option<&serde_json::Value>,
+        policy: RestorePolicy,
+        olm_machine: &OlmMachine,
+    ) -> Result<(), CheckFailure> {
+        let mut waits = RECHECK_WAITS.iter();
+        let now = loop {
+            let request =
+                ruma::api::client::backup::get_backup_info::v3::Request::new(version.to_owned());
+            match self.client.send(request).await {
+                Ok(now) => break now,
+                Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+                    warn!(version, "The key backup was deleted while it was being restored");
+                    return Err(CheckFailure::Stop(RestoreError::Changed));
+                }
+                Err(error) => {
+                    let wait = match error.retry_kind() {
+                        crate::error::RetryKind::NetworkFailure => waits.next().copied(),
+                        crate::error::RetryKind::Transient { retry_after } => {
+                            waits.next().map(|wait| {
+                                retry_after.map_or(*wait, |after| after.min(RECHECK_LONGEST))
+                            })
                         }
+                        crate::error::RetryKind::Permanent => None,
+                    };
+                    match wait {
+                        Some(wait) => {
+                            warn!(version, ?error, ?wait, "Checking the key backup again later");
+                            crate::sleep::sleep(wait).await;
+                        }
+                        None => return Err(CheckFailure::Unanswered(Error::from(error))),
                     }
-                    Ok(())
-                } else {
-                    warn!(version, "The key backup changed while it was being restored");
-                    Err(RestoreError::Changed)
                 }
             }
-            Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
-                warn!(version, "The key backup was deleted while it was being restored");
-                Err(RestoreError::Changed)
+        };
+        let info = now.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
+        let now = now.algorithm.deserialize_as::<serde_json::Value>().ok();
+        if now.is_some() && now.as_ref() == checked && checked.is_some() {
+            // The signer may have lost this device's trust meanwhile.
+            if policy == RestorePolicy::Trusted {
+                let Some(info) = info else {
+                    return Err(CheckFailure::Stop(RestoreError::Changed));
+                };
+                let trusted = olm_machine
+                    .backup_machine()
+                    .verify_backup(info, false)
+                    .await
+                    .map_err(|error| CheckFailure::Stop(Error::from(error).into()))?
+                    .trusted();
+                if !trusted {
+                    warn!(version, "The key backup is no longer trusted");
+                    return Err(CheckFailure::Stop(RestoreError::Untrusted));
+                }
             }
-            Err(error) => Err(Error::from(error).into()),
+            Ok(())
+        } else {
+            warn!(version, "The key backup changed while it was being restored");
+            Err(CheckFailure::Stop(RestoreError::Changed))
         }
     }
 
