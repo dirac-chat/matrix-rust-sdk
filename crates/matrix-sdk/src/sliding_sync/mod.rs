@@ -21,6 +21,8 @@ mod cache;
 mod client;
 mod error;
 mod list;
+#[cfg(target_family = "wasm")]
+mod poll_slot;
 
 use std::{
     collections::{BTreeMap, btree_map::Entry},
@@ -50,6 +52,10 @@ use tokio::{
 };
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
+#[cfg(target_family = "wasm")]
+pub use self::poll_slot::{
+    set_browser_poll_foreground, start_browser_poll_scheduler, stop_browser_poll_scheduler,
+};
 pub use self::{builder::*, client::VersionBuilderError, error::*, list::*};
 use self::{cache::restore_sliding_sync_state, client::SlidingSyncResponseProcessor};
 use crate::{Client, Result, config::RequestConfig};
@@ -631,12 +637,16 @@ impl SlidingSync {
         request: http::Request,
         request_config: RequestConfig,
         mut position_guard: OwnedMutexGuard<SlidingSyncPositionMarkers>,
+        _ongoing: bool,
     ) -> Result<UpdateSummary> {
         debug!("Sending request");
 
         // Prepare the request.
         let requested_required_states = RequestedRequiredStates::from(&request);
+        #[cfg(not(target_family = "wasm"))]
         let request = self.inner.client.send(request).with_request_config(request_config);
+        #[cfg(target_family = "wasm")]
+        let request = self.send_browser_sync(request, request_config, _ongoing);
 
         // Send the request and get a response with end-to-end encryption
         // support.
@@ -797,15 +807,59 @@ impl SlidingSync {
     #[doc(hidden)]
     #[instrument(skip_all, fields(conn_id = self.inner.id, pos, timeout))]
     pub async fn sync_once(&self) -> Result<UpdateSummary> {
+        self.sync_iteration(false).await
+    }
+
+    async fn sync_iteration(&self, ongoing: bool) -> Result<UpdateSummary> {
         let (request, request_config, position_guard) = self.generate_sync_request().await?;
+        let ongoing = ongoing && request.pos.is_some();
 
         // Send the request.
-        let summaries = self.send_sync_request(request, request_config, position_guard).await?;
+        let summaries =
+            self.send_sync_request(request, request_config, position_guard, ongoing).await?;
 
         // Notify a new sync was received.
         self.inner.client.inner.sync_beat.notify(usize::MAX);
 
         Ok(summaries)
+    }
+
+    /// Changed for Dirac: reserve browser connections for interactive work
+    /// while the continuous room and encryption streams wait for updates.
+    #[cfg(target_family = "wasm")]
+    async fn send_browser_sync(
+        &self,
+        mut request: http::Request,
+        request_config: RequestConfig,
+        ongoing: bool,
+    ) -> Result<http::Response> {
+        let client = &self.inner.client;
+        let origin = client.homeserver().origin().ascii_serialization();
+        let timeout = request.timeout.unwrap_or_default().as_secs_f64() * 1000.0;
+        match poll_slot::browser_poll_plan(&origin, timeout, ongoing).as_str() {
+            "immediate" => request.timeout = Some(Duration::ZERO),
+            "limited" => loop {
+                let slot = poll_slot::PollSlot::acquire(&origin).await.ok_or_else(|| {
+                    crate::HttpError::Transport("the browser poll scheduler stopped".to_owned())
+                })?;
+                let mut next = request.clone();
+                if slot.background {
+                    next.timeout = Some(Duration::from_secs(5));
+                }
+                select! {
+                    biased;
+                    response = client.send(next).with_request_config(request_config) => {
+                        return Ok(response?);
+                    }
+                    // Finish any response already in hand. Otherwise dropping
+                    // the HTTP future moves the poll out of the way. The same
+                    // position and to-device token are used on its next grant.
+                    () = slot.revoked() => {}
+                }
+            },
+            _ => {}
+        }
+        Ok(client.send(request).with_request_config(request_config).await?)
     }
 
     /// Create a _new_ Sliding Sync sync loop.
@@ -824,6 +878,7 @@ impl SlidingSync {
         let mut internal_channel_receiver = self.inner.internal_channel.subscribe();
 
         stream! {
+            let mut ongoing = false;
             loop {
                 debug!("Sync stream is running");
 
@@ -841,6 +896,7 @@ impl SlidingSync {
                             }
 
                             Ok(SyncLoopSkipOverCurrentIteration) => {
+                                ongoing = false;
                                 continue;
                             }
                         }
@@ -850,12 +906,14 @@ impl SlidingSync {
                     // changed; the request under way is sent again with it.
                     () = self.inner.client.inner.sync_presence_changed.notified() => {
                         debug!("Sync stream: the sync presence changed, sending again");
+                        ongoing = false;
                         continue;
                     }
 
-                    update_summary = self.sync_once() => {
+                    update_summary = self.sync_iteration(ongoing) => {
                         match update_summary {
                             Ok(updates) => {
+                                ongoing = true;
                                 yield Ok(updates);
                             }
 

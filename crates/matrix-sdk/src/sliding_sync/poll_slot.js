@@ -1,0 +1,262 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+
+const LONG_POLL_MS = 30_000;
+const LEASE_MS = 65_000;
+const QUEUE_RETRY_MS = 1_000;
+const PROTOCOL_MAX_AGE_MS = 120_000;
+const SLOTS_PER_GROUP = 2;
+
+let scheduler;
+
+/** A first request or a catch-up needs an immediate server response. */
+export function pollPlan(timeout, ongoing, protocol) {
+  if (timeout < LONG_POLL_MS) return "short";
+  if (!ongoing) return "immediate";
+  if (protocol === "h2" || /^h3(?:-|$)/.test(protocol)) return "multiplexed";
+  return "limited";
+}
+
+const protocols = new Map();
+let networkSince = 0;
+function observeProtocol(entry) {
+  if (!entry.nextHopProtocol || entry.responseEnd < networkSince) return;
+  const origin = new URL(entry.name).origin;
+  if (entry.responseEnd >= (protocols.get(origin)?.at ?? 0)) {
+    protocols.set(origin, {
+      at: entry.responseEnd,
+      protocol: entry.nextHopProtocol,
+    });
+  }
+}
+
+function protocolOf(origin) {
+  // Entries that completed before the observer delivered its first batch.
+  if (!protocols.has(origin))
+    performance.getEntriesByType("resource").forEach(observeProtocol);
+  const known = protocols.get(origin);
+  return known && performance.now() - known.at < PROTOCOL_MAX_AGE_MS
+    ? known.protocol
+    : "";
+}
+
+export function browserPollPlan(origin, timeout, ongoing) {
+  if (!scheduler) return "short";
+  return pollPlan(timeout, ongoing, protocolOf(origin));
+}
+
+export function startPollScheduler(name, slot, savedForeground) {
+  scheduler?.close();
+  const channel = new BroadcastChannel(`dirac-sliding-sync:${name}`);
+  scheduler =
+    slot == null
+      ? new Hub(channel, savedForeground)
+      : new Account(channel, slot);
+}
+
+export function pollForeground(slot, visible) {
+  if (scheduler instanceof Hub) scheduler.foreground(slot, visible);
+}
+
+export function stopPollScheduler() {
+  scheduler?.close();
+  scheduler = undefined;
+}
+
+export function acquirePollSlot(origin, lifetime) {
+  return scheduler instanceof Account
+    ? scheduler.take(origin, lifetime)
+    : undefined;
+}
+
+export function waitForPollRevocation(signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) =>
+    signal.addEventListener("abort", () => resolve(), { once: true })
+  );
+}
+
+export class Hub {
+  constructor(channel, savedForeground) {
+    this.channel = channel;
+    this.active = savedForeground;
+    this.tickets = new Map();
+    channel.onmessage = ({ data }) => this.receive(data);
+    channel.postMessage({ type: "restart" });
+  }
+
+  foreground(slot, visible) {
+    if (!visible && this.visible) return;
+    if (visible) this.visible = true;
+    if (slot === this.active) return;
+    const prior = this.active;
+    this.active = slot;
+    for (const origin of new Set(
+      Array.from(this.tickets.values(), (ticket) => ticket.origin)
+    )) {
+      // Keep requests of the newly focused account. Reuse an empty background
+      // slot for a demoted poll or revoke it if both background slots are busy.
+      const background = this.held(origin).filter(
+        (ticket) => ticket.slot !== slot
+      );
+      const others = background.filter((ticket) => ticket.slot !== prior);
+      const demoted = background.filter((ticket) => ticket.slot === prior);
+      for (const ticket of [...others, ...demoted].slice(SLOTS_PER_GROUP)) {
+        if (!ticket.revoked) {
+          ticket.revoked = true;
+          this.channel.postMessage({ type: "revoke", id: ticket.id });
+        }
+      }
+      this.grant(origin);
+    }
+  }
+
+  held(origin) {
+    return Array.from(this.tickets.values()).filter(
+      (ticket) => ticket.origin === origin && ticket.held
+    );
+  }
+
+  grant(origin) {
+    const held = this.held(origin);
+    const queued = Array.from(this.tickets.values()).filter(
+      (ticket) => ticket.origin === origin && !ticket.held
+    );
+    let foreground = held.filter(
+      (ticket) => ticket.slot === this.active
+    ).length;
+    let background = held.length - foreground;
+    for (const ticket of queued) {
+      // Revoked requests still count until their worker drops the HTTP future.
+      if (foreground + background === 2 * SLOTS_PER_GROUP) break;
+      if (ticket.slot === this.active) {
+        if (foreground === SLOTS_PER_GROUP) continue;
+        foreground += 1;
+      } else {
+        if (background >= SLOTS_PER_GROUP) continue;
+        background += 1;
+      }
+      clearTimeout(ticket.expiry);
+      ticket.held = true;
+      ticket.expiry = setTimeout(
+        () => this.release(ticket.id),
+        LEASE_MS + QUEUE_RETRY_MS
+      );
+      this.channel.postMessage({
+        type: "grant",
+        id: ticket.id,
+        background: ticket.slot !== this.active,
+      });
+    }
+  }
+
+  release(id) {
+    const ticket = this.tickets.get(id);
+    if (!ticket) return;
+    clearTimeout(ticket.expiry);
+    this.tickets.delete(id);
+    this.grant(ticket.origin);
+  }
+
+  receive(message) {
+    if (message.type === "release") {
+      this.release(message.id);
+    } else if (message.type === "request") {
+      let ticket = this.tickets.get(message.id);
+      if (ticket?.held) return;
+      if (!ticket) {
+        ticket = { id: message.id, slot: message.slot, origin: message.origin };
+        this.tickets.set(message.id, ticket);
+      }
+      clearTimeout(ticket.expiry);
+      ticket.expiry = setTimeout(
+        () => this.release(ticket.id),
+        5 * QUEUE_RETRY_MS
+      );
+      this.grant(ticket.origin);
+    }
+  }
+
+  close() {
+    this.tickets.forEach((ticket) => clearTimeout(ticket.expiry));
+    this.channel.close();
+  }
+}
+
+class Account {
+  constructor(channel, slot) {
+    this.channel = channel;
+    this.slot = slot;
+    this.tickets = new Map();
+    this.observer =
+      typeof PerformanceObserver === "undefined"
+        ? undefined
+        : new PerformanceObserver((batch) =>
+            batch.getEntries().forEach(observeProtocol)
+          );
+    this.observer?.observe({ type: "resource", buffered: true });
+    this.networkChanged = () => {
+      networkSince = performance.now();
+      protocols.clear();
+    };
+    globalThis.addEventListener("online", this.networkChanged);
+    globalThis.addEventListener("offline", this.networkChanged);
+    channel.onmessage = ({ data }) => {
+      const ticket = this.tickets.get(data.id);
+      if (data.type === "restart") {
+        this.tickets.forEach(({ controller, request }) => {
+          if (controller) controller.abort();
+          else request();
+        });
+      } else if (data.type === "grant" && ticket && !ticket.controller) {
+        clearInterval(ticket.retry);
+        ticket.controller = new AbortController();
+        ticket.expiry = setTimeout(() => ticket.controller.abort(), LEASE_MS);
+        ticket.ready([ticket.controller.signal, data.background]);
+      } else if (data.type === "revoke" && ticket) {
+        ticket.controller?.abort();
+      }
+    };
+  }
+
+  take(origin, lifetime) {
+    const id = crypto.randomUUID();
+    return new Promise((ready) => {
+      const request = () =>
+        this.channel.postMessage({
+          type: "request",
+          id,
+          slot: this.slot,
+          origin,
+        });
+      const ticket = {
+        ready,
+        request,
+        retry: setInterval(request, QUEUE_RETRY_MS),
+      };
+      this.tickets.set(id, ticket);
+      lifetime.addEventListener("abort", () => this.release(id), {
+        once: true,
+      });
+      request();
+    });
+  }
+
+  release(id) {
+    const ticket = this.tickets.get(id);
+    if (!ticket) return;
+    this.tickets.delete(id);
+    clearInterval(ticket.retry);
+    clearTimeout(ticket.expiry);
+    ticket.controller?.abort();
+    ticket.ready(undefined);
+    this.channel.postMessage({ type: "release", id });
+  }
+
+  close() {
+    this.tickets.forEach((_, id) => this.release(id));
+    this.observer?.disconnect();
+    globalThis.removeEventListener("online", this.networkChanged);
+    globalThis.removeEventListener("offline", this.networkChanged);
+    this.channel.close();
+  }
+}

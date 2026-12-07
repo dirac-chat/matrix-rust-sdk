@@ -9,7 +9,7 @@ name = "matrix-sdk"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"
 rust-version.workspace = true
 version = "0.20.0"
-include = [".cargo/mermaid.html", "**/*.rs", "**/*.md"]
+include = [".cargo/mermaid.html", "**/*.rs", "**/*.md", "src/sliding_sync/poll_slot.js"]
 
 [package.metadata.docs.rs]
 features = ["docsrs"]
