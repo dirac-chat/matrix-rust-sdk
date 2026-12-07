@@ -20,6 +20,7 @@ use futures_util::{
     FutureExt, StreamExt,
     future::{Map, Shared},
 };
+use indexmap::IndexMap;
 use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBundleDetails};
 #[cfg(feature = "experimental-encrypted-state-events")]
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
@@ -30,7 +31,7 @@ use matrix_sdk_common::failures_cache::FailuresCache;
 use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryptedEvent};
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
-use ruma::{OwnedEventId, OwnedRoomId, serde::Raw};
+use ruma::{OwnedEventId, OwnedRoomId, RoomId, api::error::ErrorKind, serde::Raw};
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, info, instrument, trace, warn};
 
@@ -152,8 +153,37 @@ impl RoomKeyDownloadRequest {
 
 pub type RoomKeyInfo = (OwnedRoomId, String);
 
+/// Changed for Dirac: the last observed outcome of an on-demand backup lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackupLookupState {
+    /// An eligible lookup started.
+    Running,
+    /// The backup supplied a copy of the key.
+    Found,
+    /// The server reported no key.
+    NotFound,
+    /// The download or import failed.
+    Failed,
+}
+
+#[derive(Default)]
+struct LookupReports(std::sync::Mutex<IndexMap<RoomKeyInfo, BackupLookupState>>);
+
+impl LookupReports {
+    fn record(&self, key: RoomKeyInfo, phase: BackupLookupState) {
+        const LIMIT: usize = 512;
+        let mut reports = self.0.lock().unwrap();
+        reports.shift_remove(&key);
+        reports.insert(key, phase);
+        if reports.len() > LIMIT {
+            reports.shift_remove_index(0);
+        }
+    }
+}
+
 pub(crate) struct BackupDownloadTask {
     sender: mpsc::UnboundedSender<RoomKeyDownloadRequest>,
+    lookups: Arc<LookupReports>,
     #[allow(dead_code)]
     join_handle: JoinHandle<()>,
 }
@@ -172,11 +202,21 @@ impl BackupDownloadTask {
     pub(crate) fn new(client: WeakClient) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
 
+        let lookups = Arc::new(LookupReports::default());
+        let observer = lookups.clone();
         let join_handle = spawn(async move {
-            Self::listen(client, receiver).await;
+            Self::listen(client, receiver, observer).await;
         });
 
-        Self { sender, join_handle }
+        Self { sender, lookups, join_handle }
+    }
+
+    pub(crate) fn lookup_state(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+    ) -> Option<BackupLookupState> {
+        self.lookups.0.lock().unwrap().get(&(room_id.to_owned(), session_id.to_owned())).copied()
     }
 
     /// Trigger a backup download for the keys for the given event.
@@ -237,6 +277,7 @@ impl BackupDownloadTask {
     async fn listen(
         client: WeakClient,
         mut receiver: mpsc::UnboundedReceiver<RoomKeyDownloadRequest>,
+        lookups: Arc<LookupReports>,
     ) {
         let state = Arc::new(Mutex::new(BackupDownloadTaskListenerState::new(client)));
 
@@ -253,8 +294,11 @@ impl BackupDownloadTask {
             let event_id = &room_key_download_request.event_id;
             if !state_guard.active_tasks.contains_key(event_id) {
                 let event_id = event_id.to_owned();
-                let task =
-                    spawn(Self::handle_download_request(state.clone(), room_key_download_request));
+                let task = spawn(Self::handle_download_request(
+                    state.clone(),
+                    room_key_download_request,
+                    lookups.clone(),
+                ));
                 state_guard.active_tasks.insert(event_id, task);
             }
         }
@@ -267,6 +311,7 @@ impl BackupDownloadTask {
     async fn handle_download_request(
         state: Arc<Mutex<BackupDownloadTaskListenerState>>,
         download_request: RoomKeyDownloadRequest,
+        lookups: Arc<LookupReports>,
     ) {
         // Wait a bit, perhaps the room key will arrive in the meantime.
         #[cfg(not(test))]
@@ -299,12 +344,22 @@ impl BackupDownloadTask {
             client
         };
 
+        let key = download_request.to_room_key_info();
+        lookups.record(key.clone(), BackupLookupState::Running);
         // Do the download without holding the lock.
         let result = client
             .encryption()
             .backups()
             .download_room_key(&download_request.room_id, &download_request.megolm_session_id)
             .await;
+        let outcome = match &result {
+            Ok(true) => BackupLookupState::Found,
+            Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+                BackupLookupState::NotFound
+            }
+            _ => BackupLookupState::Failed,
+        };
+        lookups.record(key, outcome);
 
         // Then take the lock again to update the state.
         {
@@ -771,7 +826,14 @@ mod test {
             "Backups should not be enabled."
         );
 
-        BackupDownloadTask::handle_download_request(state.clone(), download_request).await;
+        let lookups = Arc::new(LookupReports::default());
+        BackupDownloadTask::handle_download_request(
+            state.clone(),
+            download_request,
+            lookups.clone(),
+        )
+        .await;
+        assert!(lookups.0.lock().unwrap().is_empty());
 
         {
             let state = state.lock().await;

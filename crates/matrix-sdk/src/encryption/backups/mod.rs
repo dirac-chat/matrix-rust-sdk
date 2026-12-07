@@ -60,6 +60,7 @@ use zeroize::Zeroize as _;
 // Changed for Dirac.
 mod download;
 pub use self::download::Malformed;
+pub use super::tasks::BackupLookupState;
 pub mod futures;
 pub(crate) mod types;
 
@@ -555,6 +556,23 @@ impl Backups {
         // Otherwise, delegate to fetch_exists_on_server. (It will update the
         // cached value for us.)
         self.fetch_exists_on_server().await
+    }
+
+    /// Changed for Dirac: the outcome of the latest observed automatic
+    /// lookup for this session, while it remains in the in-memory history.
+    pub fn room_key_lookup_state(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+    ) -> Option<BackupLookupState> {
+        self.client
+            .inner
+            .e2ee
+            .tasks
+            .lock()
+            .download_room_keys
+            .as_ref()?
+            .lookup_state(room_id, session_id)
     }
 
     /// Subscribe to a stream that notifies when a room key for the specified
