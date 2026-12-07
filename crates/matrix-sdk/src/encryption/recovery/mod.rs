@@ -1087,7 +1087,7 @@ impl Recovery {
         Ok(())
     }
 
-    async fn update_recovery_state_no_fail(&self) {
+    pub(crate) async fn update_recovery_state_no_fail(&self) {
         if let Err(e) = self.update_recovery_state().await {
             error!("Couldn't update the recovery state: {e:?}");
         }

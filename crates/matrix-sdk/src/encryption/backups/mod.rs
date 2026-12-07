@@ -1468,6 +1468,11 @@ impl Backups {
         }
         info!(version = plan.version, "Deleting the backup the user confirmed");
         self.delete_backup_from_server(plan.version.clone()).await?;
+        // Changed for Dirac: recovery was looked at again when the version was
+        // dropped here, before the homeserver deleted it, and may have found
+        // it still there, as a backup whose key this device misses. Nothing
+        // else looks again: it is done now that the homeserver has none.
+        self.client.encryption().recovery().update_recovery_state_no_fail().await;
         Ok(BackupDeletion::Deleted)
     }
 
