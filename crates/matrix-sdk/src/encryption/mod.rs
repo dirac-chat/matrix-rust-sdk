@@ -229,6 +229,12 @@ pub(crate) struct EncryptionData {
     /// All state related to secret storage recovery.
     pub recovery_state: SharedObservable<RecoveryState>,
 
+    /// Changed for Dirac: held by each look at the state of recovery from
+    /// its first read to the state it publishes, so that a look that began
+    /// earlier, as before a backup was deleted, cannot publish after one
+    /// that began later.
+    pub(crate) recovery_state_update: tokio::sync::Mutex<()>,
+
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
@@ -352,6 +358,7 @@ impl EncryptionData {
             tasks: StdMutex::new(Default::default()),
             backup_state: Default::default(),
             recovery_state: Default::default(),
+            recovery_state_update: Default::default(),
             dehydrated_devices_state: Default::default(),
             staged_recovery_key: StdMutex::new(None),
             reset_activity: Default::default(),

@@ -1076,7 +1076,11 @@ impl Recovery {
         })
     }
 
-    async fn update_recovery_state(&self) -> Result<()> {
+    pub(crate) async fn update_recovery_state(&self) -> Result<()> {
+        // Changed for Dirac: one look at a time, published in the order the
+        // looks began. No caller holds the `OlmMachine` lock here, which the
+        // look reads.
+        let _one_at_a_time = self.client.inner.e2ee.recovery_state_update.lock().await;
         let new_state = self.check_recovery_state().await?;
         let old_state = self.client.inner.e2ee.recovery_state.set(new_state);
 
@@ -1210,6 +1214,94 @@ pub(crate) mod tests {
         encryption::{recovery::types::RecoveryError, secret_storage::SecretStorageError},
         test_utils::mocks::MatrixMockServer,
     };
+
+    /// Changed for Dirac: a look at recovery that began later is published
+    /// last, also when an earlier one is answered after it: the earlier one
+    /// saw the backup the homeserver had then, the later one that it is gone.
+    #[async_test]
+    async fn test_a_later_look_at_recovery_is_published_last() {
+        use std::time::Duration;
+
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path_regex},
+        };
+
+        use crate::encryption::recovery::RecoveryState;
+
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let client = server
+            .client_builder_for_crypto_end_to_end(
+                ruma::user_id!("@alice:localhost"),
+                ruma::device_id!("ALICEDEVICE"),
+            )
+            .build()
+            .await;
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+        client.encryption().bootstrap_cross_signing(None).await.unwrap();
+        Mock::given(method("GET"))
+            .and(path_regex(r"account_data/m\.secret_storage\.default_key$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "key": "abc" })))
+            .mount(server.server())
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"account_data/m\.(key_backup|org\.matrix\.custom\.backup_disabled)$"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Not found" })),
+            )
+            .mount(server.server())
+            .await;
+        // The next looks find no backup; the first, asked once the client's
+        // own work at startup is over, finds it, late.
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/version$"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No backup" })),
+            )
+            .mount(server.server())
+            .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/version$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                        "auth_data": { "public_key": "hdx5rSn94rBuvJI5cwnhKAVmFyZgfJjk7vwEBD6mIHc", "signatures": {} },
+                        "count": 1,
+                        "etag": "1",
+                        "version": "1",
+                    }))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let before = server.server().received_requests().await.unwrap_or_default().len();
+
+        let earlier = Recovery { client: client.clone() };
+        let first = tokio::spawn(async move { earlier.update_recovery_state().await });
+        let asked = async {
+            let looked = || async {
+                let requests = server.server().received_requests().await.unwrap_or_default();
+                requests[before..].iter().any(|r| r.url.path().ends_with("room_keys/version"))
+            };
+            while !looked().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("the first look never asked for the backup");
+
+        Recovery { client: client.clone() }.update_recovery_state().await.unwrap();
+        first.await.unwrap().unwrap();
+        assert_eq!(client.encryption().recovery().state(), RecoveryState::Enabled);
+    }
 
     // If recovery fails due when importing a secret from secret storage, we
     // should get the `ImportError` variant of `SecretStorageError`. The

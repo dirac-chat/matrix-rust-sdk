@@ -21,7 +21,10 @@
 //!
 //! [1]: https://spec.matrix.org/unstable/client-server-api/#server-side-key-backups
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
@@ -128,7 +131,7 @@ async fn let_others_run() {
     #[cfg(not(target_family = "wasm"))]
     tokio::task::yield_now().await;
     #[cfg(target_family = "wasm")]
-    crate::sleep::sleep(std::time::Duration::ZERO).await;
+    crate::sleep::sleep(Duration::ZERO).await;
 }
 
 /// Changed for Dirac: why [`Backups::restore_current()`] restored nothing.
@@ -1498,6 +1501,33 @@ impl Backups {
     /// and makes no new one on its own until one is set up from it, see
     /// [`Backups::create()`].
     pub async fn delete_as_planned(&self, plan: &BackupToDelete) -> Result<BackupDeletion, Error> {
+        let deletion = self.delete_as_planned_locked(plan).await?;
+        if matches!(deletion, BackupDeletion::Deleted) {
+            // Changed for Dirac: recovery was looked at again when the version
+            // was dropped here, before the homeserver deleted it, and may have
+            // found it still there, as a backup whose key this device misses.
+            // It is looked at once more now that the homeserver has none, after
+            // the `OlmMachine` lock and the backup lock were let go: the look
+            // reads the machine, and a second read would wait behind a writer
+            // that came meanwhile, which waits for the first.
+            let recovery = self.client.encryption().recovery();
+            for wait in [0, 1, 2, 4] {
+                crate::sleep::sleep(Duration::from_secs(wait)).await;
+                match recovery.update_recovery_state().await {
+                    Ok(()) => break,
+                    Err(error) => warn!(?error, "Could not look at recovery after the deletion"),
+                }
+            }
+        }
+        Ok(deletion)
+    }
+
+    /// Changed for Dirac: [`Self::delete_as_planned()`] under the backup lock
+    /// and with the `OlmMachine`, both let go when it returns.
+    async fn delete_as_planned_locked(
+        &self,
+        plan: &BackupToDelete,
+    ) -> Result<BackupDeletion, Error> {
         let _guard = self.client.locks().backup_modify_lock.lock().await;
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -1527,11 +1557,6 @@ impl Backups {
         }
         info!(version = plan.version, "Deleting the backup the user confirmed");
         self.delete_backup_from_server(plan.version.clone()).await?;
-        // Changed for Dirac: recovery was looked at again when the version was
-        // dropped here, before the homeserver deleted it, and may have found
-        // it still there, as a backup whose key this device misses. Nothing
-        // else looks again: it is done now that the homeserver has none.
-        self.client.encryption().recovery().update_recovery_state_no_fail().await;
         Ok(BackupDeletion::Deleted)
     }
 
@@ -2675,6 +2700,73 @@ mod test {
             server.mock_capture_put_to_device(client.user_id().unwrap()).await;
         client.send_outgoing_requests().await.unwrap();
         to_device.await;
+    }
+
+    /// Changed for Dirac: deleting the backup looks at recovery again once
+    /// the homeserver deleted it, after it let go of the `OlmMachine` lock:
+    /// with recovery set up, that look reads the machine again, which would
+    /// queue behind a writer that came meanwhile (a regenerated machine),
+    /// itself waiting for the deletion's read; neither would go on.
+    #[async_test]
+    async fn test_deleting_the_backup_does_not_block_a_new_machine() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+        let key = BackupDecryptionKey::new();
+        let public_key = derive_public_key_from(&key).to_base64();
+
+        server.mock_room_keys_version().exists_with_key(&public_key).mount().await;
+        assert!(backups.maybe_enable_backups(&key.to_base64()).await.unwrap());
+        // Recovery is set up: looking at it reads the machine.
+        Mock::given(method("GET"))
+            .and(wiremock::matchers::path_regex(r"account_data/m\.secret_storage\.default_key$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "key": "recovery" })))
+            .mount(server.server())
+            .await;
+        let plan = backups.deletion_plan().await.unwrap().expect("a backup to delete");
+
+        // The homeserver answers the deletion late.
+        Mock::given(method("DELETE"))
+            .and(wiremock::matchers::path_regex(r"room_keys/version/1$"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({}))
+                    .set_delay(Duration::from_secs(2)),
+            )
+            .mount(server.server())
+            .await;
+        let deleting = client.clone();
+        let delete =
+            tokio::spawn(
+                async move { deleting.encryption().backups().delete_as_planned(&plan).await },
+            );
+        let asked = async {
+            let deleted = || async {
+                let requests = server.server().received_requests().await.unwrap_or_default();
+                requests.iter().any(|r| r.method == wiremock::http::Method::DELETE)
+            };
+            while !deleted().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), asked)
+            .await
+            .expect("the backup was never deleted");
+
+        let regenerating = client.clone();
+        let regenerate =
+            tokio::spawn(async move { regenerating.base_client().regenerate_olm(None).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let deleted = tokio::time::timeout(Duration::from_secs(10), delete)
+            .await
+            .expect("the deletion waits behind the new machine, which waits for it");
+        assert_matches!(deleted.unwrap(), Ok(BackupDeletion::Deleted));
+        tokio::time::timeout(Duration::from_secs(10), regenerate)
+            .await
+            .expect("the new machine was never put in place")
+            .unwrap()
+            .unwrap();
     }
 
     /// Changed for Dirac: enabling backups again with the backup that is
