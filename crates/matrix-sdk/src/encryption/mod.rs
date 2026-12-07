@@ -2317,6 +2317,19 @@ impl Encryption {
         Ok(device.map(|d| Device { inner: d, client: self.client.clone() }))
     }
 
+    /// Changed for Dirac: read the first index covered by a local Megolm
+    /// session without decrypting an event or requesting a key.
+    pub async fn room_key_first_known_index(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+    ) -> Result<Option<u32>, CryptoStoreError> {
+        let olm = self.client.olm_machine().await;
+        let Some(machine) = olm.as_ref() else { return Ok(None) };
+        let session = machine.store().get_inbound_group_session(room_id, session_id).await?;
+        Ok(session.map(|session| session.first_known_index()))
+    }
+
     /// A convenience method to retrieve your own device from the store.
     ///
     /// This is the same as calling [`Encryption::get_device()`] with your own
