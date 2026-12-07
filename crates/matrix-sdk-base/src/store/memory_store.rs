@@ -237,26 +237,12 @@ impl MemoryRedactionTargets {
                 )
             }
             RedactionTargetsRequest::Load { incarnation } => {
-                let stale: Vec<(u64, Option<OwnedRoomId>)> = self
-                    .rows
-                    .iter()
-                    .filter_map(|(seq, (room_id, row))| match row {
-                        StoredRedactionTarget::Intent { incarnation: of, .. }
-                            if *of != incarnation =>
-                        {
-                            Some((*seq, room_id.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                for (seq, room_id) in stale {
-                    self.rows.remove(&seq);
-                    match room_id {
-                        Some(room_id) => self.invalidate(&room_id),
-                        None => self.invalidate_everything(),
-                    }
-                }
-                self.compact();
+                // An intent of another run names nothing: its fetch never
+                // returned, so nothing it brought was kept anywhere.
+                self.rows.retain(|_, (_, row)| {
+                    !matches!(row, StoredRedactionTarget::Intent { incarnation: of, .. }
+                        if *of != incarnation)
+                });
                 RedactionTargetsAnswer::Held(self.held())
             }
             RedactionTargetsRequest::Read { limit } => RedactionTargetsAnswer::Targets(

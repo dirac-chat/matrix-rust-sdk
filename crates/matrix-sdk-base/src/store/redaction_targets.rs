@@ -21,9 +21,12 @@
 //! store transaction as what told it when there is one (a sync's
 //! [`StateChanges`](super::StateChanges)). A one-shot fetch has no such
 //! transaction: an intent naming its room is written before the request is
-//! sent and replaced by the targets of its response in one transaction. An
-//! intent left by an earlier run, whose response may have been lost, becomes
-//! an invalidation of its room.
+//! sent and replaced by the targets of its response in one transaction,
+//! before the response is returned to anyone. An intent left by an earlier
+//! run names nothing: its fetch never returned, so nothing it brought was
+//! kept anywhere, and it is dropped. (Turning it into an invalidation of
+//! its room would delete what a consumer kept of the room, for a fetch
+//! that taught it nothing.)
 //!
 //! Only IDs are kept, never content. At most [`REDACTION_TARGETS_CAP`]
 //! targets are kept: past it, the room with the most has them replaced by
@@ -124,8 +127,8 @@ pub enum RedactionTargetsRequest {
         /// The run writing it.
         incarnation: String,
     },
-    /// Turns every intent of another run into an invalidation of its room,
-    /// and answers the rooms held ([`RedactionTargetsAnswer::Held`]).
+    /// Drops every intent of another run, and answers the rooms held
+    /// ([`RedactionTargetsAnswer::Held`]).
     Load {
         /// This run.
         incarnation: String,
@@ -314,7 +317,7 @@ impl RedactionTargets {
         }
     }
 
-    /// Names this run: intents of another run are invalidations.
+    /// Names this run: intents of another run are dropped.
     pub fn incarnation(&self) -> &str {
         &self.inner.incarnation
     }
@@ -539,16 +542,16 @@ impl RedactionTargets {
         }
         let recorded = self.record(write).await;
         if recorded.is_err() {
-            // What the response carried is not written down: the room
-            // stays withheld for the run, and the intent left in the store
-            // invalidates it at the next start.
+            // What the response carried is not written down, and the
+            // response is not returned: the room stays withheld for the
+            // run, and the next start drops the intent left in the store.
             self.failed([&room_id.to_owned()], false);
         }
         recorded
     }
 
-    /// Reads which rooms the store holds, turning another run's intents
-    /// into invalidations first. Nothing is readable before.
+    /// Reads which rooms the store holds, dropping another run's intents
+    /// first. Nothing is readable before.
     pub async fn load(&self) -> Result<()> {
         let since = self.inner.mirror.lock().unwrap().generation;
         let answer = self

@@ -281,22 +281,30 @@ impl SqliteStateStore {
                 let mut rooms = BTreeSet::new();
                 let mut everything = false;
                 for row in self.select_target_rows(txn, true, usize::MAX >> 1)? {
+                    // An intent of another run names nothing: its fetch
+                    // never returned, so nothing it brought was kept
+                    // anywhere. One that cannot be read may be this run's,
+                    // or something else: its room is invalidated.
                     let room = match self.read_target_row(&row) {
                         Read::Good(_, StoredRedactionTarget::Intent { incarnation: of, .. })
                             if of == incarnation =>
                         {
                             continue;
                         }
-                        Read::Good(Some(room_id), _) | Read::BadOfRoom(room_id) => Some(room_id),
-                        Read::Good(None, _) | Read::Bad => None,
+                        Read::Good(_, StoredRedactionTarget::Intent { .. }) => None,
+                        Read::Good(Some(room_id), _) | Read::BadOfRoom(room_id) => {
+                            Some(Some(room_id))
+                        }
+                        Read::Good(None, _) | Read::Bad => Some(None),
                     };
                     txn.prepare_cached("DELETE FROM redaction_targets WHERE seq = ?")?
                         .execute([row.seq])?;
                     match room {
-                        Some(room_id) => {
+                        None => {}
+                        Some(Some(room_id)) => {
                             rooms.insert(room_id);
                         }
-                        None => everything = true,
+                        Some(None) => everything = true,
                     }
                 }
                 self.write_redaction_targets(
@@ -388,9 +396,9 @@ mod tests {
         }
     }
 
-    /// Targets written with a sync, and an intent written before a fetch,
-    /// outlast the store: reopened, the sync's targets are there, and the
-    /// intent of the run that stopped is an invalidation of its room.
+    /// Targets written with a sync outlast the store: reopened, they are
+    /// there. The intent of a fetch the run that stopped never finished
+    /// names nothing, and is dropped without holding its room.
     #[tokio::test]
     async fn targets_and_intents_outlast_the_store() {
         let dir = tempdir().unwrap();
@@ -422,16 +430,22 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(held.rooms, [room.clone(), fetched.clone()].into_iter().collect());
+        assert_eq!(held.rooms, [room.clone()].into_iter().collect());
         let read = targets(
             store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap(),
         );
-        assert_eq!(read.len(), 2);
+        assert_eq!(read.len(), 1);
         assert_eq!(read[0].kind, RedactionTargetKind::Event("$gone".try_into().unwrap()));
-        assert_eq!(
-            (read[1].room_id.as_ref(), &read[1].kind),
-            (Some(&fetched), &RedactionTargetKind::Room)
-        );
+        let rows: i64 = store
+            .write()
+            .await
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM redaction_targets WHERE intent = 1", (), |row| {
+                row.get(0)
+            })
+            .await
+            .unwrap();
+        assert_eq!(rows, 0, "the stale intent was kept");
     }
 
     /// A record that cannot be read is replaced by an invalidation of its

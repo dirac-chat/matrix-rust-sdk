@@ -166,3 +166,163 @@ async fn test_every_fetch_writes_down_the_redactions_it_brings() {
         .unwrap();
     assert_eq!(targets(&client).await.len(), 7);
 }
+
+/// Every fetch of a room's events, stopped while its answer is on the way
+/// (the app stops: the fetch is dropped), leaves its intent and nothing
+/// else: no event of the answer reaches the event cache, and no target is
+/// written. A later run drops the intent without holding the room, as it
+/// names nothing. Fetched again, each writes down the redactions it brings.
+#[async_test]
+async fn test_a_fetch_stopped_before_its_answer_keeps_nothing_and_holds_nothing() {
+    use std::time::Duration;
+
+    use matrix_sdk_base::store::redaction_targets::RedactionTargetsAnswer;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().unwrap().to_owned();
+    let f = EventFactory::new().default_room().sender(&user_id);
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_timeline_event(f.text_msg("live").event_id(event_id!("$live")))
+                .set_timeline_prev_batch("prev_batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    client.redaction_targets().load().await.unwrap();
+    let (cache, _drop_handles) = client.event_cache().unwrap().room(room.room_id()).await.unwrap();
+
+    let slow = Duration::from_secs(30);
+    let stop = Duration::from_millis(300);
+    let page = || {
+        RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("paged").event_id(event_id!("$paged")).into_raw_timeline(),
+            f.redaction(event_id!("$live")).event_id(event_id!("$r1")).into_raw_timeline(),
+        ])
+    };
+    let single = || {
+        f.redacted(&user_id, RedactedRoomMessageEventContent::new())
+            .event_id(event_id!("$single"))
+            .into_event()
+    };
+    let context = || {
+        RoomContextResponseTemplate::new(
+            f.text_msg("center").event_id(event_id!("$center")).into_event(),
+        )
+        .events_after(vec![
+            f.redaction(event_id!("$before")).event_id(event_id!("$r2")).into_event(),
+        ])
+    };
+    let related = || {
+        RoomRelationsResponseTemplate::default().events(vec![
+            f.redaction(event_id!("$related")).event_id(event_id!("$r3")).into_raw_timeline(),
+        ])
+    };
+    let roots = || {
+        let latest = f
+            .redacted(&user_id, RedactedRoomMessageEventContent::new())
+            .event_id(event_id!("$latest"))
+            .into_raw();
+        vec![
+            f.text_msg("root")
+                .event_id(event_id!("$root"))
+                .with_bundled_thread_summary(latest, 1, false)
+                .into_raw_timeline(),
+        ]
+    };
+
+    // Each answer comes too late: the fetch is stopped while it is on the way.
+    server.mock_room_messages().with_delay(slow).ok(page()).mock_once().mount().await;
+    server
+        .mock_room_event()
+        .room(TestRoom::Default)
+        .match_event_id()
+        .with_delay(slow)
+        .ok(single())
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_room_event_context()
+        .room(TestRoom::Default)
+        .match_event_id()
+        .with_delay(slow)
+        .ok(context())
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_relations().with_delay(slow).ok(related()).mock_once().mount().await;
+    server.mock_room_threads().with_delay(slow).ok(roots(), None).mock_once().mount().await;
+
+    assert!(
+        tokio::time::timeout(stop, cache.pagination().run_backwards_once(20)).await.is_err(),
+        "the page came in time"
+    );
+    assert!(tokio::time::timeout(stop, room.event(event_id!("$single"), None)).await.is_err());
+    assert!(
+        tokio::time::timeout(
+            stop,
+            room.event_with_context(event_id!("$center"), false, uint!(2), None)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        tokio::time::timeout(
+            stop,
+            room.relations(owned_event_id!("$kept"), RelationsOptions::default())
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        tokio::time::timeout(stop, room.list_threads(ListThreadsOptions::default())).await.is_err()
+    );
+
+    // Nothing of any answer was kept: the cache has only what the sync
+    // brought, and no target is written.
+    let cached: Vec<_> = cache
+        .events()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+        .collect();
+    assert_eq!(cached, vec![owned_event_id!("$live")]);
+    assert!(targets(&client).await.is_empty());
+
+    // A later run drops the five intents, and holds no room for them.
+    let loaded = client
+        .state_store()
+        .redaction_targets(RedactionTargetsRequest::Load { incarnation: "a later run".to_owned() })
+        .await
+        .unwrap();
+    let RedactionTargetsAnswer::Held(held) = loaded else { panic!("{loaded:?}") };
+    assert!(held.rooms.is_empty() && !held.everything, "held for nothing: {held:?}");
+    assert!(targets(&client).await.is_empty());
+
+    // Fetched again, the answers come, and their redactions are written
+    // down before anything of them is returned.
+    server.mock_room_messages().ok(page()).mount().await;
+    server.mock_room_event().room(TestRoom::Default).match_event_id().ok(single()).mount().await;
+    server
+        .mock_room_event_context()
+        .room(TestRoom::Default)
+        .match_event_id()
+        .ok(context())
+        .mount()
+        .await;
+    server.mock_room_relations().ok(related()).mount().await;
+    server.mock_room_threads().ok(roots(), None).mount().await;
+    cache.pagination().run_backwards_once(20).await.unwrap();
+    room.event(event_id!("$single"), None).await.unwrap();
+    room.event_with_context(event_id!("$center"), false, uint!(2), None).await.unwrap();
+    room.relations(owned_event_id!("$kept"), RelationsOptions::default()).await.unwrap();
+    room.list_threads(ListThreadsOptions::default()).await.unwrap();
+    assert_eq!(
+        targets(&client).await,
+        ids(&["$live", "$single", "$before", "$related", "$latest"])
+    );
+}

@@ -276,27 +276,20 @@ impl IndexeddbStateStore {
                 )
             }
             RedactionTargetsRequest::Load { incarnation } => {
+                // An intent of another run names nothing: its fetch never
+                // returned, so nothing it brought was kept anywhere.
                 let mut stale = Vec::new();
-                let mut repair = RedactionTargetsWrite::default();
                 for (key, _, record) in self.target_records(tx).await? {
-                    match record {
-                        Some(Record {
-                            stored: StoredRedactionTarget::Intent { incarnation: of, .. },
-                            room_id,
-                        }) if of != incarnation => {
-                            stale.push(key);
-                            match room_id {
-                                Some(room_id) => {
-                                    repair.rooms.insert(room_id);
-                                }
-                                None => repair.everything = true,
-                            }
-                        }
-                        _ => {}
+                    if let Some(Record {
+                        stored: StoredRedactionTarget::Intent { incarnation: of, .. },
+                        ..
+                    }) = record
+                        && of != incarnation
+                    {
+                        stale.push(key);
                     }
                 }
                 self.delete_target_records(tx, &stale).await?;
-                self.write_redaction_targets(tx, &repair).await?;
                 RedactionTargetsAnswer::Held(self.held_redaction_rooms(tx).await?)
             }
             RedactionTargetsRequest::Read { limit } => {

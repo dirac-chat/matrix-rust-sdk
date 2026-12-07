@@ -2948,11 +2948,13 @@ impl StateStoreIntegrationTests for DynStateStore {
         let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
         assert_eq!(targets.len(), 3);
 
-        // An intent of an earlier run becomes an invalidation of its room,
-        // placed after everything; one of this run stays an intent.
+        // An intent of an earlier run names nothing: its fetch never
+        // returned. It is dropped, and its room is not held for it; one of
+        // this run stays an intent, retired by its own fetch.
+        let room_c = owned_room_id!("!c:localhost");
         let Answer::Intent(_lost) = self
             .redaction_targets(Request::Begin {
-                room_id: room_b.clone(),
+                room_id: room_c.clone(),
                 operation: "context".into(),
                 incarnation: "one".into(),
             })
@@ -2960,9 +2962,9 @@ impl StateStoreIntegrationTests for DynStateStore {
         else {
             panic!("no intent");
         };
-        let Answer::Intent(_own) = self
+        let Answer::Intent(own) = self
             .redaction_targets(Request::Begin {
-                room_id: room_a.clone(),
+                room_id: room_c.clone(),
                 operation: "event".into(),
                 incarnation: "two".into(),
             })
@@ -2975,9 +2977,20 @@ impl StateStoreIntegrationTests for DynStateStore {
         assert_eq!(after.rooms, [room_a.clone(), room_b.clone()].into_iter().collect());
         assert!(!after.everything);
         let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
-        assert_eq!(targets.len(), 3, "the room's targets were replaced: {targets:?}");
-        let last = targets.last().unwrap();
-        assert_eq!((last.room_id.as_ref(), &last.kind), (Some(&room_b), &Kind::Room));
+        assert_eq!(targets.len(), 3, "an intent became a target: {targets:?}");
+        assert!(targets.iter().all(|t| matches!(t.kind, Kind::Event(_))), "{targets:?}");
+        // A later load of the same run keeps its own intent.
+        held(self.redaction_targets(Request::Load { incarnation: "two".into() }).await?);
+        self.redaction_targets(Request::Record(RedactionTargetsWrite {
+            retire: Some(own),
+            ..Default::default()
+        }))
+        .await?;
+        // A load of yet another run finds nothing of either intent.
+        let later =
+            held(self.redaction_targets(Request::Load { incarnation: "three".into() }).await?);
+        assert_eq!(later.rooms, [room_a.clone(), room_b.clone()].into_iter().collect());
+        assert_eq!(read(self.redaction_targets(Request::Read { limit: 10 }).await?).len(), 3);
 
         // Acknowledged, a room is held no more.
         let seqs = vec![targets[0].seq, targets[1].seq];

@@ -700,9 +700,10 @@ impl Room {
         self.clone_info().room_version_rules_or_default().redaction
     }
 
-    /// Dirac: writes, before a fetch from this room is sent, that it was:
-    /// a run that stops before its answer was kept leaves the room
-    /// invalidated (`matrix_sdk_base::store::redaction_targets`).
+    /// Dirac: writes, before a fetch from this room is sent, that it was.
+    /// Nothing of the answer is returned before its targets are kept in the
+    /// intent's place: a run that stops before kept nothing of it, and the
+    /// next start drops the intent (`matrix_sdk_base::store::redaction_targets`).
     async fn begin_redaction_capture(&self, operation: &str) -> Result<u64> {
         Ok(self.client.base_client().redaction_targets().begin(self.room_id(), operation).await?)
     }
