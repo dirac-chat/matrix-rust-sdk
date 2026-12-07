@@ -283,6 +283,8 @@ impl std::fmt::Debug for OlmMachine {
 impl OlmMachine {
     const CURRENT_GENERATION_STORE_KEY: &'static str = "generation-counter";
     const HAS_MIGRATED_VERIFICATION_LATCH: &'static str = "HAS_MIGRATED_VERIFICATION_LATCH";
+    /// Changed for Dirac: see `OlmMachine::migration_own_trust_needs_proof()`.
+    const HAS_CHECKED_OWN_TRUST_PROOF: &'static str = "dirac.has_checked_own_trust_proof";
 
     /// Create a new memory based OlmMachine.
     ///
@@ -525,6 +527,8 @@ impl OlmMachine {
         // FIXME: We might want in the future a more generic high-level data
         // migration mechanism (at the store wrapper layer).
         Self::migration_post_verified_latch_support(&store, &identity_manager).await?;
+        // Changed for Dirac.
+        Self::migration_own_trust_needs_proof(&store, &identity).await?;
 
         Ok(Self::new_helper(
             &device_id,
@@ -555,6 +559,45 @@ impl OlmMachine {
             store.set_custom_value(Self::HAS_MIGRATED_VERIFICATION_LATCH, vec![0]).await?
         }
         Ok(())
+    }
+
+    /// Changed for Dirac: before a fix of the import of cross-signing keys,
+    /// an import that held none, or only subkeys, marked our identity as
+    /// verified: a Recovery Key whose store held no keys of the identity
+    /// verified whatever identity the homeserver served. Such a mark has no
+    /// trace of where it came from, so once, the first time a store is
+    /// opened with the fix, a verified identity of ours stays verified only
+    /// if this device holds its private master key; otherwise it is
+    /// forgotten and the user verifies this device once more.
+    ///
+    /// pub(crate) visibility for testing.
+    pub(crate) async fn migration_own_trust_needs_proof(
+        store: &Store,
+        private_identity: &Mutex<PrivateCrossSigningIdentity>,
+    ) -> Result<(), CryptoStoreError> {
+        let wrapper = store.crypto_store();
+        let _writes = wrapper.lock_identity_writes().await;
+        if store.get_custom_value(Self::HAS_CHECKED_OWN_TRUST_PROOF).await?.is_some() {
+            return Ok(());
+        }
+        if let Some(own) = store.get_identity(store.user_id()).await?.and_then(|i| i.own())
+            && own.is_verified()
+        {
+            let held = private_identity.lock().await.master_public_key().await;
+            if held.as_ref() != Some(own.master_key()) {
+                warn!("Our identity was marked as verified with nothing to prove it, forgetting it");
+                own.inner.forget_verification();
+                let changes = Changes {
+                    identities: IdentityChanges {
+                        changed: vec![crate::UserIdentityData::Own(own.inner.clone())],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                store.save_changes(changes).await?;
+            }
+        }
+        store.set_custom_value(Self::HAS_CHECKED_OWN_TRUST_PROOF, vec![0]).await
     }
 
     /// Get the crypto store associated with this `OlmMachine` instance.

@@ -1619,15 +1619,10 @@ async fn test_room_key_with_fake_identity_keys() {
     );
 }
 
-/// Changed for Dirac: importing no cross-signing keys, as from a secret
-/// store that holds none, leaves the public identity as it was.
-#[async_test]
-async fn test_importing_no_cross_signing_keys_does_not_verify_the_public_identity() {
-    let (alice, bob) =
-        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
-    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
-
-    let second_alice = OlmMachine::new(alice.user_id(), "ADDITIONAL_MACHINE".into()).await;
+/// Changed for Dirac: a machine of Alice's that knows her public identity,
+/// unverified, and holds none of its private keys.
+async fn alice_without_keys(alice: &OlmMachine, device_id: &str) -> OlmMachine {
+    let machine = OlmMachine::new(alice.user_id(), device_id.into()).await;
     let identity = alice
         .get_identity(alice.user_id(), None)
         .await
@@ -1638,26 +1633,201 @@ async fn test_importing_no_cross_signing_keys_does_not_verify_the_public_identit
     let mut changes = Changes::default();
     identity.mark_as_unverified();
     changes.identities.new.push(crate::UserIdentityData::Own(identity.inner));
-    second_alice.store().save_changes(changes).await.unwrap();
+    machine.store().save_changes(changes).await.unwrap();
+    machine
+}
 
-    let status = second_alice
-        .import_cross_signing_keys(crate::CrossSigningKeyExport {
-            master_key: None,
-            self_signing_key: None,
-            user_signing_key: None,
-        })
-        .await
-        .expect("Importing nothing is not an error");
-    assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);
-
-    let identity = second_alice
-        .get_identity(second_alice.user_id(), None)
+async fn own_identity_verified(machine: &OlmMachine) -> bool {
+    machine
+        .get_identity(machine.user_id(), None)
         .await
         .unwrap()
         .expect("We should know about our own user identity")
         .own()
+        .unwrap()
+        .is_verified()
+}
+
+/// Changed for Dirac: only an import of all three private keys, each
+/// matching its public key, verifies the identity. One of none, as from a
+/// secret store that holds none, or of subkeys alone, also with subkeys
+/// held from before, leaves it as it was: anyone can sign our public
+/// subkeys with a master key of their own.
+#[async_test]
+async fn test_importing_some_cross_signing_keys_does_not_verify_the_public_identity() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+    let all = alice.export_cross_signing_keys().await.unwrap().expect("Alice's keys");
+    let second_alice = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
+
+    let none = || crate::CrossSigningKeyExport {
+        master_key: None,
+        self_signing_key: None,
+        user_signing_key: None,
+    };
+    let status = second_alice.import_cross_signing_keys(none()).await.unwrap();
+    assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);
+    assert!(!own_identity_verified(&second_alice).await, "nothing imported");
+
+    let subkeys = crate::CrossSigningKeyExport {
+        master_key: None,
+        self_signing_key: all.self_signing_key.clone(),
+        user_signing_key: all.user_signing_key.clone(),
+    };
+    let status = second_alice.import_cross_signing_keys(subkeys).await.unwrap();
+    assert!(status.has_self_signing && status.has_user_signing && !status.has_master);
+    assert!(!own_identity_verified(&second_alice).await, "subkeys alone");
+
+    second_alice.import_cross_signing_keys(none()).await.unwrap();
+    assert!(!own_identity_verified(&second_alice).await, "nothing new, subkeys held");
+
+    let without_user_signing = crate::CrossSigningKeyExport {
+        master_key: all.master_key.clone(),
+        self_signing_key: all.self_signing_key.clone(),
+        user_signing_key: None,
+    };
+    second_alice.import_cross_signing_keys(without_user_signing).await.unwrap();
+    assert!(!own_identity_verified(&second_alice).await, "two of three");
+
+    second_alice.import_cross_signing_keys(all).await.unwrap();
+    assert!(own_identity_verified(&second_alice).await, "all three, each matching");
+}
+
+/// Changed for Dirac: an import waits for a `/keys/query` answer being
+/// saved, and decides on the identity that answer left: keys of the identity
+/// it replaced are refused, and the replacement is not written back over.
+#[async_test]
+async fn test_importing_cross_signing_keys_decides_on_the_identity_saved_meanwhile() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+    let old_keys = alice.export_cross_signing_keys().await.unwrap().expect("Alice's keys");
+    let second_alice = Arc::new(alice_without_keys(&alice, "ADDITIONAL_MACHINE").await);
+
+    // Alice's identity as another of her devices replaced it.
+    let reset = OlmMachine::new(alice.user_id(), "RESETTING_MACHINE".into()).await;
+    reset.bootstrap_cross_signing(false).await.unwrap();
+    let replacement = reset
+        .get_identity(reset.user_id(), None)
+        .await
+        .unwrap()
+        .expect("The new identity")
+        .own()
+        .unwrap()
+        .inner;
+    let replacement = crate::OwnUserIdentityData::new(
+        replacement.master_key().clone(),
+        replacement.self_signing_key().clone(),
+        replacement.user_signing_key().clone(),
+    )
+    .unwrap();
+
+    // A key query answer is being saved when the import starts.
+    let wrapper = second_alice.store().crypto_store();
+    let writes = wrapper.lock_identity_writes().await;
+    let import = spawn({
+        let second_alice = second_alice.clone();
+        async move { second_alice.import_cross_signing_keys(old_keys).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut changes = Changes::default();
+    changes.identities.changed.push(crate::UserIdentityData::Own(replacement.clone()));
+    second_alice.store().save_changes(changes).await.unwrap();
+    drop(writes);
+
+    assert_matches!(
+        import.await.unwrap(),
+        Err(crate::SecretImportError::MismatchedPublicKeys { .. }),
+        "keys of the identity replaced meanwhile are refused"
+    );
+    let now = second_alice
+        .get_identity(second_alice.user_id(), None)
+        .await
+        .unwrap()
+        .unwrap()
+        .own()
         .unwrap();
-    assert!(!identity.is_verified(), "No key held here verifies the identity");
+    assert_eq!(now.master_key(), replacement.master_key(), "the replacement stays");
+    assert!(!now.is_verified());
+}
+
+/// Changed for Dirac: a store from before the fix of the import, whose
+/// identity was marked as verified with nothing to prove it, has the mark
+/// forgotten once when it is opened; one whose device holds the private
+/// master key keeps it, and a verification after that first opening stays.
+#[async_test]
+async fn test_opening_a_store_forgets_own_trust_nothing_proves() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+
+    // The store as the earlier import left it: verified, no private keys,
+    // and not yet checked.
+    let store = Arc::new(MemoryStore::new());
+    let legacy = alice_without_keys_in(&alice, "LEGACY_MACHINE", store.clone()).await;
+    let identity = legacy.get_identity(legacy.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    identity.mark_as_verified();
+    let mut changes = Changes::default();
+    changes.identities.changed.push(crate::UserIdentityData::Own(identity.inner.clone()));
+    legacy.store().save_changes(changes).await.unwrap();
+    store.remove_custom_value(OlmMachine::HAS_CHECKED_OWN_TRUST_PROOF).await.unwrap();
+    drop(legacy);
+
+    let reopened = reopen(&alice, "LEGACY_MACHINE", store.clone()).await;
+    assert!(!own_identity_verified(&reopened).await, "nothing proves the mark");
+
+    // Verified again, by a verification after the check: it stays.
+    let identity =
+        reopened.get_identity(reopened.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    identity.mark_as_verified();
+    let mut changes = Changes::default();
+    changes.identities.changed.push(crate::UserIdentityData::Own(identity.inner.clone()));
+    reopened.store().save_changes(changes).await.unwrap();
+    drop(reopened);
+    let again = reopen(&alice, "LEGACY_MACHINE", store).await;
+    assert!(own_identity_verified(&again).await, "checked once only");
+
+    // A device that holds the private master key keeps the mark.
+    let store = Arc::new(MemoryStore::new());
+    let holder = alice_without_keys_in(&alice, "HOLDING_MACHINE", store.clone()).await;
+    let all = alice.export_cross_signing_keys().await.unwrap().unwrap();
+    holder.import_cross_signing_keys(all).await.unwrap();
+    assert!(own_identity_verified(&holder).await);
+    store.remove_custom_value(OlmMachine::HAS_CHECKED_OWN_TRUST_PROOF).await.unwrap();
+    drop(holder);
+    let holder = reopen(&alice, "HOLDING_MACHINE", store).await;
+    assert!(own_identity_verified(&holder).await, "the private master key proves it");
+}
+
+/// Changed for Dirac: [`alice_without_keys`], on the given store.
+async fn alice_without_keys_in(
+    alice: &OlmMachine,
+    device_id: &str,
+    store: Arc<MemoryStore>,
+) -> OlmMachine {
+    let machine = reopen(alice, device_id, store).await;
+    let identity = alice
+        .get_identity(alice.user_id(), None)
+        .await
+        .unwrap()
+        .expect("Alice's identity")
+        .own()
+        .unwrap();
+    let mut changes = Changes::default();
+    identity.mark_as_unverified();
+    changes.identities.new.push(crate::UserIdentityData::Own(identity.inner));
+    machine.store().save_changes(changes).await.unwrap();
+    machine
+}
+
+/// Changed for Dirac: one of Alice's machines, opened on `store`.
+async fn reopen(alice: &OlmMachine, device_id: &str, store: Arc<MemoryStore>) -> OlmMachine {
+    OlmMachineBuilder::new(alice.user_id(), device_id.into())
+        .with_crypto_store(store)
+        .build()
+        .await
+        .unwrap()
 }
 
 #[async_test]

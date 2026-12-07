@@ -1002,6 +1002,20 @@ impl Store {
         &self,
         export: CrossSigningKeyExport,
     ) -> Result<CrossSigningStatus, SecretImportError> {
+        // Changed for Dirac: our public identity is read, and what the import
+        // decides on it saved, with no `/keys/query` answer or reset written
+        // in between, see `CryptoStoreWrapper::lock_identity_writes()`. Keys
+        // of an identity that was replaced meanwhile do not match the one
+        // read here, and are refused as `MismatchedPublicKeys`.
+        let wrapper = self.crypto_store();
+        let _writes = wrapper.lock_identity_writes().await;
+        // Changed for Dirac: only an import of all three private keys, each
+        // checked against its public key below, proves the identity. A
+        // subkey alone does not: anyone can sign our public subkeys with a
+        // master key of their own.
+        let proves_identity = export.master_key.is_some()
+            && export.self_signing_key.is_some()
+            && export.user_signing_key.is_some();
         if let Some(public_identity) =
             self.get_identity(self.user_id()).await?.and_then(|i| i.own())
         {
@@ -1025,12 +1039,9 @@ impl Store {
             let mut changes =
                 Changes { private_identity: Some(identity.clone()), ..Default::default() };
 
-            // Changed for Dirac: only keys held here that match it verify the
-            // identity. With none held, nothing differs either: a secret
-            // store without cross-signing keys would verify whatever
-            // identity the homeserver serves.
-            let holds_any = status.has_master || status.has_self_signing || status.has_user_signing;
-            if diff.none_differ() && holds_any {
+            // Changed for Dirac: see `proves_identity` above. With fewer keys,
+            // nothing differs either, and the identity stays as it was.
+            if diff.none_differ() && proves_identity {
                 public_identity.mark_as_verified();
                 changes.identities.changed.push(UserIdentityData::Own(public_identity.inner));
             }

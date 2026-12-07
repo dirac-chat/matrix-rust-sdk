@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2020 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -1143,6 +1144,13 @@ impl OwnUserIdentityData {
     /// Mark our identity as verified.
     pub fn mark_as_verified(&self) {
         *self.verified.write() = OwnUserIdentityVerifiedState::Verified;
+    }
+
+    /// Changed for Dirac: forget that our identity was ever verified here,
+    /// for a verification this device cannot prove, see
+    /// `OlmMachine::migration_own_trust_needs_proof()`.
+    pub(crate) fn forget_verification(&self) {
+        *self.verified.write() = OwnUserIdentityVerifiedState::NeverVerified;
     }
 
     /// Mark our identity as unverified.
