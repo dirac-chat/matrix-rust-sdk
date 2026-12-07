@@ -1619,6 +1619,47 @@ async fn test_room_key_with_fake_identity_keys() {
     );
 }
 
+/// Changed for Dirac: importing no cross-signing keys, as from a secret
+/// store that holds none, leaves the public identity as it was.
+#[async_test]
+async fn test_importing_no_cross_signing_keys_does_not_verify_the_public_identity() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+
+    let second_alice = OlmMachine::new(alice.user_id(), "ADDITIONAL_MACHINE".into()).await;
+    let identity = alice
+        .get_identity(alice.user_id(), None)
+        .await
+        .unwrap()
+        .expect("We should know about our own user identity if we bootstrapped it")
+        .own()
+        .unwrap();
+    let mut changes = Changes::default();
+    identity.mark_as_unverified();
+    changes.identities.new.push(crate::UserIdentityData::Own(identity.inner));
+    second_alice.store().save_changes(changes).await.unwrap();
+
+    let status = second_alice
+        .import_cross_signing_keys(crate::CrossSigningKeyExport {
+            master_key: None,
+            self_signing_key: None,
+            user_signing_key: None,
+        })
+        .await
+        .expect("Importing nothing is not an error");
+    assert!(!status.has_master && !status.has_self_signing && !status.has_user_signing);
+
+    let identity = second_alice
+        .get_identity(second_alice.user_id(), None)
+        .await
+        .unwrap()
+        .expect("We should know about our own user identity")
+        .own()
+        .unwrap();
+    assert!(!identity.is_verified(), "No key held here verifies the identity");
+}
+
 #[async_test]
 async fn test_importing_private_cross_signing_keys_verifies_the_public_identity() {
     async fn create_additional_machine(machine: &OlmMachine) -> OlmMachine {

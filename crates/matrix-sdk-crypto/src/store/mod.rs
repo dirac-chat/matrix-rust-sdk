@@ -1025,7 +1025,12 @@ impl Store {
             let mut changes =
                 Changes { private_identity: Some(identity.clone()), ..Default::default() };
 
-            if diff.none_differ() {
+            // Changed for Dirac: only keys held here that match it verify the
+            // identity. With none held, nothing differs either: a secret
+            // store without cross-signing keys would verify whatever
+            // identity the homeserver serves.
+            let holds_any = status.has_master || status.has_self_signing || status.has_user_signing;
+            if diff.none_differ() && holds_any {
                 public_identity.mark_as_verified();
                 changes.identities.changed.push(UserIdentityData::Own(public_identity.inner));
             }
