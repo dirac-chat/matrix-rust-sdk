@@ -60,6 +60,7 @@ use super::{
 use crate::unable_to_decrypt_hook::UtdHookManager;
 
 mod basic;
+mod dirac_replies;
 mod echo;
 mod edit;
 mod encryption;

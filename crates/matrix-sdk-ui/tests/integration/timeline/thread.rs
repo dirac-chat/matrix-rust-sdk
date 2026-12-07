@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -200,8 +201,9 @@ async fn test_thread_backpagination() {
     assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
 
     // Remove date separator and insert a new one plus the remaining threaded
-    // events and the thread root.
-    assert_eq!(timeline_updates.len(), 3);
+    // events and the thread root. Changed for Dirac: the reply to `$2` shows
+    // it as `$2` comes in.
+    assert_eq!(timeline_updates.len(), 4);
 
     // Check the timeline diffs
     assert_let!(VectorDiff::Insert { index: 1, value } = &timeline_updates[0]);
@@ -214,7 +216,14 @@ async fn test_thread_backpagination() {
     assert_eq!(event_item.event_id().unwrap(), "$1");
     assert!(event_item.content().in_reply_to().is_none());
 
-    assert_let!(VectorDiff::Insert { index: 3, value } = &timeline_updates[2]);
+    assert_let!(VectorDiff::Set { index: 4, value } = &timeline_updates[2]);
+    let event_item = value.as_event().unwrap();
+    assert_eq!(event_item.content().as_message().unwrap().body(), "Threaded event 4");
+    let in_reply_to = event_item.content().in_reply_to().unwrap();
+    assert_let!(TimelineDetails::Ready(replied_to) = &in_reply_to.event);
+    assert_eq!(replied_to.content.as_message().unwrap().body(), "Threaded event 2");
+
+    assert_let!(VectorDiff::Insert { index: 3, value } = &timeline_updates[3]);
     let event_item = value.as_event().unwrap();
     assert_eq!(event_item.event_id().unwrap(), "$2");
     assert!(event_item.content().in_reply_to().is_none());

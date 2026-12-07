@@ -569,6 +569,15 @@ impl<P: RoomDataProvider> TimelineController<P> {
         self.state.read().await.items.clone_items()
     }
 
+    /// Changed for Dirac: the reverse map of replies, for tests.
+    #[cfg(test)]
+    pub(super) async fn with_replies<T>(
+        &self,
+        f: impl FnOnce(&mut std::collections::HashMap<OwnedEventId, BTreeSet<OwnedEventId>>) -> T,
+    ) -> T {
+        f(&mut self.state.write().await.meta.replies)
+    }
+
     #[cfg(test)]
     pub(super) async fn subscribe_raw(
         &self,

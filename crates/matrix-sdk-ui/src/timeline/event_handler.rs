@@ -1275,6 +1275,28 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         }
         let item = cowed.into_owned();
 
+        // Changed for Dirac: the replies already in the timeline that were
+        // added before this event was loaded show it from now on, instead of
+        // waiting for it to change. The timeline's own copy, with the edits
+        // and the redaction it knows applied, is what they show.
+        if let Flow::Remote {
+            event_id,
+            position:
+                TimelineItemPosition::Start { .. }
+                | TimelineItemPosition::End { .. }
+                | TimelineItemPosition::At { .. },
+            ..
+        } = &self.ctx.flow
+            && self.meta.replies.get(event_id).is_some_and(|replies| !replies.is_empty())
+        {
+            Self::update_responses(
+                self.meta,
+                self.items,
+                event_id,
+                EmbeddedEvent::from_timeline_item(&item),
+            );
+        }
+
         match &self.ctx.flow {
             Flow::Local { .. } => {
                 trace!("Adding new local timeline item");
@@ -1614,20 +1636,51 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
         target_event_id: &EventId,
         new_embedded_event: EmbeddedEvent,
     ) {
+        Self::update_responses(meta, items, target_event_id, new_embedded_event);
+    }
+
+    /// Changed for Dirac: shows `new_embedded_event` in the items that reply
+    /// to `target_event_id`, whatever kind of message each is. An item whose
+    /// relation names another event now (its decrypted content named another
+    /// one than its encrypted envelope did) is no longer one of its replies:
+    /// a reply never shows an event other than the one it links to. Many
+    /// replies are found in one pass over the items.
+    fn update_responses(
+        meta: &mut TimelineMetadata,
+        items: &mut ObservableItemsTransaction<'_>,
+        target_event_id: &EventId,
+        new_embedded_event: EmbeddedEvent,
+    ) {
         let Some(replies) = meta.replies.get(target_event_id) else {
             trace!("item has no replies");
             return;
         };
 
-        for reply_id in replies {
-            let Some(timeline_item_index) = items
-                .get_remote_event_by_event_id(reply_id)
-                .and_then(|meta| meta.timeline_item_index)
-            else {
-                warn!(%reply_id, "event not known as an item in the timeline");
-                continue;
-            };
+        let found: Vec<(OwnedEventId, usize)> = if replies.len() <= 4 {
+            replies
+                .iter()
+                .filter_map(|reply_id| {
+                    let index = items
+                        .get_remote_event_by_event_id(reply_id)
+                        .and_then(|meta| meta.timeline_item_index);
+                    if index.is_none() {
+                        warn!(%reply_id, "event not known as an item in the timeline");
+                    }
+                    Some((reply_id.clone(), index?))
+                })
+                .collect()
+        } else {
+            items
+                .iter_remotes_region()
+                .filter_map(|(index, item)| {
+                    let event_id = item.as_event()?.event_id()?;
+                    replies.contains(event_id).then(|| (event_id.to_owned(), index))
+                })
+                .collect()
+        };
 
+        let mut obsolete = Vec::new();
+        for (reply_id, timeline_item_index) in found {
             let Some(item) = items.get(timeline_item_index) else {
                 warn!(%reply_id, timeline_item_index, "mapping from event id to timeline item likely incorrect");
                 continue;
@@ -1635,8 +1688,14 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
 
             let Some(event_item) = item.as_event() else { continue };
             let Some(msglike) = event_item.content.as_msglike() else { continue };
-            let Some(message) = msglike.as_message() else { continue };
-            let Some(in_reply_to) = msglike.in_reply_to.as_ref() else { continue };
+            let Some(in_reply_to) = msglike.in_reply_to.as_ref() else {
+                obsolete.push(reply_id);
+                continue;
+            };
+            if in_reply_to.event_id != target_event_id {
+                obsolete.push(reply_id);
+                continue;
+            }
 
             trace!(reply_event_id = ?event_item.identifier(), "Updating response to updated event");
             let in_reply_to = InReplyToDetails {
@@ -1644,11 +1703,21 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
                 event: TimelineDetails::Ready(Box::new(new_embedded_event.clone())),
             };
 
-            let new_reply_content = TimelineItemContent::MsgLike(
-                msglike.with_in_reply_to(in_reply_to).with_kind(MsgLikeKind::Message(message)),
-            );
+            let new_reply_content =
+                TimelineItemContent::MsgLike(msglike.with_in_reply_to(in_reply_to));
             let new_reply_item = item.with_kind(event_item.with_content(new_reply_content));
             items.replace(timeline_item_index, new_reply_item);
+        }
+
+        if !obsolete.is_empty()
+            && let Some(replies) = meta.replies.get_mut(target_event_id)
+        {
+            for reply_id in &obsolete {
+                replies.remove(reply_id);
+            }
+            if replies.is_empty() {
+                meta.replies.remove(target_event_id);
+            }
         }
     }
 }

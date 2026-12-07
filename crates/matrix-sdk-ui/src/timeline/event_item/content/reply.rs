@@ -86,8 +86,20 @@ pub struct EmbeddedEvent {
 impl EmbeddedEvent {
     /// Create a [`EmbeddedEvent`] from a loaded event timeline item.
     pub fn from_timeline_item(timeline_item: &EventTimelineItem) -> Self {
+        // Changed for Dirac: without what the event itself replies to or the
+        // summary of its thread, which a preview never shows: a chain of
+        // replies would otherwise copy every earlier one into each.
+        let content = match &timeline_item.content {
+            TimelineItemContent::MsgLike(msglike) => TimelineItemContent::MsgLike(MsgLikeContent {
+                kind: msglike.kind.clone(),
+                in_reply_to: None,
+                thread_root: msglike.thread_root.clone(),
+                thread_summary: None,
+            }),
+            content => content.clone(),
+        };
         Self {
-            content: timeline_item.content.clone(),
+            content,
             sender: timeline_item.sender.clone(),
             sender_profile: timeline_item.sender_profile.clone(),
             timestamp: timeline_item.timestamp,

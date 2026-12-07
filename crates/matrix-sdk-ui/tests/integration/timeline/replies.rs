@@ -4,7 +4,12 @@ use std::time::Duration;
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt;
-use matrix_sdk::{assert_let_timeout, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    assert_let_timeout,
+    test_utils::mocks::{
+        MatrixMockServer, RoomContextResponseTemplate, RoomMessagesResponseTemplate,
+    },
+};
 use matrix_sdk_base::timeout::timeout;
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{
@@ -1400,4 +1405,197 @@ async fn test_send_reply_with_event_id_that_is_redacted() {
     assert_eq!(reply_message.body(), "Replying to Bob");
     let in_reply_to = msglike_reply_message.in_reply_to.clone().unwrap();
     assert_eq!(in_reply_to.event_id, redacted_event_id_from_bob);
+}
+
+/// Dirac: a reply added before the event it answers shows that event once
+/// the timeline loads it, here by paginating back to it.
+#[async_test]
+async fn test_reply_shows_the_event_it_answers_once_paginated_in() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room = server.sync_joined_room(&client, room_id).await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let f = EventFactory::new().room(room_id);
+    let question = event_id!("$question");
+    let answer = event_id!("$answer");
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev")
+                .add_timeline_event(
+                    f.text_msg("an answer").reply_to(question).sender(User::Bob).event_id(answer),
+                ),
+        )
+        .await;
+
+    let timeline = room.timeline().await.unwrap();
+    let replied_to = async || {
+        timeline
+            .item_by_event_id(answer)
+            .await
+            .unwrap()
+            .content()
+            .as_msglike()
+            .unwrap()
+            .in_reply_to
+            .clone()
+            .unwrap()
+            .event
+    };
+    assert_matches!(replied_to().await, TimelineDetails::Unavailable);
+
+    server
+        .mock_room_messages()
+        .match_from("prev")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("a question").sender(User::Alice).event_id(question).into_raw_timeline(),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    timeline.paginate_backwards(10).await.unwrap();
+
+    assert_let!(TimelineDetails::Ready(event) = replied_to().await);
+    assert_eq!(event.content.as_message().unwrap().body(), "a question");
+}
+
+/// Dirac: what a reply shows of the event it answers, waiting a moment for
+/// the timeline to take in what was synced.
+async fn shown_of(
+    timeline: &matrix_sdk_ui::Timeline,
+    reply: &ruma::EventId,
+    until: impl Fn(&TimelineDetails<Box<matrix_sdk_ui::timeline::EmbeddedEvent>>) -> bool,
+) -> TimelineDetails<Box<matrix_sdk_ui::timeline::EmbeddedEvent>> {
+    let mut shown = None;
+    for _ in 0..50 {
+        let item = timeline.item_by_event_id(reply).await.unwrap();
+        let details = item.content().as_msglike().unwrap().in_reply_to.clone().unwrap().event;
+        if until(&details) {
+            return details;
+        }
+        shown = Some(details);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    shown.unwrap()
+}
+
+/// Dirac: a reply filled with an event the timeline loaded after it follows
+/// that event's edit and redaction, as one filled when it was added does.
+#[async_test]
+async fn test_a_reply_filled_later_follows_the_edit_and_redaction_of_its_event() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room = server.sync_joined_room(&client, room_id).await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let f = EventFactory::new().room(room_id);
+    let question = event_id!("$question");
+    let answer = event_id!("$answer");
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev")
+                .add_timeline_event(
+                    f.text_msg("an answer").reply_to(question).sender(User::Bob).event_id(answer),
+                ),
+        )
+        .await;
+    let timeline = room.timeline().await.unwrap();
+    server
+        .mock_room_messages()
+        .match_from("prev")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("a question").sender(User::Alice).event_id(question).into_raw_timeline(),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    timeline.paginate_backwards(10).await.unwrap();
+    assert_let!(TimelineDetails::Ready(event) = shown_of(&timeline, answer, |_| true).await);
+    assert_eq!(event.content.as_message().unwrap().body(), "a question");
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(
+                f.text_msg("* a better question").sender(User::Alice).edit(
+                    question,
+                    RoomMessageEventContentWithoutRelation::text_plain("a better question"),
+                ),
+            ),
+        )
+        .await;
+    let edited = |details: &TimelineDetails<Box<matrix_sdk_ui::timeline::EmbeddedEvent>>| {
+        matches!(details, TimelineDetails::Ready(event)
+            if event.content.as_message().is_some_and(|m| m.body() == "a better question"))
+    };
+    assert!(edited(&shown_of(&timeline, answer, edited).await));
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.redaction(question).sender(User::Alice)),
+        )
+        .await;
+    let redacted = |details: &TimelineDetails<Box<matrix_sdk_ui::timeline::EmbeddedEvent>>| matches!(details, TimelineDetails::Ready(event) if event.content.is_redacted());
+    assert!(redacted(&shown_of(&timeline, answer, redacted).await));
+}
+
+/// Dirac: a timeline built again over what the room's event cache holds, as
+/// after a reload, shows in a reply the event it answers, also when it pages
+/// back to it from the cache without asking the homeserver.
+#[async_test]
+async fn test_a_rebuilt_timeline_fills_the_reply_from_the_cache() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let room = server.sync_joined_room(&client, room_id).await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let f = EventFactory::new().room(room_id);
+    let question = event_id!("$question");
+    let answer = event_id!("$answer");
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .set_timeline_limited()
+                .set_timeline_prev_batch("prev")
+                .add_timeline_event(
+                    f.text_msg("an answer").reply_to(question).sender(User::Bob).event_id(answer),
+                ),
+        )
+        .await;
+    server
+        .mock_room_messages()
+        .match_from("prev")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("a question").sender(User::Alice).event_id(question).into_raw_timeline(),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    {
+        let timeline = room.timeline().await.unwrap();
+        timeline.paginate_backwards(10).await.unwrap();
+    }
+
+    // Built again; anything it pages back to comes from the cache.
+    let timeline = room.timeline().await.unwrap();
+    if timeline.item_by_event_id(question).await.is_none() {
+        timeline.paginate_backwards(10).await.unwrap();
+    }
+    assert_let!(TimelineDetails::Ready(event) = shown_of(&timeline, answer, |_| true).await);
+    assert_eq!(event.content.as_message().unwrap().body(), "a question");
 }
