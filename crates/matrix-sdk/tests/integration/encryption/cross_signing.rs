@@ -82,6 +82,64 @@ async fn test_reset_legacy_auth() {
     );
 }
 
+/// Changed for Dirac: the identity a reset made names the self-signing key
+/// the reset uploaded.
+#[async_test]
+async fn test_identity_names_its_self_signing_key() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().expect("We should be able to access the user ID by now");
+
+    server.mock_upload_keys().ok().mock_once().mount().await;
+    let reset_handle = {
+        let _guard = server
+            .mock_upload_cross_signing_keys()
+            .error_uiaa_password()
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        client.encryption().reset_cross_signing().await.unwrap().expect("a reset handle")
+    };
+    server.mock_upload_cross_signing_keys().ok().expect(1).mount().await;
+    server.mock_upload_cross_signing_signatures().ok().expect(1).mount().await;
+    assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
+    reset_handle
+        .auth(
+            uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap(),
+        )
+        .await
+        .expect("the reset");
+
+    let uploaded = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().ends_with("/keys/device_signing/upload"))
+        .filter_map(|request| request.body_json::<Value>().ok())
+        .filter_map(|body| {
+            body["self_signing_key"]["keys"]
+                .as_object()
+                .and_then(|keys| keys.values().next())
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .last()
+        .expect("the reset uploaded a self-signing key");
+    let identity = client
+        .encryption()
+        .get_user_identity(user_id)
+        .await
+        .unwrap()
+        .expect("the identity the reset made");
+    assert_eq!(
+        identity.self_signing_key().get_first_key().map(|key| key.to_base64()),
+        Some(uploaded)
+    );
+    assert_ne!(identity.self_signing_key().get_first_key(), identity.master_key().get_first_key());
+}
+
 #[async_test]
 async fn test_reset_legacy_auth_without_session() {
     let server = MatrixMockServer::new().await;

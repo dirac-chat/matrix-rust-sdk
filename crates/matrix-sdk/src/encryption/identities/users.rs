@@ -17,7 +17,10 @@ use std::collections::BTreeMap;
 
 use matrix_sdk_base::{
     RoomMemberships,
-    crypto::{CryptoStoreError, UserIdentity as CryptoUserIdentity, types::MasterPubkey},
+    crypto::{
+        CryptoStoreError, UserIdentity as CryptoUserIdentity,
+        types::{MasterPubkey, SelfSigningPubkey},
+    },
 };
 use ruma::{
     OwnedUserId, UserId,
@@ -503,6 +506,18 @@ impl UserIdentity {
         match &self.inner {
             CryptoUserIdentity::Own(identity) => identity.master_key(),
             CryptoUserIdentity::Other(identity) => identity.master_key(),
+        }
+    }
+
+    /// Changed for Dirac: the public self-signing key of the identity, the
+    /// key that signs the user's devices.
+    ///
+    /// Compare it with the key a homeserver serves now to tell whether a
+    /// device signature this identity validates is still the account's.
+    pub fn self_signing_key(&self) -> &SelfSigningPubkey {
+        match &self.inner {
+            CryptoUserIdentity::Own(identity) => identity.self_signing_key(),
+            CryptoUserIdentity::Other(identity) => identity.self_signing_key(),
         }
     }
 }
