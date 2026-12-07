@@ -189,11 +189,33 @@ pub(super) struct ResolvedUtd {
 pub(super) enum MaybeResolvedEvent {
     NotYet(ResolvedUtd),
     Resolved(TimelineEvent),
+    /// Changed for Dirac: the room's copy was redacted after the copy that
+    /// was decrypted had been read. The decrypted content must not come
+    /// back, in this cache or in another one that still holds the old copy.
+    Redacted,
+}
+
+/// Changed for Dirac: whether `event` is the redacted form of an event.
+fn is_redacted(event: &TimelineEvent) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        #[serde(default)]
+        redacted_because: Option<serde::de::IgnoredAny>,
+    }
+
+    matches!(
+        event.raw().get_field::<Unsigned>("unsigned"),
+        Ok(Some(Unsigned { redacted_because: Some(_) }))
+    )
 }
 
 impl MaybeResolvedEvent {
     pub fn try_resolve_event(self, mut unresolved_event: TimelineEvent) -> Self {
         match self {
+            // Changed for Dirac: the result was prepared from a copy read
+            // before a redaction reached the cache.
+            Self::NotYet(_) if is_redacted(&unresolved_event) => Self::Redacted,
+
             Self::NotYet(resolved_utd) => {
                 // There is a race between the multiple sources of updates. It's
                 // possible that two sources trigger a decryption for the same
@@ -226,6 +248,8 @@ impl MaybeResolvedEvent {
             }
 
             Self::Resolved(event) => Self::Resolved(event),
+
+            Self::Redacted => Self::Redacted,
         }
     }
 
@@ -280,6 +304,11 @@ impl TryResolveEvents for [MaybeResolvedEvent] {
 
                 MaybeResolvedEvent::Resolved(_event) => {
                     // Event has already been resolved. Nothing to do.
+                }
+
+                MaybeResolvedEvent::Redacted => {
+                    // Changed for Dirac: the room redacted it; no copy is
+                    // resolved.
                 }
             }
         }
@@ -1574,7 +1603,7 @@ mod tests {
                 AddMentions, ReplyMetadata, ReplyWithinThread, RoomMessageEventContent,
             },
         },
-        owned_room_id, room_id,
+        owned_event_id, owned_room_id, room_id,
         serde::Raw,
         user_id,
     };
@@ -2589,6 +2618,95 @@ mod tests {
         // info of the others; one per key would be 40.
         let reads = store.calls_to("get_room_events_of_sessions") - reads_before;
         assert!(reads <= 2, "{EVENT_COUNT} keys of one room took {reads} reads of its events");
+    }
+
+    /// Changed for Dirac: a result prepared from a copy read before a
+    /// redaction never replaces the redacted copy, and tells the other
+    /// caches not to resolve theirs either.
+    #[async_test]
+    async fn test_a_redacted_event_is_not_replaced_by_its_decrypted_copy() {
+        use std::sync::Arc;
+
+        use matrix_sdk_base::deserialized_responses::{
+            AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, TimelineEvent, UnableToDecryptInfo,
+        };
+
+        use super::{MaybeResolvedEvent, ResolvedUtd};
+
+        let encrypted = |unsigned: serde_json::Value| {
+            TimelineEvent::from_utd(
+                Raw::new(&json!({
+                    "type": "m.room.encrypted",
+                    "event_id": "$secret",
+                    "sender": "@alice:localhost",
+                    "origin_server_ts": 1,
+                    "content": {},
+                    "unsigned": unsigned,
+                }))
+                .unwrap()
+                .cast_unchecked(),
+                UnableToDecryptInfo {
+                    session_id: Some("session".to_owned()),
+                    reason: UnableToDecryptReason::MissingMegolmSession { withheld_code: None },
+                },
+            )
+        };
+        let resolved = || {
+            MaybeResolvedEvent::NotYet(ResolvedUtd {
+                event_id: owned_event_id!("$secret"),
+                decrypted_event: DecryptedRoomEvent {
+                    event: Raw::new(&json!({
+                        "type": "m.room.message",
+                        "event_id": "$secret",
+                        "sender": "@alice:localhost",
+                        "origin_server_ts": 1,
+                        "room_id": "!test:localhost",
+                        "content": { "msgtype": "m.text", "body": "It's a secret to everybody" },
+                    }))
+                    .unwrap()
+                    .cast_unchecked(),
+                    encryption_info: Arc::new(EncryptionInfo {
+                        sender: user_id!("@alice:localhost").to_owned(),
+                        sender_device: None,
+                        forwarder: None,
+                        algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                            curve25519_key: "key".to_owned(),
+                            sender_claimed_keys: Default::default(),
+                            session_id: Some("session".to_owned()),
+                        },
+                        verification_state: VerificationState::Verified,
+                    }),
+                    unsigned_encryption_info: None,
+                },
+                actions: None,
+            })
+        };
+
+        // The copy is still the one that was read: it is replaced.
+        assert!(matches!(
+            resolved().try_resolve_event(encrypted(json!({}))),
+            MaybeResolvedEvent::Resolved(_)
+        ));
+
+        // A redaction reached the cache meanwhile: it is not.
+        let redacted = encrypted(json!({
+            "redacted_because": {
+                "type": "m.room.redaction",
+                "event_id": "$redaction",
+                "sender": "@alice:localhost",
+                "origin_server_ts": 2,
+                "redacts": "$secret",
+                "content": {},
+            },
+        }));
+        let outcome = resolved().try_resolve_event(redacted);
+        assert!(matches!(outcome, MaybeResolvedEvent::Redacted));
+
+        // Another cache holding the old copy leaves it as it is.
+        assert!(matches!(
+            outcome.try_resolve_event(encrypted(json!({}))),
+            MaybeResolvedEvent::Redacted
+        ));
     }
 
     #[async_test]
