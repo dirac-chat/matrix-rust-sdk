@@ -22,11 +22,15 @@
 //! [`StateChanges`](super::StateChanges)). A one-shot fetch has no such
 //! transaction: an intent naming its room is written before the request is
 //! sent and replaced by the targets of its response in one transaction,
-//! before the response is returned to anyone. An intent left by an earlier
-//! run names nothing: its fetch never returned, so nothing it brought was
-//! kept anywhere, and it is dropped. (Turning it into an invalidation of
-//! its room would delete what a consumer kept of the room, for a fetch
-//! that taught it nothing.)
+//! before the response is returned to anyone. What the response says was
+//! redacted as it came is written before anything else is done with it
+//! (decrypted, waited on), so that nothing it makes readable can be kept
+//! before that. An intent left by an earlier run then stands for at most
+//! a response read and not yet written: one its consumer can ask for again
+//! (`replay`) is kept, holding its room, until the consumer has asked and
+//! retired it ([`RedactionTargets::lost`]); any other is dropped, as nothing
+//! of its response was kept anywhere. Nothing turns it into an invalidation
+//! of its room, which would delete what a consumer kept of the room.
 //!
 //! Only IDs are kept, never content. At most [`REDACTION_TARGETS_CAP`]
 //! targets are kept: past it, the room with the most has them replaced by
@@ -126,8 +130,14 @@ pub enum RedactionTargetsRequest {
         operation: String,
         /// The run writing it.
         incarnation: String,
+        /// What the consumer needs to ask for the same response again, if
+        /// it can (see [`AtLoad`]).
+        replay: Option<String>,
     },
-    /// Drops every intent of another run, and answers the rooms held
+    /// The lost fetches, in order ([`RedactionTargetsAnswer::Lost`]).
+    Lost,
+    /// Drops every intent of another run, but those it keeps as lost
+    /// ([`AtLoad`]), and answers the rooms held
     /// ([`RedactionTargetsAnswer::Held`]).
     Load {
         /// This run.
@@ -160,6 +170,8 @@ pub enum RedactionTargetsAnswer {
     Held(HeldRooms),
     /// Targets, in order.
     Targets(Vec<RedactionTarget>),
+    /// The lost fetches, in order.
+    Lost(Vec<LostFetch>),
 }
 
 /// The rooms a store holds targets for.
@@ -180,9 +192,72 @@ pub enum StoredRedactionTarget {
     Intent {
         /// What was fetched.
         operation: String,
-        /// The run that sent it.
+        /// The run that sent it; [`LOST_RUN`] once a later run found it
+        /// left, with a `replay`.
         incarnation: String,
+        /// What its consumer needs to ask for the same response again, if
+        /// it can.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<String>,
     },
+}
+
+/// The run an intent with a `replay` takes once a later run found it left:
+/// it holds its room until its consumer asked for the same response again
+/// and retired it.
+pub const LOST_RUN: &str = "lost";
+
+/// What a load of the run `incarnation` does with a stored record.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AtLoad {
+    /// Kept as it is: a target, a lost intent, or an intent of this run.
+    Keep,
+    /// An intent of another run that can be asked for again: kept as
+    /// this, lost.
+    Lose(StoredRedactionTarget),
+    /// An intent of another run that cannot: its response was not kept
+    /// anywhere, and it goes.
+    Drop,
+}
+
+impl StoredRedactionTarget {
+    /// What a load of the run `incarnation` does with this record.
+    pub fn at_load(&self, incarnation: &str) -> AtLoad {
+        match self {
+            Self::Intent { incarnation: of, .. } if of == incarnation || of == LOST_RUN => {
+                AtLoad::Keep
+            }
+            Self::Intent { operation, replay: Some(replay), .. } => AtLoad::Lose(Self::Intent {
+                operation: operation.clone(),
+                incarnation: LOST_RUN.to_owned(),
+                replay: Some(replay.clone()),
+            }),
+            Self::Intent { .. } => AtLoad::Drop,
+            Self::Target(_) => AtLoad::Keep,
+        }
+    }
+
+    /// Whether this is an intent a later run found left, which holds its
+    /// room.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Intent { incarnation, .. } if incarnation == LOST_RUN)
+    }
+}
+
+/// A fetch whose run stopped after it was sent and before what its response
+/// says was redacted was written: its room is held until its consumer asks
+/// for the same response again and retires it with what that one says
+/// ([`RedactionTargets::finish`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LostFetch {
+    /// The intent's place.
+    pub seq: u64,
+    /// The room it was fetched from.
+    pub room_id: OwnedRoomId,
+    /// What was fetched.
+    pub operation: String,
+    /// What the consumer gave to ask for it again.
+    pub replay: String,
 }
 
 /// Which rooms a store holding these counts per room must invalidate whole
@@ -317,7 +392,7 @@ impl RedactionTargets {
         }
     }
 
-    /// Names this run: intents of another run are dropped.
+    /// Names this run: intents of another run are dropped or lost.
     pub fn incarnation(&self) -> &str {
         &self.inner.incarnation
     }
@@ -513,11 +588,34 @@ impl RedactionTargets {
 
     /// Writes an intent before a fetch from `room_id` is sent.
     pub async fn begin(&self, room_id: &RoomId, operation: &str) -> Result<u64> {
+        self.begin_with(room_id, operation, None).await
+    }
+
+    /// Writes an intent before a fetch from `room_id` is sent that its
+    /// consumer can ask for again with `replay`: left by a run that stops,
+    /// it holds its room at the next start until the consumer did
+    /// ([`Self::lost`]).
+    pub async fn begin_replayable(
+        &self,
+        room_id: &RoomId,
+        operation: &str,
+        replay: String,
+    ) -> Result<u64> {
+        self.begin_with(room_id, operation, Some(replay)).await
+    }
+
+    async fn begin_with(
+        &self,
+        room_id: &RoomId,
+        operation: &str,
+        replay: Option<String>,
+    ) -> Result<u64> {
         match self
             .ask(RedactionTargetsRequest::Begin {
                 room_id: room_id.to_owned(),
                 operation: operation.to_owned(),
                 incarnation: self.inner.incarnation.clone(),
+                replay,
             })
             .await?
         {
@@ -544,14 +642,15 @@ impl RedactionTargets {
         if recorded.is_err() {
             // What the response carried is not written down, and the
             // response is not returned: the room stays withheld for the
-            // run, and the next start drops the intent left in the store.
+            // run, and the next start drops the intent left in the store,
+            // or holds its room until it is asked for again.
             self.failed([&room_id.to_owned()], false);
         }
         recorded
     }
 
-    /// Reads which rooms the store holds, dropping another run's intents
-    /// first. Nothing is readable before.
+    /// Reads which rooms the store holds, dropping or losing another run's
+    /// intents first ([`AtLoad`]). Nothing is readable before.
     pub async fn load(&self) -> Result<()> {
         let since = self.inner.mirror.lock().unwrap().generation;
         let answer = self
@@ -568,6 +667,18 @@ impl RedactionTargets {
         self.inner.narrowed.fetch_add(1, Ordering::SeqCst);
         self.inner.changed.send_modify(|n| *n += 1);
         Ok(())
+    }
+
+    /// The fetches a run that stopped left, each holding its room until
+    /// its consumer asked for the same response again and wrote what that
+    /// says was redacted in its place ([`Self::finish`]).
+    pub async fn lost(&self) -> Result<Vec<LostFetch>> {
+        match self.ask(RedactionTargetsRequest::Lost).await? {
+            RedactionTargetsAnswer::Lost(lost) => Ok(lost),
+            other => Err(super::StoreError::Backend(
+                format!("unexpected answer to a question for lost fetches: {other:?}").into(),
+            )),
+        }
     }
 
     /// The first `limit` targets, in order.

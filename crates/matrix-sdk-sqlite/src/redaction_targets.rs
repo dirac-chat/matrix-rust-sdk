@@ -19,8 +19,8 @@
 use std::collections::BTreeSet;
 
 use matrix_sdk_base::store::redaction_targets::{
-    HeldRooms, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind, RedactionTargetsAnswer,
-    RedactionTargetsRequest, RedactionTargetsWrite, StoredRedactionTarget,
+    AtLoad, HeldRooms, LostFetch, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind,
+    RedactionTargetsAnswer, RedactionTargetsRequest, RedactionTargetsWrite, StoredRedactionTarget,
     redaction_targets_compaction,
 };
 use ruma::{EventId, OwnedRoomId, RoomId};
@@ -236,7 +236,31 @@ impl SqliteStateStore {
                 _ => held.everything = true,
             }
         }
+        // A lost fetch holds its room until it is asked for again.
+        for lost in self.lost_fetches(txn)? {
+            held.rooms.insert(lost.room_id);
+        }
         Ok(held)
+    }
+
+    /// The lost fetches, in order.
+    fn lost_fetches(&self, txn: &Transaction<'_>) -> Result<Vec<LostFetch>> {
+        let mut lost = Vec::new();
+        for row in self.select_target_rows(txn, true, usize::MAX >> 1)? {
+            if let Read::Good(Some(room_id), stored) = self.read_target_row(&row)
+                && stored.is_lost()
+                && let StoredRedactionTarget::Intent { operation, replay: Some(replay), .. } =
+                    &stored
+            {
+                lost.push(LostFetch {
+                    seq: row.seq,
+                    room_id,
+                    operation: operation.clone(),
+                    replay: replay.clone(),
+                });
+            }
+        }
+        Ok(lost)
     }
 
     fn select_target_rows(
@@ -269,29 +293,40 @@ impl SqliteStateStore {
                 self.write_redaction_targets(txn, &write)?;
                 RedactionTargetsAnswer::Done
             }
-            RedactionTargetsRequest::Begin { room_id, operation, incarnation } => {
+            RedactionTargetsRequest::Begin { room_id, operation, incarnation, replay } => {
                 RedactionTargetsAnswer::Intent(self.insert_target_row(
                     txn,
                     Some(&room_id),
                     None,
-                    &StoredRedactionTarget::Intent { operation, incarnation },
+                    &StoredRedactionTarget::Intent { operation, incarnation, replay },
                 )?)
             }
+            RedactionTargetsRequest::Lost => RedactionTargetsAnswer::Lost(self.lost_fetches(txn)?),
             RedactionTargetsRequest::Load { incarnation } => {
                 let mut rooms = BTreeSet::new();
                 let mut everything = false;
                 for row in self.select_target_rows(txn, true, usize::MAX >> 1)? {
-                    // An intent of another run names nothing: its fetch
-                    // never returned, so nothing it brought was kept
-                    // anywhere. One that cannot be read may be this run's,
-                    // or something else: its room is invalidated.
+                    // An intent of another run is dropped or kept as lost
+                    // (`AtLoad`). One that cannot be read may be this
+                    // run's, or something else: its room is invalidated.
                     let room = match self.read_target_row(&row) {
-                        Read::Good(_, StoredRedactionTarget::Intent { incarnation: of, .. })
-                            if of == incarnation =>
-                        {
-                            continue;
+                        Read::Good(room_id, stored @ StoredRedactionTarget::Intent { .. }) => {
+                            match stored.at_load(&incarnation) {
+                                AtLoad::Keep => continue,
+                                AtLoad::Lose(lost) if room_id.is_some() => {
+                                    let data = self.serialize_value(&lost)?;
+                                    txn.prepare_cached(
+                                        "UPDATE redaction_targets SET data = ? WHERE seq = ?",
+                                    )?
+                                    .execute((data, row.seq))?;
+                                    continue;
+                                }
+                                // Begin always names the room: one that
+                                // does not cannot say what it held.
+                                AtLoad::Lose(_) => Some(None),
+                                AtLoad::Drop => None,
+                            }
                         }
-                        Read::Good(_, StoredRedactionTarget::Intent { .. }) => None,
                         Read::Good(Some(room_id), _) | Read::BadOfRoom(room_id) => {
                             Some(Some(room_id))
                         }
@@ -398,12 +433,15 @@ mod tests {
 
     /// Targets written with a sync outlast the store: reopened, they are
     /// there. The intent of a fetch the run that stopped never finished
-    /// names nothing, and is dropped without holding its room.
+    /// names nothing, and is dropped without holding its room; one its
+    /// consumer can ask for again is kept as lost, holding its room.
     #[tokio::test]
     async fn targets_and_intents_outlast_the_store() {
         let dir = tempdir().unwrap();
         let room = owned_room_id!("!r:localhost");
         let fetched = owned_room_id!("!f:localhost");
+        let paged = owned_room_id!("!p:localhost");
+        let replayable;
         {
             let store = SqliteStateStore::open(dir.path(), Some("secret")).await.unwrap();
             let mut changes = StateChanges::default();
@@ -418,9 +456,23 @@ mod tests {
                     room_id: fetched.clone(),
                     operation: "messages".into(),
                     incarnation: "before".into(),
+                    replay: None,
                 })
                 .await
                 .unwrap();
+            let RedactionTargetsAnswer::Intent(seq) = store
+                .redaction_targets(RedactionTargetsRequest::Begin {
+                    room_id: paged.clone(),
+                    operation: "search history".into(),
+                    incarnation: "before".into(),
+                    replay: Some("from t9".into()),
+                })
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            replayable = seq;
         }
         let store = SqliteStateStore::open(dir.path(), Some("secret")).await.unwrap();
         let RedactionTargetsAnswer::Held(held) = store
@@ -430,7 +482,21 @@ mod tests {
         else {
             panic!()
         };
-        assert_eq!(held.rooms, [room.clone()].into_iter().collect());
+        assert_eq!(held.rooms, [room.clone(), paged.clone()].into_iter().collect());
+        let RedactionTargetsAnswer::Lost(lost) =
+            store.redaction_targets(RedactionTargetsRequest::Lost).await.unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            lost,
+            vec![matrix_sdk_base::store::redaction_targets::LostFetch {
+                seq: replayable,
+                room_id: paged.clone(),
+                operation: "search history".into(),
+                replay: "from t9".into(),
+            }]
+        );
         let read = targets(
             store.redaction_targets(RedactionTargetsRequest::Read { limit: 10 }).await.unwrap(),
         );
@@ -445,7 +511,7 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(rows, 0, "the stale intent was kept");
+        assert_eq!(rows, 1, "the stale intent was kept, or the lost one dropped");
     }
 
     /// A record that cannot be read is replaced by an invalidation of its

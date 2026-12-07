@@ -640,6 +640,7 @@ impl Room {
             for event in &http_response.chunk {
                 targets_of_json(event.json(), &rules, &mut targets);
             }
+            self.keep_redaction_targets_early(&targets).await?;
             // Changed for Dirac: an encryption event the page holds requires
             // encryption at once (see `Room::observe_encryption_events`).
             self.observe_encryption_events(
@@ -706,6 +707,24 @@ impl Room {
     /// next start drops the intent (`matrix_sdk_base::store::redaction_targets`).
     async fn begin_redaction_capture(&self, operation: &str) -> Result<u64> {
         Ok(self.client.base_client().redaction_targets().begin(self.room_id(), operation).await?)
+    }
+
+    /// Dirac: writes what a response says was redacted as it came, before
+    /// anything else is done with it: before it is decrypted, which can
+    /// import or ask for keys that make other events readable, and before
+    /// any wait. Its intent stays until the whole response's targets
+    /// replace it ([`Self::finish_redaction_capture`]), and nothing of the
+    /// response goes on after a failure here.
+    pub(crate) async fn keep_redaction_targets_early(
+        &self,
+        targets: &BTreeSet<OwnedEventId>,
+    ) -> Result<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let mut write = matrix_sdk_base::store::redaction_targets::RedactionTargetsWrite::default();
+        write.events.insert(self.room_id().to_owned(), targets.clone());
+        Ok(self.client.base_client().redaction_targets().record(write).await?)
     }
 
     /// Dirac: replaces the intent by the redaction targets the fetch
@@ -957,10 +976,11 @@ impl Room {
         let fetched = async {
             let raw_event =
                 self.client.send(request).with_request_config(request_config).await?.event;
-            // Changed for Dirac: see `Room::observe_encryption_events`.
-            self.observe_encryption_events(std::iter::once(raw_event.json())).await;
             let rules = self.redaction_rules();
             targets_of_json(raw_event.json(), &rules, &mut targets);
+            self.keep_redaction_targets_early(&targets).await?;
+            // Changed for Dirac: see `Room::observe_encryption_events`.
+            self.observe_encryption_events(std::iter::once(raw_event.json())).await;
             let push_ctx = self.push_context().await?;
             let event = self.try_decrypt_event(raw_event, push_ctx.as_ref()).await;
             targets.extend(targets_of_events(std::slice::from_ref(&event), &rules));
@@ -1180,6 +1200,7 @@ impl Room {
             {
                 targets_of_json(event.json(), &rules, &mut targets);
             }
+            self.keep_redaction_targets_early(&targets).await?;
             // Changed for Dirac: an encryption event the answer holds, also
             // in its state list, requires encryption at once (see
             // `Room::observe_encryption_events`).
@@ -3422,7 +3443,11 @@ impl Room {
                 self.state_epoch(),
                 olm.recipients_epoch(),
                 self.are_members_synced(),
-                format!("{:?} {:?}", self.history_visibility_or_default(), self.encryption_settings()),
+                format!(
+                    "{:?} {:?}",
+                    self.history_visibility_or_default(),
+                    self.encryption_settings()
+                ),
             )
         };
         let mut collected = dispatch_state();
@@ -5642,6 +5667,7 @@ impl Room {
             for event in &response.chunk {
                 targets_of_json(event.json(), &rules, &mut targets);
             }
+            self.keep_redaction_targets_early(&targets).await?;
 
             let push_ctx = self.push_context().await?;
             let chunk = join_all(

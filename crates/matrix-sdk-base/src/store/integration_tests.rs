@@ -2936,6 +2936,7 @@ impl StateStoreIntegrationTests for DynStateStore {
                 room_id: room_b.clone(),
                 operation: "messages".into(),
                 incarnation: "one".into(),
+                replay: None,
             })
             .await?
         else {
@@ -2957,6 +2958,7 @@ impl StateStoreIntegrationTests for DynStateStore {
                 room_id: room_c.clone(),
                 operation: "context".into(),
                 incarnation: "one".into(),
+                replay: None,
             })
             .await?
         else {
@@ -2967,6 +2969,7 @@ impl StateStoreIntegrationTests for DynStateStore {
                 room_id: room_c.clone(),
                 operation: "event".into(),
                 incarnation: "two".into(),
+                replay: None,
             })
             .await?
         else {
@@ -2991,6 +2994,56 @@ impl StateStoreIntegrationTests for DynStateStore {
             held(self.redaction_targets(Request::Load { incarnation: "three".into() }).await?);
         assert_eq!(later.rooms, [room_a.clone(), room_b.clone()].into_iter().collect());
         assert_eq!(read(self.redaction_targets(Request::Read { limit: 10 }).await?).len(), 3);
+        let lost = |answer: Answer| match answer {
+            Answer::Lost(lost) => lost,
+            other => panic!("not lost fetches: {other:?}"),
+        };
+        assert_eq!(lost(self.redaction_targets(Request::Lost).await?), Vec::new());
+
+        // An intent its consumer can ask for again, left by a run that
+        // stopped, is kept as lost and holds its room, through later loads,
+        // until the consumer retires it with what the response says.
+        let room_d = owned_room_id!("!d:localhost");
+        let Answer::Intent(replayable) = self
+            .redaction_targets(Request::Begin {
+                room_id: room_d.clone(),
+                operation: "search history".into(),
+                incarnation: "three".into(),
+                replay: Some("from t1".into()),
+            })
+            .await?
+        else {
+            panic!("no intent");
+        };
+        let own =
+            held(self.redaction_targets(Request::Load { incarnation: "three".into() }).await?);
+        assert!(!own.rooms.contains(&room_d), "an intent of this run held its room");
+        for run in ["four", "five"] {
+            let after =
+                held(self.redaction_targets(Request::Load { incarnation: run.into() }).await?);
+            assert!(after.rooms.contains(&room_d), "the lost fetch let its room go: {after:?}");
+            assert_eq!(
+                lost(self.redaction_targets(Request::Lost).await?),
+                vec![crate::store::redaction_targets::LostFetch {
+                    seq: replayable,
+                    room_id: room_d.clone(),
+                    operation: "search history".into(),
+                    replay: "from t1".into(),
+                }]
+            );
+        }
+        assert_eq!(read(self.redaction_targets(Request::Read { limit: 10 }).await?).len(), 3);
+        let mut write = RedactionTargetsWrite { retire: Some(replayable), ..Default::default() };
+        write.events.entry(room_d.clone()).or_default().insert(owned_event_id!("$4"));
+        self.redaction_targets(Request::Record(write)).await?;
+        assert_eq!(lost(self.redaction_targets(Request::Lost).await?), Vec::new());
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
+        assert_eq!(targets.len(), 4);
+        assert_eq!(targets[3].kind, Kind::Event(owned_event_id!("$4")));
+        let seqs = vec![targets[3].seq];
+        let left = held(self.redaction_targets(Request::Acknowledge { seqs }).await?);
+        assert!(!left.rooms.contains(&room_d), "the replayed fetch still held its room");
+        let targets = read(self.redaction_targets(Request::Read { limit: 10 }).await?);
 
         // Acknowledged, a room is held no more.
         let seqs = vec![targets[0].seq, targets[1].seq];

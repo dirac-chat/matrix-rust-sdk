@@ -358,6 +358,7 @@ impl RelationsOptions {
                 targets,
             );
         }
+        room.keep_redaction_targets_early(targets).await?;
 
         let push_ctx = room.push_context().await?;
         let chunk = join_all(chunk.into_iter().map(|ev| {

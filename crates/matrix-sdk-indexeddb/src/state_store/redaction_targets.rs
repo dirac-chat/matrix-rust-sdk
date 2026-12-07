@@ -22,8 +22,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use indexed_db_futures::{prelude::*, transaction::Transaction};
 use matrix_sdk_base::store::redaction_targets::{
-    HeldRooms, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind, RedactionTargetsAnswer,
-    RedactionTargetsRequest, RedactionTargetsWrite, StoredRedactionTarget,
+    AtLoad, HeldRooms, LostFetch, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind,
+    RedactionTargetsAnswer, RedactionTargetsRequest, RedactionTargetsWrite, StoredRedactionTarget,
     redaction_targets_compaction,
 };
 use ruma::{OwnedRoomId, RoomId};
@@ -245,6 +245,10 @@ impl IndexeddbStateStore {
         let mut held = HeldRooms::default();
         for (_, _, record) in self.target_records(tx).await? {
             match record {
+                // A lost fetch holds its room until it is asked for again.
+                Some(Record { stored, room_id: Some(room_id) }) if stored.is_lost() => {
+                    held.rooms.insert(room_id);
+                }
                 Some(Record { stored: StoredRedactionTarget::Intent { .. }, .. }) => {}
                 Some(Record { room_id: Some(room_id), .. }) => {
                     held.rooms.insert(room_id);
@@ -265,31 +269,66 @@ impl IndexeddbStateStore {
                 self.write_redaction_targets(tx, &write).await?;
                 RedactionTargetsAnswer::Done
             }
-            RedactionTargetsRequest::Begin { room_id, operation, incarnation } => {
+            RedactionTargetsRequest::Begin { room_id, operation, incarnation, replay } => {
                 RedactionTargetsAnswer::Intent(
                     self.insert_target_record(
                         tx,
                         Some(&room_id),
-                        StoredRedactionTarget::Intent { operation, incarnation },
+                        StoredRedactionTarget::Intent { operation, incarnation, replay },
                     )
                     .await?,
                 )
             }
-            RedactionTargetsRequest::Load { incarnation } => {
-                // An intent of another run names nothing: its fetch never
-                // returned, so nothing it brought was kept anywhere.
-                let mut stale = Vec::new();
-                for (key, _, record) in self.target_records(tx).await? {
-                    if let Some(Record {
-                        stored: StoredRedactionTarget::Intent { incarnation: of, .. },
-                        ..
-                    }) = record
-                        && of != incarnation
+            RedactionTargetsRequest::Lost => {
+                let mut lost = Vec::new();
+                for (_, seq, record) in self.target_records(tx).await? {
+                    if let Some(Record { room_id: Some(room_id), stored }) = &record
+                        && stored.is_lost()
+                        && let StoredRedactionTarget::Intent {
+                            operation, replay: Some(replay), ..
+                        } = stored
                     {
-                        stale.push(key);
+                        lost.push(LostFetch {
+                            seq,
+                            room_id: room_id.clone(),
+                            operation: operation.clone(),
+                            replay: replay.clone(),
+                        });
+                    }
+                }
+                RedactionTargetsAnswer::Lost(lost)
+            }
+            RedactionTargetsRequest::Load { incarnation } => {
+                // An intent of another run is dropped or kept as lost
+                // (`AtLoad`).
+                let mut stale = Vec::new();
+                let mut nameless = false;
+                for (key, _, record) in self.target_records(tx).await? {
+                    let Some(Record { room_id, stored }) = record else {
+                        continue;
+                    };
+                    match stored.at_load(&incarnation) {
+                        AtLoad::Keep => {}
+                        AtLoad::Lose(lost) if room_id.is_some() => {
+                            let record = Record { room_id, stored: lost };
+                            tx.object_store(keys::REDACTION_TARGETS)?
+                                .put(&self.serialize_value(&record)?)
+                                .with_key(key)
+                                .build()?;
+                        }
+                        // Begin always names the room: one that does not
+                        // cannot say what it held.
+                        AtLoad::Lose(_) => {
+                            stale.push(key);
+                            nameless = true;
+                        }
+                        AtLoad::Drop => stale.push(key),
                     }
                 }
                 self.delete_target_records(tx, &stale).await?;
+                if nameless {
+                    self.invalidate_target_rooms(tx, &BTreeSet::new(), true).await?;
+                }
                 RedactionTargetsAnswer::Held(self.held_redaction_rooms(tx).await?)
             }
             RedactionTargetsRequest::Read { limit } => {

@@ -45,7 +45,7 @@ use super::{
     RetentionConfigurationResponse, RoomInfo, RoomLoadSettings, StateChanges, StateStore,
     StoreError, SupportedVersionsResponse, WellKnownResponse,
     redaction_targets::{
-        HeldRooms, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind,
+        AtLoad, HeldRooms, LostFetch, REDACTION_TARGETS_CAP, RedactionTarget, RedactionTargetKind,
         RedactionTargetsAnswer, RedactionTargetsRequest, RedactionTargetsWrite,
         StoredRedactionTarget, redaction_targets_compaction,
     },
@@ -219,6 +219,17 @@ impl MemoryRedactionTargets {
                 }
             }
         }
+        // A lost fetch holds its room until it is asked for again.
+        for (room_id, row) in self.rows.values() {
+            if row.is_lost() {
+                match room_id {
+                    Some(room_id) => {
+                        held.rooms.insert(room_id.clone());
+                    }
+                    None => held.everything = true,
+                }
+            }
+        }
         held
     }
 
@@ -228,21 +239,43 @@ impl MemoryRedactionTargets {
                 self.write(&write);
                 RedactionTargetsAnswer::Done
             }
-            RedactionTargetsRequest::Begin { room_id, operation, incarnation } => {
-                RedactionTargetsAnswer::Intent(
-                    self.push(
-                        Some(room_id),
-                        StoredRedactionTarget::Intent { operation, incarnation },
-                    ),
-                )
+            RedactionTargetsRequest::Begin { room_id, operation, incarnation, replay } => {
+                RedactionTargetsAnswer::Intent(self.push(
+                    Some(room_id),
+                    StoredRedactionTarget::Intent { operation, incarnation, replay },
+                ))
             }
+            RedactionTargetsRequest::Lost => RedactionTargetsAnswer::Lost(
+                self.rows
+                    .iter()
+                    .filter_map(|(seq, (room_id, row))| match (room_id, row) {
+                        (
+                            Some(room_id),
+                            StoredRedactionTarget::Intent {
+                                operation, replay: Some(replay), ..
+                            },
+                        ) if row.is_lost() => Some(LostFetch {
+                            seq: *seq,
+                            room_id: room_id.clone(),
+                            operation: operation.clone(),
+                            replay: replay.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
             RedactionTargetsRequest::Load { incarnation } => {
-                // An intent of another run names nothing: its fetch never
-                // returned, so nothing it brought was kept anywhere.
-                self.rows.retain(|_, (_, row)| {
-                    !matches!(row, StoredRedactionTarget::Intent { incarnation: of, .. }
-                        if *of != incarnation)
-                });
+                let mut dropped = Vec::new();
+                for (seq, (_, row)) in self.rows.iter_mut() {
+                    match row.at_load(&incarnation) {
+                        AtLoad::Keep => {}
+                        AtLoad::Lose(lost) => *row = lost,
+                        AtLoad::Drop => dropped.push(*seq),
+                    }
+                }
+                for seq in dropped {
+                    self.rows.remove(&seq);
+                }
                 RedactionTargetsAnswer::Held(self.held())
             }
             RedactionTargetsRequest::Read { limit } => RedactionTargetsAnswer::Targets(
