@@ -218,6 +218,19 @@ impl RoomEventCache {
             .map(|(_loc, event)| event))
     }
 
+    /// Changed for Dirac: use an event's current cached copy while preventing
+    /// a concurrent cache write from changing it. The callback runs under the
+    /// cache read lock and must not enter the cache again.
+    pub async fn with_current_event<T>(
+        &self,
+        event_id: &EventId,
+        use_event: impl FnOnce(Option<&Event>) -> T,
+    ) -> Result<T> {
+        let state = self.inner.state.read().await?;
+        let current = state.find_event(event_id).await?;
+        Ok(use_event(current.as_ref().map(|(_, event)| event)))
+    }
+
     /// Try to find an event by ID in this room, along with its related events.
     ///
     /// You can filter which types of related events to retrieve using `filter`.
