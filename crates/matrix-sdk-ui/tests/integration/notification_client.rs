@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
@@ -21,7 +22,9 @@ use ruma::{
     api::client::sync::sync_events::msc4186::{Response, response},
     assign, event_id,
     events::{Mentions, TimelineEventType, room::member::MembershipState},
-    mxc_uri, owned_user_id, room_id, uint, user_id,
+    mxc_uri, owned_user_id,
+    push::{EventMatchConditionData, NewConditionalPushRule, NewPushRule, PushCondition, Ruleset},
+    room_id, uint, user_id,
 };
 use serde_json::json;
 use strass::assert_let;
@@ -1314,4 +1317,84 @@ async fn test_notification_room_display_name_excludes_service_members() {
             .unwrap()
     );
     assert_eq!(notification.room_computed_display_name, expected_display_name);
+}
+
+#[async_test]
+async fn test_notification_client_keeps_events_push_rules_filter_out_when_asked() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let own_user_id = client.user_id().unwrap().to_owned();
+
+    let sender = user_id!("@user:example.org");
+    let room_id = room_id!("!r0:example.org");
+    let event_id = event_id!("$muted_event_id");
+    let f = EventFactory::new().room(room_id).sender(sender);
+
+    // The account's push rules mute the room: an override rule for it that
+    // does nothing.
+    let mut ruleset = Ruleset::server_default(&own_user_id);
+    ruleset
+        .insert(
+            NewPushRule::Override(NewConditionalPushRule::new(
+                room_id.to_string(),
+                vec![PushCondition::EventMatch(EventMatchConditionData::new(
+                    "room_id".to_owned(),
+                    room_id.to_string(),
+                ))],
+                vec![],
+            )),
+            None,
+            None,
+        )
+        .unwrap();
+
+    // The push context needs the own member event.
+    server
+        .mock_sync()
+        .ok_and_run(&client, |builder| {
+            builder
+                .add_joined_room(JoinedRoomBuilder::new(room_id).add_state_event(
+                    f.member(&own_user_id).membership(MembershipState::Join).display_name("Me"),
+                ))
+                .add_global_account_data(f.push_rules(ruleset));
+        })
+        .await;
+
+    let event = f.text_msg("Hello world!").event_id(event_id).server_ts(152049794).into_event();
+    server
+        .mock_room_event_context()
+        .ok(RoomContextResponseTemplate::new(event))
+        .expect(2)
+        .mount()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+
+    // By default, the event is filtered out.
+    let notification_client = NotificationClient::new(
+        client.clone(),
+        NotificationProcessSetup::SingleProcess { sync_service: sync_service.clone() },
+    )
+    .await
+    .unwrap();
+    let item = notification_client.get_notification_with_context(room_id, event_id).await.unwrap();
+    assert_matches!(item, NotificationStatus::EventFilteredOut);
+
+    // Without the filter, it is returned with the actions of the rule that
+    // matched, which don't notify.
+    let notification_client =
+        NotificationClient::new(client, NotificationProcessSetup::SingleProcess { sync_service })
+            .await
+            .unwrap()
+            .with_push_rules_filter(false);
+    let item = notification_client.get_notification_with_context(room_id, event_id).await.unwrap();
+    assert_let!(NotificationStatus::Event(item) = item);
+    assert_matches!(item.event, NotificationEvent::Timeline(event) => {
+        assert_eq!(event.event_id(), event_id);
+    });
+    let actions = item.actions.expect("the push actions were computed");
+    assert!(!actions.iter().any(|action| action.should_notify()));
+    assert_eq!(item.is_noisy, Some(false));
+    assert_eq!(item.has_mention, Some(false));
 }

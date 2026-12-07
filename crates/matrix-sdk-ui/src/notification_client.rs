@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -185,6 +186,10 @@ pub struct NotificationClient {
     /// Timeouts applied while fetching notifications. See
     /// [`Self::with_timeouts`].
     timeouts: NotificationClientTimeouts,
+
+    /// Whether events the user's push rules don't notify for are filtered
+    /// out. See [`Self::with_push_rules_filter`].
+    push_rules_filter: bool,
 }
 
 impl NotificationClient {
@@ -222,7 +227,21 @@ impl NotificationClient {
             encryption_sync_mutex: AsyncMutex::new(()),
             process_setup,
             timeouts: NotificationClientTimeouts::default(),
+            push_rules_filter: true,
         })
+    }
+
+    /// Sets whether events the user's push rules don't notify for are
+    /// filtered out, which is the default.
+    ///
+    /// When disabled, such events are returned as
+    /// [`NotificationStatus::Event`] like any other, with the push actions
+    /// that were computed for them in [`NotificationItem::actions`], so that
+    /// the caller can apply notification rules of its own. Events from
+    /// ignored users are still filtered out.
+    pub fn with_push_rules_filter(mut self, filter: bool) -> Self {
+        self.push_rules_filter = filter;
+        self
     }
 
     /// Overrides the timeouts applied while fetching notifications.
@@ -813,7 +832,8 @@ impl NotificationClient {
         raw_event: RawNotificationEvent,
         state_events: Vec<Raw<AnyStateEvent>>,
     ) -> Result<NotificationStatus, Error> {
-        if let Some(actions) = push_actions
+        if self.push_rules_filter
+            && let Some(actions) = push_actions
             && !actions.iter().any(|a| a.should_notify())
         {
             // The event shouldn't notify: return early.
