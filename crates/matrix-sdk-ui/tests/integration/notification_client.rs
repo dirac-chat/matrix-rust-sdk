@@ -1398,3 +1398,89 @@ async fn test_notification_client_keeps_events_push_rules_filter_out_when_asked(
     assert_eq!(item.is_noisy, Some(false));
     assert_eq!(item.has_mention, Some(false));
 }
+
+#[async_test]
+async fn test_notification_client_context_refuses_another_event() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let sender = user_id!("@user:example.org");
+    let room_id = room_id!("!r0:example.org");
+    let asked = event_id!("$asked");
+    let f = EventFactory::new().room(room_id).sender(sender);
+    server.sync_joined_room(&client, room_id).await;
+
+    // The homeserver answers with another event than the one asked for.
+    let other = f.text_msg("Not this one").event_id(event_id!("$other")).into_event();
+    server
+        .mock_room_event_context()
+        .ok(RoomContextResponseTemplate::new(other))
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+
+    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+    let notification_client =
+        NotificationClient::new(client, NotificationProcessSetup::SingleProcess { sync_service })
+            .await
+            .unwrap();
+    let result = notification_client.get_notification_with_context(room_id, asked).await;
+    assert!(result.is_err(), "{result:?}");
+}
+
+#[async_test]
+async fn test_notification_client_sliding_sync_matches_the_room_too() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let sender = user_id!("@user:example.org");
+    let asked_room = room_id!("!asked:example.org");
+    let other_room = room_id!("!other:example.org");
+    let event_id = event_id!("$event");
+    // The event comes, but in another room than the one asked for.
+    let raw_event = EventFactory::new()
+        .room(other_room)
+        .sender(sender)
+        .text_msg("Elsewhere")
+        .event_id(event_id)
+        .into_raw_sync();
+
+    let pos = Mutex::new(0);
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
+            let mut pos = pos.lock().unwrap();
+            *pos += 1;
+            ResponseTemplate::new(200).set_body_json(json!({
+                "txn_id": partial_request.txn_id,
+                "pos": pos.to_string(),
+                "rooms": {
+                    other_room: {
+                        "name": "Elsewhere",
+                        "initial": true,
+                        "timeline": [raw_event],
+                    }
+                },
+            }))
+        })
+        .mount(server.server())
+        .await;
+
+    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+    let notification_client =
+        NotificationClient::new(client, NotificationProcessSetup::SingleProcess { sync_service })
+            .await
+            .unwrap();
+    let mut result = notification_client
+        .get_notifications_with_sliding_sync(&[NotificationItemsRequest {
+            room_id: asked_room.to_owned(),
+            event_ids: vec![event_id.to_owned()],
+        }])
+        .await
+        .unwrap();
+    assert!(
+        !matches!(result.remove(event_id), Some(Ok(NotificationStatus::Event(_)))),
+        "an event of another room was taken for the one asked for"
+    );
+}

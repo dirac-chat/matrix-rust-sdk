@@ -27,7 +27,10 @@ use matrix_sdk::{
     Client, ClientBuildError, SlidingSyncList, SlidingSyncMode,
     room::{PushContext, Room},
 };
-use matrix_sdk_base::{RoomState, StoreError, deserialized_responses::TimelineEvent};
+use matrix_sdk_base::{
+    RoomState, StoreError,
+    deserialized_responses::{EncryptionInfo, TimelineEvent},
+};
 use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, timeout::timeout};
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, RoomId, UserId,
@@ -387,8 +390,16 @@ impl NotificationClient {
         // Stop once the event is decrypted, or once the minimum number of
         // iterations has run and the deadline has passed.
 
+        // In one process with the app, the encryption sync runs on the app's
+        // own client, as the app's sync would: to-device messages that are
+        // not room keys reach the handlers the app registered there, and
+        // nothing of the batch is taken by the in-memory client alone.
+        let sync_client = match &self.process_setup {
+            NotificationProcessSetup::SingleProcess { .. } => self.parent_client.clone(),
+            NotificationProcessSetup::MultipleProcesses => self.client.clone(),
+        };
         let encryption_sync = match EncryptionSyncService::new(
-            self.client.clone(),
+            sync_client,
             Some((
                 self.timeouts.encryption_sync_poll_timeout,
                 self.timeouts.encryption_sync_network_timeout,
@@ -583,12 +594,14 @@ impl NotificationClient {
 
         let timeline_event_handler = self.client.add_event_handler({
             let requests = requests.clone();
-            move |raw: Raw<AnySyncTimelineEvent>| async move {
+            move |raw: Raw<AnySyncTimelineEvent>, room: Room| async move {
                 match &raw.get_field::<OwnedEventId>("event_id") {
                     Ok(Some(event_id)) => {
-                        let Some(request) =
-                            &requests.iter().find(|request| request.event_ids.contains(event_id))
-                        else {
+                        // The event must come in the room it was asked for.
+                        let Some(request) = &requests.iter().find(|request| {
+                            request.room_id == room.room_id()
+                                && request.event_ids.contains(event_id)
+                        }) else {
                             return;
                         };
 
@@ -611,6 +624,10 @@ impl NotificationClient {
                 }
             }
         });
+
+        // Removed however this ends, an error or a caller that stops waiting
+        // included, so that nothing keeps collecting events after.
+        let _timeline_event_guard = self.client.event_handler_drop_guard(timeline_event_handler);
 
         let handler_raw_notifications = raw_notifications.clone();
         let stripped_member_handler = self.client.add_event_handler({
@@ -678,6 +695,8 @@ impl NotificationClient {
                 }
             }
         });
+
+        let _stripped_member_guard = self.client.event_handler_drop_guard(stripped_member_handler);
 
         // Room power levels are necessary to build the push context.
         let required_state = vec![
@@ -765,8 +784,8 @@ impl NotificationClient {
             }
         }
 
-        self.client.remove_event_handler(stripped_member_handler);
-        self.client.remove_event_handler(timeline_event_handler);
+        drop(_stripped_member_guard);
+        drop(_timeline_event_guard);
 
         let mut notifications = raw_notifications.clone().lock().unwrap().clone();
         let mut missing_event_ids = Vec::new();
@@ -831,6 +850,7 @@ impl NotificationClient {
         push_actions: Option<&[Action]>,
         raw_event: RawNotificationEvent,
         state_events: Vec<Raw<AnyStateEvent>>,
+        encryption_info: Option<Arc<EncryptionInfo>>,
     ) -> Result<NotificationStatus, Error> {
         if self.push_rules_filter
             && let Some(actions) = push_actions
@@ -840,8 +860,9 @@ impl NotificationClient {
             return Ok(NotificationStatus::EventFilteredOut);
         }
 
-        let notification_item =
+        let mut notification_item =
             NotificationItem::new(room, raw_event, push_actions, state_events).await?;
+        notification_item.encryption_info = encryption_info;
 
         if self.client.is_user_ignored(notification_item.event.sender()).await {
             Ok(NotificationStatus::EventFilteredOut)
@@ -873,7 +894,7 @@ impl NotificationClient {
                 continue;
             };
 
-            let (raw_event, push_actions) = match &raw_event {
+            let (raw_event, push_actions, encryption_info) = match &raw_event {
                 RawNotificationEvent::Timeline(timeline_event) => {
                     // Check if the event is redacted first
                     let event_for_redaction_check: AnySyncTimelineEvent =
@@ -895,9 +916,11 @@ impl NotificationClient {
                     match self.retry_decryption(&room, timeline_event).await {
                         Ok(Some(timeline_event)) => {
                             let push_actions = timeline_event.push_actions().map(ToOwned::to_owned);
+                            let encryption_info = timeline_event.encryption_info().cloned();
                             (
                                 RawNotificationEvent::Timeline(timeline_event.into_raw()),
                                 push_actions,
+                                encryption_info,
                             )
                         }
 
@@ -906,7 +929,7 @@ impl NotificationClient {
                             // place, or we couldn't decrypt it after retrying.
                             // Use the raw event as is.
                             match room.event_push_actions(timeline_event).await {
-                                Ok(push_actions) => (raw_event.clone(), push_actions),
+                                Ok(push_actions) => (raw_event.clone(), push_actions, None),
                                 Err(err) => {
                                     // Could not get push actions.
                                     batch_result.insert(event_id, Err(err.into()));
@@ -927,7 +950,7 @@ impl NotificationClient {
                     // clear text.
                     match room.event_push_actions(invite_event).await {
                         Ok(push_actions) => {
-                            (RawNotificationEvent::Invite(invite_event.clone()), push_actions)
+                            (RawNotificationEvent::Invite(invite_event.clone()), push_actions, None)
                         }
                         Err(err) => {
                             batch_result.insert(event_id, Err(err.into()));
@@ -938,7 +961,14 @@ impl NotificationClient {
             };
 
             let notification_status_result =
-                self.compute_status(&room, push_actions.as_deref(), raw_event, Vec::new()).await;
+                self.compute_status(
+                    &room,
+                    push_actions.as_deref(),
+                    raw_event,
+                    Vec::new(),
+                    encryption_info,
+                )
+                .await;
 
             batch_result.insert(event_id, notification_status_result);
         }
@@ -972,6 +1002,18 @@ impl NotificationClient {
         let response = room.event_with_context(event_id, true, uint!(0), None).await?;
 
         let mut timeline_event = response.event.ok_or(Error::ContextMissingEvent)?;
+        // The event the answer centers on must be the one asked for, in the
+        // room asked for where it says.
+        if timeline_event.event_id() != Some(event_id)
+            || timeline_event
+                .raw()
+                .get_field::<OwnedRoomId>("room_id")
+                .ok()
+                .flatten()
+                .is_some_and(|other| other != room_id)
+        {
+            return Err(Error::ContextMissingEvent);
+        }
         let state_events = response.state;
 
         // Check if the event is redacted
@@ -987,12 +1029,14 @@ impl NotificationClient {
         }
 
         let push_actions = timeline_event.push_actions().map(ToOwned::to_owned);
+        let encryption_info = timeline_event.encryption_info().cloned();
 
         self.compute_status(
             &room,
             push_actions.as_deref(),
             RawNotificationEvent::Timeline(timeline_event.into_raw()),
             state_events,
+            encryption_info,
         )
         .await
     }
@@ -1188,6 +1232,10 @@ pub struct NotificationItem {
     /// Whether the room this notification is from is a DM or not.
     pub room_is_dm: bool,
 
+    /// How the event was encrypted, when it was decrypted: what a timeline
+    /// shows its sender's authenticity from.
+    pub encryption_info: Option<Arc<EncryptionInfo>>,
+
     /// Whether the current user is allowed to send an `m.room.message` event
     /// in the room, according to the room's power levels.
     ///
@@ -1305,6 +1353,7 @@ impl NotificationItem {
                 .power_levels_or_default()
                 .await
                 .user_can_send_message(room.own_user_id(), MessageLikeEventType::RoomMessage),
+            encryption_info: None,
         };
 
         Ok(item)
