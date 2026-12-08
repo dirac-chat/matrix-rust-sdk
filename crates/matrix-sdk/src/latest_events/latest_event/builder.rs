@@ -51,6 +51,37 @@ use crate::{
 /// in-memory ones, to find a candidate.
 pub(super) const MAX_STORED_CHUNKS_TO_SCAN: usize = 10;
 
+/// The events a value previews: its own and, for an edit, the event the edit
+/// replaces. Removing either removes what the value shows.
+pub(super) fn previewed_event_ids(value: &LatestEventValue) -> Vec<OwnedEventId> {
+    let mut ids: Vec<OwnedEventId> = value.event_id().into_iter().collect();
+    if let LatestEventValue::Remote(event) = value
+        && let Some(id) = replaced_event_id(event)
+    {
+        ids.push(id);
+    }
+    ids
+}
+
+/// The event an edit replaces.
+fn replaced_event_id(event: &TimelineEvent) -> Option<OwnedEventId> {
+    #[derive(serde::Deserialize)]
+    struct Relates {
+        rel_type: String,
+        event_id: OwnedEventId,
+    }
+    #[derive(serde::Deserialize)]
+    struct Content {
+        #[serde(rename = "m.relates_to")]
+        relates_to: Option<Relates>,
+    }
+    let content: Content = event.raw().get_field("content").ok().flatten()?;
+    content
+        .relates_to
+        .filter(|relates| relates.rel_type == "m.replace")
+        .map(|relates| relates.event_id)
+}
+
 /// A builder of [`LatestEventValue`]s.
 pub(super) struct Builder;
 
@@ -80,18 +111,15 @@ impl Builder {
 
         // Track the most recent edit for each event.
         let mut latest_edit_for_event: HashMap<OwnedEventId, TimelineEvent> = HashMap::new();
+        let previewed = previewed_event_ids(&current_event);
 
         let outcome = room_event_cache
             .rfind_map_event_until_gap_by(max_stored_chunks, |event| {
                 // At least one event lives in-memory: we consider the room is not empty.
                 room_has_been_emptied = false;
 
-                match filter_timeline_event(
-                    event,
-                    current_event.event_id().as_ref(),
-                    own_user_id,
-                    power_levels,
-                ) {
+                match filter_timeline_event_previewing(event, &previewed, own_user_id, power_levels)
+                {
                     // Let's continue, event is not suitable.
                     ControlFlow::Continue(FilterContinue {
                         current_value_must_be_erased: erased,
@@ -223,7 +251,7 @@ impl Builder {
                         Ok(content) => {
                             if filter_any_message_like_event_content(
                                 content,
-                                current_event.event_id().as_ref(),
+                                &previewed_event_ids(&current_event),
                             )
                             .is_break()
                             {
@@ -267,9 +295,9 @@ impl Builder {
 
                 LocalEchoContent::React { .. } => None,
 
-                LocalEchoContent::Redaction { redacts, .. } => (current_event.event_id().as_ref()
-                    == Some(redacts))
-                .then_some(LatestEventValue::None),
+                LocalEchoContent::Redaction { redacts, .. } => previewed_event_ids(&current_event)
+                    .contains(redacts)
+                    .then_some(LatestEventValue::None),
             },
 
             // A local event has been cancelled before being sent.
@@ -375,7 +403,7 @@ impl Builder {
                         Ok(content) => {
                             if filter_any_message_like_event_content(
                                 content,
-                                current_event.event_id().as_ref(),
+                                &previewed_event_ids(&current_event),
                             )
                             .is_break()
                             {
@@ -715,6 +743,22 @@ pub fn filter_timeline_event(
     own_user_id: &UserId,
     power_levels: Option<&RoomPowerLevels>,
 ) -> ControlFlow<(), FilterContinue> {
+    filter_timeline_event_previewing(
+        event,
+        current_value_event_id.map(std::slice::from_ref).unwrap_or_default(),
+        own_user_id,
+        power_levels,
+    )
+}
+
+/// [`filter_timeline_event`], where the current value previews the events
+/// `previewed` (see [`previewed_event_ids`]).
+fn filter_timeline_event_previewing(
+    event: &TimelineEvent,
+    previewed: &[OwnedEventId],
+    own_user_id: &UserId,
+    power_levels: Option<&RoomPowerLevels>,
+) -> ControlFlow<(), FilterContinue> {
     // Cast the event into an `AnySyncTimelineEvent`. If deserializing fails, we
     // ignore the event.
     let event = match event.raw().deserialize() {
@@ -729,17 +773,16 @@ pub fn filter_timeline_event(
         }
     };
 
-    if event.is_redacted() && current_value_event_id.is_some_and(|id| id == event.event_id()) {
+    if event.is_redacted() && previewed.iter().any(|id| id == event.event_id()) {
         return filter_continue_with_erasing();
     }
 
     match event {
         AnySyncTimelineEvent::MessageLike(message_like_event) => {
             match message_like_event.original_content() {
-                Some(any_message_like_event_content) => filter_any_message_like_event_content(
-                    any_message_like_event_content,
-                    current_value_event_id,
-                ),
+                Some(any_message_like_event_content) => {
+                    filter_any_message_like_event_content(any_message_like_event_content, previewed)
+                }
 
                 // The event has been redacted.
                 None => filter_continue(),
@@ -754,7 +797,7 @@ pub fn filter_timeline_event(
 
 fn filter_any_message_like_event_content(
     event: AnyMessageLikeEventContent,
-    current_value_event_id: Option<&OwnedEventId>,
+    previewed: &[OwnedEventId],
 ) -> ControlFlow<(), FilterContinue> {
     match event {
         // `m.room.message`
@@ -796,7 +839,7 @@ fn filter_any_message_like_event_content(
             //
             // However, this redaction targets the current `LatestEventValue`!
             // It means the current value must be erased.
-            if redacts.as_ref() == current_value_event_id {
+            if redacts.as_ref().is_some_and(|redacts| previewed.contains(redacts)) {
                 filter_continue_with_erasing()
             } else {
                 filter_continue()
@@ -1754,7 +1797,7 @@ mod builder_tests {
 
     use super::{
         super::RemoteLatestEventValue, BufferOfValuesForLocalEvents, Builder, LatestEventValue,
-        MAX_STORED_CHUNKS_TO_SCAN, RoomEventCache, RoomSendQueueUpdate,
+        MAX_STORED_CHUNKS_TO_SCAN, RoomEventCache, RoomSendQueueUpdate, TimelineEvent,
     };
     use crate::{
         Client, Error,
@@ -2236,6 +2279,125 @@ mod builder_tests {
         // `Some(LatestEventValue::Remote(_))`, whatever the `current_value` is.
         assert_remote_value_matches_room_message_with_body!(
             Builder::new_remote(&room_event_cache, current_value, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "world"
+        );
+    }
+
+    #[async_test]
+    async fn test_remote_redaction_of_an_edited_event_erases_its_edit() {
+        let room_id = room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let original_id = event_id!("$original");
+        let edit_id = event_id!("$edit");
+        let event_factory = EventFactory::new().sender(user_id).room(room_id);
+        let edit: TimelineEvent = event_factory
+            .text_msg("* goodbye")
+            .event_id(edit_id)
+            .edit(original_id, RoomMessageEventContent::text_plain("goodbye").into())
+            .into();
+        let redacted_original: TimelineEvent = event_factory
+            .redacted(user_id, ruma::events::room::message::RedactedRoomMessageEventContent::new())
+            .event_id(original_id)
+            .into();
+        let redaction: TimelineEvent =
+            event_factory.redaction(original_id).event_id(event_id!("$redaction")).into();
+
+        // The deletion of the original arrives after its edit, and before it.
+        for items in [
+            vec![redacted_original.clone(), edit.clone(), redaction.clone()],
+            vec![redacted_original.clone(), redaction.clone(), edit.clone()],
+        ] {
+            let event_cache_store = MemoryStore::new();
+            event_cache_store
+                .handle_linked_chunk_updates(
+                    LinkedChunkId::Room(room_id),
+                    vec![
+                        Update::NewItemsChunk {
+                            previous: None,
+                            new: ChunkIdentifier::new(0),
+                            next: None,
+                        },
+                        Update::PushItems { at: Position::new(ChunkIdentifier::new(0), 0), items },
+                    ],
+                )
+                .await
+                .unwrap();
+            let client = MockClientBuilder::new(None)
+                .on_builder(move |builder| {
+                    builder.store_config(
+                        StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                            holder_name: "foo".to_owned(),
+                        })
+                        .event_cache_store(event_cache_store),
+                    )
+                })
+                .build()
+                .await;
+            client.base_client().get_or_create_room(room_id, RoomState::Joined);
+            let event_cache = client.event_cache().unwrap();
+            let (room_event_cache, _) = event_cache.room(room_id).await.unwrap();
+
+            // The preview shows the edit, as stored before the deletion (also
+            // across a restart, where it is read back from the room's info).
+            let current_value = LatestEventValue::Remote(edit.clone());
+            assert_matches!(
+                Builder::new_remote(
+                    &room_event_cache,
+                    current_value,
+                    user_id,
+                    None,
+                    MAX_STORED_CHUNKS_TO_SCAN
+                )
+                .await
+                .0,
+                Some(LatestEventValue::None),
+                "deleting the original must erase the preview of its edit"
+            );
+        }
+    }
+
+    #[async_test]
+    async fn test_local_redaction_of_an_edited_event_erases_its_edit() {
+        let room_id = room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+        let original_id = event_id!("$original");
+        let event_factory = EventFactory::new().sender(user_id).room(room_id);
+        let client = MockClientBuilder::new(None).build().await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _) = event_cache.room(room_id).await.unwrap();
+        let room = client.get_room(room_id).unwrap();
+        let room_send_queue = client.send_queue().for_room(room);
+        let transaction_id = OwnedTransactionId::from("txnid0");
+        let update = RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+            transaction_id: transaction_id.clone(),
+            content: LocalEchoContent::Redaction {
+                redacts: original_id.to_owned(),
+                reason: None,
+                send_handle: SendHandle::new(
+                    room_send_queue,
+                    transaction_id,
+                    MilliSecondsSinceUnixEpoch::now(),
+                ),
+                send_error: None,
+            },
+        });
+        let edit: TimelineEvent = event_factory
+            .text_msg("* goodbye")
+            .event_id(event_id!("$edit"))
+            .edit(original_id, RoomMessageEventContent::text_plain("goodbye").into())
+            .into();
+
+        assert_matches!(
+            Builder::new_local(
+                &update,
+                &mut BufferOfValuesForLocalEvents::new(),
+                &room_event_cache,
+                LatestEventValue::Remote(edit),
+                user_id,
+                None
+            )
+            .await,
+            Some(LatestEventValue::None)
         );
     }
 

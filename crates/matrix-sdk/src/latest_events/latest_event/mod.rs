@@ -284,13 +284,16 @@ impl LatestEvent {
 
     /// A remote event can be found again by the cache while its local
     /// redaction waits to be sent. Check the same queue that will send it.
+    /// The preview of an edit goes with a redaction of the edit or of the
+    /// event it replaces.
     async fn has_pending_redaction(&self, value: &LatestEventValue) -> bool {
-        let (Some(room), Some(id)) = (self.weak_room.get(), value.event_id()) else {
+        let previewed = builder::previewed_event_ids(value);
+        let Some(room) = self.weak_room.get().filter(|_| !previewed.is_empty()) else {
             return false;
         };
         match room.client().state_store().load_send_queue_requests(room.room_id()).await {
             Ok(requests) => requests.into_iter().any(|request| {
-                matches!(request.kind, QueuedRequestKind::Redaction { redacts, .. } if redacts == id)
+                matches!(request.kind, QueuedRequestKind::Redaction { redacts, .. } if previewed.contains(&redacts))
             }),
             Err(error) => {
                 warn!(%error, room_id = %room.room_id(), "Could not check the preview for a queued redaction");
