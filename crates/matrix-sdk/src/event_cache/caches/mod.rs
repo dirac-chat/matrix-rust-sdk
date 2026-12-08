@@ -521,6 +521,100 @@ impl Caches {
                 cache.apply_redactions(&redactions, rules).await?;
             }
         }
+        // Changed for Dirac: a sync can bring a redacted copy of an event
+        // without its redaction (a limited timeline, which skipped it): it
+        // replaces the copy a focused timeline holds as well.
+        #[cfg(feature = "e2e-encryption")]
+        {
+            let stripped: Vec<_> = events
+                .iter()
+                .filter(|event| super::redecryptor::is_redacted(event))
+                .cloned()
+                .map(super::redecryptor::MaybeResolvedEvent::Redacted)
+                .collect();
+            if !stripped.is_empty() {
+                for cache in focused.values() {
+                    cache.replace_in_memory_utds(&stripped).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: applies the deletions of `targets`, events of this
+    /// room learned to be redacted elsewhere than its sync (a fetch, a push,
+    /// a page of history read for the search index), to every cache of the
+    /// room, in memory and in the store, with a redaction made locally
+    /// ([`persistence::local_redaction`]). Those of which the room cache
+    /// holds no copy are kept as deleted
+    /// ([`persistence::record_deleted_without_copy`]), so that no later write
+    /// brings their content back once the deletion journal forgot them.
+    #[cfg(feature = "e2e-encryption")]
+    pub(super) async fn apply_known_redactions(
+        &self,
+        client: &crate::Client,
+        targets: &[OwnedEventId],
+    ) -> Result<()> {
+        use super::{
+            persistence::{local_redaction, record_deleted_without_copy},
+            redecryptor::MaybeResolvedEvent,
+        };
+
+        let Some(sender) = client.user_id() else {
+            return Ok(());
+        };
+        let room_id = self.room.room_id();
+        let redactions: Vec<(OwnedEventId, Event)> = targets
+            .iter()
+            .map(|target| (target.clone(), local_redaction(target, sender)))
+            .collect();
+        let mut redacted = Vec::new();
+
+        {
+            let mut state = self.room.state().write().await?;
+            let mut without_copy = Vec::new();
+            for (target, redaction) in &redactions {
+                match state.apply_local_redaction(target, redaction).await? {
+                    Some(event) => redacted.push(MaybeResolvedEvent::Redacted(event)),
+                    None => without_copy.push(target.clone()),
+                }
+            }
+            record_deleted_without_copy(client, room_id, &without_copy).await?;
+            let diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+            if !diffs.is_empty() {
+                state.update_sender.send(
+                    RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                        diffs,
+                        origin: EventsOrigin::Cache,
+                    }),
+                    Some(room::RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
+                );
+            }
+        }
+
+        if !redacted.is_empty() {
+            let threads = self.threads.read().await;
+            for (thread_id, thread) in threads.iter() {
+                if thread.replace_in_memory_utds(&redacted).await? {
+                    let summary = thread.update_thread_summary().await?;
+                    self.room.update_thread_summary(thread_id, summary)?;
+                }
+            }
+            drop(threads);
+            if let Some(pinned_events) = self.pinned_events.get() {
+                pinned_events.replace_in_memory_utds(&redacted).await?;
+            }
+        }
+
+        // A focused timeline can hold an event the room cache does not:
+        // each redacts its own copy.
+        let rules = &self.internals.room_version_rules.redaction;
+        let pairs: Vec<(OwnedEventId, &Event)> =
+            redactions.iter().map(|(target, redaction)| (target.clone(), redaction)).collect();
+        for cache in self.event_focused.read().await.values() {
+            cache.apply_redactions(&pairs, rules).await?;
+        }
+
         Ok(())
     }
 
@@ -640,6 +734,7 @@ mod tests {
 
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
     use ruma::{event_id, room_id, user_id};
+    use strass::assert_let;
 
     use super::*;
     use crate::{
@@ -722,5 +817,138 @@ mod tests {
         let state = caches.room.state().read().await.unwrap();
         let kept = state.store.find_event(room_id, target).await.unwrap().unwrap();
         assert!(kept.raw().deserialize().unwrap().is_redacted());
+    }
+    /// Changed for Dirac: a deletion learned elsewhere than the room's sync
+    /// reaches the room cache, its store, the pinned and focused timelines,
+    /// and one of which no cache holds a copy is kept as deleted after the
+    /// deletion journal forgot it.
+    #[async_test]
+    async fn test_a_deletion_learned_elsewhere_reaches_every_cache_and_outlives_the_journal() {
+        use crate::event_cache::persistence::deleted_without_copy;
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let target = event_id!("$deleted");
+        let focus_only = event_id!("$focus-only");
+        let absent = event_id!("$never-cached");
+        let kept_id = event_id!("$kept");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.room_pinned_events(vec![target.to_owned()]))
+                    .add_timeline_event(f.text_msg("delete this").event_id(target))
+                    .add_timeline_event(f.text_msg("keep this").event_id(kept_id)),
+            )
+            .await;
+        server
+            .mock_room_event_context()
+            .match_event_id()
+            .ok(RoomContextResponseTemplate::new(f.text_msg("delete this").event_id(target).into())
+                .events_before(vec![f.text_msg("delete this too").event_id(focus_only).into()]))
+            .mount()
+            .await;
+        let cache = client.event_cache().unwrap();
+        let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
+        let pinned = caches.pinned_events().await.unwrap();
+        let (initial, mut pinned_updates) = pinned.subscribe().await.unwrap();
+        if initial.is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), pinned_updates.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let focus = caches
+            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
+            .await
+            .unwrap();
+        let (_, mut room_updates) = caches.room.subscribe().await.unwrap();
+
+        cache
+            .apply_known_redactions(
+                room_id,
+                &[target.to_owned(), focus_only.to_owned(), absent.to_owned()],
+            )
+            .await
+            .unwrap();
+
+        let redacted = |event: &Event| {
+            event.raw().deserialize().unwrap().is_redacted()
+                && !event.raw().json().get().contains("delete this")
+        };
+        let in_room = caches.room.find_event(target).await.unwrap().unwrap();
+        assert!(redacted(&in_room));
+        assert!(!redacted(&caches.room.find_event(kept_id).await.unwrap().unwrap()));
+        assert_let!(
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(_)) =
+                tokio::time::timeout(Duration::from_secs(2), room_updates.recv()).await.unwrap()
+        );
+        let pinned_now = pinned.subscribe().await.unwrap().0;
+        assert!(redacted(pinned_now.iter().find(|e| e.event_id() == Some(target)).unwrap()));
+        let focused_now = focus.events().await.unwrap();
+        for id in [target, focus_only] {
+            assert!(redacted(focused_now.iter().find(|e| e.event_id() == Some(id)).unwrap()));
+        }
+        {
+            let state = caches.room.state().read().await.unwrap();
+            let stored = state.store.find_event(room_id, target).await.unwrap().unwrap();
+            assert!(redacted(&stored));
+        }
+
+        // The journal holds nothing of them: the record of the copies that
+        // were not cached still refuses a write that would bring one back.
+        let without_copy = deleted_without_copy(&client, room_id).await.unwrap();
+        assert!(without_copy.contains(absent) && without_copy.contains(focus_only));
+        assert!(!without_copy.contains(target));
+        let mut state = caches.room.state().write().await.unwrap();
+        let echo = f.text_msg("back from an echo").event_id(absent).into_event();
+        assert!(state.would_overwrite_redaction(&echo).await.unwrap());
+        let other = f.text_msg("a new message").event_id(event_id!("$new")).into_event();
+        assert!(!state.would_overwrite_redaction(&other).await.unwrap());
+    }
+
+    /// Changed for Dirac: a limited sync can bring the redacted copy of an
+    /// event without its redaction; a focused timeline holding the original
+    /// takes the redacted copy.
+    #[async_test]
+    async fn test_a_redacted_copy_from_sync_replaces_a_focused_copy() {
+        use ruma::events::room::message::RedactedRoomMessageEventContent;
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let target = event_id!("$focused");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        server.sync_room(&client, JoinedRoomBuilder::new(room_id)).await;
+        server
+            .mock_room_event_context()
+            .match_event_id()
+            .ok(RoomContextResponseTemplate::new(
+                f.text_msg("found by jumping to it").event_id(target).into(),
+            ))
+            .mount()
+            .await;
+        let cache = client.event_cache().unwrap();
+        let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
+        let focus = caches
+            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
+            .await
+            .unwrap();
+
+        let mut update = JoinedRoomUpdate::default();
+        update.timeline.limited = true;
+        update.timeline.events.push(
+            f.redacted(user_id!("@writer:example.org"), RedactedRoomMessageEventContent::new())
+                .event_id(target)
+                .into_event(),
+        );
+        caches.handle_joined_room_update(update).await.unwrap();
+
+        let focused = focus.events().await.unwrap();
+        let event = focused.iter().find(|e| e.event_id() == Some(target)).unwrap();
+        assert!(event.raw().deserialize().unwrap().is_redacted());
+        assert!(!event.raw().json().get().contains("found by jumping"));
     }
 }

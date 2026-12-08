@@ -597,6 +597,34 @@ impl EventCache {
         Ok(store.load_thread_info(room_id, thread_id, false).await?)
     }
 
+    /// Changed for Dirac: applies deletions of these events of `room_id`
+    /// learned elsewhere than the room's sync (a fetch, a push, a page of
+    /// history read straight from the homeserver) to every cache of the
+    /// room, in memory and in the store. Those of which no cache holds a copy
+    /// are kept as deleted in the state store, so that no later write (an
+    /// echo, a bundled event) brings their content back once the deletion
+    /// journal forgot them. Call it for the targets of the deletion journal
+    /// before they are acknowledged.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn apply_known_redactions(
+        &self,
+        room_id: &RoomId,
+        event_ids: &[OwnedEventId],
+    ) -> Result<()> {
+        if event_ids.is_empty() {
+            return Ok(());
+        }
+        let client = self.inner.client()?;
+        match self.inner.all_caches_for_room(room_id).await {
+            Ok(caches) => caches.apply_known_redactions(&client, event_ids).await,
+            // A room the client does not know has no cache; it may come back.
+            Err(EventCacheError::RoomNotFound { .. }) => {
+                persistence::record_deleted_without_copy(&client, room_id, event_ids).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Forget all caches related to a single room.
     ///
     /// This will notify any live observers that the room has been cleared.

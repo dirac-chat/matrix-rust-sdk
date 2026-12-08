@@ -882,6 +882,33 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
+    /// Changed for Dirac: applies `redaction`, made locally for a deletion
+    /// learned elsewhere than this room's sync, to the cached copy of
+    /// `target`, in memory and in the store. Returns the redacted copy, also
+    /// when it was redacted already, or `None` when the cache holds no copy.
+    pub(in crate::event_cache) async fn apply_local_redaction(
+        &mut self,
+        target: &EventId,
+        redaction: &Event,
+    ) -> Result<Option<Event>, EventCacheError> {
+        let Some((location, mut event)) = self.find_event(target).await? else {
+            return Ok(None);
+        };
+        if event.raw().deserialize().is_ok_and(|event| event.is_redacted()) {
+            return Ok(Some(event));
+        }
+        let Some(redacted) = apply_redaction(
+            event.raw(),
+            redaction.raw().cast_ref_unchecked::<SyncRoomRedactionEvent>(),
+            &self.room_version_rules.redaction,
+        ) else {
+            return Ok(None);
+        };
+        event.replace_raw(redacted.cast_unchecked());
+        self.replace_event_at(location, event.clone()).await?;
+        Ok(Some(event))
+    }
+
     /// If the given event is a redaction, try to retrieve the to-be-redacted
     /// event in the chunk, and replace it by the redacted form.
     #[instrument(skip_all)]
@@ -1000,9 +1027,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 #[cfg(test)]
 mod tests {
     use matrix_sdk_base::RoomState;
-    use matrix_sdk_test::{async_test, event_factory::EventFactory};
     #[cfg(not(target_family = "wasm"))]
     use matrix_sdk_test::JoinedRoomBuilder;
+    use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{event_id, room_id, user_id};
 
     use crate::test_utils::logged_in_client;
