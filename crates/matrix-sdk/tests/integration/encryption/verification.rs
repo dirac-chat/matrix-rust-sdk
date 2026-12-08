@@ -431,6 +431,7 @@ async fn test_request_read_from_the_history_is_taken_in() {
             curve25519_key: "key".to_owned(),
             sender_claimed_keys: Default::default(),
             session_id: None,
+            ratchet_id: None,
         },
         verification_state: matrix_sdk::deserialized_responses::VerificationState::Verified,
     };

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -310,6 +311,11 @@ pub enum AlgorithmInfo {
         /// if this info was stored before we collected this data.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
+
+        /// Local identity of the ratchet that authenticated this event.
+        /// Unconnected ratchets can have the same Megolm session ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ratchet_id: Option<[u8; 16]>,
     },
 
     /// The info if the event was encrypted using m.olm.v1.curve25519-aes-sha2
@@ -363,6 +369,14 @@ impl EncryptionInfo {
             None
         }
     }
+
+    /// The local ratchet identity recorded when a Megolm event was decrypted.
+    pub fn ratchet_id(&self) -> Option<[u8; 16]> {
+        match &self.algorithm_info {
+            AlgorithmInfo::MegolmV1AesSha2 { ratchet_id, .. } => *ratchet_id,
+            _ => None,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for EncryptionInfo {
@@ -393,10 +407,16 @@ impl<'de> Deserialize<'de> for EncryptionInfo {
         } = Helper::deserialize(deserializer)?;
 
         let algorithm_info = match algorithm_info {
-            AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, sender_claimed_keys, session_id } => {
+            AlgorithmInfo::MegolmV1AesSha2 {
+                curve25519_key,
+                sender_claimed_keys,
+                session_id,
+                ratchet_id,
+            } => {
                 AlgorithmInfo::MegolmV1AesSha2 {
                     // Migration, merge the old_session_id in algorithm_info
                     session_id: session_id.or(old_session_id),
+                    ratchet_id,
                     curve25519_key,
                     sender_claimed_keys,
                 }
@@ -1678,6 +1698,7 @@ mod tests {
                     curve25519_key: "xxx".to_owned(),
                     sender_claimed_keys: Default::default(),
                     session_id: Some("xyz".to_owned()),
+                    ratchet_id: None,
                 },
                 verification_state: VerificationState::Verified,
             }),
@@ -1991,6 +2012,7 @@ mod tests {
                 (DeviceKeyAlgorithm::Ed25519, "claimedclaimeded25519".to_owned()),
             ]),
             session_id: None,
+            ratchet_id: None,
         };
 
         with_settings!({ prepend_module_to_snapshot => false }, {
@@ -2036,6 +2058,7 @@ mod tests {
                 curve25519_key: "curvecurvecurve".into(),
                 sender_claimed_keys: Default::default(),
                 session_id: Some("mysessionid76".to_owned()),
+                ratchet_id: None,
             },
             verification_state: VerificationState::Verified,
         };
@@ -2066,6 +2089,7 @@ mod tests {
                         ),
                     ]),
                     session_id: Some("mysessionid112".to_owned()),
+                    ratchet_id: None,
                 },
                 verification_state: VerificationState::Verified,
             }),

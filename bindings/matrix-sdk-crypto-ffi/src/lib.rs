@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! Uniffi based bindings for the `matrix-sdk-crypto` crate.
 //!
 //! This crate can be used to introduce E2EE support into an existing Matrix
@@ -505,6 +506,7 @@ fn collect_sessions(
             forwarder_data: None,
             room_id: RoomId::parse(session.room_id)?,
             imported: session.imported,
+            ratchet_id: None,
             backed_up: session.backed_up,
             history_visibility: None,
             shared_history: false,

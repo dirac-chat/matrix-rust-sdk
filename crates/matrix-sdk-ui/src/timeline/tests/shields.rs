@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
@@ -188,6 +189,7 @@ async fn test_live_location_no_sent_in_clear_shield() {
             curve25519_key: "fake_key".to_owned(),
             sender_claimed_keys: BTreeMap::new(),
             session_id: Some("fake_session".to_owned()),
+            ratchet_id: None,
         },
         verification_state: VerificationState::Verified,
     });

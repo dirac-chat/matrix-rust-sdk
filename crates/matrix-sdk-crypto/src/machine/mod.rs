@@ -1888,6 +1888,7 @@ impl OlmMachine {
                     identity_keys.ed25519.to_base64(),
                 )]),
                 session_id: Some(session_id),
+                ratchet_id: None,
             },
             EventEncryptionAlgorithm::OlmV1Curve25519AesSha2 => {
                 AlgorithmInfo::OlmV1Curve25519AesSha2 {
@@ -2984,6 +2985,7 @@ impl OlmMachine {
                     .map(|(k, v)| (k.to_owned(), v.to_base64()))
                     .collect(),
                 session_id: Some(session.session_id().to_owned()),
+                ratchet_id: session.ratchet_id,
             },
             verification_state,
         }))

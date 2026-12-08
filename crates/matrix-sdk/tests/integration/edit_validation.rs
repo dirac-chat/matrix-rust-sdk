@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::assert_matches;
 
 use matrix_sdk::{
@@ -124,6 +125,7 @@ fn test_edit_validity_replacement_is_not_encrypted() {
             curve25519_key: "1337".to_owned(),
             sender_claimed_keys: Default::default(),
             session_id: Some("mysessionid9".to_owned()),
+            ratchet_id: None,
         },
         verification_state: VerificationState::Verified,
     });
@@ -157,6 +159,7 @@ fn test_edit_validity_replacement_is_missing_new_content() {
             curve25519_key: "1337".to_owned(),
             sender_claimed_keys: Default::default(),
             session_id: Some("mysessionid9".to_owned()),
+            ratchet_id: None,
         },
         verification_state: VerificationState::Verified,
     });

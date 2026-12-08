@@ -2148,6 +2148,10 @@ pub(crate) async fn merge_group_sessions(
         return None;
     }
     info!(?ordering, ?trust, direct_new, direct_old, "Merging a received megolm room key");
+    // Connected copies are one ratchet: the stored identity stays, also when
+    // it is absent (a session stored before identities were recorded), so
+    // that what it decrypted earlier still matches it.
+    let ratchet_id = old.ratchet_id;
     let mut merged = if base_is_new {
         let ratchet = if ratchet_from_new { None } else { Some(old) };
         match ratchet {
@@ -2159,6 +2163,7 @@ pub(crate) async fn merge_group_sessions(
         old.clone().with_ratchet(ratchet)
     };
     merged.set_imported(!(direct_new || direct_old));
+    merged.ratchet_id = ratchet_id;
     // What the backup holds is an older copy.
     merged.reset_backup_state();
     Some(merged)
@@ -2241,6 +2246,22 @@ mod tests {
         better.sender_data = inbound.sender_data.clone();
         assert_let!(Some(update) = bob.store().merge_received_group_session(better).await.unwrap());
         assert_eq!(update.first_known_index(), 0);
+        // Changed for Dirac: the merged session is still the ratchet Bob
+        // held, whichever copy the rest came from.
+        assert!(update.ratchet_id.is_some());
+        assert_eq!(update.ratchet_id, inbound_at_index_5.ratchet_id);
+        // One stored without an identity stays without, so that what it
+        // decrypted before still matches it.
+        let mut stored_without = inbound_at_index_5.clone();
+        stored_without.ratchet_id = None;
+        let mut better =
+            InboundGroupSession::from_export(&inbound.export_at_index(0).await).unwrap();
+        better.sender_data = inbound.sender_data.clone();
+        assert_let!(
+            Some(update) = super::merge_group_sessions(Some(&stored_without), better).await
+        );
+        assert_eq!(update.first_known_index(), 0);
+        assert_eq!(update.ratchet_id, None);
 
         // A worse copy of the ratchet, but better trust data
         {
@@ -2376,8 +2397,17 @@ mod tests {
         let bob = OlmMachine::new(user_id!("@b:s.co"), device_id!("DEF")).await;
         let result = bob.store().import_exported_room_keys(vec![forged], |_, _| {});
         assert_eq!(result.await.unwrap().imported_count, 1);
+        let imported = bob
+            .store()
+            .get_inbound_group_session(room_id, real.session_id())
+            .await
+            .unwrap()
+            .unwrap();
         let merged = bob.store().merge_received_group_session(real.clone()).await.unwrap();
-        assert!(merged.is_some_and(|merged| !merged.has_been_imported()));
+        let merged = merged.expect("the direct ratchet replaces the imported one");
+        assert!(!merged.has_been_imported());
+        assert!(imported.ratchet_id.is_some());
+        assert_ne!(imported.ratchet_id, merged.ratchet_id);
 
         // Direct first: the import changes nothing.
         let carol = OlmMachine::new(user_id!("@c:s.co"), device_id!("GHI")).await;

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -306,6 +307,7 @@ mod tests {
                     curve25519_key: "".to_owned(),
                     sender_claimed_keys: BTreeMap::new(),
                     session_id: Some(session_id.to_owned()),
+                    ratchet_id: None,
                 },
                 verification_state: VerificationState::Verified,
             })),

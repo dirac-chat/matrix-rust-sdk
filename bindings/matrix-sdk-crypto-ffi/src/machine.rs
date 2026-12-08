@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{
     collections::{BTreeMap, HashMap},
     io::Cursor,
@@ -923,6 +924,7 @@ impl OlmMachine {
                 curve25519_key,
                 sender_claimed_keys,
                 session_id: _,
+                ..
             } => DecryptedEvent {
                 clear_event: serde_json::to_string(&event_json)?,
                 sender_curve25519_key: curve25519_key.to_owned(),

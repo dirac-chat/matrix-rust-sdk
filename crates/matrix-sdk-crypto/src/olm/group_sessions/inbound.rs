@@ -206,6 +206,10 @@ pub struct InboundGroupSession {
     /// correct.
     imported: bool,
 
+    /// Local identity shared by connected copies. An unconnected replacement
+    /// must keep its own identity so old decryptions cannot gain its trust.
+    pub(crate) ratchet_id: Option<[u8; 16]>,
+
     /// The messaging algorithm of this [`InboundGroupSession`] as defined by
     /// the [spec]. Will be one of the `m.megolm.*` algorithms.
     ///
@@ -302,6 +306,7 @@ impl InboundGroupSession {
             forwarder_data,
             room_id: room_id.into(),
             imported: false,
+            ratchet_id: Some(rand::random()),
             algorithm: encryption_algorithm.into(),
             backed_up: AtomicBool::new(false).into(),
             shared_history,
@@ -404,6 +409,7 @@ impl InboundGroupSession {
             forwarder_data: self.forwarder_data.clone(),
             room_id: self.room_id().to_owned(),
             imported: self.imported,
+            ratchet_id: self.ratchet_id,
             backed_up: self.backed_up(),
             history_visibility: self.history_visibility.as_ref().clone(),
             algorithm: (*self.algorithm).to_owned(),
@@ -483,6 +489,7 @@ impl InboundGroupSession {
             forwarder_data,
             room_id,
             imported,
+            ratchet_id,
             backed_up,
             history_visibility,
             algorithm,
@@ -508,6 +515,7 @@ impl InboundGroupSession {
             backed_up: AtomicBool::from(backed_up).into(),
             algorithm: algorithm.into(),
             imported,
+            ratchet_id,
             shared_history,
         })
     }
@@ -736,6 +744,9 @@ pub struct PickledInboundGroupSession {
     /// Flag remembering if the session was directly sent to us by the sender or
     /// if it was imported.
     pub imported: bool,
+    /// Local identity of the ratchet, kept when connected copies merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratchet_id: Option<[u8; 16]>,
     /// Flag remembering if the session has been backed up.
     #[serde(default)]
     pub backed_up: bool,
@@ -818,6 +829,7 @@ impl HistoricRoomKey {
             first_known_index,
             room_id: room_id.to_owned(),
             imported: true,
+            ratchet_id: Some(rand::random()),
             algorithm: algorithm.to_owned().into(),
             backed_up: AtomicBool::from(false).into(),
             shared_history: true,
@@ -865,6 +877,7 @@ impl TryFrom<&ExportedRoomKey> for InboundGroupSession {
             first_known_index,
             room_id: room_id.to_owned(),
             imported: true,
+            ratchet_id: Some(rand::random()),
             algorithm: algorithm.to_owned().into(),
             backed_up: AtomicBool::from(false).into(),
             shared_history: *shared_history,
@@ -898,6 +911,7 @@ impl From<&ForwardedMegolmV1AesSha2Content> for InboundGroupSession {
             first_known_index,
             room_id: value.room_id.to_owned(),
             imported: true,
+            ratchet_id: Some(rand::random()),
             algorithm: EventEncryptionAlgorithm::MegolmV1AesSha2.into(),
             backed_up: AtomicBool::from(false).into(),
             shared_history: false,
@@ -927,6 +941,7 @@ impl From<&ForwardedMegolmV2AesSha2Content> for InboundGroupSession {
             first_known_index,
             room_id: value.room_id.to_owned(),
             imported: true,
+            ratchet_id: Some(rand::random()),
             algorithm: EventEncryptionAlgorithm::MegolmV1AesSha2.into(),
             backed_up: AtomicBool::from(false).into(),
             shared_history: false,
@@ -999,6 +1014,7 @@ mod tests {
                     ".pickle.signing_key" => "[signing_key]",
                     ".sender_key" => "[sender_key]",
                     ".signing_key.ed25519" => "[ed25519_key]",
+                    ".ratchet_id" => "[ratchet_id]",
                 }
             );
         });
@@ -1099,8 +1115,12 @@ mod tests {
             10, 154, 216, 133, 61, 250, 75, 100, 195, 63, 138, 22, 17, 13, 156, 123, 195, 132, 111,
             95, 250, 24, 236, 0, 246, 93, 230, 100, 211, 165, 211, 190, 181, 87, 42, 181,
         ];
+        // Changed for Dirac: the ratchet's local identity is random.
+        let mut serialised = serde_json::from_str::<serde_json::Value>(&serialised).unwrap();
+        let ratchet_id = serialised.as_object_mut().unwrap().remove("ratchet_id").unwrap();
+        assert_eq!(ratchet_id.as_array().map(Vec::len), Some(16));
         assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&serialised).unwrap(),
+            serialised,
             serde_json::json!({
                 "pickle":{
                     "initial_ratchet":{

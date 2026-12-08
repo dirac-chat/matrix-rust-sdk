@@ -133,7 +133,10 @@ use matrix_sdk_base::{
         store::types::{RoomKeyInfo, RoomKeyWithheldInfo},
         types::events::room::encrypted::EncryptedEvent,
     },
-    deserialized_responses::{DecryptedRoomEvent, TimelineEvent, TimelineEventKind},
+    deserialized_responses::{
+        DecryptedRoomEvent, DeviceLinkProblem, TimelineEvent, TimelineEventKind, VerificationLevel,
+        VerificationState,
+    },
     locks::Mutex,
     task_monitor::BackgroundTaskHandle,
     timer,
@@ -890,7 +893,31 @@ impl EventCacheInner {
                 if let Some(new_encryption_info) = new_encryption_info
                     && event.encryption_info != new_encryption_info
                 {
-                    event.encryption_info = new_encryption_info;
+                    // Changed for Dirac: the session in the store vouches
+                    // only for text its own ratchet decrypted. A direct key
+                    // can replace an imported ratchet it does not connect to
+                    // under the same session ID; what the replaced ratchet
+                    // decrypted must not take the trust of the new one.
+                    let old_ratchet = event.encryption_info.ratchet_id();
+                    let new_ratchet = new_encryption_info.ratchet_id();
+                    if old_ratchet == new_ratchet {
+                        event.encryption_info = new_encryption_info;
+                    } else if new_ratchet.is_some() {
+                        // Another ratchet holds the session now. Only a fresh
+                        // decryption of the ciphertext could attach it to
+                        // this text.
+                        let untrusted = VerificationState::Unverified(VerificationLevel::None(
+                            DeviceLinkProblem::InsecureSource,
+                        ));
+                        if event.encryption_info.verification_state == untrusted {
+                            continue;
+                        }
+                        Arc::make_mut(&mut event.encryption_info).verification_state = untrusted;
+                    } else {
+                        // The stored session carries no identity (written by
+                        // a build without them): nothing to compare with.
+                        continue;
+                    }
                     updated_events.push(ResolvedUtd {
                         event_id,
                         decrypted_event: event,
@@ -2217,6 +2244,118 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_a_new_ratchet_does_not_vouch_for_previously_decrypted_text() {
+        use matrix_sdk_base::crypto::{
+            olm::{InboundGroupSession, SenderData},
+            store::CryptoStore,
+        };
+        use vodozemac::{
+            Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        let room_id = room_id!("!room:example.org");
+        let event_id = event_id!("$stored");
+        let sender = user_id!("@writer:example.org");
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, room_id).await;
+        let cache = client.event_cache().unwrap();
+        let (room_cache, _handles) = cache.room(room_id).await.unwrap();
+
+        let mut original = GroupSession::new(SessionConfig::version_1());
+        let mut replacement =
+            serde_json::to_value(GroupSession::new(SessionConfig::version_1()).pickle()).unwrap();
+        // The session ID is the public signing key. Keep it while replacing
+        // the ratchet, as can happen with an imported key of the same ID.
+        replacement["signing_key"] =
+            serde_json::to_value(original.pickle()).unwrap()["signing_key"].clone();
+        let replacement = GroupSession::from_pickle(serde_json::from_value(replacement).unwrap());
+        assert_eq!(original.session_id(), replacement.session_id());
+
+        let curve = Curve25519PublicKey::from(&Curve25519SecretKey::new());
+        let signing = Ed25519SecretKey::new().public_key();
+        let inbound = |outbound: &GroupSession, sender_data| {
+            InboundGroupSession::new(
+                curve,
+                signing,
+                room_id,
+                &outbound.session_key(),
+                sender_data,
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let imported = inbound(&original, SenderData::unknown()).export().await;
+        let direct = inbound(
+            &replacement,
+            SenderData::sender_verified(sender, device_id!("WRITER"), signing),
+        );
+        {
+            let machine = client.olm_machine_for_testing().await;
+            machine
+                .as_ref()
+                .unwrap()
+                .store()
+                .import_exported_room_keys(vec![imported], |_, _| {})
+                .await
+                .unwrap();
+        }
+
+        let ciphertext = original.encrypt(
+            json!({
+                "room_id": room_id, "type": "m.room.message",
+                "content": { "msgtype": "m.text", "body": "original text" },
+            })
+            .to_string(),
+        );
+        let raw = Raw::new(&json!({
+            "type": "m.room.encrypted", "sender": sender, "event_id": event_id,
+            "origin_server_ts": 1, "content": {
+                "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": ciphertext.to_base64(),
+                "session_id": original.session_id(), "sender_key": curve.to_base64(),
+                "device_id": "WRITER",
+            },
+        }))
+        .unwrap();
+        let raw = raw
+            .cast_ref_unchecked::<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>();
+        let stored = room.decrypt_event(raw, None).await.unwrap();
+        let TimelineEventKind::Decrypted(decrypted) = stored.kind.clone() else {
+            panic!("the imported ratchet decrypts the message");
+        };
+        assert_matches!(
+            decrypted.encryption_info.verification_state,
+            VerificationState::Unverified(_)
+        );
+        room_cache.state().write().await.unwrap().save_events([stored]).await.unwrap();
+
+        {
+            let machine = client.olm_machine_for_testing().await;
+            let store = machine.as_ref().unwrap().store();
+            // The store's direct-over-imported merge chooses this ratchet.
+            CryptoStore::save_inbound_group_sessions(&**store, vec![direct], None).await.unwrap();
+        }
+        let current = room.get_encryption_info(&replacement.session_id(), sender).await.unwrap();
+        assert_eq!(current.verification_state, VerificationState::Verified);
+        assert!(room.decrypt_event(raw, None).await.unwrap().encryption_info().is_none());
+        cache
+            .inner
+            .update_encryption_info_for_events(&room, vec![(event_id.to_owned(), decrypted)])
+            .await
+            .unwrap();
+        let stored = room_cache.find_event(event_id).await.unwrap().unwrap();
+        assert_ne!(
+            stored.encryption_info().unwrap().verification_state,
+            VerificationState::Verified,
+            "the replacement ratchet could not authenticate this text"
+        );
+    }
+
+    #[async_test]
     async fn test_redecryptor_updating_encryption_info() {
         let bob_span = tracing::info_span!("bob");
 
@@ -2867,6 +3006,7 @@ mod tests {
                             curve25519_key: "key".to_owned(),
                             sender_claimed_keys: Default::default(),
                             session_id: Some("session".to_owned()),
+                            ratchet_id: None,
                         },
                         verification_state: VerificationState::Verified,
                     }),
