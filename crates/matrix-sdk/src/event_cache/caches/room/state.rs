@@ -244,42 +244,47 @@ impl RoomEventCacheState {
 /// for an update of its cache that found the state store's lock busy (see
 /// `update_read_receipts`). It holds no lock while it waits for another: the
 /// counts are worked out under the cache's read lock, which is let go before
-/// the state store's lock is taken, and they are saved only if no other save
-/// came in between (that one is newer).
+/// the state store's lock is taken. If another save came in between, they are
+/// worked out again from what it saved, this update's receipt included, so
+/// that neither is lost.
 async fn save_read_receipts_later(room: crate::Room, receipt_event: Option<ReceiptEventContent>) {
     let client = room.client();
     let Some(event_cache) = client.event_cache() else { return };
     let Ok((cache, _handles)) = event_cache.room(room.room_id()).await else { return };
-    let prev_read_receipts = room.read_receipts().clone();
-    let mut read_receipts = prev_read_receipts.clone();
-    {
-        let Ok(state) = cache.inner.state.read().await else { return };
-        let event_filter = RoomReadReceiptEventFilter::new(&state.state, client.state_store());
-        compute_unread_counts(
-            &state.state.own_user_id,
-            receipt_event.as_ref(),
-            &state.state.room_linked_chunk,
-            &event_filter,
-            &mut read_receipts,
-            state.state.back_pagination_queue.as_ref(),
-        )
-        .await;
-    }
-    if prev_read_receipts == read_receipts {
+    loop {
+        let prev_read_receipts = room.read_receipts().clone();
+        let mut read_receipts = prev_read_receipts.clone();
+        {
+            let Ok(state) = cache.inner.state.read().await else { return };
+            let event_filter = RoomReadReceiptEventFilter::new(&state.state, client.state_store());
+            compute_unread_counts(
+                &state.state.own_user_id,
+                receipt_event.as_ref(),
+                &state.state.room_linked_chunk,
+                &event_filter,
+                &mut read_receipts,
+                state.state.back_pagination_queue.as_ref(),
+            )
+            .await;
+        }
+        if prev_read_receipts == read_receipts {
+            return;
+        }
+        let store_guard = client.base_client().state_store_lock().lock().await;
+        if room.read_receipts() != prev_read_receipts {
+            // Another save came in between: work it out again from that one.
+            continue;
+        }
+        if let Err(error) = room
+            .update_and_save_room_info_with_store_guard(&store_guard, |mut room_info| {
+                room_info.set_read_receipts(read_receipts);
+                (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
+            })
+            .await
+        {
+            error!(room_id = ?room.room_id(), ?error, "Failed to save the read receipts later");
+        }
         return;
-    }
-    let store_guard = client.base_client().state_store_lock().lock().await;
-    if room.read_receipts() != prev_read_receipts {
-        return;
-    }
-    if let Err(error) = room
-        .update_and_save_room_info_with_store_guard(&store_guard, |mut room_info| {
-            room_info.set_read_receipts(read_receipts);
-            (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
-        })
-        .await
-    {
-        error!(room_id = ?room.room_id(), ?error, "Failed to save the read receipts later");
     }
 }
 
@@ -1422,6 +1427,60 @@ mod tests {
         assert_eq!(
             room.read_receipts().latest_active.as_ref().map(|receipt| receipt.event_id.as_str()),
             Some("$read")
+        );
+    }
+
+    /// Changed for Dirac: two updates whose counts wait for the state store's
+    /// lock both get in: the one saved second works its counts out again from
+    /// what the first saved, its own receipt included.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_two_deferred_read_receipt_saves_both_count() {
+        use std::time::Duration;
+
+        use ruma::events::receipt::{ReceiptThread, ReceiptType};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let me = client.user_id().unwrap().to_owned();
+        let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("first").event_id(event_id!("$first")))
+                    .add_timeline_event(f.text_msg("second").event_id(event_id!("$second")))
+                    .add_timeline_event(f.text_msg("third").event_id(event_id!("$third"))),
+            )
+            .await;
+        let room = client.get_room(room_id).unwrap();
+        let _ = client.event_cache().unwrap().room(room_id).await.unwrap();
+        let receipt = |id: &ruma::EventId| {
+            f.read_receipts()
+                .add(id.to_owned(), me.clone(), ReceiptType::Read, ReceiptThread::Unthreaded)
+                .into_content()
+        };
+
+        let held = client.base_client().state_store_lock().lock().await;
+        let earlier = tokio::spawn(super::save_read_receipts_later(
+            room.clone(),
+            Some(receipt(event_id!("$first"))),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let later = tokio::spawn(super::save_read_receipts_later(
+            room.clone(),
+            Some(receipt(event_id!("$second"))),
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(held);
+        earlier.await.unwrap();
+        later.await.unwrap();
+
+        assert_eq!(
+            room.read_receipts().latest_active.as_ref().map(|receipt| receipt.event_id.as_str()),
+            Some("$second"),
+            "the later receipt counts"
         );
     }
 
