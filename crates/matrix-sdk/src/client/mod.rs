@@ -203,6 +203,17 @@ pub enum LoopCtrl {
     Break,
 }
 
+/// Changed for Dirac: a refused refresh, as fixed fields only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshRejection {
+    /// The HTTP status the homeserver answered the refresh with, if it did.
+    pub status: Option<u16>,
+    /// Whether it called the token unknown (`M_UNKNOWN_TOKEN`).
+    pub unknown_token: bool,
+    /// Whether it called that a soft logout.
+    pub soft_logout: bool,
+}
+
 /// Represents changes that can occur to a `Client`s `Session`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionChange {
@@ -4517,9 +4528,21 @@ impl Client {
     }
 
     /// Changed for Dirac: the failed refresh whose rejection of the session
-    /// was published last, as its error reads, for diagnostics.
-    pub fn published_refresh_rejection(&self) -> Option<String> {
-        self.inner.auth_ctx.published_rejection.lock().unwrap().as_ref().map(ToString::to_string)
+    /// was published last, as fixed fields only (never the homeserver's
+    /// words, which may quote anything), for diagnostics.
+    pub fn published_refresh_rejection(&self) -> Option<RefreshRejection> {
+        let published = self.inner.auth_ctx.published_rejection.lock().unwrap();
+        let error = published.as_ref()?;
+        let mut rejection =
+            RefreshRejection { status: None, unknown_token: false, soft_logout: false };
+        if let crate::RefreshTokenError::MatrixAuth(http) = error {
+            rejection.status = http.as_client_api_error().map(|e| e.status_code.as_u16());
+            if let Some(ErrorKind::UnknownToken(data)) = http.client_api_error_kind() {
+                rejection.unknown_token = true;
+                rejection.soft_logout = data.soft_logout;
+            }
+        }
+        Some(rejection)
     }
 
     /// Get the notification settings of the current owner of the client.
