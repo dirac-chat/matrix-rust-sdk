@@ -215,6 +215,12 @@ pub mod privacy_settings;
 #[cfg(feature = "e2e-encryption")]
 pub(crate) mod shared_room_history;
 
+/// Changed for Dirac: the homeserver answered a request for one event with
+/// another one, or with one of another room.
+#[derive(Debug, thiserror::Error)]
+#[error("the homeserver answered with another event than the one asked for")]
+pub struct MismatchedEventError;
+
 /// A struct containing methods that are common for Joined, Invited and Left
 /// Rooms
 #[derive(Debug, Clone)]
@@ -976,6 +982,8 @@ impl Room {
         let fetched = async {
             let raw_event =
                 self.client.send(request).with_request_config(request_config).await?.event;
+            // Changed for Dirac: see `MismatchedEventError`.
+            self.check_answered_event(raw_event.json(), event_id)?;
             let rules = self.redaction_rules();
             targets_of_json(raw_event.json(), &rules, &mut targets);
             self.keep_redaction_targets_early(&targets).await?;
@@ -989,6 +997,31 @@ impl Room {
         .await;
         self.finish_redaction_capture(intent, targets).await?;
         fetched
+    }
+
+    /// Changed for Dirac: refuses an event the homeserver answered a request
+    /// for `requested` with when it is another event, or names another room,
+    /// before anything reads it.
+    fn check_answered_event(
+        &self,
+        event: &serde_json::value::RawValue,
+        requested: &EventId,
+    ) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Names<'a> {
+            #[serde(borrow)]
+            event_id: Option<std::borrow::Cow<'a, str>>,
+            #[serde(borrow)]
+            room_id: Option<std::borrow::Cow<'a, str>>,
+        }
+        let names: Names<'_> = serde_json::from_str(event.get())
+            .map_err(|_| Error::UnknownError(Box::new(MismatchedEventError)))?;
+        if names.event_id.as_deref() != Some(requested.as_str())
+            || names.room_id.is_some_and(|room_id| room_id != self.room_id().as_str())
+        {
+            return Err(Error::UnknownError(Box::new(MismatchedEventError)));
+        }
+        Ok(())
     }
 
     /// Try to load the event from the [`EventCache`][crate::event_cache], if
@@ -1194,6 +1227,10 @@ impl Room {
         let mut targets = BTreeSet::new();
         let fetched = async {
             let response = self.client.send(request).with_request_config(request_config).await?;
+            // Changed for Dirac: see `MismatchedEventError`.
+            if let Some(event) = &response.event {
+                self.check_answered_event(event.json(), event_id)?;
+            }
             let rules = self.redaction_rules();
             for event in
                 response.event.iter().chain(&response.events_before).chain(&response.events_after)

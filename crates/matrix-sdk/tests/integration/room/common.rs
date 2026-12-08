@@ -1,9 +1,10 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{assert_matches, ops::Not};
 
 use js_int::uint;
 use matrix_sdk::{
     RoomDisplayName, RoomMemberships,
-    room::RoomMember,
+    room::{MismatchedEventError, RoomMember},
     test_utils::mocks::{MatrixMockServer, RoomContextResponseTemplate},
 };
 use matrix_sdk_base::DmRoomDefinition;
@@ -524,6 +525,73 @@ async fn test_event() {
     let push_actions = timeline_event.push_actions().unwrap();
     assert!(push_actions.iter().any(|a| a.is_highlight()));
     assert!(push_actions.iter().any(|a| a.should_notify()));
+}
+
+/// Dirac: an answer that is another event, or one of another room, is
+/// refused before anything reads it.
+#[async_test]
+async fn test_event_answered_with_another_is_refused() {
+    let asked = event_id!("$asked");
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().expect("client is logged in");
+    let f = EventFactory::new().sender(user_id);
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_event(f.member(user_id).display_name("example"))
+                .add_state_event(f.power_levels()),
+        )
+        .await;
+
+    let f = EventFactory::new();
+    server
+        .mock_room_event()
+        .ok(f
+            .text_msg("someone else's words")
+            .sender(User::Bob)
+            .event_id(event_id!("$another"))
+            .room(TestRoom::Default)
+            .into())
+        .mock_once()
+        .mount()
+        .await;
+    let error = room.event(asked, None).await.unwrap_err();
+    assert!(matches!(&error, matrix_sdk::Error::UnknownError(e) if e.is::<MismatchedEventError>()));
+
+    server
+        .mock_room_event()
+        .ok_json(json!({
+            "type": "m.room.message",
+            "event_id": asked,
+            "room_id": "!elsewhere:localhost",
+            "sender": "@bob:localhost",
+            "origin_server_ts": 1,
+            "content": { "msgtype": "m.text", "body": "words of another room" },
+        }))
+        .mock_once()
+        .mount()
+        .await;
+    let error = room.event(asked, None).await.unwrap_err();
+    assert!(matches!(&error, matrix_sdk::Error::UnknownError(e) if e.is::<MismatchedEventError>()));
+
+    server
+        .mock_room_event_context()
+        .room(TestRoom::Default)
+        .ok(RoomContextResponseTemplate::new(
+            f.text_msg("someone else's words")
+                .sender(User::Bob)
+                .event_id(event_id!("$another"))
+                .room(TestRoom::Default)
+                .into(),
+        ))
+        .mock_once()
+        .mount()
+        .await;
+    let error = room.event_with_context(asked, true, uint!(0), None).await.unwrap_err();
+    assert!(matches!(&error, matrix_sdk::Error::UnknownError(e) if e.is::<MismatchedEventError>()));
 }
 
 #[async_test]
