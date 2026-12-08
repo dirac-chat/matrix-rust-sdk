@@ -28,6 +28,7 @@ use matrix_sdk_base::{
     linked_chunk::Position,
     sync::{JoinedRoomUpdate, LeftRoomUpdate},
 };
+use matrix_sdk_common::serde_helpers::extract_redaction_target;
 use ruma::{OwnedEventId, RoomId, room_version_rules::RoomVersionRules};
 use tokio::sync::{
     OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast::Sender, mpsc,
@@ -306,7 +307,7 @@ impl Caches {
 
     /// Update all the event caches with a [`JoinedRoomUpdate`].
     pub(super) async fn handle_joined_room_update(&self, updates: JoinedRoomUpdate) -> Result<()> {
-        let Self { room, threads: _, pinned_events, event_focused, internals } = &self;
+        let Self { room, pinned_events, internals, .. } = &self;
 
         // This method will compute a `JoinedRoomUpdate` for each cache. The
         // game is to avoid cloning useless data or to clone as few data as
@@ -329,6 +330,8 @@ impl Caches {
             ambiguity_changes,
             avatar_changes,
         } = updates;
+
+        self.apply_redactions_to_focused_events(&original_timeline.events).await?;
 
         // Deserialize ephemeral events and group their read receipts, in a
         // single pass.
@@ -430,19 +433,12 @@ impl Caches {
             pinned_events.handle_joined_room_update(timeline).await?;
         }
 
-        // Event-focused.
-        {
-            // An event-focused cache isn't listening to live update.
-            // Consequently, it is not interested by this kind of update.
-            let _ = event_focused;
-        }
-
         Ok(())
     }
 
     /// Update all the event caches with a [`LeftRoomUpdate`].
     pub(super) async fn handle_left_room_update(&self, updates: LeftRoomUpdate) -> Result<()> {
-        let Self { room, threads: _, pinned_events, event_focused, internals } = &self;
+        let Self { room, pinned_events, internals, .. } = &self;
 
         // This method will compute a `JoinedRoomUpdate` for each cache. The
         // game is to avoid cloning useless data or to clone as few data as
@@ -459,6 +455,8 @@ impl Caches {
             // Extract other data, only useful for the room cache.
             ambiguity_changes,
         } = updates;
+
+        self.apply_redactions_to_focused_events(&original_timeline.events).await?;
 
         // Room.
         {
@@ -505,13 +503,24 @@ impl Caches {
             pinned_events.handle_left_room_update(timeline).await?;
         }
 
-        // Event-focused.
-        {
-            // An event-focused cache isn't listening to live update.
-            // Consequently, it is not interested by this kind of update.
-            let _ = event_focused;
-        }
+        Ok(())
+    }
 
+    async fn apply_redactions_to_focused_events(&self, events: &[Event]) -> Result<()> {
+        let focused = self.event_focused.read().await;
+        if focused.is_empty() {
+            return Ok(());
+        }
+        let rules = &self.internals.room_version_rules.redaction;
+        let redactions: Vec<_> = events
+            .iter()
+            .filter_map(|event| extract_redaction_target(event.raw(), rules).map(|id| (id, event)))
+            .collect();
+        if !redactions.is_empty() {
+            for cache in focused.values() {
+                cache.apply_redactions(&redactions, rules).await?;
+            }
+        }
         Ok(())
     }
 
@@ -620,4 +629,95 @@ pub(super) enum EventLocation {
 
     /// Event lives in the store only, it has not been loaded in memory yet.
     Store,
+}
+
+#[cfg(all(test, feature = "e2e-encryption", not(target_family = "wasm")))]
+mod tests {
+    use std::time::Duration;
+
+    use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
+    use ruma::{event_id, room_id, user_id};
+
+    use super::*;
+    use crate::{
+        event_cache::{
+            caches::event_focused::EventFocusThreadMode, redecryptor::MaybeResolvedEvent,
+        },
+        test_utils::mocks::{MatrixMockServer, RoomContextResponseTemplate},
+    };
+
+    #[async_test]
+    async fn test_a_redaction_between_room_resolution_and_cache_fanout_wins() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let target = event_id!("$deleted");
+        let focus_only = event_id!("$focus-only");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        let original = f.text_msg("delete this").event_id(target);
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.room_pinned_events(vec![target.to_owned()]))
+                    .add_timeline_event(f.text_msg("delete this").event_id(target)),
+            )
+            .await;
+        server
+            .mock_room_event_context()
+            .match_event_id()
+            .ok(RoomContextResponseTemplate::new(original.into())
+                .events_before(vec![f.text_msg("delete this too").event_id(focus_only).into()]))
+            .mount()
+            .await;
+        let cache = client.event_cache().unwrap();
+        let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
+        let pinned = caches.pinned_events().await.unwrap();
+        let (initial, mut pinned_updates) = pinned.subscribe().await.unwrap();
+        if initial.is_empty() {
+            tokio::time::timeout(Duration::from_secs(2), pinned_updates.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(pinned.subscribe().await.unwrap().0.iter().any(|e| e.event_id() == Some(target)));
+        let focus = caches
+            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
+            .await
+            .unwrap();
+        let stale = caches.room.find_event(target).await.unwrap().unwrap();
+        let prepared = [MaybeResolvedEvent::Resolved(stale)];
+
+        // The resolver prepared its fan-out while the event was intact. The
+        // room and pinned cache then receive the deletion from sync.
+        let redaction = f.redaction(target).into_event();
+        let mut update = JoinedRoomUpdate::default();
+        update.timeline.events.push(redaction);
+        update.timeline.events.push(f.redaction(focus_only).into_event());
+        caches.handle_joined_room_update(update).await.unwrap();
+
+        pinned.replace_in_memory_utds(&prepared).await.unwrap();
+        focus.replace_in_memory_utds(&prepared).await.unwrap();
+        for timeline in [pinned.subscribe().await.unwrap().0, focus.events().await.unwrap()] {
+            let event = timeline.iter().find(|event| event.event_id() == Some(target)).unwrap();
+            assert!(event.raw().deserialize().unwrap().is_redacted());
+        }
+        let _ = pinned
+            .state()
+            .write()
+            .await
+            .unwrap()
+            .reload(states::ReloadPreprocessing::None)
+            .await
+            .unwrap();
+        let reloaded = pinned.subscribe().await.unwrap().0;
+        let event = reloaded.iter().find(|event| event.event_id() == Some(target)).unwrap();
+        assert!(event.raw().deserialize().unwrap().is_redacted());
+        let from_focus = focus.events().await.unwrap();
+        let event = from_focus.iter().find(|event| event.event_id() == Some(focus_only)).unwrap();
+        assert!(event.raw().deserialize().unwrap().is_redacted());
+        let state = caches.room.state().read().await.unwrap();
+        let kept = state.store.find_event(room_id, target).await.unwrap().unwrap();
+        assert!(kept.raw().deserialize().unwrap().is_redacted());
+    }
 }

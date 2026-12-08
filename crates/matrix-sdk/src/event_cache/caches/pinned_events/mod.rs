@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -565,12 +566,17 @@ impl PinnedEventsCache {
         resolved_events: &[MaybeResolvedEvent],
     ) -> Result<()> {
         let mut state = self.inner.state.write().await?;
+        let current = state
+            .state
+            .chunk
+            .current_resolutions(&state.store, self.room_id(), resolved_events)
+            .await?;
 
         // Drain the updates to the store, events have already been updated
         // before calling this method.
         let _ = state.state.chunk.store_updates().take();
 
-        if state.state.chunk.replace_utds(resolved_events) {
+        if state.state.chunk.replace_utds(&current) {
             state.propagate_changes().await?;
             state.notify_subscribers(EventsOrigin::Cache);
         }

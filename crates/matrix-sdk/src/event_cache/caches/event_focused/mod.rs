@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -33,17 +34,21 @@ use std::sync::Arc;
 
 use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
+    apply_redaction,
     deserialized_responses::TimelineEvent,
     event_cache::{Event, Gap},
     linked_chunk::OwnedLinkedChunkId,
 };
 use matrix_sdk_common::{linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root};
-use ruma::{OwnedEventId, OwnedRoomId, RoomId, UInt, api::Direction};
+use ruma::{
+    OwnedEventId, OwnedRoomId, RoomId, UInt, api::Direction,
+    events::room::redaction::SyncRoomRedactionEvent, room_version_rules::RedactionRules,
+};
 use tokio::sync::broadcast::{Receiver, Sender};
 use tracing::{instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
-use super::super::redecryptor::{MaybeResolvedEvent, TryResolveEvents};
+use super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         EventCacheError, EventsOrigin, Result, RoomEventCacheLinkedChunkUpdate,
@@ -670,6 +675,38 @@ impl EventFocusedCache {
         })
     }
 
+    /// Apply live redactions to events already in this focused timeline.
+    pub(super) async fn apply_redactions(
+        &self,
+        redactions: &[(OwnedEventId, &Event)],
+        rules: &RedactionRules,
+    ) -> Result<()> {
+        let mut state = self.inner.write().await?;
+        let mut changed = false;
+        for (target, redaction) in redactions {
+            let Some((position, mut event)) = state.chunk.find_event(target) else {
+                continue;
+            };
+            if event.raw().deserialize().is_ok_and(|event| event.is_redacted()) {
+                continue;
+            }
+            if let Some(raw) = apply_redaction(
+                event.raw(),
+                redaction.raw().cast_ref_unchecked::<SyncRoomRedactionEvent>(),
+                rules,
+            ) {
+                event.replace_raw(raw.cast_unchecked());
+                state.chunk.replace_event_at(position, event).expect("event position is valid");
+                changed = true;
+            }
+        }
+        if changed {
+            state.propagate_changes();
+            state.notify_subscribers(EventsOrigin::Sync);
+        }
+        Ok(())
+    }
+
     /// Try to locate the events in the linked chunk corresponding to the given
     /// list of resolved events, and replace them, while alerting observers
     /// about the update.
@@ -680,14 +717,10 @@ impl EventFocusedCache {
     ) -> Result<()> {
         let mut state = self.inner.write().await?;
 
-        // `Redecryptor` tried to resolve the events partly based on in-store
-        // events. Because this cache doesn't persist anything in the store,
-        // `Redecryptor` is unable to resolve some events present here. To
-        // address that, let's try to resolve events here with the current
-        // `EventLinkedChunk`.
-        let new_resolved_events = resolved_events.try_resolve_events(&state.chunk);
+        let current =
+            state.chunk.current_resolutions(&state.store, self.room_id(), resolved_events).await?;
 
-        if state.chunk.replace_utds(&new_resolved_events) {
+        if state.chunk.replace_utds(&current) {
             state.propagate_changes();
             state.notify_subscribers(EventsOrigin::Cache);
         }

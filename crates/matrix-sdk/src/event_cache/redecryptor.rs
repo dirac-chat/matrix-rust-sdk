@@ -115,7 +115,6 @@
 //! [MSC3061]: https://github.com/matrix-org/matrix-spec/pull/1655#issuecomment-2213152255
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     mem,
     pin::pin,
@@ -166,7 +165,6 @@ use super::{
     RoomEventCacheUpdate, TimelineVectorDiffs,
     caches::{
         EventLocation,
-        event_linked_chunk::EventLinkedChunk,
         room::{LinkedChunkUpdateSender, RoomEventCacheLinkedChunkUpdate},
     },
 };
@@ -192,11 +190,11 @@ pub(super) enum MaybeResolvedEvent {
     /// Changed for Dirac: the room's copy was redacted after the copy that
     /// was decrypted had been read. The decrypted content must not come
     /// back, in this cache or in another one that still holds the old copy.
-    Redacted,
+    Redacted(TimelineEvent),
 }
 
 /// Changed for Dirac: whether `event` is the redacted form of an event.
-fn is_redacted(event: &TimelineEvent) -> bool {
+pub(super) fn is_redacted(event: &TimelineEvent) -> bool {
     #[derive(serde::Deserialize)]
     struct Unsigned {
         #[serde(default)]
@@ -214,7 +212,7 @@ impl MaybeResolvedEvent {
         match self {
             // Changed for Dirac: the result was prepared from a copy read
             // before a redaction reached the cache.
-            Self::NotYet(_) if is_redacted(&unresolved_event) => Self::Redacted,
+            Self::NotYet(_) if is_redacted(&unresolved_event) => Self::Redacted(unresolved_event),
 
             Self::NotYet(resolved_utd) => {
                 // There is a race between the multiple sources of updates. It's
@@ -249,71 +247,26 @@ impl MaybeResolvedEvent {
 
             Self::Resolved(event) => Self::Resolved(event),
 
-            Self::Redacted => Self::Redacted,
+            Self::Redacted(event) => Self::Redacted(event),
         }
     }
 
     pub fn as_resolved(&self) -> Option<&TimelineEvent> {
         if let Self::Resolved(event) = self { Some(event) } else { None }
     }
-}
 
-/// Internal trait to resolve events on a `&[MaybeResolvedEvent]` with the help
-/// of `Cow` to avoid copying if no event is newly resolved.
-pub(super) trait TryResolveEvents {
-    fn try_resolve_events(
-        &self,
-        event_linked_chunk: &EventLinkedChunk,
-    ) -> Cow<'_, [MaybeResolvedEvent]>;
-}
-
-impl TryResolveEvents for [MaybeResolvedEvent] {
-    fn try_resolve_events(
-        &self,
-        event_linked_chunk: &EventLinkedChunk,
-    ) -> Cow<'_, [MaybeResolvedEvent]> {
-        let mut new_resolved_events = Cow::Borrowed(self);
-
-        for (nth, resolved_event) in self.iter().enumerate() {
-            match resolved_event {
-                MaybeResolvedEvent::NotYet(resolved_utd) => {
-                    // Event has not been resolved. Let's try to locate the
-                    // corresponding event with the provided `EventLinkedChunk`
-                    // and try to resolve it.
-
-                    if let Some((_location, event)) =
-                        event_linked_chunk.find_event(&resolved_utd.event_id)
-                    {
-                        let new_resolved_event = MaybeResolvedEvent::NotYet(resolved_utd.clone())
-                            .try_resolve_event(event);
-
-                        if matches!(new_resolved_event, MaybeResolvedEvent::Resolved(_)) {
-                            // Use `slice::get_unchecked_mut` to avoid a bounds
-                            // check.
-                            //
-                            // SAFETY: `self` and `new_resolved_events` have the
-                            // same size and represent the same data. Thus, the
-                            // index `nth` exists in `new_resolved_events`.
-                            unsafe {
-                                *new_resolved_events.to_mut().get_unchecked_mut(nth) =
-                                    new_resolved_event;
-                            }
-                        }
-                    }
-                }
-
-                MaybeResolvedEvent::Resolved(_event) => {
-                    // Event has already been resolved. Nothing to do.
-                }
-
-                MaybeResolvedEvent::Redacted => {
-                    // Changed for Dirac: the room redacted it; no copy is
-                    // resolved.
-                }
-            }
+    pub fn event_id(&self) -> Option<&ruma::EventId> {
+        match self {
+            Self::NotYet(event) => Some(&event.event_id),
+            Self::Resolved(event) | Self::Redacted(event) => event.event_id(),
         }
+    }
 
-        new_resolved_events
+    pub fn as_cache_replacement(&self) -> Option<&TimelineEvent> {
+        match self {
+            Self::NotYet(_) => None,
+            Self::Resolved(event) | Self::Redacted(event) => Some(event),
+        }
     }
 }
 
@@ -2700,12 +2653,12 @@ mod tests {
             },
         }));
         let outcome = resolved().try_resolve_event(redacted);
-        assert!(matches!(outcome, MaybeResolvedEvent::Redacted));
+        assert!(matches!(outcome, MaybeResolvedEvent::Redacted(_)));
 
-        // Another cache holding the old copy leaves it as it is.
+        // Another cache holding the old copy gets the redacted form.
         assert!(matches!(
             outcome.try_resolve_event(encrypted(json!({}))),
-            MaybeResolvedEvent::Redacted
+            MaybeResolvedEvent::Redacted(_)
         ));
     }
 

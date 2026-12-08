@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -369,7 +370,11 @@ impl ThreadEventCache {
         resolved_events: &[MaybeResolvedEvent],
     ) -> Result<bool> {
         let mut state = self.inner.state.write().await?;
-        let timeline_event_diffs = state.replace_in_memory_utds(resolved_events)?;
+        let current = state
+            .thread_linked_chunk()
+            .current_resolutions(&state.store, self.room_id(), resolved_events)
+            .await?;
+        let timeline_event_diffs = state.replace_in_memory_utds(&current)?;
 
         // Drain the updates to the store, events have already been updated
         // before calling this method.
@@ -377,7 +382,7 @@ impl ThreadEventCache {
 
         state
             .post_process_upserted_events(
-                resolved_events.iter().filter_map(|resolved_event| resolved_event.as_resolved()),
+                current.iter().filter_map(|resolved_event| resolved_event.as_resolved()),
                 // Read receipt events aren't encrypted, so we can't have
                 // decrypted a new one here. As a result, we don't have any new
                 // receipt events to post-process, so we can just pass `None`

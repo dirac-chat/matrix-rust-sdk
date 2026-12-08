@@ -30,7 +30,11 @@ use matrix_sdk_common::linked_chunk::{
 use tracing::{instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
-use super::super::redecryptor::MaybeResolvedEvent;
+use {
+    super::super::redecryptor::{MaybeResolvedEvent, is_redacted},
+    matrix_sdk_base::event_cache::store::EventCacheStoreLockGuard,
+    ruma::RoomId,
+};
 
 /// This type represents a linked chunk of events for a single room or thread.
 #[derive(Debug)]
@@ -474,7 +478,6 @@ impl EventLinkedChunk {
 
     /// Find an event in the event linked chunk by its event ID, and return its
     /// location.
-    #[cfg(feature = "e2e-encryption")]
     pub fn find_event(&self, event_id: &ruma::EventId) -> Option<(Position, Event)> {
         for (position, event) in self.revents() {
             if event.event_id() == Some(event_id) {
@@ -482,6 +485,32 @@ impl EventLinkedChunk {
             }
         }
         None
+    }
+
+    /// Changed for Dirac: check candidates against the destination and the
+    /// shared store while holding the cache state lock used for replacement.
+    /// A redaction can land after the initial room-wide resolution.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn current_resolutions(
+        &self,
+        store: &EventCacheStoreLockGuard,
+        room_id: &RoomId,
+        candidates: &[MaybeResolvedEvent],
+    ) -> super::super::Result<Vec<MaybeResolvedEvent>> {
+        let mut current = Vec::new();
+        for candidate in candidates {
+            let Some(id) = candidate.event_id() else { continue };
+            let Some((_, local)) = self.find_event(id) else { continue };
+            if is_redacted(&local) {
+                continue;
+            }
+            if let Some(redacted) = store.find_event(room_id, id).await?.filter(is_redacted) {
+                current.push(MaybeResolvedEvent::Redacted(redacted));
+            } else {
+                current.push(candidate.clone().try_resolve_event(local));
+            }
+        }
+        Ok(current)
     }
 
     /// Try to locate the events in the linked chunk corresponding to the given
@@ -492,8 +521,9 @@ impl EventLinkedChunk {
     pub fn replace_utds(&mut self, resolved_events: &[MaybeResolvedEvent]) -> bool {
         let mut replaced_some = false;
 
-        for resolved_event in
-            resolved_events.iter().filter_map(|resolved_event| resolved_event.as_resolved())
+        for resolved_event in resolved_events
+            .iter()
+            .filter_map(|resolved_event| resolved_event.as_cache_replacement())
         {
             let Some(event_id) = resolved_event.event_id() else {
                 // No event ID? Let's skip it.
@@ -501,9 +531,12 @@ impl EventLinkedChunk {
             };
 
             // The event should be in the linked chunk.
-            let Some((position, _)) = self.find_event(event_id) else {
+            let Some((position, current)) = self.find_event(event_id) else {
                 continue;
             };
+            if is_redacted(&current) {
+                continue;
+            }
 
             self.replace_event_at(position, resolved_event.clone())
                 .expect("position should be valid");
