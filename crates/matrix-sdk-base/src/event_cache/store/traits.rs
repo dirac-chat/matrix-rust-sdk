@@ -216,13 +216,10 @@ pub trait EventCacheStore: AsyncTraitDeps {
         event_type: Option<&str>,
         session_ids: &BTreeSet<String>,
     ) -> Result<Vec<Event>, Self::Error> {
-        let mut events = Vec::new();
-
-        for session_id in session_ids {
-            events.extend(self.get_room_events(room_id, event_type, Some(session_id)).await?);
-        }
-
-        Ok(events)
+        events_of_sessions_one_by_one(session_ids, |session_id| {
+            self.get_room_events(room_id, event_type, Some(session_id))
+        })
+        .await
     }
 
     /// Save an event, that might or might not be part of an existing linked
@@ -256,6 +253,40 @@ pub trait EventCacheStore: AsyncTraitDeps {
 
     /// Returns the size of the store in bytes, if known.
     async fn get_size(&self) -> Result<Option<usize>, Self::Error>;
+}
+
+/// Changed for Dirac: the events of each of `session_ids`, looked up one
+/// session at a time by `lookup`. A session whose lookup fails is left out,
+/// so that the others of its room are still found; only when every lookup
+/// fails is the last failure returned.
+pub(crate) async fn events_of_sessions_one_by_one<'a, E, F, Fut>(
+    session_ids: &'a BTreeSet<String>,
+    lookup: F,
+) -> Result<Vec<Event>, E>
+where
+    E: fmt::Debug,
+    F: Fn(&'a str) -> Fut,
+    Fut: Future<Output = Result<Vec<Event>, E>>,
+{
+    let mut events = Vec::new();
+    let mut answered = false;
+
+    for (index, session_id) in session_ids.iter().enumerate() {
+        match lookup(session_id).await {
+            Ok(of_session) => {
+                events.extend(of_session);
+                answered = true;
+            }
+            // Not kept across the next lookup: a store's error need not be
+            // sendable between threads.
+            Err(error) if !answered && index + 1 == session_ids.len() => return Err(error),
+            Err(error) => {
+                tracing::warn!(session_id, ?error, "Could not read the events of a session");
+            }
+        }
+    }
+
+    Ok(events)
 }
 
 #[repr(transparent)]
@@ -463,5 +494,40 @@ where
         // SAFETY: EraseEventCacheStoreError is repr(transparent) so T and
         // EraseEventCacheStoreError<T> have the same layout and ABI
         unsafe { Arc::from_raw(ptr_erased) }
+    }
+}
+
+/// Changed for Dirac.
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use matrix_sdk_test::async_test;
+    use ruma::room_id;
+
+    use super::events_of_sessions_one_by_one;
+    use crate::event_cache::store::integration_tests::make_encrypted_test_event;
+
+    /// A session whose events cannot be read leaves the others of its room
+    /// found; only when none can be read is the failure returned.
+    #[async_test]
+    async fn test_a_session_that_cannot_be_read_leaves_the_others() {
+        let room_id = room_id!("!r0:matrix.org");
+        let sessions = BTreeSet::from(["broken".to_owned(), "sound".to_owned()]);
+        let lookup = |session_id: &str| {
+            let found =
+                (session_id == "sound").then(|| make_encrypted_test_event(room_id, "sound"));
+            async move { found.map(|event| vec![event]).ok_or("unreadable") }
+        };
+
+        let events = events_of_sessions_one_by_one(&sessions, lookup).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind.session_id(), Some("sound"));
+
+        let only_broken = BTreeSet::from(["broken".to_owned()]);
+        assert_eq!(
+            events_of_sessions_one_by_one(&only_broken, lookup).await.unwrap_err(),
+            "unreadable"
+        );
     }
 }
