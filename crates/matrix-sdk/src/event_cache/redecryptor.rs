@@ -1015,6 +1015,26 @@ pub(super) static DECRYPTION_ATTEMPTS: std::sync::LazyLock<
     std::sync::Mutex<BTreeMap<OwnedEventId, usize>>,
 > = std::sync::LazyLock::new(Default::default);
 
+/// Changed for Dirac: how many explicit requests, as a timeline just built
+/// makes, are served between two rooms of a batch of received keys: enough
+/// that a room the user opens does not wait for the batch, few enough that
+/// many requests do not hold the batch back in turn.
+const REQUESTS_BETWEEN_ROOMS: usize = 2;
+
+/// Changed for Dirac: serves at most [`REQUESTS_BETWEEN_ROOMS`] of the
+/// explicit requests waiting, if any, without waiting for one.
+async fn serve_waiting_requests(
+    cache: &EventCacheInner,
+    requests: &mut std::pin::Pin<&mut UnboundedReceiverStream<DecryptionRetryRequest>>,
+) {
+    for _ in 0..REQUESTS_BETWEEN_ROOMS {
+        match requests.as_mut().next().now_or_never() {
+            Some(Some(request)) => cache.handle_decryption_request(request).await,
+            _ => break,
+        }
+    }
+}
+
 /// Changed for Dirac: the sessions of `keys` grouped by room, the rooms in
 /// the order in which their first key came.
 fn sessions_by_room<'a>(
@@ -1406,11 +1426,7 @@ impl Redecryptor {
                         for (room_id, session_ids) in &rooms {
                             // A room the user opens meanwhile asks for its
                             // own events: it does not wait for the others.
-                            while let Some(Some(request)) =
-                                decryption_request_stream.next().now_or_never()
-                            {
-                                cache.handle_decryption_request(request).await;
-                            }
+                            serve_waiting_requests(&cache, &mut decryption_request_stream).await;
 
                             let _ = cache
                                 .retry_decryption(room_id, session_ids)
@@ -1419,6 +1435,7 @@ impl Redecryptor {
                         }
 
                         for (room_id, session_ids) in &rooms {
+                            serve_waiting_requests(&cache, &mut decryption_request_stream).await;
                             let _ = cache.update_encryption_info(room_id, session_ids).await.inspect_err(|e|
                                 warn!(
                                     %room_id,
@@ -1435,6 +1452,7 @@ impl Redecryptor {
                         ));
 
                         for (room_id, session_ids) in &rooms {
+                            serve_waiting_requests(&cache, &mut decryption_request_stream).await;
                             let _ = cache.update_encryption_info(room_id, session_ids).await.inspect_err(|e|
                                 warn!(
                                     %room_id,
@@ -2992,6 +3010,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Changed for Dirac: between two rooms of a batch of keys only a few of
+    /// the waiting explicit requests are served, so that many of them do not
+    /// hold the batch back; the others stay in line for the next turn.
+    #[async_test]
+    async fn test_only_a_few_waiting_requests_are_served_between_rooms() {
+        let room_id = room_id!("!test:localhost");
+        let (_alice, bob, _matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let event_cache = bob.event_cache().unwrap();
+
+        const WAITING: usize = 5;
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        for _ in 0..WAITING {
+            sender
+                .send(DecryptionRetryRequest {
+                    room_id: room_id.to_owned(),
+                    utd_session_ids: BTreeSet::from(["session".to_owned()]),
+                    refresh_info_session_ids: BTreeSet::new(),
+                })
+                .unwrap();
+        }
+
+        let mut requests = std::pin::pin!(super::UnboundedReceiverStream::new(receiver));
+        let left = |requests: &mut std::pin::Pin<&mut super::UnboundedReceiverStream<_>>| {
+            let mut left = 0;
+            while let Some(Some(_)) = requests.as_mut().next().now_or_never() {
+                left += 1;
+            }
+            left
+        };
+
+        super::serve_waiting_requests(&event_cache.inner, &mut requests).await;
+        assert_eq!(left(&mut requests), WAITING - super::REQUESTS_BETWEEN_ROOMS);
+
+        // With none waiting it returns at once.
+        super::serve_waiting_requests(&event_cache.inner, &mut requests).await;
+        assert_eq!(left(&mut requests), 0);
     }
 
     #[async_test]
