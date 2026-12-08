@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -80,6 +81,9 @@ pub struct RoomUpdates {
     pub left: BTreeMap<OwnedRoomId, LeftRoomUpdate>,
     /// The rooms that the user has joined.
     pub joined: BTreeMap<OwnedRoomId, JoinedRoomUpdate>,
+    /// Counts of trailing timeline events added since the previous sync
+    /// position, keyed by joined room. An absent entry means unknown.
+    pub num_live: BTreeMap<OwnedRoomId, u64>,
     /// The rooms that the user has been invited to.
     pub invited: BTreeMap<OwnedRoomId, InvitedRoomUpdate>,
     /// The rooms that the user has knocked on.
@@ -414,6 +418,7 @@ mod tests {
                 knocked.insert(room_id_7.to_owned(), KnockedRoomUpdate::default());
                 knocked
             },
+            ..Default::default()
         };
 
         let mut iter = room_updates.iter_all_room_ids();

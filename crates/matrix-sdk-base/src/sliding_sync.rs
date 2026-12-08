@@ -256,6 +256,9 @@ impl BaseClient {
 
             match room_update {
                 RoomUpdateKind::Joined(joined_room_update) => {
+                    if let Some(count) = room_response.num_live {
+                        room_updates.num_live.insert(room_id.clone(), count.into());
+                    }
                     room_updates.joined.insert(room_id, joined_room_update);
                 }
                 RoomUpdateKind::Left(left_room_update) => {
@@ -444,6 +447,44 @@ mod tests {
         store::{RoomLoadSettings, StoreConfig},
         test_utils::logged_in_base_client,
     };
+
+    #[async_test]
+    async fn test_sliding_sync_preserves_live_timeline_event_count() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!live:e.uk");
+        for count in [Some(uint!(1)), Some(uint!(0)), None] {
+            let mut room = http::response::Room::new();
+            room.num_live = count;
+            room.timeline = ["$one", "$two"]
+                .into_iter()
+                .map(|event_id| {
+                    Raw::from_json_string(
+                        json!({
+                            "type": "m.room.message",
+                            "event_id": event_id,
+                            "sender": "@alice:e.uk",
+                            "origin_server_ts": 1,
+                            "content": { "msgtype": "m.text", "body": "Example" },
+                        })
+                        .to_string(),
+                    )
+                    .unwrap()
+                })
+                .collect();
+
+            let updates = client
+                .process_sliding_sync(
+                    &response_with_room(room_id, room),
+                    &RequestedRequiredStates::default(),
+                    &client.state_store_lock().lock().await,
+                )
+                .await
+                .unwrap();
+            let timeline = &updates.rooms.joined[room_id].timeline;
+            assert_eq!(timeline.events.len(), 2);
+            assert_eq!(updates.rooms.num_live.get(room_id).copied(), count.map(u64::from));
+        }
+    }
 
     #[async_test]
     async fn test_invited_state_without_update_emits_invited_room() {
