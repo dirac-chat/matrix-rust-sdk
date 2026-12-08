@@ -2843,6 +2843,382 @@ async fn test_restore_is_over_when_only_its_last_check_goes_unanswered() {
     }
 }
 
+/// Changed for Dirac: three rooms of a backup the client holds the key of,
+/// 5,050 room keys in all, as the homeserver lists them.
+async fn three_backed_up_rooms(client: &Client) -> Vec<(&'static RoomId, BackedUpSessions)> {
+    let first = room_id!("!a-first:morpheus.localhost");
+    let second = room_id!("!b-second:morpheus.localhost");
+    let third = room_id!("!c-third:morpheus.localhost");
+    vec![
+        (first, backup_sessions(client, first, 2_000).await),
+        (second, backup_sessions(client, second, 2_000).await),
+        (third, backup_sessions(client, third, 1_050).await),
+    ]
+}
+
+type BackedUpSessions = serde_json::Map<String, Value>;
+
+/// Changed for Dirac: the answer that lists `rooms` as a backup's room keys,
+/// in the order given.
+fn backup_answer(rooms: &[(&RoomId, BackedUpSessions)]) -> ResponseTemplate {
+    // Written by hand: a room may be listed twice.
+    let rooms: Vec<String> = rooms
+        .iter()
+        .map(|(room_id, sessions)| {
+            format!("{}:{}", json!(room_id), json!({ "sessions": sessions }))
+        })
+        .collect();
+    ResponseTemplate::new(200)
+        .set_body_raw(format!("{{\"rooms\":{{{}}}}}", rooms.join(",")), "application/json")
+}
+
+/// Changed for Dirac: serves `rooms` to one restore, which stops at its
+/// check after 25 batches, 5,000 room keys: the backup changed.
+async fn restore_that_stops_after_5000(
+    client: &Client,
+    server: &wiremock::MockServer,
+    rooms: &[(&RoomId, BackedUpSessions)],
+) {
+    let version_6 = |auth_data: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": auth_data,
+            "count": 1,
+            "etag": "1",
+            "version": "6"
+        }))
+    };
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(rooms))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(version_6(auth_data_6()))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(version_6(
+            json!({ "public_key": "hdx5rSn94rBuvJI5cwnhKAVmFyZgfJjk7vwEBD6mIHc", "signatures": { "@other:localhost": {} } }),
+        ))
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    let stopped =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
+    assert_matches!(stopped, Err(RestoreError::Changed));
+}
+
+/// Changed for Dirac: gives the room key `at` of `sessions` the data of
+/// another one: an entry nobody can turn into its session, which fails a
+/// restore that reads it and changes nothing for one that passes it over.
+fn make_unreadable(sessions: &mut BackedUpSessions, at: usize) {
+    let other = sessions.values().nth(at + 1).unwrap().clone();
+    *sessions.values_mut().nth(at).unwrap() = other;
+}
+
+/// Changed for Dirac: what an interrupted restore recorded of its progress,
+/// rewritten by `change`.
+async fn change_restore_progress(client: &Client, change: impl FnOnce(&mut Value)) {
+    const RESTORE_PROGRESS: &str = "dirac.restore_progress";
+    let olm_machine = client.olm_machine_for_testing().await;
+    let store = olm_machine.as_ref().unwrap().store();
+    let record = store.get_custom_value(RESTORE_PROGRESS).await.unwrap().unwrap();
+    let mut record: Value = serde_json::from_slice(&record).unwrap();
+    change(&mut record);
+    store.set_custom_value(RESTORE_PROGRESS, serde_json::to_vec(&record).unwrap()).await.unwrap();
+}
+
+/// Changed for Dirac: a restore that stopped before its end goes on where it
+/// was: the room keys it stored are not read again, those of the rooms it
+/// went through and those of the room it was in, the next run of the same
+/// backup counts them as on this device, and a restore that ends leaves
+/// nothing for the next one to pass over.
+#[async_test]
+async fn test_a_restore_that_stopped_goes_on_where_it_was() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let rooms = three_backed_up_rooms(&client).await;
+
+    // The first run stores the first two rooms and 1,000 room keys of the
+    // third.
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+
+    // The next run is served two entries nobody can read where the first
+    // one stored: in a room it went through and in the room it was in.
+    // Passed over unread, they fail nothing.
+    let mut changed = rooms.clone();
+    make_unreadable(&mut changed[0].1, 7);
+    make_unreadable(&mut changed[2].1, 7);
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&changed))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    let seen = std::sync::Mutex::new(Vec::new());
+    let resumed = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |done, total| {
+            seen.lock().unwrap().push((done, total))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_050,
+            imported: 50,
+            skipped: 5_000,
+            failed: 0
+        }
+    );
+    // Its progress starts where the first run stopped, not at the beginning.
+    let seen = seen.into_inner().unwrap();
+    let first = seen.iter().map(|(done, _)| *done).find(|done| *done > 0).unwrap();
+    assert!(first >= 5_000, "the progress went on at {first}");
+
+    // Over, nothing is passed over any more: both unreadable entries are
+    // read.
+    let again = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_050,
+            imported: 0,
+            skipped: 5_048,
+            failed: 2
+        }
+    );
+}
+
+/// Changed for Dirac: a restore that stopped long ago does not go on where
+/// it was: the backup is read from its start, so that what was added to the
+/// rooms it went through since is taken in. Nor does one of another backup
+/// or made with another key.
+#[async_test]
+async fn test_a_restore_that_stopped_long_ago_starts_again() {
+    let hours = |hours: u64| hours * 60 * 60 * 1000;
+    let changes: [(&str, Box<dyn Fn(&mut Value)>); 4] = [
+        (
+            "a day old",
+            Box::new(move |record| {
+                record["started"] = (record["started"].as_u64().unwrap() - hours(25)).into();
+            }),
+        ),
+        (
+            "from a clock ahead of this one",
+            Box::new(move |record| {
+                record["started"] = (record["started"].as_u64().unwrap() + hours(1)).into();
+            }),
+        ),
+        ("of another version", Box::new(|record| record["version"] = "5".into())),
+        ("of another key", Box::new(|record| record["public_key"] = "other".into())),
+    ];
+    for (what, change) in changes {
+        let (client, server) = client_holding_the_backup_key().await;
+        let rooms = three_backed_up_rooms(&client).await;
+        restore_that_stops_after_5000(&client, &server, &rooms).await;
+        change_restore_progress(&client, change).await;
+
+        // An entry where the first run stored that nobody can read: this
+        // time it is read.
+        let mut changed = rooms.clone();
+        make_unreadable(&mut changed[0].1, 7);
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/keys$"))
+            .respond_with(backup_answer(&changed))
+            .mount(&server)
+            .await;
+        mock_version_6(&server, auth_data_6()).await;
+        let restored = client
+            .encryption()
+            .backups()
+            .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            restored,
+            BackupRestore {
+                version: "6".to_owned(),
+                total: 5_050,
+                imported: 50,
+                skipped: 4_999,
+                failed: 1
+            },
+            "after a record {what}"
+        );
+    }
+}
+
+/// Changed for Dirac: an answer that lists a room a second time has the
+/// second listing read, whatever an earlier run stored of the room: only
+/// what that run went through is passed over.
+#[async_test]
+async fn test_a_room_listed_twice_is_read_the_second_time() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let rooms = three_backed_up_rooms(&client).await;
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+
+    // The next answer lists the first room again at its end, with room keys
+    // the first run never saw.
+    let more = backup_sessions(&client, rooms[0].0, 30).await;
+    let mut listed_twice = rooms.clone();
+    listed_twice.push((rooms[0].0, more));
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&listed_twice))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    let resumed = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_080,
+            imported: 80,
+            skipped: 5_000,
+            failed: 0
+        }
+    );
+}
+
+/// Changed for Dirac: a room a restore stored to the end before it stopped
+/// is read again when it goes on if the homeserver lists another number of
+/// its room keys now: one added since is taken in by the restore.
+#[async_test]
+async fn test_a_restore_that_goes_on_reads_a_stored_room_that_changed() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let rooms = three_backed_up_rooms(&client).await;
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+
+    let mut grown = rooms.clone();
+    let added = backup_sessions(&client, grown[0].0, 20).await;
+    grown[0].1.extend(added.clone());
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&grown))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    let resumed = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_070,
+            imported: 70,
+            skipped: 5_000,
+            failed: 0
+        }
+    );
+    let olm = client.olm_machine_for_testing().await;
+    let store = olm.as_ref().unwrap().store();
+    for session_id in added.keys() {
+        assert!(store.get_inbound_group_session(rooms[0].0, session_id).await.unwrap().is_some());
+    }
+}
+
+/// Changed for Dirac: a room one of whose room keys failed is not recorded as
+/// stored: a restore that goes on reads it again, and counts the failure
+/// again, instead of passing it over as if it were whole.
+#[async_test]
+async fn test_a_room_with_a_failed_key_is_read_again() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let mut rooms = three_backed_up_rooms(&client).await;
+    make_unreadable(&mut rooms[0].1, 7);
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&rooms))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    let resumed = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_050,
+            imported: 50,
+            skipped: 4_999,
+            failed: 1
+        }
+    );
+}
+
+/// Changed for Dirac: room keys added to the room a restore was in when it
+/// stopped are read when it goes on, among those it stored, in whatever
+/// order the homeserver lists the rooms then.
+#[async_test]
+async fn test_a_restore_that_goes_on_reads_what_is_new_in_its_room() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let rooms = three_backed_up_rooms(&client).await;
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+
+    // The room the first run was in comes first now, with 40 more room keys
+    // among those it had, and a fourth room after it.
+    let fourth = room_id!("!d-fourth:morpheus.localhost");
+    let mut third = rooms[2].clone();
+    third.1.extend(backup_sessions(&client, third.0, 40).await);
+    let reordered = vec![
+        third,
+        (fourth, backup_sessions(&client, fourth, 25).await),
+        rooms[0].clone(),
+        rooms[1].clone(),
+    ];
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&reordered))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    let resumed = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        resumed,
+        BackupRestore {
+            version: "6".to_owned(),
+            total: 5_115,
+            imported: 115,
+            skipped: 5_000,
+            failed: 0
+        }
+    );
+}
+
 /// Changed for Dirac: the rechecks of a trusted restore look at this device's
 /// trust in the signer again: a backup whose only signer loses it while the
 /// keys are stored stops the restore.
