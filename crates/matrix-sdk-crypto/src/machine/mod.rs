@@ -3569,6 +3569,49 @@ impl OlmMachine {
         self.mark_users_as_outdated(std::iter::once(self.user_id())).await
     }
 
+    /// Changed for Dirac: forgets the device `device_id` of `user_id` as
+    /// stored, when the homeserver now serves it under another Ed25519 key
+    /// (`served_ed25519`): the stored device refuses that key for good, as a
+    /// device signed out and signed in again under the same ID, with no answer
+    /// in between that left it out, is never taken in. The user asks for it
+    /// (to verify the device as it is now); the device is flagged for the next
+    /// `/keys/query` request, whose answer takes it in as a new device, with
+    /// no local trust: whatever verified the old keys does not carry over.
+    /// This device is never forgotten. Returns whether the device was
+    /// forgotten: not when it is stored with that very key, or not at all.
+    pub async fn forget_device_with_changed_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        served_ed25519: Ed25519PublicKey,
+    ) -> StoreResult<bool> {
+        if user_id == self.user_id() && device_id == self.device_id() {
+            return Ok(false);
+        }
+        let store = self.store();
+        {
+            // No `/keys/query` answer is written between the read and the
+            // removal, see `CryptoStoreWrapper::lock_identity_writes()`.
+            let wrapper = store.crypto_store();
+            let _writes = wrapper.lock_identity_writes().await;
+            let Some(device) = wrapper.get_device(user_id, device_id).await? else {
+                return Ok(false);
+            };
+            if device.ed25519_key() == Some(served_ed25519) {
+                return Ok(false);
+            }
+            device.mark_as_deleted();
+            store
+                .save_changes(Changes {
+                    devices: DeviceChanges { deleted: vec![device], ..Default::default() },
+                    ..Default::default()
+                })
+                .await?;
+        }
+        self.mark_users_as_outdated(std::iter::once(user_id)).await?;
+        Ok(true)
+    }
+
     /// Changed for Dirac: flag the users' keys for a `/keys/query` request,
     /// also if a response to a request sent before is processed after this.
     async fn mark_users_as_outdated(

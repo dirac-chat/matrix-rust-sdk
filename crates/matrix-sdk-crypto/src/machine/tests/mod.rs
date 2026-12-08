@@ -2832,3 +2832,79 @@ async fn test_sender_found_later_keeps_an_index_stored_meanwhile() {
     assert_eq!(stored.first_known_index(), 0, "the earlier index stays");
     assert!(stored.sender_data.compare_trust_level(&SenderData::unknown()).is_gt());
 }
+
+/// Changed for Dirac: a device signed out and signed in again under the same
+/// ID, whose new key the stored device refuses, is forgotten when asked, and
+/// the next answer takes it in as a new device with no local trust; a device
+/// stored with the key served, and this device, are not forgotten.
+#[async_test]
+async fn test_a_device_whose_key_changed_is_forgotten_when_asked() {
+    let alice = OlmMachine::new(alice_id(), alice_device_id()).await;
+    let bob = user_id();
+    let device_id = device_id!("BOBPHONE");
+    let old = DeviceData::from_account(&Account::with_device_id(bob, device_id));
+    let new = DeviceData::from_account(&Account::with_device_id(bob, device_id));
+    let new_key = new.ed25519_key().unwrap();
+    assert_ne!(old.ed25519_key(), Some(new_key));
+    let serve = |device: &DeviceData| {
+        let response: KeysQueryResponse = ruma_response_from_json(&json!({
+            "device_keys": { bob: { device_id: device.as_device_keys() } },
+        }));
+        response
+    };
+    let answer = |device: &DeviceData| {
+        let response = serve(device);
+        let alice = &alice;
+        async move {
+            let (request_id, _) = alice.query_keys_for_users([bob]);
+            alice.mark_request_as_sent(&request_id, &response).await.unwrap();
+        }
+    };
+    let stored_key = || async {
+        alice
+            .get_device(bob, device_id, None)
+            .await
+            .unwrap()
+            .and_then(|device| device.ed25519_key())
+    };
+
+    answer(&old).await;
+    alice
+        .get_device(bob, device_id, None)
+        .await
+        .unwrap()
+        .unwrap()
+        .set_local_trust(LocalTrust::Verified)
+        .await
+        .unwrap();
+    answer(&new).await;
+    assert_eq!(stored_key().await, old.ed25519_key(), "the changed key is refused");
+
+    let old_key = old.ed25519_key().unwrap();
+    assert!(
+        !alice.forget_device_with_changed_keys(bob, device_id, old_key).await.unwrap(),
+        "a device stored with the key served stays"
+    );
+    assert!(alice.forget_device_with_changed_keys(bob, device_id, new_key).await.unwrap());
+    assert_eq!(stored_key().await, None, "forgotten");
+    assert!(!alice.forget_device_with_changed_keys(bob, device_id, new_key).await.unwrap());
+    let asked = alice.outgoing_requests().await.unwrap().into_iter().any(|request| {
+        matches!(request.request(), AnyOutgoingRequest::KeysQuery(query)
+            if query.device_keys.contains_key(bob))
+    });
+    assert!(asked, "its keys are asked for again");
+
+    answer(&new).await;
+    assert_eq!(stored_key().await, Some(new_key), "taken in as a new device");
+    let device = alice.get_device(bob, device_id, None).await.unwrap().unwrap();
+    assert_eq!(device.local_trust_state(), LocalTrust::Unset, "no trust carries over");
+
+    let own = alice.identity_keys().ed25519;
+    assert!(
+        !alice
+            .forget_device_with_changed_keys(alice.user_id(), alice.device_id(), own)
+            .await
+            .unwrap()
+    );
+    assert!(alice.get_device(alice.user_id(), alice.device_id(), None).await.unwrap().is_some());
+}

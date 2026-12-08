@@ -2529,6 +2529,19 @@ impl Encryption {
             .map(move |updates| DeviceUpdates::new(client.to_owned(), updates)))
     }
 
+    /// Changed for Dirac: see
+    /// `matrix_sdk_base::crypto::OlmMachine::forget_device_with_changed_keys()`.
+    pub async fn forget_device_with_changed_keys(
+        &self,
+        user_id: &UserId,
+        device_id: &DeviceId,
+        served_ed25519: vodozemac::Ed25519PublicKey,
+    ) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm.forget_device_with_changed_keys(user_id, device_id, served_ed25519).await?)
+    }
+
     /// Changed for Dirac: a stream of how many `/keys/query` answers that
     /// served the account's own keys were taken in, whether they changed
     /// anything or not. Its first item is the count when it is created.
