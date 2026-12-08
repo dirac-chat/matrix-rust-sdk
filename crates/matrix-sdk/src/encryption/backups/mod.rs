@@ -906,6 +906,17 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
+        self.download_room_key_with_config(room_id, session_id, None).await
+    }
+
+    /// Changed for Dirac: the automatic lookup dispatcher owns retries and
+    /// cooldowns. Manual lookups continue to use the client's request policy.
+    pub(super) async fn download_room_key_with_config(
+        &self,
+        room_id: &RoomId,
+        session_id: &str,
+        config: Option<crate::config::RequestConfig>,
+    ) -> Result<bool, Error> {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
@@ -918,7 +929,11 @@ impl Backups {
                     room_id.to_owned(),
                     session_id.to_owned(),
                 );
-                let response = self.client.send(request).await?;
+                let mut send = self.client.send(request);
+                if let Some(config) = config {
+                    send = send.with_request_config(config);
+                }
+                let response = send.await?;
 
                 // Transform response to standard format (map of room ID -> room
                 // key).

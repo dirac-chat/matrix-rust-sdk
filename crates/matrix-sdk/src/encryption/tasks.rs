@@ -43,9 +43,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument, trace, warn};
 
 use crate::{
-    Client, Room,
+    Client, Error, Room,
     client::WeakClient,
+    config::RequestConfig,
     encryption::backups::UploadState,
+    error::RetryKind,
     executor::{JoinError, JoinHandle, spawn},
     room::shared_room_history,
 };
@@ -291,7 +293,13 @@ impl BackupDownloadTask {
             // Even a fast server gets at most ten automatic requests a second.
             next_start = Instant::now() + Duration::from_millis(100);
             lookups.record(key.clone(), BackupLookupState::Running);
-            let result = client.encryption().backups().download_room_key(&key.0, &key.1).await;
+            let config =
+                RequestConfig::new().timeout(Duration::from_secs(15)).no_replay().uncached();
+            let result = client
+                .encryption()
+                .backups()
+                .download_room_key_with_config(&key.0, &key.1, Some(config))
+                .await;
             let outcome = match &result {
                 Ok(true) => BackupLookupState::Found,
                 Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
@@ -301,12 +309,23 @@ impl BackupDownloadTask {
             };
             lookups.record(key.clone(), outcome);
 
+            let cooldown = result.as_ref().err().and_then(lookup_cooldown);
+            if let Some(delay) = cooldown {
+                let Some(until) = Instant::now().checked_add(delay) else {
+                    drop(client);
+                    closed.cancelled().await;
+                    return;
+                };
+                next_start = next_start.max(until);
+            }
+
             let index = stored_index(&client, &key).await;
             if queue.finish_if_covered(&key, index) {
                 failures.remove(std::iter::once(&key));
             } else if matches!(result, Ok(false)) {
                 queue.remove(&key);
-            } else if matches!(outcome, BackupLookupState::Found | BackupLookupState::NotFound)
+            } else if (cooldown.is_some()
+                || matches!(outcome, BackupLookupState::Found | BackupLookupState::NotFound))
                 && queue.retry(&key)
             {
                 continue;
@@ -315,6 +334,23 @@ impl BackupDownloadTask {
                 queue.remove(&key);
             }
         }
+    }
+}
+
+/// A slow or unreachable server should see this delay for all automatic
+/// lookups, including work queued while the failing request was in flight.
+fn lookup_cooldown(error: &Error) -> Option<Duration> {
+    let Error::Http(error) = error else {
+        return None;
+    };
+    const DEFAULT_COOLDOWN: Duration = Duration::from_secs(2);
+    match error.retry_kind() {
+        RetryKind::NetworkFailure => Some(DEFAULT_COOLDOWN),
+        RetryKind::Transient { retry_after } => Some(retry_after.unwrap_or(DEFAULT_COOLDOWN)),
+        RetryKind::Permanent => error.as_client_api_error().and_then(|response| {
+            let code = response.status_code;
+            (code.as_u16() == 429 || code.is_server_error()).then_some(DEFAULT_COOLDOWN)
+        }),
     }
 }
 

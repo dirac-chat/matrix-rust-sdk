@@ -1522,12 +1522,12 @@ async fn test_enable_from_secret_storage_and_download_after_utd_from_old_message
 #[async_test]
 async fn test_automatic_backup_lookups_queue_while_one_request_is_held() -> TestResult {
     let (_client, server, room) = automatic_backup_client().await?;
-    let endpoint = "/_matrix/client/r0/room_keys/keys/";
-    let first = fixture_backup_event(room.room_id(), 1).await?;
-    let next = fixture_backup_event(room.room_id(), 2).await?;
+
+    let first = fixture_backup_event(room.room_id(), 1, false).await?;
+    let next = fixture_backup_event(room.room_id(), 2, false).await?;
 
     Mock::given(method("GET"))
-        .and(path_regex(format!("^{endpoint}")))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
         .respond_with(
             ResponseTemplate::new(404)
                 .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No key" }))
@@ -1537,19 +1537,10 @@ async fn test_automatic_backup_lookups_queue_while_one_request_is_held() -> Test
         .mount(&server)
         .await;
 
-    let started = || async {
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .filter(|request| request.url.path().starts_with(endpoint))
-            .count()
-    };
     room.decrypt_event(&first, None).await?;
     timeout(
         async {
-            while started().await == 0 {
+            while scoped_backup_requests(&server).await == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         },
@@ -1559,11 +1550,15 @@ async fn test_automatic_backup_lookups_queue_while_one_request_is_held() -> Test
     room.decrypt_event(&next, None).await?;
 
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(started().await, 1, "the second lookup waits for the held first one");
+    assert_eq!(
+        scoped_backup_requests(&server).await,
+        1,
+        "the second lookup waits for the held first one"
+    );
 
     timeout(
         async {
-            while started().await < 2 {
+            while scoped_backup_requests(&server).await < 2 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         },
@@ -1571,6 +1566,98 @@ async fn test_automatic_backup_lookups_queue_while_one_request_is_held() -> Test
     )
     .await?;
     Ok(())
+}
+
+/// Changed for Dirac: a server cooldown covers other sessions and a
+/// recent row survives a temporary failure without another decryption.
+#[async_test]
+async fn test_automatic_backup_lookups_share_rate_limit_and_retry_transient_error() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    let first = fixture_backup_event(room.room_id(), 1, true).await?;
+    let next = fixture_backup_event(room.room_id(), 2, false).await?;
+    let first_session = backup_event_session(&first);
+    let first_path = format!(
+        "{SCOPED_BACKUP_ENDPOINT}{}/{}",
+        room.room_id(),
+        first_session.replace("/", "%2F"),
+    );
+
+    Mock::given(method("GET"))
+        .and(path(&first_path))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "1")
+                .set_body_json(json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "Slow down" })),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(&first_path))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN", "error": "No backup access",
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    room.decrypt_event(&first, None).await?;
+    timeout(
+        async {
+            while client
+                .encryption()
+                .backups()
+                .room_key_lookup_state(room.room_id(), &first_session)
+                != Some(matrix_sdk::encryption::backups::BackupLookupState::Failed)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+
+    room.decrypt_event(&next, None).await?;
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(scoped_backup_requests(&server).await, 1, "other sessions respect the cooldown");
+
+    timeout(
+        async {
+            while scoped_backup_requests(&server).await < 4 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(9),
+    )
+    .await?;
+    server.verify().await;
+    Ok(())
+}
+
+const SCOPED_BACKUP_ENDPOINT: &str = "/_matrix/client/r0/room_keys/keys/";
+
+async fn scoped_backup_requests(server: &wiremock::MockServer) -> usize {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().starts_with(SCOPED_BACKUP_ENDPOINT))
+        .count()
+}
+
+fn backup_event_session(
+    event: &ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>,
+) -> String {
+    event.get_field::<Value>("content").unwrap().unwrap()["session_id"].as_str().unwrap().to_owned()
 }
 
 async fn automatic_backup_client() -> Result<(Client, wiremock::MockServer, matrix_sdk::Room)> {
@@ -1598,6 +1685,7 @@ async fn automatic_backup_client() -> Result<(Client, wiremock::MockServer, matr
 async fn fixture_backup_event(
     room_id: &RoomId,
     index: u32,
+    recent: bool,
 ) -> Result<ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>> {
     let session = OutboundGroupSession::new(
         owned_device_id!("SENDER"),
@@ -1619,7 +1707,7 @@ async fn fixture_backup_event(
         "type": "m.room.encrypted",
         "event_id": format!("$backup-fixture-{index}"),
         "sender": "@sender:localhost",
-        "origin_server_ts": 1,
+        "origin_server_ts": if recent { u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0) } else { 1 },
         "content": content,
     }))?)
 }
