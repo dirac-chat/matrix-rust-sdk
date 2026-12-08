@@ -896,6 +896,56 @@ mod test {
     use super::*;
     use crate::test_utils::logged_in_client;
 
+    #[test]
+    fn history_cannot_take_the_reserved_capacity_for_recent_messages() {
+        let queue = LookupQueue::default();
+        let room_id = room_id!("!backup-fixture:localhost");
+        for index in 0..LookupQueue::CAPACITY {
+            queue.enqueue(
+                (room_id.to_owned(), format!("history-{index}")),
+                KeyCoverage { index: 0, recent: false },
+            );
+        }
+        let recent = (room_id.to_owned(), "recent".to_owned());
+        queue.enqueue(recent.clone(), KeyCoverage { index: 0, recent: true });
+
+        assert_eq!(queue.pending.lock().unwrap().len(), LookupQueue::HISTORY_LIMIT + 1);
+        let now = Instant::now() + Duration::from_secs(1);
+        assert_eq!(queue.next(now, true).unwrap().0, recent);
+        assert_ne!(queue.next(now, false).unwrap().0, recent);
+    }
+
+    #[test]
+    fn an_uncovered_historical_index_does_not_extend_a_recent_retry() {
+        let queue = LookupQueue::default();
+        let key = (room_id!("!backup-fixture:localhost").to_owned(), "session".to_owned());
+        queue.enqueue(key.clone(), KeyCoverage { index: 0, recent: false });
+        queue.enqueue(key.clone(), KeyCoverage { index: 1, recent: true });
+
+        assert!(matches!(queue.uncovered(&key, None), Some(LookupKind::Recent)));
+        assert!(matches!(queue.uncovered(&key, Some(1)), Some(LookupKind::History)));
+        assert!(!queue.retry(&key), "index 1 covers the only recent demand");
+    }
+
+    #[test]
+    fn failed_history_lookups_leave_bounded_backoff() {
+        let mut failures = LookupFailures::new();
+        let room_id = room_id!("!backup-fixture:localhost");
+        for index in 0..=LookupQueue::CAPACITY {
+            failures.insert((room_id.to_owned(), index.to_string()), LookupKind::History);
+        }
+        assert_eq!(failures.entries.len(), LookupQueue::CAPACITY);
+        assert!(
+            !failures
+                .backoff
+                .contains(&((room_id.to_owned(), "0".to_owned()), LookupKind::History))
+        );
+        assert!(failures.backoff.contains(&(
+            (room_id.to_owned(), LookupQueue::CAPACITY.to_string()),
+            LookupKind::History,
+        )));
+    }
+
     // An event can trigger a lookup again when the backup becomes enabled.
     #[async_test]
     async fn test_disabled_backup_does_not_back_off_room_key() {

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,29 +13,191 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::io::Write;
+use std::{io::Write, sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
+use futures_util::StreamExt;
 use matrix_sdk::{
     assert_next_matches_with_timeout,
     cross_process_lock::CrossProcessLockConfig,
+    encryption::{BackupDownloadStrategy, EncryptionSettings},
     linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
     store::StoreConfig,
     test_utils::mocks::MatrixMockServer,
+    timeout::timeout,
 };
-use matrix_sdk_base::event_cache::store::{EventCacheStore, MemoryStore};
-use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
-use matrix_sdk_ui::timeline::RoomExt;
+use matrix_sdk_base::{
+    crypto::{
+        olm::{InboundGroupSession, OutboundGroupSession, SenderData},
+        types::EventEncryptionAlgorithm,
+        vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey, olm::IdentityKeys,
+        },
+    },
+    event_cache::store::{EventCacheStore, MemoryStore},
+};
+use matrix_sdk_test::{
+    JoinedRoomBuilder, TestResult, User, async_test, event_factory::EventFactory,
+};
+use matrix_sdk_ui::timeline::{RoomExt, TimelineEventShieldState, TimelineEventShieldStateCode};
 use ruma::{
-    event_id,
-    events::room::encrypted::{
-        EncryptedEventScheme, MegolmV1AesSha2ContentInit, RoomEncryptedEventContent,
+    MilliSecondsSinceUnixEpoch, device_id, event_id,
+    events::{
+        AnySyncTimelineEvent,
+        room::encrypted::{
+            EncryptedEventScheme, MegolmV1AesSha2ContentInit, RoomEncryptedEventContent,
+        },
     },
     room_id,
+    serde::Raw,
+    user_id,
 };
+use serde_json::json;
 use stream_assert::assert_pending;
 use tempfile::NamedTempFile;
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{method, path_regex},
+};
+
+/// A successful scoped response can start later than the message on screen.
+/// The earlier copy replaces that same open row and keeps the backup shield.
+#[async_test]
+async fn test_live_timeline_retries_an_insufficient_backup_key_and_keeps_its_shield() -> TestResult
+{
+    let room_id = room_id!("!backup-fixture:localhost");
+    let event_id = event_id!("$earlier-message");
+    let sender_id = user_id!("@sender:localhost");
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+                ..Default::default()
+            })
+        })
+        .build()
+        .await;
+    server.mock_add_room_keys_version().ok().expect(1).mount().await;
+    let backups = client.encryption().backups();
+    backups.create().await?;
+    let public_backup_key = backups.decryption_key().await?.unwrap().megolm_v1_public_key();
+
+    let sender = IdentityKeys {
+        ed25519: Ed25519SecretKey::new().public_key(),
+        curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+    };
+    let outbound = OutboundGroupSession::new(
+        device_id!("SENDER").to_owned(),
+        Arc::new(sender),
+        room_id,
+        matrix_sdk_base::crypto::EncryptionSettings::default(),
+    )?;
+    let inbound = |key| {
+        InboundGroupSession::new(
+            outbound.sender_key(),
+            sender.ed25519,
+            room_id,
+            &key,
+            SenderData::unknown(),
+            None,
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+    };
+    let covering = inbound(outbound.session_key().await)?;
+    let content = outbound
+        .encrypt(
+            "m.room.message",
+            &serde_json::from_value(json!({"msgtype":"m.text","body":"Earlier message"}))?,
+        )
+        .await
+        .content;
+    let insufficient = inbound(outbound.session_key().await)?;
+    assert_eq!(covering.first_known_index(), 0);
+    assert_eq!(insufficient.first_known_index(), 1);
+    let lookup_path = "/room_keys/keys/[^/]+/[^/]+$";
+    Mock::given(method("GET"))
+        .and(path_regex(lookup_path))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(public_backup_key.encrypt(insufficient).await?),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(lookup_path))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(public_backup_key.encrypt(covering).await?),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_state_event(
+                EventFactory::new().room(room_id).sender(sender_id).room_encryption(),
+            ),
+        )
+        .await;
+    let timeline = room.timeline().await?;
+    let (_, mut updates) = timeline.subscribe().await;
+    let event: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
+        "type":"m.room.encrypted", "event_id":event_id, "sender":sender_id,
+        "origin_server_ts":MilliSecondsSinceUnixEpoch::now(), "content":content,
+    }))?;
+    server.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(event)).await;
+
+    timeout(
+        async {
+            let mut saw_unreadable = false;
+            while let Some(batch) = updates.next().await {
+                for diff in &batch {
+                    let item = match diff {
+                        VectorDiff::PushBack { value }
+                        | VectorDiff::PushFront { value }
+                        | VectorDiff::Set { value, .. }
+                        | VectorDiff::Insert { value, .. } => value,
+                        _ => continue,
+                    };
+                    let Some(event) =
+                        item.as_event().filter(|event| event.event_id() == Some(event_id))
+                    else {
+                        continue;
+                    };
+                    if event.content().is_unable_to_decrypt() {
+                        saw_unreadable = true;
+                    }
+                    if let Some(message) = event.content().as_message() {
+                        assert!(saw_unreadable, "the original row appeared before key recovery");
+                        assert_matches!(diff, VectorDiff::Set { .. });
+                        assert_eq!(message.body(), "Earlier message");
+                        assert_eq!(
+                            event.get_shield(false),
+                            TimelineEventShieldState::Grey {
+                                code: TimelineEventShieldStateCode::AuthenticityNotGuaranteed,
+                            }
+                        );
+                        return;
+                    }
+                }
+            }
+            panic!("the open timeline ended before the earlier message could be read");
+        },
+        Duration::from_secs(8),
+    )
+    .await?;
+    server.verify().await;
+    Ok(())
+}
 
 /// The event cache can store Unable To Decrypt event
 /// ([`TimelineEventKind::UnableToDecrypt`]). If such event is part of the
