@@ -1360,10 +1360,13 @@ impl CryptoStore for SqliteCryptoStore {
                         Some(pickle.sender_data.to_type() as u8),
                     )?;
                     // Changed for Dirac: the session ID is held by a session of
-                    // another room. A key received directly takes the place of
-                    // one that only came from an import, which anyone who can
-                    // write to a backup could have put under any room.
-                    if !written && !pickle.imported {
+                    // another room. One that only came from an import, which
+                    // anyone who can write to a backup could have put under
+                    // any room, gives its place to a key received directly,
+                    // and to a later import: that a backup corrected the
+                    // room, and not only whoever imported first, decides. A
+                    // key received directly is never displaced by an import.
+                    if !written {
                         let held = txn.inbound_group_session_data(session_id)?;
                         let held_imported = held
                             .and_then(|held| {
@@ -2256,6 +2259,75 @@ mod tests {
         let other =
             store.get_inbound_group_session(room_id!("!elsewhere:localhost"), &session_id).await;
         assert!(other.unwrap().is_none());
+    }
+
+    /// Changed for Dirac: an imported session filed under another room gives
+    /// its place to a later import of the session for its own room, as a
+    /// corrected backup brings it; a session received directly does not.
+    #[async_test]
+    async fn test_import_takes_the_place_of_an_import_of_another_room() {
+        use matrix_sdk_crypto::{
+            olm::{InboundGroupSession, SenderData},
+            store::types::Changes,
+            types::EventEncryptionAlgorithm,
+        };
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        let real_room = room_id!("!real:localhost");
+        let elsewhere = room_id!("!elsewhere:localhost");
+        let outbound = GroupSession::new(SessionConfig::version_1());
+        let direct = InboundGroupSession::new(
+            Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+            Ed25519SecretKey::new().public_key(),
+            real_room,
+            &outbound.session_key(),
+            SenderData::unknown(),
+            None,
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+        .unwrap();
+        let session_id = direct.session_id().to_owned();
+        let imported_in =
+            |room: &ruma::RoomId, mut export: matrix_sdk_crypto::olm::ExportedRoomKey| {
+                export.room_id = room.to_owned();
+                InboundGroupSession::from_export(&export).unwrap()
+            };
+        let save = |store: &SqliteCryptoStore, session: InboundGroupSession| {
+            let store = store.clone();
+            async move {
+                store
+                    .save_changes(Changes {
+                        inbound_group_sessions: vec![session],
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // An import under another room, then the corrected one.
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        save(&store, imported_in(elsewhere, direct.export().await)).await;
+        save(&store, imported_in(real_room, direct.export().await)).await;
+        let stored = store.get_inbound_group_session(real_room, &session_id).await.unwrap();
+        assert!(stored.expect("the corrected import is stored in its room").has_been_imported());
+        assert!(store.get_inbound_group_session(elsewhere, &session_id).await.unwrap().is_none());
+
+        // A session received directly stays where it is.
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        let export = direct.export().await;
+        save(&store, direct).await;
+        save(&store, imported_in(elsewhere, export)).await;
+        let stored = store.get_inbound_group_session(real_room, &session_id).await.unwrap();
+        assert!(!stored.expect("the direct session stays").has_been_imported());
+        assert!(store.get_inbound_group_session(elsewhere, &session_id).await.unwrap().is_none());
     }
 
     #[async_test]
