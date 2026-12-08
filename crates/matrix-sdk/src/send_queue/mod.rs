@@ -1290,16 +1290,6 @@ impl RoomSendQueue {
                         }
 
                         SentRequestKey::Redaction { event_id, redacts, reason } => {
-                            send_update(
-                                &global_update_sender,
-                                &update_sender,
-                                room_id,
-                                RoomSendQueueUpdate::SentEvent {
-                                    transaction_id: txn_id,
-                                    event_id: event_id.clone(),
-                                },
-                            );
-
                             // The redaction event has been sent to the server
                             // and the server has received it. It's safe to
                             // cache the event now to avoid any inconsistencies
@@ -1355,6 +1345,14 @@ impl RoomSendQueue {
                                     either the room no longer exists, or the Room Event Cache cannot be retrieved"
                                 );
                             }
+                            // A pending redaction hides the room preview. The
+                            // cache must apply it before observers hear it finished.
+                            send_update(
+                                &global_update_sender,
+                                &update_sender,
+                                room_id,
+                                RoomSendQueueUpdate::SentEvent { transaction_id: txn_id, event_id },
+                            );
                         }
                     },
 

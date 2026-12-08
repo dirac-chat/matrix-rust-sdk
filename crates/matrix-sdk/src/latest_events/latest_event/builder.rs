@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -96,7 +97,7 @@ impl Builder {
                         current_value_must_be_erased: erased,
                         edited_event_id,
                     }) => {
-                        current_value_must_be_erased = erased;
+                        current_value_must_be_erased |= erased;
 
                         if let Some(edited_event_id) = edited_event_id {
                             // This is an edit. Store it if we haven't seen an
@@ -266,11 +267,9 @@ impl Builder {
 
                 LocalEchoContent::React { .. } => None,
 
-                // TODO: Rework the latest event system to handle local
-                // redactions. This will require mixing the processing of local
-                // and remote events since a local redaction will target a
-                // previous remote event.
-                LocalEchoContent::Redaction { .. } => None,
+                LocalEchoContent::Redaction { redacts, .. } => (current_event.event_id().as_ref()
+                    == Some(redacts))
+                .then_some(LatestEventValue::None),
             },
 
             // A local event has been cancelled before being sent.
@@ -729,6 +728,10 @@ pub fn filter_timeline_event(
             return filter_continue();
         }
     };
+
+    if event.is_redacted() && current_value_event_id.is_some_and(|id| id == event.event_id()) {
+        return filter_continue_with_erasing();
+    }
 
     match event {
         AnySyncTimelineEvent::MessageLike(message_like_event) => {
@@ -3919,7 +3922,7 @@ mod builder_tests {
                 content,
             });
 
-            // Local redactions are currently ignored.
+            // A local redaction of a different event leaves the preview alone.
             assert_matches!(
                 Builder::new_local(
                     &update,
@@ -3931,6 +3934,19 @@ mod builder_tests {
                 )
                 .await,
                 None
+            );
+            let previous_value = LatestEventValue::Remote(remote_room_message(event_id, "hello"));
+            assert_matches!(
+                Builder::new_local(
+                    &update,
+                    &mut buffer,
+                    &room_event_cache,
+                    previous_value,
+                    user_id,
+                    None
+                )
+                .await,
+                Some(LatestEventValue::None)
             );
         };
         assert_eq!(buffer.buffer.len(), 0);

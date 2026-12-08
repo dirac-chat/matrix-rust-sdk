@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -22,7 +23,7 @@ use eyeball::{AsyncLock, ObservableWriteGuard, SharedObservable, Subscriber};
 pub use matrix_sdk_base::latest_event::{
     LatestEventValue, LocalLatestEventValue, RemoteLatestEventValue,
 };
-use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
+use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState, store::QueuedRequestKind};
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
 use tracing::{error, info, instrument, trace, warn};
 
@@ -224,6 +225,11 @@ impl LatestEvent {
     /// been found, we want to latest event value to be `None`, so that it is
     /// erased correctly.
     async fn update(&mut self, new_value: LatestEventValue) {
+        let new_value = if self.has_pending_redaction(&new_value).await {
+            LatestEventValue::None
+        } else {
+            new_value
+        };
         // Ideally, we would set `new_value` if and only if it is different from
         // the previous value. However, `LatestEventValue` cannot implement
         // `PartialEq` at the time of writing (2025-12-12). So we are only
@@ -272,6 +278,23 @@ impl LatestEvent {
                 drop(guard);
 
                 self.store(new_value).await;
+            }
+        }
+    }
+
+    /// A remote event can be found again by the cache while its local
+    /// redaction waits to be sent. Check the same queue that will send it.
+    async fn has_pending_redaction(&self, value: &LatestEventValue) -> bool {
+        let (Some(room), Some(id)) = (self.weak_room.get(), value.event_id()) else {
+            return false;
+        };
+        match room.client().state_store().load_send_queue_requests(room.room_id()).await {
+            Ok(requests) => requests.into_iter().any(|request| {
+                matches!(request.kind, QueuedRequestKind::Redaction { redacts, .. } if redacts == id)
+            }),
+            Err(error) => {
+                warn!(%error, room_id = %room.room_id(), "Could not check the preview for a queued redaction");
+                true
             }
         }
     }
