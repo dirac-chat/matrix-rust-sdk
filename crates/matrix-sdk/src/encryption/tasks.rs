@@ -24,7 +24,7 @@ use futures_util::{
     FutureExt, StreamExt,
     future::{Map, Shared},
 };
-use indexmap::{IndexMap, map::Entry};
+use indexmap::{IndexMap, IndexSet, map::Entry};
 use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBundleDetails};
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
     EncryptedEvent, RoomEventEncryptionScheme,
@@ -153,10 +153,6 @@ impl KeyCoverage {
             Self { index: content.ciphertext.message_index(), recent: age_ms < 5 * 60 * 1000 },
         ))
     }
-
-    fn is_covered_by(self, first_known_index: Option<u32>) -> bool {
-        first_known_index.is_some_and(|index| index <= self.index)
-    }
 }
 
 pub type RoomKeyInfo = (OwnedRoomId, String);
@@ -251,17 +247,18 @@ impl BackupDownloadTask {
         lookups: Arc<LookupReports>,
         closed: CancellationToken,
     ) {
-        let failures = FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60);
+        let mut failures = LookupFailures::new();
         let mut next_start = Instant::now();
+        let mut prefer_recent = true;
 
         while !closed.is_cancelled() {
-            let Some((key, entry)) = queue.next() else {
+            let Some((key, ready_at)) = queue.next(Instant::now(), prefer_recent) else {
                 tokio::select! {
                     _ = closed.cancelled() => break,
                     _ = queue.changed.notified() => continue,
                 }
             };
-            let ready = entry.ready.max(next_start);
+            let ready = ready_at.max(next_start);
             if let Some(delay) =
                 ready.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
             {
@@ -277,7 +274,7 @@ impl BackupDownloadTask {
                 trace!("Client got dropped, shutting down the backup download dispatcher");
                 break;
             };
-            if failures.contains(&key) || !backups_enabled(&client).await {
+            if !backups_enabled(&client).await {
                 queue.remove(&key);
                 continue;
             }
@@ -285,11 +282,16 @@ impl BackupDownloadTask {
             // The queue's mutex never spans a store read or a request. Demand
             // that arrives during I/O can still lower the required index.
             let index = stored_index(&client, &key).await;
-            if entry.coverage.is_covered_by(index) {
-                queue.finish_if_covered(&key, index);
+            let Some(kind) = queue.uncovered(&key, index) else {
+                failures.remove(&key);
+                continue;
+            };
+            if failures.backoff.contains(&(key.clone(), kind)) {
+                queue.remove_kind(&key, kind);
                 continue;
             }
 
+            prefer_recent = kind == LookupKind::History;
             // Even a fast server gets at most ten automatic requests a second.
             next_start = Instant::now() + Duration::from_millis(100);
             lookups.record(key.clone(), BackupLookupState::Running);
@@ -320,19 +322,25 @@ impl BackupDownloadTask {
             }
 
             let index = stored_index(&client, &key).await;
-            if queue.finish_if_covered(&key, index) {
-                failures.remove(std::iter::once(&key));
-            } else if matches!(result, Ok(false)) {
+            if matches!(result, Ok(false)) {
                 queue.remove(&key);
-            } else if (cooldown.is_some()
+                continue;
+            }
+            let Some(kind) = queue.uncovered(&key, index) else {
+                failures.remove(&key);
+                continue;
+            };
+
+            // A lookup gives the historical rows one attempt. Anything still
+            // waiting after it is retried only for the recent rows' index.
+            if (cooldown.is_some()
                 || matches!(outcome, BackupLookupState::Found | BackupLookupState::NotFound))
                 && queue.retry(&key)
             {
                 continue;
-            } else {
-                failures.insert(key.clone());
-                queue.remove(&key);
             }
+            failures.insert(key.clone(), kind);
+            queue.remove_kind(&key, kind);
         }
     }
 }
@@ -367,11 +375,56 @@ async fn backups_enabled(client: &Client) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum LookupKind {
+    History,
+    Recent,
+}
+
 #[derive(Clone, Copy)]
+struct RecentDemand {
+    index: u32,
+    deadline: Instant,
+}
+
 struct PendingLookup {
-    coverage: KeyCoverage,
+    history: Option<u32>,
+    recent: Option<RecentDemand>,
     ready: Instant,
     retries: usize,
+}
+
+impl PendingLookup {
+    fn kind(&self) -> Option<LookupKind> {
+        if self.recent.is_some() {
+            Some(LookupKind::Recent)
+        } else {
+            self.history.map(|_| LookupKind::History)
+        }
+    }
+
+    fn add(&mut self, coverage: KeyCoverage, now: Instant) {
+        if coverage.recent {
+            if self.recent.is_none() {
+                self.retries = 0;
+            }
+            let recent = self.recent.get_or_insert(RecentDemand {
+                index: coverage.index,
+                deadline: now + Duration::from_secs(255),
+            });
+            recent.index = recent.index.min(coverage.index);
+        } else {
+            self.history =
+                Some(self.history.map_or(coverage.index, |index| index.min(coverage.index)));
+        }
+    }
+
+    fn forget_expired(&mut self, now: Instant) {
+        if self.recent.is_some_and(|recent| recent.deadline <= now) {
+            self.recent = None;
+            self.retries = 0;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -382,58 +435,95 @@ struct LookupQueue {
 
 impl LookupQueue {
     const CAPACITY: usize = 512;
+    const HISTORY_LIMIT: usize = Self::CAPACITY - 128;
 
     fn enqueue(&self, key: RoomKeyInfo, coverage: KeyCoverage) {
+        let now = Instant::now();
         let mut pending = self.pending.lock().unwrap();
-        let has_space = pending.len() < Self::CAPACITY;
+        let limit = if coverage.recent { Self::CAPACITY } else { Self::HISTORY_LIMIT };
+        let has_space = pending.len() < limit;
         match pending.entry(key) {
             Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
-                pending.coverage.index = pending.coverage.index.min(coverage.index);
-                pending.coverage.recent |= coverage.recent;
-                return;
+                let previous_kind = pending.kind();
+                pending.forget_expired(now);
+                pending.add(coverage, now);
+                if previous_kind == pending.kind() {
+                    return;
+                }
             }
             Entry::Vacant(entry) if has_space => {
                 // Leave ordinary to-device shares a chance to arrive first.
-                let ready = Instant::now() + Duration::from_millis(100);
-                entry.insert(PendingLookup { coverage, ready, retries: 0 });
+                let ready = now + Duration::from_millis(100);
+                let mut lookup = PendingLookup { history: None, recent: None, ready, retries: 0 };
+                lookup.add(coverage, now);
+                entry.insert(lookup);
             }
             Entry::Vacant(_) => return,
         }
         self.changed.notify_one();
     }
 
-    fn next(&self) -> Option<(RoomKeyInfo, PendingLookup)> {
-        self.pending
-            .lock()
-            .unwrap()
+    fn next(&self, now: Instant, prefer_recent: bool) -> Option<(RoomKeyInfo, Instant)> {
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|_, entry| {
+            entry.forget_expired(now);
+            entry.kind().is_some()
+        });
+        // The oldest ready entry in each class goes first. When both classes
+        // have work, alternate them so a large history cannot starve the
+        // live rows and live retries do not prevent history from advancing.
+        pending
             .iter()
-            .min_by_key(|(_, entry)| entry.ready)
-            .map(|(key, entry)| (key.clone(), *entry))
+            .min_by_key(|(_, entry)| {
+                let waiting = entry.ready > now;
+                let other_class = entry.recent.is_some() != prefer_recent;
+                (waiting, !waiting && other_class, entry.ready)
+            })
+            .map(|(key, entry)| (key.clone(), entry.ready))
     }
 
     fn remove(&self, key: &RoomKeyInfo) {
         self.pending.lock().unwrap().shift_remove(key);
     }
 
-    fn finish_if_covered(&self, key: &RoomKeyInfo, index: Option<u32>) -> bool {
+    fn remove_kind(&self, key: &RoomKeyInfo, kind: LookupKind) {
         let mut pending = self.pending.lock().unwrap();
-        if pending[key].coverage.is_covered_by(index) {
+        let entry = pending.get_mut(key).unwrap();
+        match kind {
+            LookupKind::History => entry.history = None,
+            LookupKind::Recent => {
+                entry.recent = None;
+                entry.history = None;
+            }
+        }
+        if entry.kind().is_none() {
             pending.shift_remove(key);
-            true
-        } else {
-            false
         }
     }
 
-    fn retry(&self, key: &RoomKeyInfo) -> bool {
-        const MAX_RETRYING_SESSIONS: usize = 16;
+    fn uncovered(&self, key: &RoomKeyInfo, index: Option<u32>) -> Option<LookupKind> {
         let mut pending = self.pending.lock().unwrap();
-        let in_retries = pending.values().filter(|entry| entry.retries > 0).count();
         let entry = pending.get_mut(key).unwrap();
-        if !entry.coverage.recent || (entry.retries == 0 && in_retries >= MAX_RETRYING_SESSIONS) {
-            return false;
+        entry.forget_expired(Instant::now());
+        if let Some(index) = index {
+            entry.history = entry.history.filter(|required| index > *required);
+            entry.recent = entry.recent.filter(|recent| index > recent.index);
         }
+        let kind = entry.kind();
+        if kind.is_none() {
+            pending.shift_remove(key);
+        }
+        kind
+    }
+
+    fn retry(&self, key: &RoomKeyInfo) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        let entry = pending.get_mut(key).unwrap();
+        entry.history = None;
+        let Some(recent) = entry.recent else {
+            return false;
+        };
         let delay = match entry.retries {
             0 => 2,
             1 => 4,
@@ -441,9 +531,48 @@ impl LookupQueue {
             3..19 => 15,
             _ => return false,
         };
+        let ready = Instant::now() + Duration::from_secs(delay);
+        if ready >= recent.deadline {
+            return false;
+        }
         entry.retries += 1;
-        entry.ready = Instant::now() + Duration::from_secs(delay);
+        entry.ready = ready;
         true
+    }
+}
+
+type FailureKey = (RoomKeyInfo, LookupKind);
+
+struct LookupFailures {
+    entries: IndexSet<FailureKey>,
+    backoff: FailuresCache<FailureKey>,
+}
+
+impl LookupFailures {
+    fn new() -> Self {
+        Self {
+            entries: IndexSet::new(),
+            backoff: FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60),
+        }
+    }
+
+    fn insert(&mut self, key: RoomKeyInfo, kind: LookupKind) {
+        let entry = (key, kind);
+        self.entries.shift_remove(&entry);
+        self.entries.insert(entry.clone());
+        self.backoff.insert(entry);
+        if self.entries.len() > LookupQueue::CAPACITY {
+            let eldest = self.entries.shift_remove_index(0).unwrap();
+            self.backoff.remove(std::iter::once(&eldest));
+        }
+    }
+
+    fn remove(&mut self, key: &RoomKeyInfo) {
+        for kind in [LookupKind::History, LookupKind::Recent] {
+            let entry = (key.clone(), kind);
+            self.entries.shift_remove(&entry);
+            self.backoff.remove(std::iter::once(&entry));
+        }
     }
 }
 
@@ -739,7 +868,7 @@ mod test {
 
         task.queue.enqueue(key, coverage);
         tokio::time::timeout(Duration::from_secs(2), async {
-            while task.queue.next().is_some() {
+            while task.queue.next(Instant::now(), true).is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })

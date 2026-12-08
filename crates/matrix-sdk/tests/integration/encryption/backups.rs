@@ -1642,6 +1642,112 @@ async fn test_automatic_backup_lookups_share_rate_limit_and_retry_transient_erro
     Ok(())
 }
 
+/// Changed for Dirac: sleeping retries must leave room for every admitted
+/// recent session, including one in excess of the old sixteen-slot limit.
+#[async_test]
+async fn test_automatic_backup_lookups_retry_the_seventeenth_recent_session() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    mount_scoped_backup_misses(&server).await;
+    let mut previous = Vec::new();
+    for index in 0..16 {
+        let event = fixture_backup_event(room.room_id(), index, true).await?;
+        previous.push(backup_event_session(&event));
+        room.decrypt_event(&event, None).await?;
+    }
+    timeout(
+        async {
+            while previous.iter().any(|session| {
+                client
+                    .encryption()
+                    .backups()
+                    .room_key_lookup_state(room.room_id(), session)
+                    .is_none()
+            }) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(8),
+    )
+    .await?;
+
+    let event = fixture_backup_event(room.room_id(), 16, true).await?;
+    let session = backup_event_session(&event).replace("/", "%2F");
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            loop {
+                let count = server
+                    .received_requests()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.url.path().ends_with(&session))
+                    .count();
+                if count >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(8),
+    )
+    .await
+    .expect("the seventeenth recent session gets a retry");
+    Ok(())
+}
+
+/// Changed for Dirac: a recent failure for a session can use the backup even
+/// when an earlier lookup for historical content is in backoff.
+#[async_test]
+async fn test_automatic_backup_lookups_recent_event_bypasses_history_backoff() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    mount_scoped_backup_misses(&server).await;
+    let old = fixture_backup_event(room.room_id(), 1, false).await?;
+    let session = backup_event_session(&old);
+    room.decrypt_event(&old, None).await?;
+    timeout(
+        async {
+            while client.encryption().backups().room_key_lookup_state(room.room_id(), &session)
+                != Some(matrix_sdk::encryption::backups::BackupLookupState::NotFound)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+
+    let mut recent = serde_json::to_value(old)?;
+    recent["event_id"] = json!("$backup-new-fixture");
+    recent["origin_server_ts"] = json!(ruma::MilliSecondsSinceUnixEpoch::now());
+    let recent: ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent> =
+        serde_json::from_value(recent)?;
+    room.decrypt_event(&recent, None).await?;
+
+    timeout(
+        async {
+            while scoped_backup_requests(&server).await < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("recent demand bypasses an old-history miss");
+    Ok(())
+}
+
+async fn mount_scoped_backup_misses(server: &wiremock::MockServer) {
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No key" })),
+        )
+        .mount(server)
+        .await;
+}
+
 const SCOPED_BACKUP_ENDPOINT: &str = "/_matrix/client/r0/room_keys/keys/";
 
 async fn scoped_backup_requests(server: &wiremock::MockServer) -> usize {
