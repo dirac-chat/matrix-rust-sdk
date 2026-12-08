@@ -2356,6 +2356,107 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_a_focused_only_event_refreshes_its_shield() {
+        use matrix_sdk_base::{
+            crypto::{
+                olm::{InboundGroupSession, SenderData},
+                store::CryptoStore,
+            },
+            deserialized_responses::TimelineEvent,
+        };
+        use vodozemac::{
+            Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        use crate::{
+            event_cache::caches::event_focused::EventFocusThreadMode,
+            test_utils::mocks::RoomContextResponseTemplate,
+        };
+
+        let room_id = room_id!("!room:example.org");
+        let id = event_id!("$only-in-context");
+        let sender = user_id!("@writer:example.org");
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        server.sync_joined_room(&client, room_id).await;
+
+        let mut outbound = GroupSession::new(SessionConfig::version_1());
+        let curve = Curve25519PublicKey::from(&Curve25519SecretKey::new());
+        let signing = Ed25519SecretKey::new().public_key();
+        let inbound = |sender_data| {
+            InboundGroupSession::new(
+                curve,
+                signing,
+                room_id,
+                &outbound.session_key(),
+                sender_data,
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let unknown = inbound(SenderData::unknown());
+        {
+            let machine = client.olm_machine_for_testing().await;
+            let store = machine.as_ref().unwrap().store();
+            CryptoStore::save_inbound_group_sessions(&**store, vec![unknown], None).await.unwrap();
+        }
+        let ciphertext = outbound.encrypt(
+            json!({
+                "room_id": room_id, "type": "m.room.message",
+                "content": { "msgtype": "m.text", "body": "found only by jumping to it" },
+            })
+            .to_string(),
+        );
+        let raw = Raw::new(&json!({
+            "type": "m.room.encrypted", "sender": sender, "event_id": id,
+            "origin_server_ts": 1, "content": {
+                "algorithm": "m.megolm.v1.aes-sha2", "ciphertext": ciphertext.to_base64(),
+                "session_id": outbound.session_id(), "sender_key": curve.to_base64(),
+                "device_id": "WRITER",
+            },
+        }))
+        .unwrap()
+        .cast_unchecked();
+        server
+            .mock_room_event_context()
+            .match_event_id()
+            .ok(RoomContextResponseTemplate::new(TimelineEvent::from_plaintext(raw)))
+            .mount()
+            .await;
+        let cache = client.event_cache().unwrap();
+        let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
+        let focus =
+            caches.event_focused(id.to_owned(), EventFocusThreadMode::Automatic, 1).await.unwrap();
+        assert!(caches.room.find_event(id).await.unwrap().is_none());
+        let entry = focus.events().await.unwrap().pop().unwrap();
+        let info = entry.encryption_info().expect("the focused copy is decrypted");
+        assert_matches!(info.verification_state, VerificationState::Unverified(_));
+        let session_id = info.session_id().unwrap().to_owned();
+
+        // The same ratchet, now known to come from a verified device.
+        {
+            let machine = client.olm_machine_for_testing().await;
+            let store = machine.as_ref().unwrap().store();
+            let mut session =
+                store.get_inbound_group_session(room_id, &session_id).await.unwrap().unwrap();
+            session.sender_data =
+                SenderData::sender_verified(sender, device_id!("WRITER"), signing);
+            CryptoStore::save_inbound_group_sessions(&**store, vec![session], None).await.unwrap();
+        }
+
+        cache.inner.update_encryption_info(room_id, &BTreeSet::from([session_id])).await.unwrap();
+        let updated = focus.events().await.unwrap().pop().unwrap();
+        assert_eq!(
+            updated.encryption_info().unwrap().verification_state,
+            VerificationState::Verified
+        );
+    }
+
+    #[async_test]
     async fn test_redecryptor_updating_encryption_info() {
         let bob_span = tracing::info_span!("bob");
 

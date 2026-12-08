@@ -148,7 +148,7 @@ impl Builder {
                             let original_encryption_info = event.kind.encryption_info();
 
                             let replacement = edit.kind.raw();
-                            let replacement_encryption_info = event.kind.encryption_info();
+                            let replacement_encryption_info = edit.kind.encryption_info();
 
                             Some(
                                 match check_validity_of_replacement_events(
@@ -2611,6 +2611,70 @@ mod builder_tests {
             // We get `event_id_0` because the edit `event_id_1` is invalid.
             Builder::new_remote(&room_event_cache, LatestEventValue::None, user_id, None, MAX_STORED_CHUNKS_TO_SCAN).await.0 => with body = "hello"
         );
+    }
+
+    #[async_test]
+    async fn test_a_cleartext_edit_cannot_replace_an_encrypted_room_preview() {
+        use std::sync::Arc;
+
+        use matrix_sdk_base::{
+            deserialized_responses::{
+                AlgorithmInfo, DecryptedRoomEvent, EncryptionInfo, TimelineEvent, VerificationState,
+            },
+            sync::{JoinedRoomUpdate, RoomUpdates},
+        };
+
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = room_id!("!room:example.org");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let cache = client.event_cache().unwrap();
+        let (room_cache, _handles) = cache.room(room_id).await.unwrap();
+        let sender = user_id!("@writer:example.org");
+        let id = event_id!("$original");
+        let f = EventFactory::new().sender(sender).room(room_id);
+        let original = TimelineEvent::from_decrypted(
+            DecryptedRoomEvent {
+                event: f.text_msg("original").event_id(id).into(),
+                encryption_info: Arc::new(EncryptionInfo {
+                    sender: sender.to_owned(),
+                    sender_device: None,
+                    forwarder: None,
+                    algorithm_info: AlgorithmInfo::MegolmV1AesSha2 {
+                        curve25519_key: "key".to_owned(),
+                        sender_claimed_keys: Default::default(),
+                        session_id: Some("session".to_owned()),
+                        ratchet_id: None,
+                    },
+                    verification_state: VerificationState::Verified,
+                }),
+                unsigned_encryption_info: None,
+            },
+            None,
+        );
+        let edit = f
+            .text_msg("* cleartext edit")
+            .event_id(event_id!("$edit"))
+            .edit(id, RoomMessageEventContent::text_plain("cleartext edit").into())
+            .into_event();
+        let mut update = JoinedRoomUpdate::default();
+        update.timeline.events.extend([original, edit]);
+        let mut updates = RoomUpdates::default();
+        updates.joined.insert(room_id.to_owned(), update);
+        cache.handle_room_updates(updates).await.unwrap();
+
+        // The unencrypted edit is not taken: the preview is the original.
+        let value = Builder::new_remote(
+            &room_cache,
+            LatestEventValue::None,
+            sender,
+            None,
+            MAX_STORED_CHUNKS_TO_SCAN,
+        )
+        .await
+        .0;
+        assert_matches!(value, Some(LatestEventValue::Remote(event)) => {
+            assert_eq!(event.event_id().unwrap().as_str(), id.as_str());
+        });
     }
 
     #[async_test]

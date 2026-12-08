@@ -602,7 +602,10 @@ impl Caches {
                         .events()
                         .await?
                         .into_iter()
-                        .filter(|event| event_type == event.kind.event_type().as_deref())
+                        .filter(|event| {
+                            event_type
+                                .is_none_or(|ty| event.kind.event_type().as_deref() == Some(ty))
+                        })
                         .filter(in_sessions),
                 );
             }
