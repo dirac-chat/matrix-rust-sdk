@@ -1752,12 +1752,89 @@ async fn test_importing_cross_signing_keys_decides_on_the_identity_saved_meanwhi
     assert!(!now.is_verified());
 }
 
+/// Changed for Dirac: a secret another device sent, as it arrives.
+fn gossiped(
+    machine: &OlmMachine,
+    name: ruma::events::secret::request::SecretName,
+    secret: &str,
+) -> crate::GossippedSecret {
+    let request_id = TransactionId::new();
+    let keys = crate::types::events::olm_v1::OlmV1Keys { ed25519: machine.identity_keys().ed25519 };
+    crate::GossippedSecret {
+        secret_name: name.clone(),
+        gossip_request: crate::GossipRequest {
+            request_recipient: machine.user_id().to_owned(),
+            request_id: request_id.clone(),
+            info: name.into(),
+            sent_out: true,
+        },
+        event: crate::types::events::olm_v1::DecryptedSecretSendEvent {
+            sender: machine.user_id().to_owned(),
+            recipient: machine.user_id().to_owned(),
+            keys: keys.clone(),
+            recipient_keys: keys,
+            sender_device_keys: None,
+            content: crate::types::events::secret_send::SecretSendContent::new(
+                request_id,
+                secret.to_owned(),
+            ),
+        },
+    }
+}
+
+/// Changed for Dirac: a cross-signing key another device sent waits for a
+/// `/keys/query` answer being saved, and is checked against the identity
+/// that answer left: one of the identity it replaced is refused.
+#[async_test]
+async fn test_a_gossiped_key_is_checked_against_the_identity_saved_meanwhile() {
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+    let old_keys = alice.export_cross_signing_keys().await.unwrap().expect("Alice's keys");
+    let second_alice = Arc::new(alice_without_keys(&alice, "ADDITIONAL_MACHINE").await);
+    let reset = OlmMachine::new(alice.user_id(), "RESETTING_MACHINE".into()).await;
+    reset.bootstrap_cross_signing(false).await.unwrap();
+    let replacement =
+        reset.get_identity(reset.user_id(), None).await.unwrap().unwrap().own().unwrap().inner;
+    let replacement = crate::OwnUserIdentityData::new(
+        replacement.master_key().clone(),
+        replacement.self_signing_key().clone(),
+        replacement.user_signing_key().clone(),
+    )
+    .unwrap();
+
+    let secret = gossiped(
+        &second_alice,
+        ruma::events::secret::request::SecretName::CrossSigningSelfSigningKey,
+        old_keys.self_signing_key.as_deref().expect("a self-signing key"),
+    );
+    let wrapper = second_alice.store().crypto_store();
+    let writes = wrapper.lock_identity_writes().await;
+    let import = spawn({
+        let second_alice = second_alice.clone();
+        async move { second_alice.store().import_secret(&secret).await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut changes = Changes::default();
+    changes.identities.changed.push(crate::UserIdentityData::Own(replacement));
+    second_alice.store().save_changes(changes).await.unwrap();
+    drop(writes);
+
+    assert_matches!(
+        import.await.unwrap(),
+        Err(crate::SecretImportError::MismatchedPublicKeys { .. }),
+        "a key of the identity replaced meanwhile is refused"
+    );
+    let status = second_alice.cross_signing_status().await;
+    assert!(!status.has_self_signing, "nothing of the old identity is installed");
+}
+
 /// Changed for Dirac: a store from before the fix of the import, whose
 /// identity was marked as verified with nothing to prove it, has the mark
 /// forgotten once when it is opened; one whose device holds the private
 /// master key keeps it, and a verification after that first opening stays.
 #[async_test]
-async fn test_opening_a_store_forgets_own_trust_nothing_proves() {
+async fn test_opening_a_store_withdraws_own_trust_nothing_proves() {
     let (alice, bob) =
         get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
     setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
@@ -1776,6 +1853,11 @@ async fn test_opening_a_store_forgets_own_trust_nothing_proves() {
 
     let reopened = reopen(&alice, "LEGACY_MACHINE", store.clone()).await;
     assert!(!own_identity_verified(&reopened).await, "nothing proves the mark");
+    // Still known to have been verified: a later change of the identity is
+    // a violation, and keys of rooms are withheld from what rests on it.
+    let identity =
+        reopened.get_identity(reopened.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    assert!(identity.was_previously_verified() && identity.has_verification_violation());
 
     // Verified again, by a verification after the check: it stays.
     let identity =
@@ -1796,8 +1878,23 @@ async fn test_opening_a_store_forgets_own_trust_nothing_proves() {
     assert!(own_identity_verified(&holder).await);
     store.remove_custom_value(OlmMachine::HAS_CHECKED_OWN_TRUST_PROOF).await.unwrap();
     drop(holder);
-    let holder = reopen(&alice, "HOLDING_MACHINE", store).await;
+    let holder = reopen(&alice, "HOLDING_MACHINE", store.clone()).await;
     assert!(own_identity_verified(&holder).await, "the private master key proves it");
+
+    // One that holds it only in the archive of identities it made,
+    // recovered or was given keeps it too.
+    {
+        let private = holder.store().private_identity();
+        let private = private.lock().await;
+        private.clear().await;
+        let changes = Changes { private_identity: Some(private.clone()), ..Default::default() };
+        holder.store().save_changes(changes).await.unwrap();
+    }
+    assert!(!holder.cross_signing_status().await.has_master);
+    store.remove_custom_value(OlmMachine::HAS_CHECKED_OWN_TRUST_PROOF).await.unwrap();
+    drop(holder);
+    let holder = reopen(&alice, "HOLDING_MACHINE", store).await;
+    assert!(own_identity_verified(&holder).await, "the archived master key proves it");
 }
 
 /// Changed for Dirac: [`alice_without_keys`], on the given store.

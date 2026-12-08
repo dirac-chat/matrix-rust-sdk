@@ -565,10 +565,14 @@ impl OlmMachine {
     /// an import that held none, or only subkeys, marked our identity as
     /// verified: a Recovery Key whose store held no keys of the identity
     /// verified whatever identity the homeserver served. Such a mark has no
-    /// trace of where it came from, so once, the first time a store is
-    /// opened with the fix, a verified identity of ours stays verified only
-    /// if this device holds its private master key; otherwise it is
-    /// forgotten and the user verifies this device once more.
+    /// trace of where it came from. Once, the first time a store is opened
+    /// with the fix, a verified identity of ours stays verified if this
+    /// device holds its private master key, installed or in the archive of
+    /// identities it made, recovered or was given; otherwise it is marked as
+    /// a verification violation: verified no longer, and still known to have
+    /// been verified, which keeps every decision that rests on that (keys of
+    /// rooms are withheld from a dehydrated device of a changed identity).
+    /// The user verifies this device once more.
     ///
     /// pub(crate) visibility for testing.
     pub(crate) async fn migration_own_trust_needs_proof(
@@ -583,10 +587,16 @@ impl OlmMachine {
         if let Some(own) = store.get_identity(store.user_id()).await?.and_then(|i| i.own())
             && own.is_verified()
         {
-            let held = private_identity.lock().await.master_public_key().await;
-            if held.as_ref() != Some(own.master_key()) {
-                warn!("Our identity was marked as verified with nothing to prove it, forgetting it");
-                own.inner.forget_verification();
+            let installed = private_identity.lock().await.master_public_key().await;
+            let master = own.master_key().get_first_key().map(|key| key.to_base64());
+            let proven = installed.as_ref() == Some(own.master_key())
+                || match &master {
+                    Some(master) => kept::holds_master(&wrapper, master).await?,
+                    None => false,
+                };
+            if !proven {
+                warn!("Our identity was marked as verified with nothing to prove it");
+                own.inner.mark_as_unverified();
                 let changes = Changes {
                     identities: IdentityChanges {
                         changed: vec![crate::UserIdentityData::Own(own.inner.clone())],

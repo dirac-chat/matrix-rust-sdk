@@ -1146,13 +1146,6 @@ impl OwnUserIdentityData {
         *self.verified.write() = OwnUserIdentityVerifiedState::Verified;
     }
 
-    /// Changed for Dirac: forget that our identity was ever verified here,
-    /// for a verification this device cannot prove, see
-    /// `OlmMachine::migration_own_trust_needs_proof()`.
-    pub(crate) fn forget_verification(&self) {
-        *self.verified.write() = OwnUserIdentityVerifiedState::NeverVerified;
-    }
-
     /// Mark our identity as unverified.
     pub(crate) fn mark_as_unverified(&self) {
         let mut guard = self.verified.write();

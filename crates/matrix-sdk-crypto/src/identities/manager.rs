@@ -384,6 +384,10 @@ impl IdentityManager {
         // Changed for Dirac: the order moves on with what was saved only.
         self.query_order.lock().unwrap().commit(commit);
         drop(writes);
+        // Changed for Dirac: see `CryptoStoreWrapper::own_keys_answers()`.
+        if response.device_keys.contains_key(self.user_id()) {
+            wrapper.note_own_keys_answer();
+        }
 
         // Update the sender data on any existing inbound group sessions based
         // on the changes in this response.
@@ -2748,6 +2752,23 @@ pub(crate) mod tests {
         let update = assert_ready!(stream);
         assert!(update.new.is_empty() && update.changed.is_empty());
         assert_eq!(update.deleted.get(other), Some(&stored));
+    }
+
+    /// Changed for Dirac: every answer that serves our own keys is counted,
+    /// also one that changes nothing.
+    #[async_test]
+    async fn test_answers_about_our_own_keys_are_counted() {
+        let manager = manager_test_helper(user_id(), device_id()).await;
+        let answers = manager.store.crypto_store().own_keys_answers();
+        assert_eq!(*answers.borrow(), 0);
+        for expected in 1..=2 {
+            let (request_id, _) = manager.build_key_query_for_users(vec![user_id()]);
+            manager.receive_keys_query_response(&request_id, &own_key_query()).await.unwrap();
+            assert_eq!(*answers.borrow(), expected, "the same answer again counts too");
+        }
+        let (request_id, _) = manager.build_key_query_for_users(vec![other_user_id()]);
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        assert_eq!(*answers.borrow(), 2, "another user's keys do not count");
     }
 
     #[async_test]

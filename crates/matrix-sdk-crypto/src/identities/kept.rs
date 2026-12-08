@@ -828,6 +828,18 @@ pub(crate) async fn before_import(
     save(&wrapper, &archive).await
 }
 
+/// Whether the archive holds a readable private master key `master`,
+/// unpadded base64: this device made the identity, recovered it or was given
+/// its keys, see `OlmMachine::migration_own_trust_needs_proof()`.
+pub(crate) async fn holds_master(
+    wrapper: &CryptoStoreWrapper,
+    master: &str,
+) -> Result<bool, CryptoStoreError> {
+    let _lock = wrapper.lock_kept_identities().await;
+    let archive = load(wrapper).await?;
+    Ok(parts_of(&archive).await.iter().any(|parts| parts.master() == Some(master)))
+}
+
 /// Keys were imported, from recovery, another device after a verification,
 /// or at login, which is evidence of a verification: the installed
 /// `identity` is the active one, and every other is retired by the import.

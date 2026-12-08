@@ -1175,6 +1175,13 @@ impl Store {
             SecretName::CrossSigningMasterKey
             | SecretName::CrossSigningUserSigningKey
             | SecretName::CrossSigningSelfSigningKey => {
+                // Changed for Dirac: as for an import of all three, see
+                // `Store::import_cross_signing_keys()`: no identity replaced
+                // meanwhile is written over. Nothing that holds this lock
+                // takes the store cache, which a sync's transaction holds
+                // here.
+                let wrapper = self.crypto_store();
+                let _writes = wrapper.lock_identity_writes().await;
                 if let Some(public_identity) =
                     self.get_identity(self.user_id()).await?.and_then(|i| i.own())
                 {
@@ -1349,6 +1356,14 @@ impl Store {
 
             IdentityUpdates { new, changed, unchanged }
         })
+    }
+
+    /// Changed for Dirac: a stream of how many `/keys/query` answers that
+    /// served our own keys were taken in, see
+    /// `CryptoStoreWrapper::own_keys_answers()`. Its first item is the count
+    /// at the time it is created.
+    pub fn own_keys_answers_stream(&self) -> impl Stream<Item = u64> + use<> {
+        tokio_stream::wrappers::WatchStream::new(self.inner.store.own_keys_answers())
     }
 
     /// Returns a stream of device updates, allowing users to listen for

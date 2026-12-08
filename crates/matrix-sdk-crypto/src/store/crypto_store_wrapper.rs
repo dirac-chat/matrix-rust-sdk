@@ -75,6 +75,8 @@ pub(crate) struct CryptoStoreWrapper {
     identity_uploads: std::sync::atomic::AtomicU64,
     /// Changed for Dirac: see [`CryptoStoreWrapper::recipients_epoch()`].
     recipients_epoch: std::sync::atomic::AtomicU64,
+    /// Changed for Dirac: see [`CryptoStoreWrapper::own_keys_answers()`].
+    own_keys_answers: tokio::sync::watch::Sender<u64>,
 }
 
 /// Capacity of the room keys received broadcast channel.
@@ -131,7 +133,21 @@ impl CryptoStoreWrapper {
             reset_epoch: Default::default(),
             identity_uploads: Default::default(),
             recipients_epoch: Default::default(),
+            own_keys_answers: tokio::sync::watch::Sender::new(0),
         }
+    }
+
+    /// Changed for Dirac: how many `/keys/query` answers that served our own
+    /// keys were taken in, saved or not: an answer that changes nothing,
+    /// one that leaves out our own device or serves keys that are refused,
+    /// counts too. Never lags behind: it is a count.
+    pub(crate) fn own_keys_answers(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.own_keys_answers.subscribe()
+    }
+
+    /// Changed for Dirac: see [`CryptoStoreWrapper::own_keys_answers()`].
+    pub(crate) fn note_own_keys_answer(&self) {
+        self.own_keys_answers.send_modify(|answers| *answers += 1);
     }
 
     /// Changed for Dirac: held by every writer that saves outgoing secret
@@ -530,7 +546,16 @@ impl CryptoStoreWrapper {
     ) -> impl Stream<Item = (Option<OwnUserIdentityData>, IdentityChanges, DeviceChanges)> + use<>
     {
         let stream = BroadcastStream::new(self.identities_broadcaster.subscribe());
-        Self::filter_errors_out_of_stream(stream, "identities_stream")
+        // Changed for Dirac: a reader that fell behind gets an update with
+        // nothing in it in place of what it missed, which tells it to read
+        // again what it follows: a missed deletion of a device is not lost.
+        stream.map(|result| match result {
+            Ok(update) => update,
+            Err(BroadcastStreamRecvError::Lagged(lag)) => {
+                warn!("identities_stream missed {lag} updates");
+                Default::default()
+            }
+        })
     }
 
     /// Helper for *_stream functions: filters errors out of the stream,
@@ -584,6 +609,29 @@ mod test {
 
     use super::*;
     use crate::machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper;
+
+    /// Changed for Dirac: a reader of the identities stream that fell
+    /// behind is told so with an update that holds nothing.
+    #[async_test]
+    async fn test_a_lagging_identities_reader_gets_an_empty_update() {
+        let user_id = user_id!("@alice:example.com");
+        let (first, _) =
+            get_machine_pair_with_setup_sessions_test_helper(user_id, user_id, false).await;
+        let wrapper = &first.store().inner.store;
+        let mut stream = std::pin::pin!(wrapper.identities_stream());
+        let device = first.get_device(user_id, first.device_id(), None).await.unwrap().unwrap().inner;
+        // The channel rounds its capacity up to a power of two.
+        for _ in 0..IDENTITIES_BROADCASTER_CAPACITY.next_power_of_two() + 5 {
+            let _ = wrapper.identities_broadcaster.send((
+                None,
+                IdentityChanges::default(),
+                DeviceChanges { changed: vec![device.clone()], ..Default::default() },
+            ));
+        }
+        let (own, identities, devices) = stream.next().await.expect("an update");
+        assert!(own.is_none() && identities.new.is_empty() && identities.changed.is_empty());
+        assert!(devices.new.is_empty() && devices.changed.is_empty() && devices.deleted.is_empty());
+    }
 
     #[async_test]
     async fn test_cache_cleared_after_device_update() {

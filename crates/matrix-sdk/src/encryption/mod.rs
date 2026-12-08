@@ -2524,6 +2524,15 @@ impl Encryption {
             .map(move |updates| DeviceUpdates::new(client.to_owned(), updates)))
     }
 
+    /// Changed for Dirac: a stream of how many `/keys/query` answers that
+    /// served the account's own keys were taken in, whether they changed
+    /// anything or not. Its first item is the count when it is created.
+    pub async fn own_keys_answers(&self) -> Result<impl Stream<Item = u64> + use<>> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+        Ok(olm.store().own_keys_answers_stream())
+    }
+
     /// Returns a stream of user identity updates, allowing users to listen for
     /// notifications about new or changed user identities.
     ///
