@@ -14,9 +14,8 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
     pin::pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -25,7 +24,7 @@ use futures_util::{
     FutureExt, StreamExt,
     future::{Map, Shared},
 };
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBundleDetails};
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
     EncryptedEvent, RoomEventEncryptionScheme,
@@ -35,8 +34,12 @@ use matrix_sdk_common::failures_cache::FailuresCache;
 use ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
-use ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, api::error::ErrorKind, serde::Raw};
-use tokio::sync::{Mutex, mpsc};
+use ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, api::error::ErrorKind, serde::Raw,
+    time::Instant,
+};
+use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument, trace, warn};
 
 use crate::{
@@ -149,12 +152,8 @@ impl KeyCoverage {
         ))
     }
 
-    async fn is_available(self, client: &Client, (room_id, session_id): &RoomKeyInfo) -> bool {
-        client
-            .encryption()
-            .room_key_first_known_index(room_id, session_id)
-            .await
-            .is_ok_and(|index| index.is_some_and(|index| index <= self.index))
+    fn is_covered_by(self, first_known_index: Option<u32>) -> bool {
+        first_known_index.is_some_and(|index| index <= self.index)
     }
 }
 
@@ -174,7 +173,7 @@ pub enum BackupLookupState {
 }
 
 #[derive(Default)]
-struct LookupReports(std::sync::Mutex<IndexMap<RoomKeyInfo, BackupLookupState>>);
+struct LookupReports(Mutex<IndexMap<RoomKeyInfo, BackupLookupState>>);
 
 impl LookupReports {
     fn record(&self, key: RoomKeyInfo, phase: BackupLookupState) {
@@ -188,34 +187,26 @@ impl LookupReports {
     }
 }
 
+/// Changed for Dirac: one bounded queue and one in-flight request per client.
 pub(crate) struct BackupDownloadTask {
-    sender: mpsc::UnboundedSender<(RoomKeyInfo, KeyCoverage)>,
+    queue: Arc<LookupQueue>,
     lookups: Arc<LookupReports>,
-    #[allow(dead_code)]
-    join_handle: JoinHandle<()>,
+    closed: CancellationToken,
 }
 
 impl Drop for BackupDownloadTask {
     fn drop(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
-        self.join_handle.abort();
+        self.closed.cancel();
     }
 }
 
 impl BackupDownloadTask {
-    #[cfg(not(test))]
-    const DOWNLOAD_DELAY_MILLIS: u64 = 100;
-
     pub(crate) fn new(client: WeakClient) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
-
+        let queue = Arc::new(LookupQueue::default());
         let lookups = Arc::new(LookupReports::default());
-        let observer = lookups.clone();
-        let join_handle = spawn(async move {
-            Self::listen(client, receiver, observer).await;
-        });
-
-        Self { sender, lookups, join_handle }
+        let closed = CancellationToken::new();
+        spawn(Self::listen(client, queue.clone(), lookups.clone(), closed.clone()));
+        Self { queue, lookups, closed }
     }
 
     pub(crate) fn lookup_state(
@@ -247,72 +238,58 @@ impl BackupDownloadTask {
     }
 
     fn enqueue(&self, room_id: OwnedRoomId, event: &Raw<EncryptedEvent>) {
-        if let Some(request) = KeyCoverage::from_event(room_id, event) {
-            let _ = self.sender.send(request);
+        if let Some((key, coverage)) = KeyCoverage::from_event(room_id, event) {
+            self.queue.enqueue(key, coverage);
         }
     }
 
     async fn listen(
         client: WeakClient,
-        mut receiver: mpsc::UnboundedReceiver<(RoomKeyInfo, KeyCoverage)>,
+        queue: Arc<LookupQueue>,
         lookups: Arc<LookupReports>,
+        closed: CancellationToken,
     ) {
-        let state = Arc::new(Mutex::new(BackupDownloadTaskListenerState::new(client)));
+        let failures = FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60);
+        let mut next_start = Instant::now();
 
-        while let Some((key, coverage)) = receiver.recv().await {
-            let mut state_guard = state.lock().await;
-            if state_guard.client.strong_count() == 0 {
-                trace!("Client got dropped, shutting down the task");
-                break;
+        while !closed.is_cancelled() {
+            let Some((key, entry)) = queue.next() else {
+                tokio::select! {
+                    _ = closed.cancelled() => break,
+                    _ = queue.changed.notified() => continue,
+                }
+            };
+            let ready = entry.ready.max(next_start);
+            if let Some(delay) =
+                ready.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+            {
+                tokio::select! {
+                    _ = closed.cancelled() => break,
+                    _ = queue.changed.notified() => {},
+                    _ = crate::sleep::sleep(delay) => {},
+                }
+                continue;
             }
 
-            // An earlier event may fail while another lookup for this session
-            // is running. Keep the lowest index the backup needs to supply.
-            match state_guard.pending.entry(key.clone()) {
-                Entry::Occupied(mut entry) => {
-                    let pending = entry.get_mut();
-                    pending.index = pending.index.min(coverage.index);
-                    pending.recent |= coverage.recent;
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(coverage);
-                    spawn(Self::handle_download_request(state.clone(), key, lookups.clone()));
-                }
-            }
-        }
-    }
-
-    /// Look up the key once, then give recent messages a bounded chance to
-    /// catch up with the upload from another device. A successful response may
-    /// itself have a later index than the event needs.
-    async fn handle_download_request(
-        state: Arc<Mutex<BackupDownloadTaskListenerState>>,
-        key: RoomKeyInfo,
-        lookups: Arc<LookupReports>,
-    ) {
-        // Wait a bit for an ordinary to-device key to arrive first.
-        #[cfg(not(test))]
-        crate::sleep::sleep(Duration::from_millis(Self::DOWNLOAD_DELAY_MILLIS)).await;
-
-        const MAX_RETRYING_SESSIONS: usize = 16;
-        // Keep retrying for about four minutes, at most every 15 seconds.
-        let mut delays = [2, 4, 8].into_iter().chain(std::iter::repeat_n(15, 16));
-        let mut retrying = false;
-        let mut state_guard = state.lock().await;
-
-        loop {
-            let Some(client) = state_guard.client.get() else {
+            let Some(client) = client.get() else {
+                trace!("Client got dropped, shutting down the backup download dispatcher");
                 break;
             };
-            let coverage = state_guard.pending[&key];
-            if state_guard.failures_cache.contains(&key)
-                || !backups_enabled(&client).await
-                || coverage.is_available(&client, &key).await
-            {
-                break;
+            if failures.contains(&key) || !backups_enabled(&client).await {
+                queue.remove(&key);
+                continue;
             }
-            drop(state_guard);
 
+            // The queue's mutex never spans a store read or a request. Demand
+            // that arrives during I/O can still lower the required index.
+            let index = stored_index(&client, &key).await;
+            if entry.coverage.is_covered_by(index) {
+                queue.finish_if_covered(&key, index);
+                continue;
+            }
+
+            // Even a fast server gets at most ten automatic requests a second.
+            next_start = Instant::now() + Duration::from_millis(100);
             lookups.record(key.clone(), BackupLookupState::Running);
             let result = client.encryption().backups().download_room_key(&key.0, &key.1).await;
             let outcome = match &result {
@@ -324,42 +301,25 @@ impl BackupDownloadTask {
             };
             lookups.record(key.clone(), outcome);
 
-            state_guard = state.lock().await;
-            let coverage = state_guard.pending[&key];
-            if coverage.is_available(&client, &key).await {
-                state_guard.failures_cache.remove(std::iter::once(&key));
-                break;
-            }
-            if matches!(result, Ok(false)) {
-                // There was no usable backup version or key to query.
-                break;
-            }
-            if !coverage.recent
-                || (!retrying && state_guard.retrying >= MAX_RETRYING_SESSIONS)
-                || (result.is_err() && outcome != BackupLookupState::NotFound)
+            let index = stored_index(&client, &key).await;
+            if queue.finish_if_covered(&key, index) {
+                failures.remove(std::iter::once(&key));
+            } else if matches!(result, Ok(false)) {
+                queue.remove(&key);
+            } else if matches!(outcome, BackupLookupState::Found | BackupLookupState::NotFound)
+                && queue.retry(&key)
             {
-                state_guard.failures_cache.insert(key.clone());
-                break;
+                continue;
+            } else {
+                failures.insert(key.clone());
+                queue.remove(&key);
             }
-            let Some(delay) = delays.next() else {
-                state_guard.failures_cache.insert(key.clone());
-                break;
-            };
-            if !retrying {
-                state_guard.retrying += 1;
-                retrying = true;
-            }
-            drop(state_guard);
-            drop(client);
-            crate::sleep::sleep(Duration::from_secs(delay)).await;
-            state_guard = state.lock().await;
         }
-
-        if retrying {
-            state_guard.retrying -= 1;
-        }
-        state_guard.pending.remove(&key);
     }
+}
+
+async fn stored_index(client: &Client, (room_id, session_id): &RoomKeyInfo) -> Option<u32> {
+    client.encryption().room_key_first_known_index(room_id, session_id).await.ok().flatten()
 }
 
 async fn backups_enabled(client: &Client) -> bool {
@@ -371,22 +331,83 @@ async fn backups_enabled(client: &Client) -> bool {
     }
 }
 
-/// State shared by automatic lookups for one client.
-struct BackupDownloadTaskListenerState {
-    client: WeakClient,
-    failures_cache: FailuresCache<RoomKeyInfo>,
-    pending: BTreeMap<RoomKeyInfo, KeyCoverage>,
-    retrying: usize,
+#[derive(Clone, Copy)]
+struct PendingLookup {
+    coverage: KeyCoverage,
+    ready: Instant,
+    retries: usize,
 }
 
-impl BackupDownloadTaskListenerState {
-    fn new(client: WeakClient) -> Self {
-        Self {
-            client,
-            failures_cache: FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60),
-            pending: BTreeMap::new(),
-            retrying: 0,
+#[derive(Default)]
+struct LookupQueue {
+    pending: Mutex<IndexMap<RoomKeyInfo, PendingLookup>>,
+    changed: Notify,
+}
+
+impl LookupQueue {
+    const CAPACITY: usize = 512;
+
+    fn enqueue(&self, key: RoomKeyInfo, coverage: KeyCoverage) {
+        let mut pending = self.pending.lock().unwrap();
+        let has_space = pending.len() < Self::CAPACITY;
+        match pending.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let pending = entry.get_mut();
+                pending.coverage.index = pending.coverage.index.min(coverage.index);
+                pending.coverage.recent |= coverage.recent;
+                return;
+            }
+            Entry::Vacant(entry) if has_space => {
+                // Leave ordinary to-device shares a chance to arrive first.
+                let ready = Instant::now() + Duration::from_millis(100);
+                entry.insert(PendingLookup { coverage, ready, retries: 0 });
+            }
+            Entry::Vacant(_) => return,
         }
+        self.changed.notify_one();
+    }
+
+    fn next(&self) -> Option<(RoomKeyInfo, PendingLookup)> {
+        self.pending
+            .lock()
+            .unwrap()
+            .iter()
+            .min_by_key(|(_, entry)| entry.ready)
+            .map(|(key, entry)| (key.clone(), *entry))
+    }
+
+    fn remove(&self, key: &RoomKeyInfo) {
+        self.pending.lock().unwrap().shift_remove(key);
+    }
+
+    fn finish_if_covered(&self, key: &RoomKeyInfo, index: Option<u32>) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        if pending[key].coverage.is_covered_by(index) {
+            pending.shift_remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retry(&self, key: &RoomKeyInfo) -> bool {
+        const MAX_RETRYING_SESSIONS: usize = 16;
+        let mut pending = self.pending.lock().unwrap();
+        let in_retries = pending.values().filter(|entry| entry.retries > 0).count();
+        let entry = pending.get_mut(key).unwrap();
+        if !entry.coverage.recent || (entry.retries == 0 && in_retries >= MAX_RETRYING_SESSIONS) {
+            return false;
+        }
+        let delay = match entry.retries {
+            0 => 2,
+            1 => 4,
+            2 => 8,
+            3..19 => 15,
+            _ => return false,
+        };
+        entry.retries += 1;
+        entry.ready = Instant::now() + Duration::from_secs(delay);
+        true
     }
 }
 
@@ -677,22 +698,17 @@ mod test {
 
         let event = serde_json::from_value(event_content).unwrap();
         let (key, coverage) = KeyCoverage::from_event(room_id.into(), &event).unwrap();
-        let mut state = BackupDownloadTaskListenerState::new(weak_client);
-        state.pending.insert(key.clone(), coverage);
-        let state = Arc::new(Mutex::new(state));
+        let task = BackupDownloadTask::new(weak_client);
+        assert!(!client.encryption().backups().are_enabled().await);
 
-        assert!(
-            !client.encryption().backups().are_enabled().await,
-            "Backups should not be enabled."
-        );
-
-        let lookups = Arc::new(LookupReports::default());
-        BackupDownloadTask::handle_download_request(state.clone(), key.clone(), lookups.clone())
-            .await;
-        assert!(lookups.0.lock().unwrap().is_empty());
-
-        let state = state.lock().await;
-        assert!(state.pending.is_empty());
-        assert!(!state.failures_cache.contains(&key));
+        task.queue.enqueue(key, coverage);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while task.queue.next().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the disabled lookup should leave the queue");
+        assert!(task.lookups.0.lock().unwrap().is_empty());
     }
 }

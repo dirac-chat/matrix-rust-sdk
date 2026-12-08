@@ -1518,6 +1518,112 @@ async fn test_enable_from_secret_storage_and_download_after_utd_from_old_message
     download_backup_for_earlier_message_index(false).await
 }
 
+/// Changed for Dirac: all first lookups share the same admission limit.
+#[async_test]
+async fn test_automatic_backup_lookups_queue_while_one_request_is_held() -> TestResult {
+    let (_client, server, room) = automatic_backup_client().await?;
+    let endpoint = "/_matrix/client/r0/room_keys/keys/";
+    let first = fixture_backup_event(room.room_id(), 1).await?;
+    let next = fixture_backup_event(room.room_id(), 2).await?;
+
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{endpoint}")))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No key" }))
+                .set_delay(Duration::from_secs(1)),
+        )
+        .up_to_n_times(2)
+        .mount(&server)
+        .await;
+
+    let started = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().starts_with(endpoint))
+            .count()
+    };
+    room.decrypt_event(&first, None).await?;
+    timeout(
+        async {
+            while started().await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    room.decrypt_event(&next, None).await?;
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(started().await, 1, "the second lookup waits for the held first one");
+
+    timeout(
+        async {
+            while started().await < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn automatic_backup_client() -> Result<(Client, wiremock::MockServer, matrix_sdk::Room)> {
+    let room_id = room_id!("!backup-fixture:localhost");
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder
+        .request_config(RequestConfig::new().disable_retry())
+        .with_encryption_settings(EncryptionSettings {
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    client.restore_session(matrix_session_example2()).await?;
+    let sync = SyncResponseBuilder::new()
+        .add_joined_room(JoinedRoomBuilder::new(room_id))
+        .build_json_sync_response();
+    mock_sync(&server, sync, None).await;
+    client.sync_once(Default::default()).await?;
+    init_client_secret_storage_and_backup(&client, &server).await;
+    let room = client.get_room(room_id).unwrap();
+    Ok((client, server, room))
+}
+
+async fn fixture_backup_event(
+    room_id: &RoomId,
+    index: u32,
+) -> Result<ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>> {
+    let session = OutboundGroupSession::new(
+        owned_device_id!("SENDER"),
+        Arc::new(IdentityKeys {
+            ed25519: Ed25519SecretKey::new().public_key(),
+            curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+        }),
+        room_id,
+        matrix_sdk_base::crypto::EncryptionSettings::default(),
+    )?;
+    let content = session
+        .encrypt(
+            "m.room.message",
+            &serde_json::from_value(json!({"body":"fixture","msgtype":"m.text"}))?,
+        )
+        .await
+        .content;
+    Ok(serde_json::from_value(json!({
+        "type": "m.room.encrypted",
+        "event_id": format!("$backup-fixture-{index}"),
+        "sender": "@sender:localhost",
+        "origin_server_ts": 1,
+        "content": content,
+    }))?)
+}
+
 /// Changed for Dirac: the other device can upload the earlier room key after
 /// the first lookup has already missed. A single decryption failure must be
 /// enough to recover it while the client keeps running.
