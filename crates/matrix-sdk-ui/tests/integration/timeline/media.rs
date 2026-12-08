@@ -1023,6 +1023,7 @@ async fn test_edit_text_message_with_attachment() -> TestResult {
     // echoed back.
     loop {
         assert_let_timeout!(
+            Duration::from_secs(5),
             Some(VectorDiff::Set { index: 0, value: item }) = timeline_stream.next()
         );
         assert_let!(Some(msg) = item.content().as_message());

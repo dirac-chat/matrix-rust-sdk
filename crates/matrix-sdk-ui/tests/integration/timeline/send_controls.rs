@@ -5,7 +5,8 @@ use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt as _;
 use matrix_sdk::{
-    assert_let_timeout, room::edit::EditedContent, test_utils::mocks::MatrixMockServer,
+    assert_let_timeout, room::edit::EditedContent, send_queue::RoomSendQueueUpdate,
+    test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{
@@ -366,6 +367,7 @@ async fn test_retry_failed_redaction() {
         Some(EventSendState::SendingFailed { is_recoverable: false, .. })
     );
 
+    let (_, mut queue) = room.send_queue().subscribe().await.unwrap();
     timeline.retry_send(&item_id, SendTarget::Redaction).await.unwrap();
 
     assert_let_timeout!(Some(updates) = stream.next());
@@ -376,27 +378,15 @@ async fn test_retry_failed_redaction() {
         Some(EventSendState::NotSentYet { .. })
     );
 
-    // Sent, then the remote echo clears the send state, then the event cache
-    // hands over the redacted event.
-    assert_let_timeout!(Some(updates) = stream.next());
-    assert_eq!(updates.len(), 3);
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[0]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), Some(EventSendState::Sent { .. }));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[1]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), None);
-    // The redaction dropped the item's JSON, and nothing has replaced it yet.
-    assert!(item.latest_json().is_none());
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &updates[2]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert!(item.latest_json().unwrap().json().get().contains("redacted_because"));
+    assert_let_timeout!(
+        Ok(RoomSendQueueUpdate::RetryEvent { transaction_id: retry }) = queue.recv()
+    );
+    assert_let_timeout!(
+        Ok(RoomSendQueueUpdate::SentEvent { transaction_id, event_id }) = queue.recv()
+    );
+    assert_eq!(transaction_id, retry);
+    assert_eq!(event_id, event_id!("$redaction"));
+    super::assert_cached_redaction(&mut stream, None).await;
 
     assert_pending!(stream);
 }

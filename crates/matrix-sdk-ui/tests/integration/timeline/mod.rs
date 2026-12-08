@@ -13,15 +13,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::ops::Not;
+use std::{ops::Not, sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     assert_let_timeout,
     cross_process_lock::CrossProcessLockConfig,
     linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
+    send_queue::RoomSendQueueUpdate,
     store::StoreConfig,
     test_utils::mocks::{MatrixMockServer, RoomContextResponseTemplate},
 };
@@ -30,8 +31,8 @@ use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventF
 use matrix_sdk_ui::timeline::{
     AnyOtherStateEventContentChange, Error, EventSendState, MsgLikeKind, OtherMessageLike,
     RedactError, RoomExt, TimelineBuilder, TimelineEventFocusThreadMode, TimelineEventItemId,
-    TimelineEventShieldState, TimelineFocus, TimelineItemContent, VirtualTimelineItem,
-    default_event_filter,
+    TimelineEventShieldState, TimelineFocus, TimelineItem, TimelineItemContent,
+    VirtualTimelineItem, default_event_filter,
 };
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, event_id,
@@ -458,6 +459,7 @@ async fn test_redact_message() {
 
     // Redacting a remote event works.
     server.mock_room_redact().ok(event_id!("$42")).mock_once().mount().await;
+    let (_, mut queue) = room.send_queue().subscribe().await.unwrap();
 
     timeline.redact(&first.as_event().unwrap().identifier(), Some("inapprops")).await.unwrap();
 
@@ -470,34 +472,13 @@ async fn test_redact_message() {
     // Our own reason is known before the server says anything.
     assert_eq!(item.redaction_reason(), Some("inapprops"));
 
-    assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
-    assert_eq!(timeline_updates.len(), 3);
-
-    // The redaction was sent, then its remote echo arrived.
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[0]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), Some(EventSendState::Sent { .. }));
-    assert_eq!(item.redaction_reason(), Some("inapprops"));
-
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[1]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), None);
-    // The redaction dropped the item's JSON, and nothing has replaced it yet.
-    assert!(item.latest_json().is_none());
-    assert_eq!(item.redaction_reason(), Some("inapprops"));
-
-    // Then the event cache handed over the redacted event, which carries the
-    // redaction and its reason.
-    assert_let!(VectorDiff::Set { index: 1, value: item } = &timeline_updates[2]);
-    let item = item.as_event().unwrap();
-    assert!(item.content().is_redacted());
-    assert_matches!(item.redaction_send_state(), None);
-    let json = item.latest_json().unwrap().json().get();
-    assert!(json.contains("redacted_because"), "{json}");
-    assert!(json.contains("inapprops"), "{json}");
-    assert_eq!(item.redaction_reason(), Some("inapprops"));
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::NewLocalEvent(echo)) = queue.recv());
+    assert_let_timeout!(
+        Ok(RoomSendQueueUpdate::SentEvent { transaction_id, event_id }) = queue.recv()
+    );
+    assert_eq!(transaction_id, echo.transaction_id);
+    assert_eq!(event_id, event_id!("$42"));
+    assert_cached_redaction(&mut timeline_stream, Some("inapprops")).await;
 
     // Redacting a local event works.
     timeline
@@ -534,6 +515,44 @@ async fn test_redact_message() {
     assert_let!(VectorDiff::Remove { index: 2 } = &timeline_updates[0]);
 
     assert_pending!(timeline_stream);
+}
+
+/// Check the durable echo separately from the send queue's acknowledgment.
+/// The cache and queue have separate listeners, so the timeline may have
+/// applied the cached echo by the time it sees the acknowledgment.
+async fn assert_cached_redaction(
+    stream: &mut (impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Unpin),
+    reason: Option<&str>,
+) {
+    let mut cleared_json = false;
+    loop {
+        assert_let_timeout!(Duration::from_secs(5), Some(updates) = stream.next());
+        let mut applied = false;
+        for update in updates {
+            assert_let!(VectorDiff::Set { index: 1, value: item } = update);
+            let item = item.as_event().unwrap();
+            assert!(item.content().is_redacted());
+            assert_eq!(item.redaction_reason(), reason);
+            match item.redaction_send_state() {
+                Some(EventSendState::Sent { .. }) => assert!(!applied),
+                None => match item.latest_json() {
+                    None => cleared_json = true,
+                    Some(original) => {
+                        assert!(cleared_json, "the previous JSON was cleared first");
+                        assert!(original.json().get().contains("redacted_because"));
+                        if let Some(reason) = reason {
+                            assert!(original.json().get().contains(reason));
+                        }
+                        applied = true;
+                    }
+                },
+                state => panic!("unexpected send state: {state:?}"),
+            }
+        }
+        if applied {
+            return;
+        }
+    }
 }
 
 #[async_test]
