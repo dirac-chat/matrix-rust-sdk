@@ -679,6 +679,8 @@ async fn test_secrets_are_asked_for_again_once_signed() {
     let second_seen_by_first =
         first.encryption().get_device(&user_id, &second_id).await.unwrap().unwrap();
     second_seen_by_first.verify().await.unwrap();
+    // As an interactive verification with the first device does.
+    trust_own_identity(&second).await;
 
     // The second device sees the signature, and asks with its next requests.
     server
@@ -844,6 +846,8 @@ async fn test_secrets_are_asked_anew_over_an_unacknowledged_request() {
         .verify()
         .await
         .unwrap();
+    // As an interactive verification with the first device does.
+    trust_own_identity(&second).await;
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -900,6 +904,8 @@ async fn test_a_verified_device_missing_secrets_asks_at_start() {
         .verify()
         .await
         .unwrap();
+    // As an interactive verification with the first device does.
+    trust_own_identity(&second).await;
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -1070,6 +1076,8 @@ async fn test_the_backup_key_is_asked_for_when_a_backup_is_in_use() {
         .verify()
         .await
         .unwrap();
+    // As an interactive verification with the first device does.
+    trust_own_identity(&second).await;
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -1146,6 +1154,8 @@ async fn test_the_backup_key_is_asked_for_once_the_backup_can_be_told() {
         .verify()
         .await
         .unwrap();
+    // As an interactive verification with the first device does.
+    trust_own_identity(&second).await;
     server
         .mock_sync()
         .ok_and_run(&second, |builder| {
@@ -1224,5 +1234,88 @@ async fn test_a_device_verified_before_it_knew_its_identity_asks() {
         })
         .await;
     assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    // Signed by an identity it did not verify, it asks for nothing yet.
+    assert!(!asks_anew(&server, &second, &[]).await, "nothing asked under an unverified identity");
+    // It verifies its identity, as an interactive verification does, and
+    // asks once it sees itself verified under it.
+    trust_own_identity(&second).await;
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
     assert!(asks_anew(&server, &second, &[]).await, "the device asks for the secrets it misses");
+}
+
+// Changed for Dirac: a device signed by an identity it never verified, as one
+// another device or the homeserver put in place of the identity it knew,
+// asks our other devices for none of its keys: any device it trusted from
+// before would send them, and the device would take that identity in as
+// verified without the user verifying it again. Once it verifies the
+// identity itself, it asks.
+#[async_test]
+async fn test_a_device_signed_by_an_identity_it_never_verified_asks_for_nothing() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+
+    let user_id = owned_user_id!("@alice:example.org");
+    let first = server
+        .client_builder_for_crypto_end_to_end(&user_id, &owned_device_id!("F1RST"))
+        .build()
+        .await;
+    bootstrap_cross_signing(&first).await;
+    let second_id = owned_device_id!("SEC0ND");
+    let second = server.client_builder_for_crypto_end_to_end(&user_id, &second_id).build().await;
+    second.encryption().wait_for_e2ee_initialization_tasks().await;
+    server.mock_sync().ok_and_run(&second, |_builder| {}).await;
+
+    server
+        .mock_sync()
+        .ok_and_run(&first, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    first
+        .encryption()
+        .get_device(&user_id, &second_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .verify()
+        .await
+        .unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    // Signed by the identity: the state the SDK reports is verified.
+    assert_eq!(second.encryption().verification_state().get(), VerificationState::Verified);
+    assert!(
+        secret_request_ids(&server, "SEC0ND").await.is_empty()
+            && !asks_anew(&server, &second, &[]).await,
+        "nothing asked under an identity this device never verified"
+    );
+
+    trust_own_identity(&second).await;
+    server
+        .mock_sync()
+        .ok_and_run(&second, |builder| {
+            builder.add_change_device(&user_id);
+        })
+        .await;
+    assert!(asks_anew(&server, &second, &[]).await, "asked once the identity is verified here");
+}
+
+/// Changed for Dirac: marks the client's own identity as verified, as an
+/// interactive verification with another of its devices does: only a device
+/// verified under an identity it verified asks for the secrets it misses.
+async fn trust_own_identity(client: &Client) {
+    let user_id = client.user_id().unwrap();
+    let identity =
+        client.encryption().get_user_identity(user_id).await.unwrap().expect("our identity");
+    identity.verify().await.unwrap();
 }

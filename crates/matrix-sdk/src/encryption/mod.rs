@@ -253,6 +253,10 @@ pub(crate) struct EncryptionData {
     /// asked for again, see `Encryption::request_secrets_once_verified()`;
     /// tests shorten it.
     pub secrets_retry_cap: StdMutex<Duration>,
+    /// Changed for Dirac: whether this device was, when last looked at,
+    /// verified under an identity it verified itself, see
+    /// `Encryption::note_trusted_verification()`.
+    pub trusted_verification: std::sync::atomic::AtomicBool,
 }
 
 /// Changed for Dirac: the identity resets and setups on this device, see
@@ -363,6 +367,7 @@ impl EncryptionData {
             staged_recovery_key: StdMutex::new(None),
             reset_activity: Default::default(),
             secrets_retry_cap: StdMutex::new(Duration::MAX),
+            trusted_verification: Default::default(),
         }
     }
 
@@ -3853,7 +3858,8 @@ impl Encryption {
                 // refused or never answered, asks for them again. One that
                 // becomes verified later asks then, see
                 // `update_state_after_keys_query()`.
-                if this.update_verification_state().await.1 == VerificationState::Verified {
+                this.update_verification_state().await;
+                if this.note_trusted_verification().await.1 {
                     this.request_secrets_once_verified().await;
                 }
 
@@ -3956,9 +3962,11 @@ impl Encryption {
                 // processed at once, one sees the device become verified,
                 // from unverified or from not knowing yet. It asks without
                 // holding up the answer, since it may ask the homeserver.
-                let (before, now) = self.update_verification_state().await;
+                self.update_verification_state().await;
+                // Changed for Dirac: see `note_trusted_verification()`.
+                let (before, now) = self.note_trusted_verification().await;
 
-                if before != VerificationState::Verified && now == VerificationState::Verified {
+                if !before && now {
                     let this = self.clone();
                     spawn(async move { this.request_secrets_once_verified().await });
                 }
@@ -3979,8 +3987,11 @@ impl Encryption {
     /// backup and the account does not have backups marked as turned off;
     /// if either can't be told, it is not asked for then.
     ///
-    /// It is tried again later, as long as this device stays verified, a few
-    /// times at most: when that couldn't be told, when the requests couldn't
+    /// Only a device verified under an identity it verified itself asks, see
+    /// `trusted_verification()`.
+    ///
+    /// It is tried again later, as long as this device stays verified so, a
+    /// few times at most: when that couldn't be told, when the requests couldn't
     /// be saved, and when secrets we miss were asked for anew too recently,
     /// once they may be asked for again.
     ///
@@ -4005,7 +4016,7 @@ impl Encryption {
 
                     let Some(client) = weak.get() else { return };
                     let this = client.encryption();
-                    if this.verification_state().get() != VerificationState::Verified {
+                    if !this.trusted_verification().await {
                         return;
                     }
                     match this.ask_for_missing_secrets().await {
@@ -4017,6 +4028,36 @@ impl Encryption {
             }
             .instrument(Span::current()),
         );
+    }
+
+    /// Changed for Dirac: whether this device is verified under an identity
+    /// it verified itself: signed by our identity, and that identity marked
+    /// as verified here, by an interactive verification, the import of all
+    /// of its keys, or its private master key held here. Only such a device
+    /// asks our other devices for the secrets it misses: one signed by an
+    /// identity it never verified (one another device, or the homeserver,
+    /// put in place of the identity it knew) would otherwise be given that
+    /// identity's keys by any device it trusted before, and so take the
+    /// identity in as verified without the user verifying this device again.
+    async fn trusted_verification(&self) -> bool {
+        matches!(
+            self.get_own_device().await,
+            Ok(Some(device)) if device.is_verified_with_cross_signing()
+        )
+    }
+
+    /// Changed for Dirac: reads [`Self::trusted_verification()`] and returns
+    /// what it was when last noted and what it is now, changed in one step:
+    /// of answers processed at once, one sees it become true.
+    async fn note_trusted_verification(&self) -> (bool, bool) {
+        let now = self.trusted_verification().await;
+        let before = self
+            .client
+            .inner
+            .e2ee
+            .trusted_verification
+            .swap(now, std::sync::atomic::Ordering::SeqCst);
+        (before, now)
     }
 
     /// Changed for Dirac: one attempt of `request_secrets_once_verified()`.
