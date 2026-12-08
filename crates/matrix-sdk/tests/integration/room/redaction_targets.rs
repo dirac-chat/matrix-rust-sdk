@@ -29,7 +29,9 @@ use matrix_sdk::{
         RoomRelationsResponseTemplate,
     },
 };
-use matrix_sdk_base::store::redaction_targets::{RedactionTargetKind, RedactionTargetsRequest};
+use matrix_sdk_base::store::redaction_targets::{
+    FetchReplay, RedactionTargetKind, RedactionTargetsRequest,
+};
 use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedEventId, event_id, events::room::message::RedactedRoomMessageEventContent, owned_event_id,
@@ -170,10 +172,12 @@ async fn test_every_fetch_writes_down_the_redactions_it_brings() {
 /// Every fetch of a room's events, stopped while its answer is on the way
 /// (the app stops: the fetch is dropped), leaves its intent and nothing
 /// else: no event of the answer reaches the event cache, and no target is
-/// written. A later run drops the intent without holding the room, as it
-/// names nothing. Fetched again, each writes down the redactions it brings.
+/// written. The answer may have been read, and been all that told of a
+/// deletion: a later run holds the room, and lists each fetch as lost, with
+/// its request, until its consumer asked for it again. Fetched again, each
+/// writes down the redactions it brings.
 #[async_test]
-async fn test_a_fetch_stopped_before_its_answer_keeps_nothing_and_holds_nothing() {
+async fn test_a_fetch_stopped_before_its_answer_keeps_nothing_and_is_asked_for_again() {
     use std::time::Duration;
 
     use matrix_sdk_base::store::redaction_targets::RedactionTargetsAnswer;
@@ -293,15 +297,49 @@ async fn test_a_fetch_stopped_before_its_answer_keeps_nothing_and_holds_nothing(
     assert_eq!(cached, vec![owned_event_id!("$live")]);
     assert!(targets(&client).await.is_empty());
 
-    // A later run drops the five intents, and holds no room for them.
+    // A later run holds the room for the five intents, each lost with its
+    // request.
     let loaded = client
         .state_store()
         .redaction_targets(RedactionTargetsRequest::Load { incarnation: "a later run".to_owned() })
         .await
         .unwrap();
     let RedactionTargetsAnswer::Held(held) = loaded else { panic!("{loaded:?}") };
-    assert!(held.rooms.is_empty() && !held.everything, "held for nothing: {held:?}");
+    assert_eq!(held.rooms, BTreeSet::from([room.room_id().to_owned()]), "{held:?}");
     assert!(targets(&client).await.is_empty());
+    let lost = client
+        .state_store()
+        .redaction_targets(RedactionTargetsRequest::Lost)
+        .await
+        .unwrap();
+    let RedactionTargetsAnswer::Lost(lost) = lost else { panic!("{lost:?}") };
+    let mut asked: Vec<(String, String)> = lost
+        .into_iter()
+        .map(|lost| {
+            assert_eq!(lost.room_id, room.room_id());
+            let replay: FetchReplay = serde_json::from_str(&lost.replay).unwrap();
+            assert!(replay.at > 0);
+            // The IDs as they read, without their escapes.
+            let path = ["%21", "%3A", "%24", "%3a"].into_iter().zip(["!", ":", "$", ":"]).fold(
+                replay.path,
+                |path, (escaped, plain)| path.replace(escaped, plain),
+            );
+            (lost.operation, path)
+        })
+        .collect();
+    asked.sort();
+    let room_path = format!("/_matrix/client/v3/rooms/{}", room.room_id());
+    let v1_path = format!("/_matrix/client/v1/rooms/{}", room.room_id());
+    let named = |(operation, path): &(String, String), wanted: &str, part: &str| {
+        operation == wanted && path.contains(part)
+    };
+    assert_eq!(asked.len(), 5, "{asked:?}");
+    assert!(named(&asked[0], "context", &format!("{room_path}/context/$center")), "{asked:?}");
+    assert!(named(&asked[1], "event", &format!("{room_path}/event/$single")), "{asked:?}");
+    assert!(named(&asked[2], "messages", &format!("{room_path}/messages?")), "{asked:?}");
+    assert!(asked[2].1.contains("from=prev_batch"), "{asked:?}");
+    assert!(named(&asked[3], "relations", &format!("{v1_path}/relations/$kept")), "{asked:?}");
+    assert!(named(&asked[4], "threads", &format!("{v1_path}/threads")), "{asked:?}");
 
     // Fetched again, the answers come, and their redactions are written
     // down before anything of them is returned.

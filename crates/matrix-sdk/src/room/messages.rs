@@ -287,11 +287,55 @@ impl RelationsOptions {
         // Dirac: the relations' redaction targets are kept before they are
         // returned, so before a caller filters them (pinned events keep
         // only some).
-        let intent = room.begin_redaction_capture("relations").await?;
+        let replay = self.replay(room, &event).await;
+        let intent = room.begin_redaction_capture("relations", replay).await?;
         let mut targets = std::collections::BTreeSet::new();
         let fetched = self.fetch(room, event, &mut targets).await;
         room.finish_redaction_capture(intent, targets).await?;
         fetched
+    }
+
+    /// Dirac: how the request these options make is asked for again
+    /// (`Room::redaction_replay`).
+    async fn replay(&self, room: &Room, event: &OwnedEventId) -> String {
+        macro_rules! fill_params {
+            ($request:expr) => {
+                assign! { $request, {
+                    from: self.from.clone(),
+                    dir: self.dir,
+                    limit: self.limit,
+                    recurse: self.recurse,
+                }}
+            };
+        }
+        let (room_id, event) = (room.room_id().to_owned(), event.clone());
+        match self.include_relations.clone() {
+            IncludeRelations::AllRelations => {
+                let request =
+                    fill_params!(relations::get_relating_events::v1::Request::new(room_id, event));
+                room.redaction_replay(&request).await
+            }
+            IncludeRelations::RelationsOfType(relation_type) => {
+                let request =
+                    fill_params!(relations::get_relating_events_with_rel_type::v1::Request::new(
+                        room_id,
+                        event,
+                        relation_type,
+                    ));
+                room.redaction_replay(&request).await
+            }
+            IncludeRelations::RelationsOfTypeAndEventType(relation_type, timeline_event_type) => {
+                let request = fill_params!(
+                    relations::get_relating_events_with_rel_type_and_event_type::v1::Request::new(
+                        room_id,
+                        event,
+                        relation_type,
+                        timeline_event_type,
+                    )
+                );
+                room.redaction_replay(&request).await
+            }
+        }
     }
 
     async fn fetch(

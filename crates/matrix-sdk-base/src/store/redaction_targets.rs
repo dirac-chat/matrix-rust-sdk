@@ -26,11 +26,13 @@
 //! redacted as it came is written before anything else is done with it
 //! (decrypted, waited on), so that nothing it makes readable can be kept
 //! before that. An intent left by an earlier run then stands for at most
-//! a response read and not yet written: one its consumer can ask for again
-//! (`replay`) is kept, holding its room, until the consumer has asked and
-//! retired it ([`RedactionTargets::lost`]); any other is dropped, as nothing
-//! of its response was kept anywhere. Nothing turns it into an invalidation
-//! of its room, which would delete what a consumer kept of the room.
+//! a response read and not yet written. One its consumer can ask for again
+//! (`replay`: the SDK's own fetches write their request, [`FetchReplay`])
+//! is kept, holding its room, until the consumer has asked and retired it
+//! ([`RedactionTargets::lost`]): a response read is all that knew of a
+//! deletion it carried. Any other is dropped. Nothing turns it into an
+//! invalidation of its room, which would delete what a consumer kept of
+//! the room.
 //!
 //! Only IDs are kept, never content. At most [`REDACTION_TARGETS_CAP`]
 //! targets are kept: past it, the room with the most has them replaced by
@@ -200,6 +202,19 @@ pub enum StoredRedactionTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         replay: Option<String>,
     },
+}
+
+/// How a one-shot fetch of the SDK's is asked for again, as its intent's
+/// `replay` holds it, JSON: the path and query of its `GET` request, and
+/// when it was sent, in milliseconds since the epoch. The path is empty
+/// where the request could not be written down: then only a fetch of the
+/// room's whole history stands for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchReplay {
+    /// From `/_matrix/` on, with the query.
+    pub path: String,
+    /// When it was sent.
+    pub at: u64,
 }
 
 /// The run an intent with a `replay` takes once a later run found it left:

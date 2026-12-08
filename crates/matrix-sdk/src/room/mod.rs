@@ -638,7 +638,8 @@ impl Room {
         let request = options.into_request(room_id);
         // Dirac: the page's redaction targets are kept before it is
         // returned, so before anything filters it or advances a token.
-        let intent = self.begin_redaction_capture("messages").await?;
+        let replay = self.redaction_replay(&request).await;
+        let intent = self.begin_redaction_capture("messages", replay).await?;
         let mut targets = BTreeSet::new();
         let fetched = async {
             let http_response = self.client.send(request).await?;
@@ -686,13 +687,16 @@ impl Room {
     /// redaction targets `extract` finds in the response. A store error
     /// is an error, and the fetch is not sent when the intent cannot be
     /// written.
+    /// `replay` is how the fetch is asked for again
+    /// ([`Self::redaction_replay`]).
     pub async fn capture_redaction_targets<T, E>(
         &self,
         operation: &str,
+        replay: String,
         fetch: impl Future<Output = std::result::Result<T, E>>,
         extract: impl FnOnce(&T, &ruma::room_version_rules::RedactionRules, &mut BTreeSet<OwnedEventId>),
     ) -> Result<std::result::Result<T, E>> {
-        let intent = self.begin_redaction_capture(operation).await?;
+        let intent = self.begin_redaction_capture(operation, replay).await?;
         let fetched = fetch.await;
         let mut targets = BTreeSet::new();
         if let Ok(value) = &fetched {
@@ -707,12 +711,58 @@ impl Room {
         self.clone_info().room_version_rules_or_default().redaction
     }
 
-    /// Dirac: writes, before a fetch from this room is sent, that it was.
+    /// Dirac: writes, before a fetch from this room is sent, that it was,
+    /// and how to ask for it again (`replay`, a
+    /// [`FetchReplay`](matrix_sdk_base::store::redaction_targets::FetchReplay)).
     /// Nothing of the answer is returned before its targets are kept in the
-    /// intent's place: a run that stops before kept nothing of it, and the
-    /// next start drops the intent (`matrix_sdk_base::store::redaction_targets`).
-    async fn begin_redaction_capture(&self, operation: &str) -> Result<u64> {
-        Ok(self.client.base_client().redaction_targets().begin(self.room_id(), operation).await?)
+    /// intent's place. A run that stops before leaves the intent, which
+    /// holds its room at the next start until it was asked for again
+    /// (`matrix_sdk_base::store::redaction_targets`): the answer may have
+    /// been read, and been the only one to tell of a deletion.
+    async fn begin_redaction_capture(&self, operation: &str, replay: String) -> Result<u64> {
+        Ok(self
+            .client
+            .base_client()
+            .redaction_targets()
+            .begin_replayable(self.room_id(), operation, replay)
+            .await?)
+    }
+
+    /// Dirac: how a fetch of `request` from this room is asked for again
+    /// ([`Self::begin_redaction_capture`]): its path and query, as the
+    /// request would be sent now; empty where that cannot be told.
+    pub async fn redaction_replay<R>(&self, request: &R) -> String
+    where
+        R: ruma::api::OutgoingRequest + Clone,
+        R::Authentication: crate::http_client::SupportedAuthScheme,
+        R::PathBuilder: crate::http_client::SupportedPathBuilder,
+    {
+        use ruma::api::OutgoingRequestExt as _;
+
+        use crate::http_client::{SupportedAuthScheme, SupportedPathBuilder};
+        let path = async {
+            let input = R::PathBuilder::get_path_builder_input(&self.client, false).await.ok()?;
+            let http = request
+                .clone()
+                .try_into_http_request::<bytes::BytesMut>(
+                    "https://replay.invalid",
+                    R::Authentication::authentication_input(
+                        ruma::api::auth_scheme::SendAccessToken::IfRequired("replay"),
+                    ),
+                    input,
+                )
+                .ok()?;
+            (http.method() == http::Method::GET)
+                .then(|| http.uri().path_and_query().map(|path| path.as_str().to_owned()))
+                .flatten()
+        }
+        .await
+        .unwrap_or_default();
+        let replay = matrix_sdk_base::store::redaction_targets::FetchReplay {
+            path,
+            at: ruma::MilliSecondsSinceUnixEpoch::now().get().into(),
+        };
+        serde_json::to_string(&replay).expect("a replay serializes")
     }
 
     /// Dirac: writes what a response says was redacted as it came, before
@@ -977,7 +1027,8 @@ impl Room {
 
         // Dirac: what the event says was redacted is kept before it is
         // returned.
-        let intent = self.begin_redaction_capture("event").await?;
+        let replay = self.redaction_replay(&request).await;
+        let intent = self.begin_redaction_capture("event", replay).await?;
         let mut targets = BTreeSet::new();
         let fetched = async {
             let raw_event =
@@ -1223,7 +1274,8 @@ impl Room {
 
         // Dirac: what the center and both sides say was redacted is kept
         // before anything is returned.
-        let intent = self.begin_redaction_capture("context").await?;
+        let replay = self.redaction_replay(&request).await;
+        let intent = self.begin_redaction_capture("context", replay).await?;
         let mut targets = BTreeSet::new();
         let fetched = async {
             let response = self.client.send(request).with_request_config(request_config).await?;
@@ -5696,7 +5748,8 @@ impl Room {
 
         // Dirac: the roots' redaction targets, their bundled latest events'
         // included, are kept before they are returned.
-        let intent = self.begin_redaction_capture("threads").await?;
+        let replay = self.redaction_replay(&request).await;
+        let intent = self.begin_redaction_capture("threads", replay).await?;
         let mut targets = BTreeSet::new();
         let fetched = async {
             let response = self.client.send(request).await?;
