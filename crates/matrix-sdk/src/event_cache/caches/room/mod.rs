@@ -179,6 +179,23 @@ impl RoomEventCache {
         Ok(self.inner.state.read().await?.rfind_map_event_in_memory_by(predicate))
     }
 
+    /// Changed for Dirac: search the recent room events in reverse, including
+    /// stored chunks up to a gap or the supplied limit. This makes no requests
+    /// to the homeserver and answers `None` when the cache cannot find a match.
+    pub async fn rfind_map_event_in_cache_by<O, P>(
+        &self,
+        max_stored_chunks: usize,
+        predicate: P,
+    ) -> Result<Option<O>>
+    where
+        P: FnMut(&Event) -> Option<O>,
+    {
+        Ok(match self.rfind_map_event_until_gap_by(max_stored_chunks, predicate).await? {
+            RFindMapOutcome::Found(value) => Some(value),
+            _ => None,
+        })
+    }
+
     /// Try to find a single event in this room, starting from the most recent
     /// event, and carrying on in the storage until a gap or the start of the
     /// room.
@@ -1581,6 +1598,21 @@ mod timed_tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_id(), Some(evid2));
         assert!(stream.is_empty());
+
+        // Changed for Dirac: the earlier event can be placed against the
+        // newer one without loading it into the in-memory timeline.
+        let mut saw_newer = false;
+        assert_eq!(
+            room_event_cache
+                .rfind_map_event_in_cache_by(1, |event| {
+                    let id = event.event_id()?;
+                    saw_newer |= id == evid2;
+                    (id == evid1).then_some(saw_newer)
+                })
+                .await
+                .unwrap(),
+            Some(true),
+        );
 
         let mut generic_stream = event_cache.subscribe_to_room_generic_updates();
 
