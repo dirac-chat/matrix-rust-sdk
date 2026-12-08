@@ -597,6 +597,35 @@ impl EventCache {
         Ok(store.load_thread_info(room_id, thread_id, false).await?)
     }
 
+    /// Changed for Dirac: keeps the summary a thread's root was given with
+    /// (bundled by the homeserver) as what is known of the thread, unless
+    /// something is known of it already, so that the thread's summary does
+    /// not depend on which copy of the root is loaded.
+    pub async fn remember_bundled_thread(
+        &self,
+        room_id: &RoomId,
+        thread_id: &EventId,
+        summary: &matrix_sdk_base::deserialized_responses::ThreadSummary,
+    ) -> Result<()> {
+        let Some(client) = self.inner.client.get() else {
+            return Ok(());
+        };
+        let store = match client.event_cache_store().lock().await? {
+            MappedCrossProcessLockState::Clean(store)
+            | MappedCrossProcessLockState::Dirty(store) => store,
+        };
+        if store.load_thread_info(room_id, thread_id, false).await?.is_some() {
+            return Ok(());
+        }
+        let info = ThreadInfo {
+            number_of_replies: summary.num_replies,
+            latest_event: summary.latest_reply.clone(),
+            ..Default::default()
+        };
+        store.update_thread_info(room_id, thread_id, &info).await?;
+        Ok(())
+    }
+
     /// Changed for Dirac: applies deletions of these events of `room_id`
     /// learned elsewhere than the room's sync (a fetch, a push, a page of
     /// history read straight from the homeserver) to every cache of the
