@@ -235,6 +235,31 @@ impl RoomEventCache {
             .map(|(_loc, event)| event))
     }
 
+    /// Changed for Dirac: whether the cache holds `event_id` in the room's
+    /// timeline (in memory or in a stored chunk of it), and not only as an
+    /// event kept on its own (a thread root's bundled latest reply, an event
+    /// fetched by its ID). What came after an event of the timeline came with
+    /// it, its edits included, gaps aside; an event kept on its own came
+    /// alone.
+    pub async fn holds_in_timeline(&self, event_id: &EventId) -> Result<bool> {
+        let state = self.inner.state.read().await?;
+        if state
+            .room_linked_chunk()
+            .events()
+            .any(|(_, event)| event.event_id() == Some(event_id))
+        {
+            return Ok(true);
+        }
+        Ok(!state
+            .store
+            .filter_duplicated_events(
+                matrix_sdk_base::linked_chunk::LinkedChunkId::Room(self.room_id()),
+                vec![event_id.to_owned()],
+            )
+            .await?
+            .is_empty())
+    }
+
     /// Changed for Dirac: use an event's current cached copy while preventing
     /// a concurrent cache write from changing it. The callback runs under the
     /// cache read lock and must not enter the cache again.
