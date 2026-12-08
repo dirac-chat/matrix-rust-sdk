@@ -562,6 +562,26 @@ pub(crate) async fn run_migrations(
     Ok(())
 }
 
+/// Changed for Dirac: whether `new` is a copy of the ratchet of `held`, from
+/// the same sender, that reaches at least as early a message.
+fn reaches_at_least_as_early(
+    new: Option<PickledInboundGroupSession>,
+    held: PickledInboundGroupSession,
+) -> bool {
+    use vodozemac::megolm::{InboundGroupSession, SessionOrdering};
+
+    let Some(new) = new else { return false };
+    if new.sender_key != held.sender_key
+        || new.signing_key != held.signing_key
+        || new.algorithm != held.algorithm
+    {
+        return false;
+    }
+    let mut new = InboundGroupSession::from_pickle(new.pickle);
+    let mut held = InboundGroupSession::from_pickle(held.pickle);
+    matches!(new.compare(&mut held), SessionOrdering::Equal | SessionOrdering::Better)
+}
+
 trait SqliteConnectionExt {
     fn set_session(
         &self,
@@ -1380,16 +1400,24 @@ impl CryptoStore for SqliteCryptoStore {
                     // another room. One that only came from an import, which
                     // anyone who can write to a backup could have put under
                     // any room, gives its place to a key received directly,
-                    // and to a later import: that a backup corrected the
-                    // room, and not only whoever imported first, decides. A
-                    // key received directly is never displaced by an import.
+                    // and to a later import of the same ratchet that reaches
+                    // at least as early: that a backup corrected the room,
+                    // and not only whoever imported first, decides, while no
+                    // earlier part of the ratchet is ever given up. A key
+                    // received directly is never displaced by an import.
                     if !written {
                         let held = txn.inbound_group_session_data(session_id)?;
-                        let held_imported = held
-                            .and_then(|held| {
-                                this.deserialize_value::<PickledInboundGroupSession>(&held).ok()
-                            })
-                            .is_some_and(|held| held.imported);
+                        let held = held.and_then(|held| {
+                            this.deserialize_value::<PickledInboundGroupSession>(&held).ok()
+                        });
+                        let held_imported = held.is_some_and(|held| {
+                            held.imported
+                                && (!pickle.imported
+                                    || reaches_at_least_as_early(
+                                        this.deserialize_value(&serialized_session).ok(),
+                                        held,
+                                    ))
+                        });
                         if held_imported {
                             txn.replace_inbound_group_session(
                                 room_id,
@@ -2360,6 +2388,82 @@ mod tests {
         let stored = store.get_inbound_group_session(real_room, &session_id).await.unwrap();
         assert!(!stored.expect("the direct session stays").has_been_imported());
         assert!(store.get_inbound_group_session(elsewhere, &session_id).await.unwrap().is_none());
+    }
+
+    /// Changed for Dirac: an import filed under another room never takes the
+    /// place of an imported copy that reaches an earlier message: that part
+    /// of the ratchet would be lost. One reaching as early does.
+    #[async_test]
+    async fn test_a_later_copy_under_another_room_keeps_the_earlier_one() {
+        use matrix_sdk_crypto::{
+            olm::{InboundGroupSession, SenderData},
+            types::EventEncryptionAlgorithm,
+        };
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig, SessionKey},
+        };
+
+        let room_a = room_id!("!a:localhost");
+        let room_b = room_id!("!b:localhost");
+        let sender_key = Curve25519PublicKey::from(&Curve25519SecretKey::new());
+        let signing_key = Ed25519SecretKey::new().public_key();
+        let mut outbound = GroupSession::new(SessionConfig::version_1());
+        let first_key = outbound.session_key();
+        outbound.encrypt(b"first");
+        outbound.encrypt(b"second");
+        let later_key = outbound.session_key();
+        // A copy of the session from `key` on, as an import has it.
+        let imported = |key: &SessionKey, room: &ruma::RoomId| {
+            let session = InboundGroupSession::new(
+                sender_key,
+                signing_key,
+                room,
+                key,
+                SenderData::unknown(),
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap();
+            async move { InboundGroupSession::from_export(&session.export().await).unwrap() }
+        };
+        let session_id = imported(&first_key, room_a).await.session_id().to_owned();
+        let save = |store: &SqliteCryptoStore, session: InboundGroupSession| {
+            let store = store.clone();
+            async move {
+                store.save_inbound_group_sessions_refusing(vec![session], None).await.unwrap()
+            }
+        };
+        let index_in = |store: &SqliteCryptoStore, room: &'static ruma::RoomId| {
+            let store = store.clone();
+            let session_id = session_id.clone();
+            async move {
+                store
+                    .get_inbound_group_session(room, &session_id)
+                    .await
+                    .unwrap()
+                    .map(|session| session.first_known_index())
+            }
+        };
+
+        // The earlier copy stays where it is.
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        assert!(save(&store, imported(&first_key, room_a).await).await.is_empty());
+        let refused = save(&store, imported(&later_key, room_b).await).await;
+        assert_eq!(refused, vec![(room_b.to_owned(), session_id.clone())]);
+        assert_eq!(index_in(&store, room_a).await, Some(0));
+        assert_eq!(index_in(&store, room_b).await, None);
+
+        // The other way around, the earlier copy takes the later one's place.
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        assert!(save(&store, imported(&later_key, room_b).await).await.is_empty());
+        assert!(save(&store, imported(&first_key, room_a).await).await.is_empty());
+        assert_eq!(index_in(&store, room_a).await, Some(0));
+        assert_eq!(index_in(&store, room_b).await, None);
     }
 
     /// Changed for Dirac: a session the store does not keep, because a
