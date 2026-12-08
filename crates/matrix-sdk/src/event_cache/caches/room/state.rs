@@ -24,7 +24,7 @@ use matrix_sdk_base::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
     },
-    serde_helpers::extract_redaction_target,
+    serde_helpers::{extract_redaction_target, extract_thread_root},
     sync::Timeline,
 };
 use matrix_sdk_common::executor::spawn;
@@ -45,13 +45,15 @@ use super::{
         super::{
             EventCacheError,
             back_pagination_queue::BackPaginationQueue,
+            bundles,
             deduplicator::{
                 DeduplicationOutcome, filter_duplicate_events,
                 filter_duplicate_events_of_empty_linked_chunk,
             },
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_linked_chunk_metadata, send_updates_to_store, would_overwrite_redaction,
+                load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
+                would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -781,6 +783,10 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         for event in events {
             // Handle redaction.
             self.maybe_apply_new_redaction(event).await?;
+            // Changed for Dirac: a bundled edit known deleted goes from the
+            // copy that carries it.
+            self.drop_deleted_bundled_edits(event).await?;
+            bundles::record_carriers(&self.store, &self.state.weak_room, event).await?;
 
             #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
             if let Some(mut bundled_thread) = event.bundled_latest_thread_event() {
@@ -794,6 +800,17 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 // can't be decrypted.
                 #[cfg(feature = "e2e-encryption")]
                 redecryptor::try_decrypt_in_place(&mut bundled_thread, room.as_ref()).await;
+                if let Some(without) = bundles::without_deleted_bundled_edits(
+                    &self.store,
+                    &self.state.weak_room,
+                    &bundled_thread,
+                )
+                .await?
+                {
+                    bundled_thread = without;
+                }
+                bundles::record_carriers(&self.store, &self.state.weak_room, &bundled_thread)
+                    .await?;
                 self.save_events([bundled_thread]).await?;
             }
         }
@@ -891,12 +908,15 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         target: &EventId,
         redaction: &Event,
     ) -> Result<Option<Event>, EventCacheError> {
+        // Changed for Dirac: a deleted edit leaves the copies that carry it.
+        self.drop_edit_from_carriers(target).await?;
         let Some((location, mut event)) = self.find_event(target).await? else {
             return Ok(None);
         };
         if event.raw().deserialize().is_ok_and(|event| event.is_redacted()) {
             return Ok(Some(event));
         }
+        let replaced = bundles::replaced_event(&event);
         let Some(redacted) = apply_redaction(
             event.raw(),
             redaction.raw().cast_ref_unchecked::<SyncRoomRedactionEvent>(),
@@ -906,6 +926,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         };
         event.replace_raw(redacted.cast_unchecked());
         self.replace_event_at(location, event.clone()).await?;
+        if let Some(replaced) = replaced {
+            self.drop_bundled_edit(&replaced, target).await?;
+        }
         Ok(Some(event))
     }
 
@@ -921,10 +944,17 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         };
 
         // Replace the redacted event by a redacted form, if we knew about it.
+        // Changed for Dirac: the copies known to carry it bundled drop it,
+        // also when the cache does not hold the event itself.
+        self.drop_edit_from_carriers(&target_event_id).await?;
+
         let Some((location, mut target_event)) = self.find_event(&target_event_id).await? else {
             trace!("redacted event is missing from the linked chunk");
             return Ok(());
         };
+
+        // Changed for Dirac: read before the redaction removes it.
+        let replaced = bundles::replaced_event(&target_event);
 
         let target_event_raw = target_event.raw();
 
@@ -952,6 +982,72 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             self.replace_event_at(location, target_event.clone()).await?;
         }
 
+        if let Some(replaced) = replaced {
+            self.drop_bundled_edit(&replaced, &target_event_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the redacted edit `edit_id` where the cache
+    /// holds it bundled: with the event it replaces, and with that event's
+    /// thread root, whose bundled latest reply it may be.
+    async fn drop_bundled_edit(
+        &mut self,
+        replaced: &EventId,
+        edit_id: &EventId,
+    ) -> Result<(), EventCacheError> {
+        let Some((location, event)) = self.find_event(replaced).await? else {
+            return Ok(());
+        };
+        let root = extract_thread_root(event.raw());
+        if let Some(without) = bundles::without_bundled_edit(&event, edit_id) {
+            self.replace_event_at(location, without).await?;
+        }
+        if let Some(root) = root
+            && let Some((location, event)) = self.find_event(&root).await?
+            && let Some(without) = bundles::without_bundled_edit(&event, edit_id)
+        {
+            self.replace_event_at(location, without).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the deleted edit `edit_id` from the copies the
+    /// state store says carry it bundled ([`bundles::record_carriers`]), and
+    /// keeps its deletion for a copy that comes later.
+    async fn drop_edit_from_carriers(&mut self, edit_id: &EventId) -> Result<(), EventCacheError> {
+        let carriers = bundles::carriers(&self.state.weak_room, edit_id).await?;
+        if carriers.is_empty() {
+            return Ok(());
+        }
+        for carrier in &carriers {
+            if let Some((location, event)) = self.find_event(carrier).await?
+                && let Some(without) = bundles::without_bundled_edit(&event, edit_id)
+            {
+                self.replace_event_at(location, without).await?;
+            }
+        }
+        if let Some(room) = self.state.weak_room.get() {
+            record_deleted_without_copy(&room.client(), room.room_id(), &[edit_id.to_owned()])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the bundled edits of `event` that the cache
+    /// knows deleted from the copy it holds.
+    async fn drop_deleted_bundled_edits(&mut self, event: &Event) -> Result<(), EventCacheError> {
+        if !bundles::may_carry_edits(event) {
+            return Ok(());
+        }
+        let Some(event_id) = event.event_id() else { return Ok(()) };
+        if let Some(without) =
+            bundles::without_deleted_bundled_edits(&self.store, &self.state.weak_room, event)
+                .await?
+            && let Some((location, _)) = self.find_event(&event_id).await?
+        {
+            self.replace_event_at(location, without).await?;
+        }
         Ok(())
     }
 
@@ -1080,6 +1176,161 @@ mod tests {
         state.post_process_upserted_events([&retained].into_iter(), None).await.unwrap();
         let saved = state.store.find_event(room_id, reply_id).await.unwrap().unwrap();
         assert!(saved.raw().deserialize().unwrap().is_redacted());
+    }
+
+    /// Changed for Dirac: a deleted edit leaves every copy that carries it
+    /// bundled: whether the deletion comes after the copy or before it (also
+    /// as a deletion kept without a copy), and when the edit came only
+    /// bundled, never as an event of its own.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_deleted_edit_leaves_its_bundled_copies() {
+        use ruma::{events::AnySyncTimelineEvent, serde::Raw};
+        use serde_json::{Value, json};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let raw =
+            |json: Value| Raw::<AnySyncTimelineEvent>::from_json_string(json.to_string()).unwrap();
+        let message = |id: &str, ts: u64, content: Value| {
+            json!({
+                "type": "m.room.message", "event_id": id, "sender": "@writer:example.org",
+                "origin_server_ts": ts, "content": content,
+            })
+        };
+        let bundled = |json: &Value, path: &str| json.pointer(path).is_some();
+        const EDIT: &str = "/unsigned/m.relations/m.replace";
+        const NESTED: &str =
+            "/unsigned/m.relations/m.thread/latest_event/unsigned/m.relations/m.replace";
+
+        for case in ["after", "before", "bundled", "recorded"] {
+            let id = |name: &str| format!("${name}-{case}");
+            let edit = message(
+                &id("edit"),
+                3,
+                json!({
+                    "msgtype": "m.text", "body": "* edited",
+                    "m.new_content": { "msgtype": "m.text", "body": "edited" },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": id("reply") },
+                }),
+            );
+            let mut reply = message(
+                &id("reply"),
+                2,
+                json!({
+                    "msgtype": "m.text", "body": "as sent",
+                    "m.relates_to": { "rel_type": "m.thread", "event_id": id("root") },
+                }),
+            );
+            reply["unsigned"]["m.relations"]["m.replace"] = edit.clone();
+            let mut root = message(&id("root"), 1, json!({ "msgtype": "m.text", "body": "root" }));
+            root["unsigned"]["m.relations"]["m.thread"] =
+                json!({ "latest_event": reply, "count": 1, "current_user_participated": true });
+            let redaction = json!({
+                "type": "m.room.redaction", "event_id": id("redaction"),
+                "sender": "@writer:example.org", "origin_server_ts": 4,
+                "redacts": id("edit"), "content": { "redacts": id("edit") },
+            });
+            let copies = JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(raw(root.clone()))
+                .add_timeline_event(raw(reply.clone()));
+            if case == "before" {
+                server
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(room_id)
+                            .add_timeline_event(raw(edit.clone()))
+                            .add_timeline_event(raw(redaction)),
+                    )
+                    .await;
+                server.sync_room(&client, copies).await;
+            } else if case == "recorded" {
+                // Deleted while no cache held a copy, then a copy comes that
+                // carries the edit bundled.
+                crate::event_cache::persistence::record_deleted_without_copy(
+                    &client,
+                    room_id,
+                    &[ruma::EventId::parse(id("edit")).unwrap()],
+                )
+                .await
+                .unwrap();
+                server.sync_room(&client, copies).await;
+            } else {
+                let copies = if case == "after" {
+                    copies.add_timeline_event(raw(edit.clone()))
+                } else {
+                    copies
+                };
+                server.sync_room(&client, copies).await;
+                server
+                    .sync_room(
+                        &client,
+                        JoinedRoomBuilder::new(room_id).add_timeline_event(raw(redaction)),
+                    )
+                    .await;
+            }
+
+            let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+            let state = cache.inner.state.read().await.unwrap();
+            for (name, path) in [("reply", EDIT), ("root", NESTED)] {
+                let event_id = ruma::EventId::parse(id(name)).unwrap();
+                let held = cache.find_event(&event_id).await.unwrap().unwrap();
+                let held: Value = held.raw().deserialize_as_unchecked().unwrap();
+                assert!(!bundled(&held, path), "{case}: the {name} kept the deleted edit");
+                let stored = state.store.find_event(room_id, &event_id).await.unwrap().unwrap();
+                let stored: Value = stored.raw().deserialize_as_unchecked().unwrap();
+                assert!(!bundled(&stored, path), "{case}: the stored {name} kept the deleted edit");
+            }
+        }
+    }
+
+    /// Changed for Dirac: a journal entry for the whole room (targets
+    /// compacted) does not say an edit was deleted: a live bundled edit stays.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_room_wide_journal_entry_keeps_a_live_bundled_edit() {
+        use ruma::{events::AnySyncTimelineEvent, serde::Raw};
+        use serde_json::{Value, json};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        server.sync_room(&client, JoinedRoomBuilder::new(room_id)).await;
+        client
+            .redaction_targets()
+            .record(matrix_sdk_base::store::redaction_targets::RedactionTargetsWrite {
+                rooms: [room_id.to_owned()].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let reply = json!({
+            "type": "m.room.message", "event_id": "$reply", "sender": "@writer:example.org",
+            "origin_server_ts": 2,
+            "content": { "msgtype": "m.text", "body": "as sent" },
+            "unsigned": { "m.relations": { "m.replace": {
+                "type": "m.room.message", "event_id": "$edit", "sender": "@writer:example.org",
+                "origin_server_ts": 3,
+                "content": {
+                    "msgtype": "m.text", "body": "* edited",
+                    "m.new_content": { "msgtype": "m.text", "body": "edited" },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$reply" },
+                },
+            } } },
+        });
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    Raw::<AnySyncTimelineEvent>::from_json_string(reply.to_string()).unwrap(),
+                ),
+            )
+            .await;
+        let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        let held = cache.find_event(event_id!("$reply")).await.unwrap().unwrap();
+        let held: Value = held.raw().deserialize_as_unchecked().unwrap();
+        assert!(held.pointer("/unsigned/m.relations/m.replace").is_some());
     }
 
     #[cfg(not(target_family = "wasm"))]

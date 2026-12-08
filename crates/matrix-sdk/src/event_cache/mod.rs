@@ -65,6 +65,7 @@ use crate::{
 };
 
 pub(crate) mod back_pagination_queue;
+mod bundles;
 mod caches;
 mod deduplicator;
 mod persistence;

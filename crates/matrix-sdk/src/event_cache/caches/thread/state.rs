@@ -24,7 +24,7 @@ use matrix_sdk_base::{
     linked_chunk::{
         ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position, Update, lazy_loader,
     },
-    serde_helpers::extract_redaction_target,
+    serde_helpers::{extract_redaction_target, extract_thread_root},
     sync::Timeline,
 };
 use matrix_sdk_common::executor::spawn;
@@ -43,11 +43,11 @@ use super::super::super::redecryptor::MaybeResolvedEvent;
 use super::{
     super::{
         super::{
-            EventCacheError, Result,
+            EventCacheError, Result, bundles,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_with_relations, load_linked_chunk_metadata,
-                send_updates_to_store, would_overwrite_redaction,
+                record_deleted_without_copy, send_updates_to_store, would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -487,6 +487,10 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         for event in events {
             // Handle redaction.
             self.maybe_apply_new_redaction(event).await?;
+            // Changed for Dirac: a bundled edit known deleted goes from the
+            // copy that carries it.
+            self.drop_deleted_bundled_edits(event).await?;
+            bundles::record_carriers(&self.store, &self.state.weak_room, event).await?;
 
             // Save a bundled thread event, if there was one.
             #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
@@ -501,6 +505,17 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 // can't be decrypted.
                 #[cfg(feature = "e2e-encryption")]
                 redecryptor::try_decrypt_in_place(&mut bundled_thread, room.as_ref()).await;
+                if let Some(without) = bundles::without_deleted_bundled_edits(
+                    &self.store,
+                    &self.state.weak_room,
+                    &bundled_thread,
+                )
+                .await?
+                {
+                    bundled_thread = without;
+                }
+                bundles::record_carriers(&self.store, &self.state.weak_room, &bundled_thread)
+                    .await?;
                 self.save_events([bundled_thread]).await?;
             }
         }
@@ -673,10 +688,17 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         };
 
         // Replace the redacted event by a redacted form, if we knew about it.
+        // Changed for Dirac: the copies known to carry it bundled drop it,
+        // also when the cache does not hold the event itself.
+        self.drop_edit_from_carriers(&event_id).await?;
+
         let Some((location, mut target_event)) = self.find_event(&event_id).await? else {
             trace!("redacted event is missing from the linked chunk");
             return Ok(());
         };
+
+        // Changed for Dirac: read before the redaction removes it.
+        let replaced = bundles::replaced_event(&target_event);
 
         let target_event_raw = target_event.raw();
 
@@ -704,6 +726,68 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             self.replace_event_at(location, target_event.clone()).await?;
         }
 
+        if let Some(replaced) = replaced {
+            self.drop_bundled_edit(&replaced, &event_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the redacted edit `edit_id` where the cache
+    /// holds it bundled: with the event it replaces, and with that event's
+    /// thread root, whose bundled latest reply it may be.
+    async fn drop_bundled_edit(&mut self, replaced: &EventId, edit_id: &EventId) -> Result<()> {
+        let Some((location, event)) = self.find_event(replaced).await? else {
+            return Ok(());
+        };
+        let root = extract_thread_root(event.raw());
+        if let Some(without) = bundles::without_bundled_edit(&event, edit_id) {
+            self.replace_event_at(location, without).await?;
+        }
+        if let Some(root) = root
+            && let Some((location, event)) = self.find_event(&root).await?
+            && let Some(without) = bundles::without_bundled_edit(&event, edit_id)
+        {
+            self.replace_event_at(location, without).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the deleted edit `edit_id` from the copies the
+    /// state store says carry it bundled ([`bundles::record_carriers`]), and
+    /// keeps its deletion for a copy that comes later.
+    async fn drop_edit_from_carriers(&mut self, edit_id: &EventId) -> Result<()> {
+        let carriers = bundles::carriers(&self.state.weak_room, edit_id).await?;
+        if carriers.is_empty() {
+            return Ok(());
+        }
+        for carrier in &carriers {
+            if let Some((location, event)) = self.find_event(carrier).await?
+                && let Some(without) = bundles::without_bundled_edit(&event, edit_id)
+            {
+                self.replace_event_at(location, without).await?;
+            }
+        }
+        if let Some(room) = self.state.weak_room.get() {
+            record_deleted_without_copy(&room.client(), room.room_id(), &[edit_id.to_owned()])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: drops the bundled edits of `event` that the cache
+    /// knows deleted from the copy it holds.
+    async fn drop_deleted_bundled_edits(&mut self, event: &Event) -> Result<()> {
+        if !bundles::may_carry_edits(event) {
+            return Ok(());
+        }
+        let Some(event_id) = event.event_id() else { return Ok(()) };
+        if let Some(without) =
+            bundles::without_deleted_bundled_edits(&self.store, &self.state.weak_room, event)
+                .await?
+            && let Some((location, _)) = self.find_event(&event_id).await?
+        {
+            self.replace_event_at(location, without).await?;
+        }
         Ok(())
     }
 
