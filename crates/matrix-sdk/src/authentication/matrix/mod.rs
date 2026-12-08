@@ -539,12 +539,32 @@ impl MatrixAuth {
 
         match res {
             Ok(res) => {
-                *guard = Ok(());
-
                 session_tokens.access_token = res.access_token;
                 if let Some(refresh_token) = res.refresh_token {
                     session_tokens.refresh_token = Some(refresh_token);
                 }
+
+                // Changed for Dirac: the new pair is stored before anything
+                // uses it, the requests that wait on this refresh included.
+                // Not stored, it is not used: the previous refresh token
+                // stays one the homeserver takes again, as long as the new
+                // access token has not been used.
+                if let Some(store) = self.client.inner.auth_ctx.store_refreshed_tokens.get()
+                    && let Err(err) = store(session_tokens.clone()).await
+                {
+                    error!("Token refresh: the refreshed tokens could not be stored: {err}");
+                    fail!(
+                        guard,
+                        RefreshTokenError::MatrixAuth(
+                            HttpError::Transport(format!(
+                                "the refreshed tokens could not be stored: {err}"
+                            ))
+                            .into()
+                        )
+                    );
+                }
+
+                *guard = Ok(());
 
                 self.client.auth_ctx().set_session_tokens(session_tokens);
 

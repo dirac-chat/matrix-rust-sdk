@@ -4501,6 +4501,27 @@ impl Client {
         Ok(())
     }
 
+    /// Changed for Dirac: sets where a refreshed pair of tokens is stored
+    /// before the client takes it up. A refresh whose new pair cannot be
+    /// stored fails, and the new pair is not used: the previous refresh token
+    /// stays one the homeserver takes again. Set once.
+    pub fn set_refreshed_tokens_store(
+        &self,
+        store: Box<crate::authentication::StoreRefreshedTokens>,
+    ) -> Result<()> {
+        self.inner
+            .auth_ctx
+            .store_refreshed_tokens
+            .set(store)
+            .map_err(|_| Error::MultipleSessionCallbacks)
+    }
+
+    /// Changed for Dirac: the failed refresh whose rejection of the session
+    /// was published last, as its error reads, for diagnostics.
+    pub fn published_refresh_rejection(&self) -> Option<String> {
+        self.inner.auth_ctx.published_rejection.lock().unwrap().as_ref().map(ToString::to_string)
+    }
+
     /// Get the notification settings of the current owner of the client.
     pub async fn notification_settings(&self) -> NotificationSettings {
         let ruleset = self.account().push_rules().await.unwrap_or_else(|_| Ruleset::new());

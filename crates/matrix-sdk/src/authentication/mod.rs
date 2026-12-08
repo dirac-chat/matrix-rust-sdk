@@ -18,6 +18,7 @@
 use std::{fmt, sync::Arc};
 
 use matrix_sdk_base::{SessionMeta, locks::Mutex};
+use matrix_sdk_common::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast};
 
@@ -63,13 +64,24 @@ pub(crate) struct SessionTokensState {
     access_token_expired: bool,
 }
 
-pub(crate) type SessionCallbackError = Box<dyn std::error::Error + Send + Sync>;
+/// Changed for Dirac: public, for `StoreRefreshedTokens`.
+pub type SessionCallbackError = Box<dyn std::error::Error + Send + Sync>;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) type SaveSessionCallback =
     dyn Fn(Client) -> Result<(), SessionCallbackError> + Send + Sync;
 #[cfg(target_family = "wasm")]
 pub(crate) type SaveSessionCallback = dyn Fn(Client) -> Result<(), SessionCallbackError>;
+
+/// Changed for Dirac: stores a refreshed pair of tokens, given before the
+/// client takes them up (`Client::set_refreshed_tokens_store`).
+#[cfg(not(target_family = "wasm"))]
+pub type StoreRefreshedTokens =
+    dyn Fn(SessionTokens) -> BoxFuture<'static, Result<(), SessionCallbackError>> + Send + Sync;
+/// Changed for Dirac: as above, in the browser.
+#[cfg(target_family = "wasm")]
+pub type StoreRefreshedTokens =
+    dyn Fn(SessionTokens) -> BoxFuture<'static, Result<(), SessionCallbackError>>;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) type ReloadSessionCallback =
@@ -119,6 +131,13 @@ pub(crate) struct AuthCtx {
     /// Internal invariant: this must be called only after `set_session_tokens`
     /// has been called, not before.
     pub(crate) save_session_callback: OnceCell<Box<SaveSessionCallback>>,
+
+    /// Changed for Dirac: where a refreshed pair of tokens is stored before
+    /// anything uses it. A homeserver that rotates refresh tokens refuses the
+    /// previous refresh token once the new access token has been used: had
+    /// the app stopped between that use and its own write of the new pair,
+    /// its next start would hold a refresh token nothing can use any more.
+    pub(crate) store_refreshed_tokens: OnceCell<Box<StoreRefreshedTokens>>,
 }
 
 impl AuthCtx {
@@ -133,6 +152,7 @@ impl AuthCtx {
             tokens: OnceCell::default(),
             reload_session_callback: OnceCell::default(),
             save_session_callback: OnceCell::default(),
+            store_refreshed_tokens: OnceCell::default(),
             oauth: OAuthCtx::new(allow_insecure_oauth),
         }
     }
