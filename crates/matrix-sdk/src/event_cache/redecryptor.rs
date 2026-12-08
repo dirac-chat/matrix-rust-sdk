@@ -2662,7 +2662,11 @@ mod tests {
         }
         assert_appended_as_utds(&mut subscriber, EVENT_COUNT).await;
 
-        let reads_before = store.calls_to("get_room_events_of_sessions");
+        // Both ways of reading a room's events are counted: one per session,
+        // as before, and one for several sessions.
+        let reads =
+            || store.calls_to("get_room_events") + store.calls_to("get_room_events_of_sessions");
+        let reads_before = reads();
 
         // Then all their keys, in one sync.
         {
@@ -2683,9 +2687,21 @@ mod tests {
         assert_all_decrypted(&mut subscriber, EVENT_COUNT, Duration::from_secs(2)).await;
 
         // One read for the undecryptable events, one for the encryption
-        // info of the others; one per key would be 40.
-        let reads = store.calls_to("get_room_events_of_sessions") - reads_before;
-        assert!(reads <= 2, "{EVENT_COUNT} keys of one room took {reads} reads of its events");
+        // info of the others, which comes after them; one per key would be
+        // 40. Both are waited for, then a little longer for any more.
+        timeout(
+            async {
+                while reads() - reads_before < 2 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("the room's events were read for both passes");
+        sleep(Duration::from_millis(200)).await;
+        let reads = reads() - reads_before;
+        assert_eq!(reads, 2, "{EVENT_COUNT} keys of one room took {reads} reads of its events");
     }
 
     /// Changed for Dirac: a key that starts after an event is not tried on
@@ -2867,6 +2883,115 @@ mod tests {
             outcome.try_resolve_event(encrypted(json!({}))),
             MaybeResolvedEvent::Redacted(_)
         ));
+    }
+
+    /// Changed for Dirac: a decrypted copy prepared before a redaction
+    /// reached the cache leaves the stored, redacted row as it is, and no
+    /// subscriber is sent the text.
+    #[async_test]
+    async fn test_a_redaction_that_came_first_keeps_the_text_out_of_the_cache() {
+        let room_id = room_id!("!test:localhost");
+        let event_id = event_id!("$secret");
+
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let (event, room_key) = send_encrypted(
+            &matrix_mock_server,
+            &alice,
+            room_id,
+            event_id,
+            RoomMessageEventContent::text_plain("It's a secret to everybody"),
+        )
+        .await;
+
+        let event_cache = bob.event_cache().unwrap();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+
+        // The message comes without its key, then its redaction.
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(event.clone()),
+                );
+            })
+            .await;
+        assert_appended_as_utds(&mut subscriber, 1).await;
+        let redaction = EventFactory::new()
+            .room(room_id)
+            .sender(alice.user_id().unwrap())
+            .redaction(event_id)
+            .event_id(event_id!("$redaction"));
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder
+                    .add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(redaction));
+            })
+            .await;
+        let redacted = |event: &matrix_sdk_base::deserialized_responses::TimelineEvent| {
+            super::is_redacted(event)
+        };
+        timeout(
+            async {
+                while !room_cache.find_event(event_id).await.unwrap().as_ref().is_some_and(redacted)
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("the message was redacted in the cache");
+
+        // Its key arrives, and a decrypted copy of what was read before the
+        // redaction is given to the cache.
+        matrix_mock_server
+            .mock_sync()
+            .ok_and_run(&bob, |builder| {
+                builder.add_to_device_event(room_key.deserialize_as().unwrap());
+            })
+            .await;
+        let decrypted = bob
+            .get_room(room_id)
+            .unwrap()
+            .decrypt_event(event.cast_ref_unchecked(), None)
+            .await
+            .unwrap();
+        assert_let!(TimelineEventKind::Decrypted(decrypted_event) = decrypted.kind);
+        event_cache
+            .inner
+            .on_resolved_utds(
+                room_id,
+                vec![super::ResolvedUtd {
+                    event_id: event_id.to_owned(),
+                    decrypted_event,
+                    actions: None,
+                }],
+            )
+            .await
+            .unwrap();
+
+        // The stored row is still the redacted one, and no subscriber got the
+        // text.
+        let stored = room_cache.find_event(event_id).await.unwrap().unwrap();
+        assert!(redacted(&stored), "the redacted row was replaced");
+        assert!(!matches!(stored.kind, TimelineEventKind::Decrypted(_)));
+        while let Some(Ok(update)) = subscriber.recv().now_or_never() {
+            if let RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                diffs, ..
+            }) = update
+            {
+                for diff in diffs {
+                    if let VectorDiff::Set { value, .. } = &diff {
+                        assert!(
+                            !matches!(value.kind, TimelineEventKind::Decrypted(_)),
+                            "a subscriber was sent the text"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[async_test]
