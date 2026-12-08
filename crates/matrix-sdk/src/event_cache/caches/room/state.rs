@@ -984,7 +984,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
-    pub(super) async fn would_overwrite_redaction(
+    pub(in crate::event_cache) async fn would_overwrite_redaction(
         &self,
         event: &Event,
     ) -> Result<bool, EventCacheError> {

@@ -146,7 +146,8 @@ use matrix_sdk_common::deserialized_responses::EncryptionInfo;
 use ruma::{
     OwnedEventId, OwnedRoomId, RoomId,
     events::{
-        AnySyncTimelineEvent, AnyTimelineEvent, room::encrypted::OriginalSyncRoomEncryptedEvent,
+        AnyMessageLikeEvent, AnySyncTimelineEvent, AnyTimelineEvent, MessageLikeEvent,
+        room::{encrypted::OriginalSyncRoomEncryptedEvent, message::MessageType},
     },
     push::Action,
     serde::Raw,
@@ -179,6 +180,19 @@ type OwnedSessionId = String;
 type EventIdAndUtd = (OwnedEventId, Raw<AnySyncTimelineEvent>);
 type EventIdAndEvent = (OwnedEventId, DecryptedRoomEvent);
 
+#[cfg(feature = "testing")]
+impl EventCache {
+    /// Retry the snapshot a caller took before the current cache contents.
+    pub async fn retry_stored_ciphertext_for_testing(
+        &self,
+        room_id: &RoomId,
+        event_id: OwnedEventId,
+        raw: Raw<AnySyncTimelineEvent>,
+    ) -> Result<(), EventCacheError> {
+        self.inner.retry_decryption_for_events(room_id, vec![(event_id, raw)]).await
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ResolvedUtd {
     pub event_id: OwnedEventId,
@@ -208,6 +222,38 @@ pub(super) fn is_redacted(event: &TimelineEvent) -> bool {
         event.raw().get_field::<Unsigned>("unsigned"),
         Ok(Some(Unsigned { redacted_because: Some(_) }))
     )
+}
+
+fn is_verification_request(event: &AnyMessageLikeEvent) -> bool {
+    matches!(
+        event,
+        AnyMessageLikeEvent::RoomMessage(MessageLikeEvent::Original(original))
+            if matches!(original.content.msgtype, MessageType::VerificationRequest(_))
+    )
+}
+
+pub(super) fn late_verification_event(
+    event: &Raw<AnyTimelineEvent>,
+) -> Option<AnyMessageLikeEvent> {
+    let Ok(event) = event.deserialize() else { return None };
+    if event.is_redacted() {
+        return None;
+    }
+    let AnyTimelineEvent::MessageLike(event) = event else {
+        return None;
+    };
+    (is_verification_request(&event)
+        || matches!(
+            event,
+            AnyMessageLikeEvent::KeyVerificationReady(_)
+                | AnyMessageLikeEvent::KeyVerificationStart(_)
+                | AnyMessageLikeEvent::KeyVerificationCancel(_)
+                | AnyMessageLikeEvent::KeyVerificationAccept(_)
+                | AnyMessageLikeEvent::KeyVerificationKey(_)
+                | AnyMessageLikeEvent::KeyVerificationMac(_)
+                | AnyMessageLikeEvent::KeyVerificationDone(_)
+        ))
+    .then_some(event)
 }
 
 impl MaybeResolvedEvent {
@@ -452,6 +498,7 @@ impl EventCacheInner {
         &self,
         room_id: &RoomId,
         resolved_utds: Vec<ResolvedUtd>,
+        admit_verification: bool,
     ) -> Result<(), EventCacheError> {
         if resolved_utds.is_empty() {
             trace!("No events were redecrypted or updated, nothing to replace");
@@ -490,6 +537,17 @@ impl EventCacheInner {
 
         let all_caches = self.all_caches_for_room(room_id).await?;
         let mut maybe_resolved_events = Vec::with_capacity(resolved_utds.len());
+        let mut verification_candidates: BTreeMap<_, _> = if admit_verification {
+            resolved_utds
+                .iter()
+                .filter_map(|resolved| {
+                    let kind = late_verification_event(&resolved.decrypted_event.event)?;
+                    Some((resolved.event_id.clone(), kind))
+                })
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
 
         // # Room cache, thread caches, and pinned-event cache
         //
@@ -509,16 +567,39 @@ impl EventCacheInner {
         // logic described above.
         {
             let room_cache = &all_caches.room;
+            let client = self.client().ok();
+            let applied = if !verification_candidates.is_empty()
+                && let Some(client) = &client
+            {
+                Some(client.hold_applied_sync().await)
+            } else {
+                None
+            };
             let mut state = room_cache.state().write().await?;
 
             let mut maybe_resolved_in_memory_events = Vec::new();
+            let mut verification_events = Vec::new();
 
             for resolved_utd in resolved_utds {
                 // Try to locate the event (either in-store or in-memory).
                 if let Some((location, event)) = state.find_event(&resolved_utd.event_id).await? {
+                    let verification = verification_candidates.remove(&resolved_utd.event_id);
+                    let was_encrypted =
+                        matches!(event.kind, TimelineEventKind::UnableToDecrypt { .. });
                     let maybe_resolved_event =
                         MaybeResolvedEvent::NotYet(resolved_utd).try_resolve_event(event);
 
+                    if was_encrypted
+                        && let Some(resolved) = maybe_resolved_event.as_resolved()
+                        && let Some(kind) = verification
+                    {
+                        if !applied.as_ref().is_some_and(|applied| applied.state.settled())
+                            || state.would_overwrite_redaction(resolved).await?
+                        {
+                            continue;
+                        }
+                        verification_events.push((kind, resolved.encryption_info().cloned()));
+                    }
                     // It is an in-memory event, let's keep it apart to replace
                     // in-memory UTDs.
                     if matches!(location, EventLocation::Memory(_)) {
@@ -545,6 +626,26 @@ impl EventCacheInner {
                         .cloned(),
                 )
                 .await?;
+
+            // Admit verification only after the cache accepted the
+            // decryption. Keep the write lock through admission so a sync
+            // redaction cannot intervene.
+            if !verification_events.is_empty()
+                && let Some(client) = client
+            {
+                verification_events.sort_by_key(|(event, _)| {
+                    (!is_verification_request(event), event.origin_server_ts())
+                });
+                for (event, encryption_info) in verification_events {
+                    if let Err(error) = client
+                        .encryption()
+                        .receive_late_verification_event(&event, encryption_info.as_deref(), false)
+                        .await
+                    {
+                        warn!(?error, "Failed to take in a verification event decrypted late");
+                    }
+                }
+            }
 
             // Saving events doesn't notify the linked chunk update observers,
             // so index the resolved events explicitly.
@@ -621,12 +722,31 @@ impl EventCacheInner {
             // accumulate over time. Consider keeping track of which linked
             // chunk contains which event ID, to avoid doing the linear searches
             // here.
-            try_join_all(all_caches.event_focused.read().await.values().map(
-                |event_focused_cache| {
-                    event_focused_cache.replace_in_memory_utds(&maybe_resolved_events)
-                },
-            ))
-            .await?;
+            let client = self.client().ok();
+            let applied = if !verification_candidates.is_empty()
+                && let Some(client) = &client
+            {
+                Some(client.hold_applied_sync().await)
+            } else {
+                None
+            };
+            let focused = all_caches.event_focused.read().await;
+            let mut verifications = Vec::new();
+            for cache in focused.values() {
+                for id in cache.replace_in_memory_utds(&maybe_resolved_events).await? {
+                    if let Some(event) = verification_candidates.remove(&id) {
+                        verifications.push((cache, id, event));
+                    }
+                }
+            }
+            if applied.as_ref().is_some_and(|applied| applied.state.settled()) {
+                verifications.sort_by_key(|(_, _, event)| {
+                    (!is_verification_request(event), event.origin_server_ts())
+                });
+                for (cache, id, _) in verifications {
+                    cache.admit_late_verification(&id).await?;
+                }
+            }
         }
 
         let report =
@@ -839,23 +959,6 @@ impl EventCacheInner {
                 )
                 .await
             {
-                // Changed for Dirac: the sync saw this event as undecryptable
-                // and could not pass it to verification; a request, or a step
-                // of a verification under way, would be lost.
-                if let Some(client) = room.as_ref().map(|room| room.client())
-                    && let Ok(AnyTimelineEvent::MessageLike(event)) =
-                        decrypted_event.event.deserialize()
-                    && let Err(error) = client
-                        .encryption()
-                        .receive_late_verification_event(
-                            &event,
-                            Some(&decrypted_event.encryption_info),
-                            false,
-                        )
-                        .await
-                {
-                    warn!(?error, "Failed to take in a verification event decrypted late");
-                }
                 decrypted_events.push(ResolvedUtd { event_id, decrypted_event, actions });
             }
         }
@@ -869,7 +972,7 @@ impl EventCacheInner {
 
         // Replace the events and notify listeners that UTDs have been replaced
         // with decrypted events.
-        self.on_resolved_utds(room_id, decrypted_events).await?;
+        self.on_resolved_utds(room_id, decrypted_events, true).await?;
 
         Ok(())
     }
@@ -934,7 +1037,7 @@ impl EventCacheInner {
             trace!(?event_ids, "Replacing the encryption info of some events");
         }
 
-        self.on_resolved_utds(room.room_id(), updated_events).await
+        self.on_resolved_utds(room.room_id(), updated_events, false).await
     }
 
     /// Changed for Dirac: all the sessions of one room at once, with one
@@ -3227,6 +3330,7 @@ mod tests {
                     decrypted_event,
                     actions: None,
                 }],
+                true,
             )
             .await
             .unwrap();

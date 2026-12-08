@@ -48,7 +48,10 @@ use tokio::sync::broadcast::{Receiver, Sender};
 use tracing::{instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
-use super::super::redecryptor::MaybeResolvedEvent;
+use super::super::{
+    persistence::would_overwrite_redaction,
+    redecryptor::{MaybeResolvedEvent, is_redacted, late_verification_event},
+};
 use super::{
     super::{
         EventCacheError, EventsOrigin, Result, RoomEventCacheLinkedChunkUpdate,
@@ -714,17 +717,58 @@ impl EventFocusedCache {
     pub(in super::super) async fn replace_in_memory_utds(
         &self,
         resolved_events: &[MaybeResolvedEvent],
-    ) -> Result<()> {
+    ) -> Result<Vec<OwnedEventId>> {
+        use matrix_sdk_base::deserialized_responses::TimelineEventKind;
+
         let mut state = self.inner.write().await?;
 
         let current =
             state.chunk.current_resolutions(&state.store, self.room_id(), resolved_events).await?;
+        let newly_decrypted = current
+            .iter()
+            .filter_map(MaybeResolvedEvent::as_resolved)
+            .filter_map(Event::event_id)
+            .filter(|id| {
+                state.chunk.find_event(id).is_some_and(|(_, original)| {
+                    matches!(original.kind, TimelineEventKind::UnableToDecrypt { .. })
+                })
+            })
+            .map(ToOwned::to_owned)
+            .collect();
 
         if state.chunk.replace_utds(&current) {
             state.propagate_changes();
             state.notify_subscribers(EventsOrigin::Cache);
         }
 
+        Ok(newly_decrypted)
+    }
+
+    /// Admit a verification from a focused-only event after it was decrypted.
+    /// Check the current copy and the journal while holding the cache lock.
+    #[cfg(feature = "e2e-encryption")]
+    pub(in super::super) async fn admit_late_verification(&self, id: &ruma::EventId) -> Result<()> {
+        use matrix_sdk_base::deserialized_responses::TimelineEventKind;
+
+        let state = self.inner.read().await?;
+        let Some((_, event)) = state.chunk.find_event(id) else { return Ok(()) };
+        let TimelineEventKind::Decrypted(decrypted) = &event.kind else { return Ok(()) };
+        if !is_redacted(&event)
+            && let Some(message) = late_verification_event(&decrypted.event)
+            && let Some(room) = state.room.get()
+            && !would_overwrite_redaction(&state.store, &state.room, &event).await?
+            && let Err(error) = room
+                .client()
+                .encryption()
+                .receive_late_verification_event(
+                    &message,
+                    event.encryption_info().map(Arc::as_ref),
+                    false,
+                )
+                .await
+        {
+            tracing::warn!(?error, "Failed to take in a focused verification event decrypted late");
+        }
         Ok(())
     }
 }
