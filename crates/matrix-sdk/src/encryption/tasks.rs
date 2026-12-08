@@ -13,7 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, pin::pin, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    pin::pin,
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_core::Stream;
 use futures_util::{
@@ -22,18 +27,17 @@ use futures_util::{
 };
 use indexmap::IndexMap;
 use matrix_sdk_base::crypto::store::types::{RoomKeyBundleInfo, RoomPendingKeyBundleDetails};
-#[cfg(feature = "experimental-encrypted-state-events")]
 use matrix_sdk_base::crypto::types::events::room::encrypted::{
     EncryptedEvent, RoomEventEncryptionScheme,
 };
 use matrix_sdk_common::failures_cache::FailuresCache;
 #[cfg(not(feature = "experimental-encrypted-state-events"))]
-use ruma::events::room::encrypted::{EncryptedEventScheme, OriginalSyncRoomEncryptedEvent};
+use ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 #[cfg(feature = "experimental-encrypted-state-events")]
 use ruma::serde::JsonCastable;
-use ruma::{OwnedEventId, OwnedRoomId, RoomId, api::error::ErrorKind, serde::Raw};
+use ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, RoomId, api::error::ErrorKind, serde::Raw};
 use tokio::sync::{Mutex, mpsc};
-use tracing::{debug, info, instrument, trace, warn};
+use tracing::{info, instrument, trace, warn};
 
 use crate::{
     Client, Room,
@@ -58,9 +62,6 @@ pub(crate) fn share_setup_task(task: JoinHandle<()>) -> SetupTask {
     };
     task.map(log_failure).shared()
 }
-
-/// A cache of room keys we already downloaded.
-type DownloadCache = FailuresCache<RoomKeyInfo>;
 
 #[derive(Default)]
 pub(crate) struct ClientTasks {
@@ -123,31 +124,37 @@ impl BackupUploadingTask {
     }
 }
 
-/// Information about a request for a backup download for an undecryptable
-/// event.
-#[derive(Debug)]
-struct RoomKeyDownloadRequest {
-    /// The room in which the event was sent.
-    room_id: OwnedRoomId,
-
-    /// The ID of the event we could not decrypt.
-    event_id: OwnedEventId,
-
-    /// The event we could not decrypt.
-    #[cfg(not(feature = "experimental-encrypted-state-events"))]
-    event: Raw<OriginalSyncRoomEncryptedEvent>,
-
-    /// The event we could not decrypt.
-    #[cfg(feature = "experimental-encrypted-state-events")]
-    event: Raw<EncryptedEvent>,
-
-    /// The unique ID of the room key that the event was encrypted with.
-    megolm_session_id: String,
+/// The ratchet coverage needed for a failed decryption, and whether the
+/// event is recent enough for its key to still be on its way to backup.
+#[derive(Clone, Copy, Debug)]
+struct KeyCoverage {
+    index: u32,
+    recent: bool,
 }
 
-impl RoomKeyDownloadRequest {
-    pub fn to_room_key_info(&self) -> RoomKeyInfo {
-        (self.room_id.clone(), self.megolm_session_id.clone())
+impl KeyCoverage {
+    fn from_event(
+        room_id: OwnedRoomId,
+        event: &Raw<EncryptedEvent>,
+    ) -> Option<(RoomKeyInfo, Self)> {
+        let event = event.deserialize().ok()?;
+        let RoomEventEncryptionScheme::MegolmV1AesSha2(content) = event.content.scheme else {
+            return None;
+        };
+        let age_ms = u64::from(MilliSecondsSinceUnixEpoch::now().0)
+            .saturating_sub(u64::from(event.origin_server_ts.0));
+        Some((
+            (room_id, content.session_id),
+            Self { index: content.ciphertext.message_index(), recent: age_ms < 5 * 60 * 1000 },
+        ))
+    }
+
+    async fn is_available(self, client: &Client, (room_id, session_id): &RoomKeyInfo) -> bool {
+        client
+            .encryption()
+            .room_key_first_known_index(room_id, session_id)
+            .await
+            .is_ok_and(|index| index.is_some_and(|index| index <= self.index))
     }
 }
 
@@ -182,7 +189,7 @@ impl LookupReports {
 }
 
 pub(crate) struct BackupDownloadTask {
-    sender: mpsc::UnboundedSender<RoomKeyDownloadRequest>,
+    sender: mpsc::UnboundedSender<(RoomKeyInfo, KeyCoverage)>,
     lookups: Arc<LookupReports>,
     #[allow(dead_code)]
     join_handle: JoinHandle<()>,
@@ -219,301 +226,167 @@ impl BackupDownloadTask {
         self.lookups.0.lock().unwrap().get(&(room_id.to_owned(), session_id.to_owned())).copied()
     }
 
-    /// Trigger a backup download for the keys for the given event.
-    ///
-    /// Does nothing unless the event is encrypted using `m.megolm.v1.aes-sha2`.
-    /// Otherwise, tells the listener task to set off a task to do a backup
-    /// download, unless there is one already running.
+    /// Trigger a backup download for the keys for the given Megolm event.
     #[cfg(not(feature = "experimental-encrypted-state-events"))]
     pub(crate) fn trigger_download_for_utd_event(
         &self,
         room_id: OwnedRoomId,
         event: Raw<OriginalSyncRoomEncryptedEvent>,
     ) {
-        if let Ok(deserialized_event) = event.deserialize()
-            && let EncryptedEventScheme::MegolmV1AesSha2(c) = deserialized_event.content.scheme
-        {
-            let _ = self.sender.send(RoomKeyDownloadRequest {
-                room_id,
-                event_id: deserialized_event.event_id,
-                event,
-                megolm_session_id: c.session_id,
-            });
-        }
+        self.enqueue(room_id, event.cast_ref());
     }
 
-    /// Trigger a backup download for the keys for the given event.
-    ///
-    /// Does nothing unless the event is encrypted using `m.megolm.v1.aes-sha2`.
-    /// Otherwise, tells the listener task to set off a task to do a backup
-    /// download, unless there is one already running.
+    /// Trigger a backup download for the keys for the given Megolm event.
     #[cfg(feature = "experimental-encrypted-state-events")]
     pub(crate) fn trigger_download_for_utd_event<T: JsonCastable<EncryptedEvent>>(
         &self,
         room_id: OwnedRoomId,
         event: Raw<T>,
     ) {
-        if let Ok(deserialized_event) = event.deserialize_as::<EncryptedEvent>() {
-            if let RoomEventEncryptionScheme::MegolmV1AesSha2(c) = deserialized_event.content.scheme
-            {
-                let _ = self.sender.send(RoomKeyDownloadRequest {
-                    room_id,
-                    event_id: deserialized_event.event_id,
-                    event: event.cast(),
-                    megolm_session_id: c.session_id,
-                });
-            }
+        self.enqueue(room_id, event.cast_ref());
+    }
+
+    fn enqueue(&self, room_id: OwnedRoomId, event: &Raw<EncryptedEvent>) {
+        if let Some(request) = KeyCoverage::from_event(room_id, event) {
+            let _ = self.sender.send(request);
         }
     }
 
-    /// Listen for incoming [`RoomKeyDownloadRequest`]s and process them.
-    ///
-    /// This will keep running until either the request channel is closed, or
-    /// all other references to `Client` are dropped.
-    ///
-    /// # Arguments
-    ///
-    /// - `receiver` - The source of incoming [`RoomKeyDownloadRequest`]s.
     async fn listen(
         client: WeakClient,
-        mut receiver: mpsc::UnboundedReceiver<RoomKeyDownloadRequest>,
+        mut receiver: mpsc::UnboundedReceiver<(RoomKeyInfo, KeyCoverage)>,
         lookups: Arc<LookupReports>,
     ) {
         let state = Arc::new(Mutex::new(BackupDownloadTaskListenerState::new(client)));
 
-        while let Some(room_key_download_request) = receiver.recv().await {
+        while let Some((key, coverage)) = receiver.recv().await {
             let mut state_guard = state.lock().await;
-
             if state_guard.client.strong_count() == 0 {
                 trace!("Client got dropped, shutting down the task");
                 break;
             }
 
-            // Check that we don't already have a task to process this event,
-            // and fire one off else if not.
-            let event_id = &room_key_download_request.event_id;
-            if !state_guard.active_tasks.contains_key(event_id) {
-                let event_id = event_id.to_owned();
-                let task = spawn(Self::handle_download_request(
-                    state.clone(),
-                    room_key_download_request,
-                    lookups.clone(),
-                ));
-                state_guard.active_tasks.insert(event_id, task);
+            // An earlier event may fail while another lookup for this session
+            // is running. Keep the lowest index the backup needs to supply.
+            match state_guard.pending.entry(key.clone()) {
+                Entry::Occupied(mut entry) => {
+                    let pending = entry.get_mut();
+                    pending.index = pending.index.min(coverage.index);
+                    pending.recent |= coverage.recent;
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(coverage);
+                    spawn(Self::handle_download_request(state.clone(), key, lookups.clone()));
+                }
             }
         }
     }
 
-    /// Handle a request to download a room key for a given event.
-    ///
-    /// Sleeps for a while to see if the key turns up; then checks if we still
-    /// want to do a download, and does the download if so.
+    /// Look up the key once, then give recent messages a bounded chance to
+    /// catch up with the upload from another device. A successful response may
+    /// itself have a later index than the event needs.
     async fn handle_download_request(
         state: Arc<Mutex<BackupDownloadTaskListenerState>>,
-        download_request: RoomKeyDownloadRequest,
+        key: RoomKeyInfo,
         lookups: Arc<LookupReports>,
     ) {
-        // Wait a bit, perhaps the room key will arrive in the meantime.
+        // Wait a bit for an ordinary to-device key to arrive first.
         #[cfg(not(test))]
         crate::sleep::sleep(Duration::from_millis(Self::DOWNLOAD_DELAY_MILLIS)).await;
 
-        // Now take the lock, and check that we still want to do a download. If
-        // we do, keep hold of a strong reference to the `Client`.
-        let client = {
-            let mut state = state.lock().await;
+        const MAX_RETRYING_SESSIONS: usize = 16;
+        // Keep retrying for about four minutes, at most every 15 seconds.
+        let mut delays = [2, 4, 8].into_iter().chain(std::iter::repeat_n(15, 16));
+        let mut retrying = false;
+        let mut state_guard = state.lock().await;
 
-            let Some(client) = state.client.get() else {
-                // The client was dropped while we were sleeping. We should just
-                // bail out; the main BackupDownloadTask loop will bail out too.
-                return;
+        loop {
+            let Some(client) = state_guard.client.get() else {
+                break;
             };
-
-            // Check that we still want to do a download.
-            if !state.should_download(&client, &download_request).await {
-                // We decided against doing a download. Mark the job done for
-                // this event before dropping the lock.
-                state.active_tasks.remove(&download_request.event_id);
-                return;
+            let coverage = state_guard.pending[&key];
+            if state_guard.failures_cache.contains(&key)
+                || !backups_enabled(&client).await
+                || coverage.is_available(&client, &key).await
+            {
+                break;
             }
+            drop(state_guard);
 
-            // Before we drop the lock, indicate to other tasks that may be
-            // considering this room key, that we're going to go ahead and do a
-            // download.
-            state.downloaded_room_keys.insert(download_request.to_room_key_info());
+            lookups.record(key.clone(), BackupLookupState::Running);
+            let result = client.encryption().backups().download_room_key(&key.0, &key.1).await;
+            let outcome = match &result {
+                Ok(true) => BackupLookupState::Found,
+                Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
+                    BackupLookupState::NotFound
+                }
+                _ => BackupLookupState::Failed,
+            };
+            lookups.record(key.clone(), outcome);
 
-            client
-        };
-
-        let key = download_request.to_room_key_info();
-        lookups.record(key.clone(), BackupLookupState::Running);
-        // Do the download without holding the lock.
-        let result = client
-            .encryption()
-            .backups()
-            .download_room_key(&download_request.room_id, &download_request.megolm_session_id)
-            .await;
-        let outcome = match &result {
-            Ok(true) => BackupLookupState::Found,
-            Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
-                BackupLookupState::NotFound
+            state_guard = state.lock().await;
+            let coverage = state_guard.pending[&key];
+            if coverage.is_available(&client, &key).await {
+                state_guard.failures_cache.remove(std::iter::once(&key));
+                break;
             }
-            _ => BackupLookupState::Failed,
-        };
-        lookups.record(key, outcome);
-
-        // Then take the lock again to update the state.
-        {
-            let mut state = state.lock().await;
-            let room_key_info = download_request.to_room_key_info();
-
-            match result {
-                Ok(true) => {
-                    // We successfully downloaded the room key. We can clear any
-                    // record of previous backoffs from the failures cache,
-                    // because we won't be needing them again.
-                    state.failures_cache.remove(std::iter::once(&room_key_info))
-                }
-                Ok(false) => {
-                    // We did not find a valid backup decryption key or backup
-                    // version, we did not even attempt to download the room
-                    // key.
-                    state.downloaded_room_keys.remove(std::iter::once(&room_key_info));
-                }
-                Err(_) => {
-                    // We were unable to download the room key. Update the
-                    // failure cache so that we back off from more requests, and
-                    // also remove the entry from the list of room keys that we
-                    // are downloading.
-                    state.downloaded_room_keys.remove(std::iter::once(&room_key_info));
-                    state.failures_cache.insert(room_key_info);
-                }
+            if matches!(result, Ok(false)) {
+                // There was no usable backup version or key to query.
+                break;
             }
-
-            state.active_tasks.remove(&download_request.event_id);
+            if !coverage.recent
+                || (!retrying && state_guard.retrying >= MAX_RETRYING_SESSIONS)
+                || (result.is_err() && outcome != BackupLookupState::NotFound)
+            {
+                state_guard.failures_cache.insert(key.clone());
+                break;
+            }
+            let Some(delay) = delays.next() else {
+                state_guard.failures_cache.insert(key.clone());
+                break;
+            };
+            if !retrying {
+                state_guard.retrying += 1;
+                retrying = true;
+            }
+            drop(state_guard);
+            drop(client);
+            crate::sleep::sleep(Duration::from_secs(delay)).await;
+            state_guard = state.lock().await;
         }
+
+        if retrying {
+            state_guard.retrying -= 1;
+        }
+        state_guard.pending.remove(&key);
     }
 }
 
-/// The state for an active [`BackupDownloadTask`].
+async fn backups_enabled(client: &Client) -> bool {
+    let machine = client.olm_machine().await;
+    if let Some(machine) = machine.as_ref() {
+        machine.backup_machine().enabled().await
+    } else {
+        false
+    }
+}
+
+/// State shared by automatic lookups for one client.
 struct BackupDownloadTaskListenerState {
-    /// Reference to the `Client`, which will be used to fire off the download
-    /// requests.
     client: WeakClient,
-
-    /// A record of backup download attempts that have recently failed.
     failures_cache: FailuresCache<RoomKeyInfo>,
-
-    /// Map from event ID to download task
-    active_tasks: BTreeMap<OwnedEventId, JoinHandle<()>>,
-
-    /// A list of room keys that we have already downloaded, or are about to
-    /// download.
-    ///
-    /// The idea here is that once we've (successfully) downloaded a room key
-    /// from the backup, there's not much point trying again even if we get
-    /// another UTD event that uses the same room key.
-    downloaded_room_keys: DownloadCache,
+    pending: BTreeMap<RoomKeyInfo, KeyCoverage>,
+    retrying: usize,
 }
 
 impl BackupDownloadTaskListenerState {
-    /// Prepare a new `BackupDownloadTaskListenerState`.
-    ///
-    /// # Arguments
-    ///
-    /// - `client` - A reference to the `Client`, which is used to fire off the
-    ///   backup download request.
-    pub fn new(client: WeakClient) -> Self {
+    fn new(client: WeakClient) -> Self {
         Self {
             client,
             failures_cache: FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60),
-            active_tasks: Default::default(),
-            downloaded_room_keys: DownloadCache::with_settings(
-                Duration::from_secs(60 * 60 * 24),
-                60,
-            ),
+            pending: BTreeMap::new(),
+            retrying: 0,
         }
-    }
-
-    /// Check if we should set off a download for the given request.
-    ///
-    /// Checks if:
-    ///
-    /// - we already have the key,
-    /// - we have already downloaded this room key, or are about to do so, or
-    /// - we've backed off from trying to download this room key.
-    ///
-    /// If any of the above are true, returns `false`. Otherwise, returns
-    /// `true`.
-    pub async fn should_download(
-        &self,
-        client: &Client,
-        download_request: &RoomKeyDownloadRequest,
-    ) -> bool {
-        // Check that the Client has an OlmMachine
-        let machine_guard = client.olm_machine().await;
-        let Some(machine) = machine_guard.as_ref() else {
-            return false;
-        };
-
-        // If backups aren't enabled, there's no point in trying to download a
-        // room key.
-        //
-        // Changed for Dirac: asks the machine already borrowed, not
-        // `are_enabled()`, whose second read of the `OlmMachine` lock would
-        // wait behind a writer queued meanwhile, which waits for this one.
-        if !machine.backup_machine().enabled().await {
-            debug!(
-                ?download_request,
-                "Not performing backup download because backups are not enabled"
-            );
-
-            return false;
-        }
-
-        // Check if the keys for this message have arrived in the meantime. If
-        // we get a StoreError doing the lookup, we assume the keys haven't
-        // arrived (though if the store is returning errors, probably something
-        // else is going to go wrong very soon).
-        if machine
-            .is_room_key_available(
-                #[cfg(not(feature = "experimental-encrypted-state-events"))]
-                download_request.event.cast_ref(),
-                #[cfg(feature = "experimental-encrypted-state-events")]
-                &download_request.event,
-                &download_request.room_id,
-            )
-            .await
-            .unwrap_or(false)
-        {
-            debug!(
-                ?download_request,
-                "Not performing backup download because key became available while we were sleeping"
-            );
-            return false;
-        }
-
-        // Check if we already downloaded this room key, or another task is in
-        // the process of doing so.
-        let room_key_info = download_request.to_room_key_info();
-        if self.downloaded_room_keys.contains(&room_key_info) {
-            debug!(
-                ?download_request,
-                "Not performing backup download because this room key has already been downloaded recently"
-            );
-            return false;
-        }
-
-        // Check if we're backing off from attempts to download this room key
-        if self.failures_cache.contains(&room_key_info) {
-            debug!(
-                ?download_request,
-                "Not performing backup download because this room key failed to download recently"
-            );
-            return false;
-        }
-
-        debug!(?download_request, "Performing backup download");
-        true
     }
 }
 
@@ -767,8 +640,6 @@ impl BundleReceiverTask {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod test {
     use matrix_sdk_test::async_test;
-    #[cfg(not(feature = "experimental-encrypted-state-events"))]
-    use ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
     use ruma::{event_id, room_id};
     use serde_json::json;
     use wiremock::MockServer;
@@ -776,13 +647,11 @@ mod test {
     use super::*;
     use crate::test_utils::logged_in_client;
 
-    // Test that, if backups are not enabled, we don't incorrectly mark a room
-    // key as downloaded.
+    // An event can trigger a lookup again when the backup becomes enabled.
     #[async_test]
-    async fn test_disabled_backup_does_not_mark_room_key_as_downloaded() {
+    async fn test_disabled_backup_does_not_back_off_room_key() {
         let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
         let event_id = event_id!("$JbFHtZpEJiH8uaajZjPLz0QUZc1xtBR9rPGBOjF6WFM");
-        let session_id = "session_id";
 
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
@@ -806,20 +675,11 @@ mod test {
             }
         });
 
-        #[cfg(not(feature = "experimental-encrypted-state-events"))]
-        let event: Raw<OriginalSyncRoomEncryptedEvent> =
-            serde_json::from_value(event_content).expect("");
-
-        #[cfg(feature = "experimental-encrypted-state-events")]
-        let event: Raw<EncryptedEvent> = serde_json::from_value(event_content).expect("");
-
-        let state = Arc::new(Mutex::new(BackupDownloadTaskListenerState::new(weak_client)));
-        let download_request = RoomKeyDownloadRequest {
-            room_id: room_id.into(),
-            megolm_session_id: session_id.to_owned(),
-            event,
-            event_id: event_id.into(),
-        };
+        let event = serde_json::from_value(event_content).unwrap();
+        let (key, coverage) = KeyCoverage::from_event(room_id.into(), &event).unwrap();
+        let mut state = BackupDownloadTaskListenerState::new(weak_client);
+        state.pending.insert(key.clone(), coverage);
+        let state = Arc::new(Mutex::new(state));
 
         assert!(
             !client.encryption().backups().are_enabled().await,
@@ -827,20 +687,12 @@ mod test {
         );
 
         let lookups = Arc::new(LookupReports::default());
-        BackupDownloadTask::handle_download_request(
-            state.clone(),
-            download_request,
-            lookups.clone(),
-        )
-        .await;
+        BackupDownloadTask::handle_download_request(state.clone(), key.clone(), lookups.clone())
+            .await;
         assert!(lookups.0.lock().unwrap().is_empty());
 
-        {
-            let state = state.lock().await;
-            assert!(
-                !state.downloaded_room_keys.contains(&(room_id.to_owned(), session_id.to_owned())),
-                "Backups are not enabled, we should not mark any room keys as downloaded."
-            )
-        }
+        let state = state.lock().await;
+        assert!(state.pending.is_empty());
+        assert!(!state.failures_cache.contains(&key));
     }
 }

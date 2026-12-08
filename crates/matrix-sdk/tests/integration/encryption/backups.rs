@@ -1515,6 +1515,18 @@ async fn test_enable_from_secret_storage_and_download_after_utd() -> TestResult 
 #[async_test]
 async fn test_enable_from_secret_storage_and_download_after_utd_from_old_message_index()
 -> TestResult {
+    download_backup_for_earlier_message_index(false).await
+}
+
+/// Changed for Dirac: the other device can upload the earlier room key after
+/// the first lookup has already missed. A single decryption failure must be
+/// enough to recover it while the client keeps running.
+#[async_test]
+async fn test_retry_download_after_another_device_backs_up_earlier_message_index() -> TestResult {
+    download_backup_for_earlier_message_index(true).await
+}
+
+async fn download_backup_for_earlier_message_index(first_lookup_misses: bool) -> TestResult {
     let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
     let event_id = event_id!("$JbFHtZpEJiH8uaajZjPLz0QUZc1xtBR9rPGBOjF6WFM");
 
@@ -1562,6 +1574,22 @@ async fn test_enable_from_secret_storage_and_download_after_utd_from_old_message
         &outbound_group_session,
     )
     .await?;
+    if first_lookup_misses {
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/_matrix/client/r0/room_keys/keys/{}/{}",
+                room_id,
+                inbound_group_session.session_id().replace("/", "%2F"),
+            )))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No key yet" })),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
     mock_download_session_from_key_backup(room_id, inbound_group_session, &server).await;
 
     // Encrypt an event and prepare for the client to download it.
@@ -1689,7 +1717,7 @@ async fn mock_get_event(
     let event_json = json!({
         "content": event_content_json,
         "event_id": event_id,
-        "origin_server_ts": 1698579035927u64,
+        "origin_server_ts": ruma::MilliSecondsSinceUnixEpoch::now(),
         "sender": "@example2:morpheus.localhost",
         "type": "m.room.encrypted",
         "unsigned": {
