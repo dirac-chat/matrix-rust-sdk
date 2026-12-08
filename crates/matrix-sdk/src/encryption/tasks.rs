@@ -46,7 +46,7 @@ use crate::{
     Client, Error, Room,
     client::WeakClient,
     config::RequestConfig,
-    encryption::backups::UploadState,
+    encryption::backups::{BackupState, UploadState},
     error::RetryKind,
     executor::{JoinError, JoinHandle, spawn},
     room::shared_room_history,
@@ -183,6 +183,10 @@ impl LookupReports {
             reports.shift_remove_index(0);
         }
     }
+
+    fn forget(&self, key: &RoomKeyInfo) {
+        self.0.lock().unwrap().shift_remove(key);
+    }
 }
 
 /// Changed for Dirac: one bounded queue and one in-flight request per client.
@@ -190,6 +194,7 @@ pub(crate) struct BackupDownloadTask {
     queue: Arc<LookupQueue>,
     lookups: Arc<LookupReports>,
     closed: CancellationToken,
+    finished: CancellationToken,
 }
 
 impl Drop for BackupDownloadTask {
@@ -203,8 +208,22 @@ impl BackupDownloadTask {
         let queue = Arc::new(LookupQueue::default());
         let lookups = Arc::new(LookupReports::default());
         let closed = CancellationToken::new();
-        spawn(Self::listen(client, queue.clone(), lookups.clone(), closed.clone()));
-        Self { queue, lookups, closed }
+        let finished = CancellationToken::new();
+        let work = Self::listen(client, queue.clone(), lookups.clone(), closed.clone());
+        let drained = finished.clone().drop_guard();
+        let pending = queue.clone();
+        spawn(async move {
+            let _drained = drained;
+            work.await;
+            pending.clear();
+        });
+        Self { queue, lookups, closed, finished }
+    }
+
+    /// Stop admission and return the signal for when all work has drained.
+    pub(super) fn stop(&self) -> CancellationToken {
+        self.closed.cancel();
+        self.finished.clone()
     }
 
     pub(crate) fn lookup_state(
@@ -236,7 +255,9 @@ impl BackupDownloadTask {
     }
 
     fn enqueue(&self, room_id: OwnedRoomId, event: &Raw<EncryptedEvent>) {
-        if let Some((key, coverage)) = KeyCoverage::from_event(room_id, event) {
+        if !self.closed.is_cancelled()
+            && let Some((key, coverage)) = KeyCoverage::from_event(room_id, event)
+        {
             self.queue.enqueue(key, coverage);
         }
     }
@@ -247,14 +268,31 @@ impl BackupDownloadTask {
         lookups: Arc<LookupReports>,
         closed: CancellationToken,
     ) {
+        let Some(initial_client) = client.get() else {
+            return;
+        };
+        let disabled =
+            initial_client.encryption().backups().state_stream().skip(1).filter_map(|state| {
+                std::future::ready(
+                    matches!(state, Ok(BackupState::Disabling | BackupState::Unknown) | Err(_))
+                        .then_some(()),
+                )
+            });
+        drop(initial_client);
+        let mut disabled = pin!(disabled);
+
         let mut failures = LookupFailures::new();
         let mut next_start = Instant::now();
         let mut prefer_recent = true;
 
         while !closed.is_cancelled() {
+            if disabled.next().now_or_never().flatten().is_some() {
+                queue.clear();
+            }
             let Some((key, ready_at)) = queue.next(Instant::now(), prefer_recent) else {
                 tokio::select! {
                     _ = closed.cancelled() => break,
+                    Some(()) = disabled.next() => { queue.clear(); continue; }
                     _ = queue.changed.notified() => continue,
                 }
             };
@@ -264,6 +302,7 @@ impl BackupDownloadTask {
             {
                 tokio::select! {
                     _ = closed.cancelled() => break,
+                    Some(()) = disabled.next() => queue.clear(),
                     _ = queue.changed.notified() => {},
                     _ = crate::sleep::sleep(delay) => {},
                 }
@@ -274,14 +313,26 @@ impl BackupDownloadTask {
                 trace!("Client got dropped, shutting down the backup download dispatcher");
                 break;
             };
-            if !backups_enabled(&client).await {
-                queue.remove(&key);
-                continue;
-            }
-
             // The queue's mutex never spans a store read or a request. Demand
             // that arrives during I/O can still lower the required index.
-            let index = stored_index(&client, &key).await;
+            let index = tokio::select! {
+                biased;
+                _ = closed.cancelled() => break,
+                Some(()) = disabled.next() => { queue.clear(); continue; }
+                index = async {
+                    if client.encryption().backups().state() == BackupState::Disabling
+                        || !client.encryption().backups().are_enabled().await
+                    {
+                        None
+                    } else {
+                        Some(stored_index(&client, &key).await)
+                    }
+                } => index
+            };
+            let Some(index) = index else {
+                queue.remove(&key);
+                continue;
+            };
             let Some(kind) = queue.uncovered(&key, index) else {
                 failures.remove(&key);
                 continue;
@@ -297,11 +348,29 @@ impl BackupDownloadTask {
             lookups.record(key.clone(), BackupLookupState::Running);
             let config =
                 RequestConfig::new().timeout(Duration::from_secs(15)).no_replay().uncached();
-            let result = client
-                .encryption()
-                .backups()
-                .download_room_key_with_config(&key.0, &key.1, Some(config))
-                .await;
+            let stop_request = closed.child_token();
+            let backups = client.encryption().backups();
+            let mut request = pin!(backups.download_room_key_with_config(
+                &key.0,
+                &key.1,
+                Some(config),
+                Some(&stop_request),
+            ));
+            let result = tokio::select! {
+                biased;
+                Some(()) = disabled.next() => {
+                    stop_request.cancel();
+                    // A request already importing is allowed to finish.
+                    let _ = request.await;
+                    lookups.forget(&key);
+                    queue.clear();
+                    continue;
+                }
+                result = &mut request => result,
+            };
+            if closed.is_cancelled() {
+                break;
+            }
             let outcome = match &result {
                 Ok(true) => BackupLookupState::Found,
                 Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
@@ -314,9 +383,8 @@ impl BackupDownloadTask {
             let cooldown = result.as_ref().err().and_then(lookup_cooldown);
             if let Some(delay) = cooldown {
                 let Some(until) = Instant::now().checked_add(delay) else {
-                    drop(client);
-                    closed.cancelled().await;
-                    return;
+                    closed.cancel();
+                    break;
                 };
                 next_start = next_start.max(until);
             }
@@ -364,15 +432,6 @@ fn lookup_cooldown(error: &Error) -> Option<Duration> {
 
 async fn stored_index(client: &Client, (room_id, session_id): &RoomKeyInfo) -> Option<u32> {
     client.encryption().room_key_first_known_index(room_id, session_id).await.ok().flatten()
-}
-
-async fn backups_enabled(client: &Client) -> bool {
-    let machine = client.olm_machine().await;
-    if let Some(machine) = machine.as_ref() {
-        machine.backup_machine().enabled().await
-    } else {
-        false
-    }
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -481,6 +540,10 @@ impl LookupQueue {
                 (waiting, !waiting && other_class, entry.ready)
             })
             .map(|(key, entry)| (key.clone(), entry.ready))
+    }
+
+    fn clear(&self) {
+        self.pending.lock().unwrap().clear();
     }
 
     fn remove(&self, key: &RoomKeyInfo) {

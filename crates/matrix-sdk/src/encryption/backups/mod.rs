@@ -906,7 +906,27 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
-        self.download_room_key_with_config(room_id, session_id, None).await
+        self.download_room_key_with_config(room_id, session_id, None, None).await
+    }
+
+    /// Changed for Dirac: stop scheduling room-key backup lookups when this
+    /// session is being torn down. Await the returned future before discarding
+    /// the session's stores, so any in-flight key import can finish.
+    pub fn stop_automatic_downloads(&self) -> impl Future<Output = ()> + use<> {
+        let finished = self
+            .client
+            .inner
+            .e2ee
+            .tasks
+            .lock()
+            .download_room_keys
+            .as_ref()
+            .map(super::tasks::BackupDownloadTask::stop);
+        async move {
+            if let Some(finished) = finished {
+                finished.cancelled().await;
+            }
+        }
     }
 
     /// Changed for Dirac: the automatic lookup dispatcher owns retries and
@@ -916,11 +936,24 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
         config: Option<crate::config::RequestConfig>,
+        cancelled: Option<&tokio_util::sync::CancellationToken>,
     ) -> Result<bool, Error> {
-        let olm_machine = self.client.olm_machine().await;
-        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
-
-        let backup_keys = olm_machine.store().load_backup_keys().await?;
+        let read_backup = async {
+            let olm_guard = self.client.olm_machine().await;
+            let olm_machine = olm_guard.as_ref().ok_or(Error::NoOlmMachine)?;
+            let keys = olm_machine.store().load_backup_keys().await?;
+            Ok::<_, Error>((olm_guard, keys))
+        };
+        let (olm_guard, backup_keys) = if let Some(cancelled) = cancelled {
+            tokio::select! {
+                biased;
+                _ = cancelled.cancelled() => return Ok(false),
+                result = read_backup => result?,
+            }
+        } else {
+            read_backup.await?
+        };
+        let olm_machine = olm_guard.as_ref().ok_or(Error::NoOlmMachine)?;
 
         if let Some(decryption_key) = backup_keys.decryption_key {
             if let Some(version) = backup_keys.backup_version {
@@ -933,7 +966,18 @@ impl Backups {
                 if let Some(config) = config {
                     send = send.with_request_config(config);
                 }
-                let response = send.await?;
+                let response = if let Some(cancelled) = cancelled {
+                    tokio::select! {
+                        biased;
+                        _ = cancelled.cancelled() => return Ok(false),
+                        result = send => result?,
+                    }
+                } else {
+                    send.await?
+                };
+                if cancelled.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+                    return Ok(false);
+                }
 
                 // Transform response to standard format (map of room ID -> room
                 // key).

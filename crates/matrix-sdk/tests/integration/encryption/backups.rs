@@ -1586,7 +1586,7 @@ async fn test_automatic_backup_lookups_share_rate_limit_and_retry_transient_erro
         .and(path(&first_path))
         .respond_with(
             ResponseTemplate::new(429)
-                .insert_header("Retry-After", "1")
+                .insert_header("Retry-After", "4")
                 .set_body_json(json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "Slow down" })),
         )
         .up_to_n_times(1)
@@ -1626,7 +1626,7 @@ async fn test_automatic_backup_lookups_share_rate_limit_and_retry_transient_erro
     .await?;
 
     room.decrypt_event(&next, None).await?;
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    tokio::time::sleep(Duration::from_millis(2200)).await;
     assert_eq!(scoped_backup_requests(&server).await, 1, "other sessions respect the cooldown");
 
     timeout(
@@ -1748,6 +1748,103 @@ async fn mount_scoped_backup_misses(server: &wiremock::MockServer) {
         .await;
 }
 
+/// Changed for Dirac: disabling the backup while a scoped GET is still
+/// waiting must prevent that response from importing a room key.
+#[async_test]
+async fn test_automatic_backup_lookups_cancel_a_held_request_when_disabled() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    let (event, session) = hold_scoped_backup_response(&server, room.room_id()).await?;
+    Mock::given(method("DELETE"))
+        .and(path_regex("/room_keys/version/6$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    room.decrypt_event(&event, None).await?;
+    wait_for_held_backup_request(&server).await;
+    client.encryption().backups().disable().await?;
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        client.encryption().room_key_first_known_index(room.room_id(), &session).await?,
+        None,
+        "the response must not import after the backup is disabled",
+    );
+    server.verify().await;
+    Ok(())
+}
+
+/// Changed for Dirac: session teardown drains a held automatic lookup and
+/// refuses further requests on the old client.
+#[async_test]
+async fn test_automatic_backup_lookups_stop_before_erasing_account_stores() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    let (event, session) = hold_scoped_backup_response(&server, room.room_id()).await?;
+    room.decrypt_event(&event, None).await?;
+    wait_for_held_backup_request(&server).await;
+
+    let backups = client.encryption().backups();
+    let drained = backups.stop_automatic_downloads();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        client.encryption().room_key_first_known_index(room.room_id(), &session).await?,
+        None,
+        "cancellation starts before the drain is awaited",
+    );
+    timeout(drained, Duration::from_millis(500)).await.expect("the cancelled request drains");
+    room.decrypt_event(&event, None).await?;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    assert_eq!(scoped_backup_requests(&server).await, 1);
+    server.verify().await;
+    Ok(())
+}
+
+async fn wait_for_held_backup_request(server: &wiremock::MockServer) {
+    timeout(
+        async {
+            while scoped_backup_requests(server).await == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the first backup request reached the server");
+}
+
+async fn hold_scoped_backup_response(
+    server: &wiremock::MockServer,
+    room_id: &RoomId,
+) -> Result<(ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>, String)>
+{
+    let sender = IdentityKeys {
+        ed25519: Ed25519SecretKey::new().public_key(),
+        curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+    };
+    let outbound = OutboundGroupSession::new(
+        owned_device_id!("SENDER"),
+        Arc::new(sender),
+        room_id,
+        matrix_sdk_base::crypto::EncryptionSettings::default(),
+    )?;
+    let inbound = inbound_session_from_outbound_session(sender.ed25519, room_id, &outbound).await?;
+    let response = BackupDecryptionKey::from_base64(BACKUP_DECRYPTION_KEY_BASE64)?
+        .megolm_v1_public_key()
+        .encrypt(inbound)
+        .await?;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(response).set_delay(Duration::from_secs(1)),
+        )
+        .expect(1)
+        .mount(server)
+        .await;
+    Ok((backup_fixture_event(&outbound, 1, true).await?, outbound.session_id().to_owned()))
+}
+
 const SCOPED_BACKUP_ENDPOINT: &str = "/_matrix/client/r0/room_keys/keys/";
 
 async fn scoped_backup_requests(server: &wiremock::MockServer) -> usize {
@@ -1802,6 +1899,14 @@ async fn fixture_backup_event(
         room_id,
         matrix_sdk_base::crypto::EncryptionSettings::default(),
     )?;
+    backup_fixture_event(&session, index, recent).await
+}
+
+async fn backup_fixture_event(
+    session: &OutboundGroupSession,
+    index: u32,
+    recent: bool,
+) -> Result<ruma::serde::Raw<ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent>> {
     let content = session
         .encrypt(
             "m.room.message",
