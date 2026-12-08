@@ -1690,13 +1690,30 @@ impl Store {
 
             imported_sessions.push(merged);
         }
+        let imported_count_before_refusals = imported_sessions.len();
 
-        let imported_count = imported_sessions.len();
-
-        self.inner
+        // Changed for Dirac: a session the store did not keep, as one of
+        // another room with the same session ID that it holds, counts as not
+        // imported.
+        let refused = self
+            .inner
             .store
-            .save_inbound_group_sessions(imported_sessions, from_backup_version)
+            .save_inbound_group_sessions_refusing(imported_sessions, from_backup_version)
             .await?;
+        let mut imported_count = imported_count_before_refusals;
+        for (room_id, session_id) in &refused {
+            warn!(%room_id, session_id, "The store kept another room's session with this ID");
+            imported_count -= 1;
+            if let Some(senders) = keys.get_mut(room_id) {
+                for sessions in senders.values_mut() {
+                    sessions.remove(session_id);
+                }
+                senders.retain(|_, sessions| !sessions.is_empty());
+                if senders.is_empty() {
+                    keys.remove(room_id);
+                }
+            }
+        }
 
         info!(total_count, imported_count, room_keys = ?keys, "Successfully imported room keys");
 

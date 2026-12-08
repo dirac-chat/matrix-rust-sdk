@@ -41,8 +41,8 @@ use matrix_sdk_crypto::{
 };
 use matrix_sdk_store_encryption::StoreCipher;
 use ruma::{
-    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId, TransactionId,
-    UserId,
+    DeviceId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId,
+    TransactionId, UserId,
     events::secret::request::SecretName,
 };
 use rusqlite::{OptionalExtension, named_params, params_from_iter};
@@ -1260,6 +1260,14 @@ impl CryptoStore for SqliteCryptoStore {
     }
 
     async fn save_changes(&self, changes: Changes) -> Result<()> {
+        self.save_changes_refusing(changes).await?;
+        Ok(())
+    }
+
+    /// Changed for Dirac: the inbound group sessions refused are those whose
+    /// session ID a session of another room holds, and which may not take
+    /// its place (see `set_inbound_group_session`).
+    async fn save_changes_refusing(&self, changes: Changes) -> Result<Vec<(OwnedRoomId, String)>> {
         // Serialize calls to `save_changes`; there are multiple await points
         // below, and we're pickling data as we go, so we don't want to
         // invalidate data we've previously read and overwrite it in the store.
@@ -1279,6 +1287,11 @@ impl CryptoStore for SqliteCryptoStore {
         }
 
         let mut inbound_session_changes = Vec::new();
+        let inbound_session_names: Vec<_> = changes
+            .inbound_group_sessions
+            .iter()
+            .map(|session| (session.room_id().to_owned(), session.session_id().to_owned()))
+            .collect();
         for session in changes.inbound_group_sessions {
             let room_id = self.encode_key("inbound_group_session", session.room_id().as_bytes());
             let session_id = self.encode_key("inbound_group_session", session.session_id());
@@ -1296,9 +1309,11 @@ impl CryptoStore for SqliteCryptoStore {
         }
 
         let this = self.clone();
-        self.write()
+        let refused = self
+            .write()
             .await?
             .with_immediate_transaction(move |txn| {
+                let mut refused = Vec::new();
                 if let Some(pickled_private_identity) = &pickled_private_identity {
                     let serialized_private_identity =
                         this.serialize_value(pickled_private_identity)?;
@@ -1349,7 +1364,9 @@ impl CryptoStore for SqliteCryptoStore {
                     txn.set_session(session_id, sender_key, &serialized_session)?;
                 }
 
-                for (room_id, session_id, pickle, sender_key) in &inbound_session_changes {
+                for (index, (room_id, session_id, pickle, sender_key)) in
+                    inbound_session_changes.iter().enumerate()
+                {
                     let serialized_session = this.serialize_value(&pickle)?;
                     let written = txn.set_inbound_group_session(
                         room_id,
@@ -1382,6 +1399,8 @@ impl CryptoStore for SqliteCryptoStore {
                                 Some(sender_key),
                                 Some(pickle.sender_data.to_type() as u8),
                             )?;
+                        } else {
+                            refused.push(index);
                         }
                     }
                 }
@@ -1449,11 +1468,11 @@ impl CryptoStore for SqliteCryptoStore {
                     txn.set_room_pending_key_bundle(&room_id, value.as_deref())?;
                 }
 
-                Ok::<_, Error>(())
+                Ok::<_, Error>(refused)
             })
             .await?;
 
-        Ok(())
+        Ok(refused.into_iter().map(|index| inbound_session_names[index].clone()).collect())
     }
 
     async fn save_inbound_group_sessions(
@@ -1461,6 +1480,15 @@ impl CryptoStore for SqliteCryptoStore {
         sessions: Vec<InboundGroupSession>,
         backed_up_to_version: Option<&str>,
     ) -> matrix_sdk_crypto::store::Result<(), Self::Error> {
+        self.save_inbound_group_sessions_refusing(sessions, backed_up_to_version).await?;
+        Ok(())
+    }
+
+    async fn save_inbound_group_sessions_refusing(
+        &self,
+        sessions: Vec<InboundGroupSession>,
+        backed_up_to_version: Option<&str>,
+    ) -> matrix_sdk_crypto::store::Result<Vec<(OwnedRoomId, String)>, Self::Error> {
         // Sanity-check that the data in the sessions corresponds to
         // backed_up_version
         sessions.iter().for_each(|s| {
@@ -1476,7 +1504,11 @@ impl CryptoStore for SqliteCryptoStore {
 
         // Currently, this store doesn't save the backup version separately, so
         // this just delegates to save_changes.
-        self.save_changes(Changes { inbound_group_sessions: sessions, ..Changes::default() }).await
+        self.save_changes_refusing(Changes {
+            inbound_group_sessions: sessions,
+            ..Changes::default()
+        })
+        .await
     }
 
     async fn get_sessions(&self, sender_key: &str) -> Result<Option<Vec<Session>>> {
@@ -2328,6 +2360,88 @@ mod tests {
         let stored = store.get_inbound_group_session(real_room, &session_id).await.unwrap();
         assert!(!stored.expect("the direct session stays").has_been_imported());
         assert!(store.get_inbound_group_session(elsewhere, &session_id).await.unwrap().is_none());
+    }
+
+    /// Changed for Dirac: a session the store does not keep, because a
+    /// session of another room received directly holds its session ID, is
+    /// reported as refused; one it keeps is not. An import of it through the
+    /// machine neither counts it as imported nor announces it as received.
+    #[async_test]
+    async fn test_a_session_kept_out_by_another_rooms_is_reported_and_not_announced() {
+        use futures_util::StreamExt;
+        use matrix_sdk_crypto::{
+            OlmMachineBuilder,
+            olm::{InboundGroupSession, SenderData},
+            store::types::Changes,
+            types::EventEncryptionAlgorithm,
+        };
+        use vodozemac::{
+            Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+            megolm::{GroupSession, SessionConfig},
+        };
+
+        let real_room = room_id!("!real:localhost");
+        let elsewhere = room_id!("!elsewhere:localhost");
+        let direct_in = |room: &ruma::RoomId, outbound: &GroupSession| {
+            InboundGroupSession::new(
+                Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+                Ed25519SecretKey::new().public_key(),
+                room,
+                &outbound.session_key(),
+                SenderData::unknown(),
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let held = GroupSession::new(SessionConfig::version_1());
+        let free = GroupSession::new(SessionConfig::version_1());
+        let direct = direct_in(real_room, &held);
+        let mut squatter = direct.export().await;
+        squatter.room_id = elsewhere.to_owned();
+        let squatter = InboundGroupSession::from_export(&squatter).unwrap();
+        let other = direct_in(elsewhere, &free);
+        let (held_id, free_id) = (direct.session_id().to_owned(), other.session_id().to_owned());
+
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        store
+            .save_changes(Changes { inbound_group_sessions: vec![direct], ..Default::default() })
+            .await
+            .unwrap();
+        let refused = store
+            .save_inbound_group_sessions_refusing(vec![squatter, other], None)
+            .await
+            .unwrap();
+        assert_eq!(refused, vec![(elsewhere.to_owned(), held_id.clone())]);
+        assert!(store.get_inbound_group_session(elsewhere, &free_id).await.unwrap().is_some());
+
+        // Through the machine, an import of the refused session.
+        let machine = OlmMachineBuilder::new(user_id!("@example:localhost"), device_id!("DEVICEID"))
+            .with_crypto_store(store.clone())
+            .build()
+            .await
+            .unwrap();
+        let mut received = Box::pin(machine.store().room_keys_received_stream());
+        let mut export = machine
+            .store()
+            .get_inbound_group_session(real_room, &held_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .export()
+            .await;
+        export.room_id = elsewhere.to_owned();
+        let result =
+            machine.store().import_exported_room_keys(vec![export], |_, _| {}).await.unwrap();
+        assert_eq!((result.imported_count, result.total_count), (0, 1));
+        assert!(result.keys.is_empty(), "{:?}", result.keys);
+        assert!(
+            futures_util::FutureExt::now_or_never(received.next()).is_none(),
+            "the refused session was announced"
+        );
     }
 
     #[async_test]

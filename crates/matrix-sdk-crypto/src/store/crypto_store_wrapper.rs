@@ -4,7 +4,7 @@ use std::{future, ops::Deref, sync::Arc};
 use futures_core::Stream;
 use futures_util::StreamExt;
 use matrix_sdk_common::cross_process_lock::{CrossProcessLock, CrossProcessLockConfig};
-use ruma::{DeviceId, OwnedDeviceId, OwnedUserId, UserId};
+use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, UserId};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
 use tracing::{debug, trace, warn};
@@ -89,6 +89,18 @@ pub const SECRETS_BROADCASTER_CAPACITY: usize = 10;
 pub const IDENTITIES_BROADCASTER_CAPACITY: usize = 20;
 /// Capacity of the historic room key bundle broadcast channel.
 pub const HISTORIC_ROOM_KEY_BUNDLES_BROADCASTER_CAPACITY: usize = 10;
+
+/// Changed for Dirac: leaves out of `updates` the sessions the store did not
+/// keep.
+fn keep_announced(updates: &mut Vec<RoomKeyInfo>, refused: &[(OwnedRoomId, String)]) {
+    if !refused.is_empty() {
+        updates.retain(|update| {
+            !refused.iter().any(|(room_id, session_id)| {
+                *room_id == update.room_id && *session_id == update.session_id
+            })
+        });
+    }
+}
 
 impl CryptoStoreWrapper {
     /// Changed for Dirac: a number that moves on, once it is in effect, with
@@ -244,7 +256,7 @@ impl CryptoStoreWrapper {
     ///
     /// - `changes` - The set of changes that should be stored.
     pub async fn save_changes(&self, changes: Changes) -> store::Result<()> {
-        let room_key_updates: Vec<_> =
+        let mut room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
         let withheld_session_updates: Vec<_> = changes
@@ -292,7 +304,10 @@ impl CryptoStoreWrapper {
         }
 
         let recipients_changed = !devices.is_empty() || !identities.is_empty();
-        self.store.save_changes(changes).await?;
+        // Changed for Dirac: a session the store did not keep is not
+        // announced as received.
+        let refused = self.store.save_changes_refusing(changes).await?;
+        keep_announced(&mut room_key_updates, &refused);
         if recipients_changed {
             self.note_recipients_change();
         }
@@ -477,21 +492,24 @@ impl CryptoStoreWrapper {
     /// - `backed_up_to_version` - If the keys should be marked as having been
     ///   backed up, the version of the backup.
     ///
-    /// Note: some implementations ignore `backup_version` and assume the
-    /// current backup version, which is normally the same.
-    pub async fn save_inbound_group_sessions(
+    /// Changed for Dirac: says which sessions the store did not keep (see
+    /// `CryptoStore::save_changes_refusing()`); only those it kept are
+    /// announced as received.
+    pub async fn save_inbound_group_sessions_refusing(
         &self,
         sessions: Vec<InboundGroupSession>,
         backed_up_to_version: Option<&str>,
-    ) -> store::Result<()> {
-        let room_key_updates: Vec<_> = sessions.iter().map(RoomKeyInfo::from).collect();
-        self.store.save_inbound_group_sessions(sessions, backed_up_to_version).await?;
+    ) -> store::Result<Vec<(OwnedRoomId, String)>> {
+        let mut room_key_updates: Vec<_> = sessions.iter().map(RoomKeyInfo::from).collect();
+        let refused =
+            self.store.save_inbound_group_sessions_refusing(sessions, backed_up_to_version).await?;
+        keep_announced(&mut room_key_updates, &refused);
 
         if !room_key_updates.is_empty() {
             // Ignore the result. It can only fail if there are no listeners.
             let _ = self.room_keys_received_sender.send(room_key_updates);
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// Receive notifications of room keys being received as a [`Stream`].

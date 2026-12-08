@@ -22,7 +22,7 @@ use std::{
 use async_trait::async_trait;
 use matrix_sdk_common::{AsyncTraitDeps, cross_process_lock::CrossProcessLockGeneration};
 use ruma::{
-    DeviceId, OwnedDeviceId, OwnedUserId, RoomId, TransactionId, UserId,
+    DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId,
     events::secret::request::SecretName,
 };
 use vodozemac::Curve25519PublicKey;
@@ -67,6 +67,19 @@ pub trait CryptoStore: AsyncTraitDeps {
     /// * `changes` - The set of changes that should be stored.
     async fn save_changes(&self, changes: Changes) -> Result<(), Self::Error>;
 
+    /// Changed for Dirac: [`Self::save_changes()`], saying which of its
+    /// inbound group sessions the store did not keep, by room and session ID:
+    /// a store that holds one session per session ID keeps a session of
+    /// another room with that ID in their place. Those are not to be
+    /// announced as received. By default, every one is kept.
+    async fn save_changes_refusing(
+        &self,
+        changes: Changes,
+    ) -> Result<Vec<(OwnedRoomId, String)>, Self::Error> {
+        self.save_changes(changes).await?;
+        Ok(Vec::new())
+    }
+
     /// Save the set of changes to the store.
     ///
     /// This is an updated version of `save_changes` that will replace it as
@@ -93,6 +106,18 @@ pub trait CryptoStore: AsyncTraitDeps {
         sessions: Vec<InboundGroupSession>,
         backed_up_to_version: Option<&str>,
     ) -> Result<(), Self::Error>;
+
+    /// Changed for Dirac: [`Self::save_inbound_group_sessions()`], saying
+    /// which sessions the store did not keep, as
+    /// [`Self::save_changes_refusing()`] does.
+    async fn save_inbound_group_sessions_refusing(
+        &self,
+        sessions: Vec<InboundGroupSession>,
+        backed_up_to_version: Option<&str>,
+    ) -> Result<Vec<(OwnedRoomId, String)>, Self::Error> {
+        self.save_inbound_group_sessions(sessions, backed_up_to_version).await?;
+        Ok(Vec::new())
+    }
 
     /// Get all the sessions that belong to the given sender key.
     ///
@@ -544,6 +569,10 @@ impl<T: CryptoStore> CryptoStore for EraseCryptoStoreError<T> {
         self.0.save_changes(changes).await.map_err(Into::into)
     }
 
+    async fn save_changes_refusing(&self, changes: Changes) -> Result<Vec<(OwnedRoomId, String)>> {
+        self.0.save_changes_refusing(changes).await.map_err(Into::into)
+    }
+
     async fn save_pending_changes(&self, changes: PendingChanges) -> Result<()> {
         self.0.save_pending_changes(changes).await.map_err(Into::into)
     }
@@ -554,6 +583,17 @@ impl<T: CryptoStore> CryptoStore for EraseCryptoStoreError<T> {
         backed_up_to_version: Option<&str>,
     ) -> Result<()> {
         self.0.save_inbound_group_sessions(sessions, backed_up_to_version).await.map_err(Into::into)
+    }
+
+    async fn save_inbound_group_sessions_refusing(
+        &self,
+        sessions: Vec<InboundGroupSession>,
+        backed_up_to_version: Option<&str>,
+    ) -> Result<Vec<(OwnedRoomId, String)>> {
+        self.0
+            .save_inbound_group_sessions_refusing(sessions, backed_up_to_version)
+            .await
+            .map_err(Into::into)
     }
 
     async fn get_sessions(&self, sender_key: &str) -> Result<Option<Vec<Session>>> {
