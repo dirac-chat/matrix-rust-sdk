@@ -817,6 +817,33 @@ impl<P: RoomDataProvider> TimelineController<P> {
             .await
     }
 
+    /// Apply confirmed room deletions to sent replies that still show as local
+    /// echoes. The thread cache routes redactions of remote replies normally.
+    pub(super) async fn redact_thread_local_echoes(
+        &self,
+        redactions: &[(OwnedEventId, TimelineEvent)],
+    ) {
+        let mut state = self.state.write().await;
+        let values: Vector<_> = redactions
+            .iter()
+            .filter(|(target, _)| {
+                rfind_event_by_id(&state.items, target)
+                    .is_some_and(|(_, item)| item.as_local().is_some())
+            })
+            .map(|(_, redaction)| redaction.clone())
+            .collect();
+        if !values.is_empty() {
+            state
+                .handle_remote_aggregations(
+                    vec![VectorDiff::Append { values }],
+                    RemoteEventOrigin::Cache,
+                    &self.room_data_provider,
+                    &self.settings,
+                )
+                .await;
+        }
+    }
+
     /// Handle an update of the thread summary of a single event that is a
     /// thread root.
     pub(super) async fn handle_thread_summary(
@@ -1076,7 +1103,21 @@ impl<P: RoomDataProvider> TimelineController<P> {
             txn.meta.aggregations.mark_target_as_sent(txn_id.to_owned(), new_event_id.to_owned());
         }
 
-        let new_item = item.with_inner_kind(local_item.with_send_state(send_state.clone()));
+        let kind = local_item.with_send_state(send_state.clone());
+        // The confirmation may have reached the room before the send queue
+        // assigned this echo its server event ID.
+        let new_item = if let Some(event_id) = new_event_id
+            && matches!(&*self.focus, TimelineFocusKind::Thread { .. })
+            && let Ok((cache, _)) = txn.meta.event_cache.room(self.focus.room_id()).await
+            && cache.knows_deleted(event_id).await.unwrap_or(false)
+        {
+            TimelineItem::new(
+                item.redact(&txn.meta.room_version_rules.redaction, false).with_kind(kind),
+                item.internal_id.clone(),
+            )
+        } else {
+            item.with_inner_kind(kind)
+        };
 
         // A poll end is also an aggregation on its poll, with the same send
         // state.

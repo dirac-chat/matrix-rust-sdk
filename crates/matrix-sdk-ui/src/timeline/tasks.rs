@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -209,6 +210,10 @@ pub(in crate::timeline) async fn thread_updates_task(
                 if has_diffs && matches!(origin, RemoteEventOrigin::Cache) {
                     timeline_controller.retry_event_decryption(None).await;
                 }
+            }
+
+            ThreadEventCacheUpdate::RedactLocalEchoes(redactions) => {
+                timeline_controller.redact_thread_local_echoes(&redactions).await;
             }
 
             ThreadEventCacheUpdate::UpdateSummary(_) => {

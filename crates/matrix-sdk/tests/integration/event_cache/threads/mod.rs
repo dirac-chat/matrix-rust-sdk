@@ -1,3 +1,5 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+
 mod read_receipts;
 
 use std::{ops::Not, time::Duration};
@@ -782,6 +784,13 @@ async fn test_redact_touches_threads() {
     // - the redaction's target is, well, redacted.
     {
         assert_let_timeout!(
+            Ok(ThreadEventCacheUpdate::RedactLocalEchoes(redactions)) = thread_stream.recv()
+        );
+        assert_let!([(target, redaction)] = redactions.as_ref());
+        assert_eq!(target, &thread_resp1);
+        assert_eq!(redaction.event_id(), Some(thread_resp1_redaction));
+
+        assert_let_timeout!(
             Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
                 thread_stream.recv()
         );
@@ -867,6 +876,13 @@ async fn test_redact_touches_threads() {
     // - the redaction event is added to the “timeline”,
     // - the redaction's target is, well, redacted.
     {
+        assert_let_timeout!(
+            Ok(ThreadEventCacheUpdate::RedactLocalEchoes(redactions)) = thread_stream.recv()
+        );
+        assert_let!([(target, redaction)] = redactions.as_ref());
+        assert_eq!(target, &thread_resp2);
+        assert_eq!(redaction.event_id(), Some(thread_resp2_redaction));
+
         assert_let_timeout!(
             Ok(ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
                 thread_stream.recv()

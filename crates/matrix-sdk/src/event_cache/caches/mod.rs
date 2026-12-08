@@ -29,7 +29,10 @@ use matrix_sdk_base::{
     sync::{JoinedRoomUpdate, LeftRoomUpdate},
 };
 use matrix_sdk_common::serde_helpers::extract_redaction_target;
-use ruma::{OwnedEventId, RoomId, room_version_rules::RoomVersionRules};
+use ruma::{
+    OwnedEventId, RoomId, events::AnySyncTimelineEvent, room_version_rules::RoomVersionRules,
+    serde::Raw,
+};
 use tokio::sync::{
     OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast::Sender, mpsc,
 };
@@ -353,6 +356,8 @@ impl Caches {
             )
             .await?;
 
+            self.forward_sync_redactions_to_thread_echoes(&original_timeline.events).await;
+
             // Broadcast the read receipts, regardless of their user ids. These
             // will be later handled by other components, like the timeline.
             if let Some(event) = room_read_receipts {
@@ -461,6 +466,7 @@ impl Caches {
         // Room.
         {
             room.handle_left_room_update(original_timeline.clone(), ambiguity_changes).await?;
+            self.forward_sync_redactions_to_thread_echoes(&original_timeline.events).await;
         }
 
         // Threads.
@@ -541,6 +547,58 @@ impl Caches {
         Ok(())
     }
 
+    async fn forward_sync_redactions_to_thread_echoes(&self, events: &[Event]) {
+        #[derive(serde::Deserialize)]
+        struct RedactedUnsigned {
+            redacted_because: Option<Raw<AnySyncTimelineEvent>>,
+        }
+
+        let rules = &self.internals.room_version_rules.redaction;
+        let mut redactions = HashMap::new();
+        for event in events {
+            if let Some(target) = extract_redaction_target(event.raw(), rules) {
+                redactions.insert(target, event.clone());
+                continue;
+            }
+            // A limited sync can send just the stripped reply.
+            let Some(target) = event.event_id() else { continue };
+            if let Ok(Some(RedactedUnsigned { redacted_because: Some(redaction) })) =
+                event.raw().get_field::<RedactedUnsigned>("unsigned")
+            {
+                redactions.entry(target.to_owned()).or_insert_with(|| {
+                    if extract_redaction_target(&redaction, rules).as_deref() == Some(target) {
+                        Event::from_plaintext(redaction)
+                    } else {
+                        super::persistence::local_redaction(target, self.room.own_user_id())
+                    }
+                });
+            }
+        }
+        self.forward_redactions_to_thread_echoes(redactions.into_iter()).await;
+    }
+
+    /// An open thread can have a sent echo before its cache has the reply.
+    /// Room deletion can strip the only thread relation before sync routing
+    /// sees it, so let subscribers match confirmed deletions by event ID.
+    async fn forward_redactions_to_thread_echoes(
+        &self,
+        redactions: impl ExactSizeIterator<Item = (OwnedEventId, Event)>,
+    ) {
+        if redactions.len() == 0 {
+            return;
+        }
+        let threads = self.threads.read().await;
+        if threads.is_empty() {
+            return;
+        }
+        let redactions: Arc<[_]> = redactions.collect();
+        for thread in threads.values() {
+            thread
+                .update_sender()
+                .send(ThreadEventCacheUpdate::RedactLocalEchoes(redactions.clone()), None);
+        }
+    }
+
     /// Changed for Dirac: applies the deletions of `targets`, events of this
     /// room learned to be redacted elsewhere than its sync (a fetch, a push,
     /// a page of history read for the search index), to every cache of the
@@ -591,6 +649,8 @@ impl Caches {
                 );
             }
         }
+
+        self.forward_redactions_to_thread_echoes(redactions.iter().cloned()).await;
 
         if !redacted.is_empty() {
             let threads = self.threads.read().await;

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,8 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use matrix_sdk_base::deserialized_responses::ThreadSummary;
-use ruma::events::receipt::ReceiptEventContent;
+use std::sync::Arc;
+
+use matrix_sdk_base::{deserialized_responses::ThreadSummary, event_cache::Event};
+use ruma::{OwnedEventId, events::receipt::ReceiptEventContent};
 use tokio::sync::broadcast::{Receiver, Sender};
 
 use super::super::{super::RoomEventCacheGenericUpdate, TimelineVectorDiffs};
@@ -23,6 +26,10 @@ use super::super::{super::RoomEventCacheGenericUpdate, TimelineVectorDiffs};
 pub enum ThreadEventCacheUpdate {
     /// The thread has received updates for the timeline as _diffs_.
     UpdateTimelineEvents(TimelineVectorDiffs),
+
+    /// Confirmed room redactions, paired with the IDs they target, for
+    /// sent replies whose sync echoes have yet to reach the thread.
+    RedactLocalEchoes(Arc<[(OwnedEventId, Event)]>),
 
     /// The thread summary has been updated.
     ///

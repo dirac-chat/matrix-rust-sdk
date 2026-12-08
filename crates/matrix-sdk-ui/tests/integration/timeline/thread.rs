@@ -2182,6 +2182,136 @@ async fn test_permalink_doesnt_listen_to_thread_sync() {
 }
 
 #[async_test]
+async fn test_redaction_before_the_thread_reply_sync_echo() {
+    thread_local_echo_redaction(ReplyDeletion::Sync).await;
+}
+
+#[async_test]
+async fn test_stripped_thread_reply_sync_echo() {
+    thread_local_echo_redaction(ReplyDeletion::StrippedEcho).await;
+}
+
+#[async_test]
+async fn test_thread_local_echo_redacted_from_the_journal() {
+    thread_local_echo_redaction(ReplyDeletion::Journal).await;
+}
+
+#[async_test]
+async fn test_thread_local_echo_redacted_before_send_confirmation() {
+    thread_local_echo_redaction(ReplyDeletion::BeforeSendConfirmation).await;
+}
+
+enum ReplyDeletion {
+    Sync,
+    StrippedEcho,
+    Journal,
+    BeforeSendConfirmation,
+}
+
+async fn thread_local_echo_redaction(deletion: ReplyDeletion) {
+    let server = MatrixMockServer::new().await;
+    let client = client_with_threading_support(&server).await;
+    let room_id = room_id!("!room:example.org");
+    let root = event_id!("$root");
+    let reply = event_id!("$reply");
+    let own_user = client.user_id().unwrap();
+    let f = EventFactory::new().room(room_id).sender(own_user);
+    let room = server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(f.text_msg("Root").event_id(root)),
+        )
+        .await;
+    let thread = room
+        .timeline_builder()
+        .with_focus(TimelineFocus::Thread { thread_id: root.to_owned() })
+        .build()
+        .await
+        .unwrap();
+    let (_, mut updates) = thread.subscribe().await;
+
+    server.mock_room_state_encryption().plain().mount().await;
+    server.mock_room_send().ok(reply).mock_once().mount().await;
+    let before_send_confirmation = matches!(deletion, ReplyDeletion::BeforeSendConfirmation);
+    if before_send_confirmation {
+        client.send_queue().set_enabled(false).await;
+    }
+    thread.send(RoomMessageEventContent::text_plain("A reply").into()).await.unwrap();
+
+    // The send answer gives the thread's local echo its event ID.
+    let timeout = Duration::from_secs(2);
+    if !before_send_confirmation {
+        loop {
+            assert_let_timeout!(timeout, Some(_updates) = updates.next());
+            if let Some(item) = thread.item_by_event_id(reply).await {
+                assert!(item.content().is_message());
+                assert_matches!(item.send_state(), Some(EventSendState::Sent { .. }));
+                break;
+            }
+        }
+
+        // The send queue has saved its copy in the room cache. The thread
+        // still holds only a local echo.
+        let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        let (_, mut room_updates) = cache.subscribe().await.unwrap();
+        while cache.find_event(reply).await.unwrap().is_none() {
+            assert_let_timeout!(timeout, Ok(_update) = room_updates.recv());
+        }
+    }
+
+    let update = JoinedRoomBuilder::new(room_id);
+    match deletion {
+        ReplyDeletion::Sync => {
+            server.sync_room(&client, update.add_timeline_event(f.redaction(reply))).await;
+        }
+        ReplyDeletion::StrippedEcho => {
+            server
+                .sync_room(
+                    &client,
+                    update.set_timeline_limited().add_timeline_event(
+                        f.redacted(own_user, RedactedRoomMessageEventContent::new())
+                            .event_id(reply),
+                    ),
+                )
+                .await;
+        }
+        ReplyDeletion::Journal | ReplyDeletion::BeforeSendConfirmation => {
+            client
+                .event_cache()
+                .unwrap()
+                .apply_known_redactions(room_id, &[reply.to_owned()])
+                .await
+                .unwrap();
+        }
+    }
+    if before_send_confirmation {
+        // Let the thread consume the deletion while the local echo still
+        // has no event ID. The next update is from the same cache subscriber.
+        let marker = event_id!("$marker");
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    f.text_msg("Another reply").event_id(marker).in_thread(root, root),
+                ),
+            )
+            .await;
+        while thread.item_by_event_id(marker).await.is_none() {
+            assert_let_timeout!(timeout, Some(_updates) = updates.next());
+        }
+        client.send_queue().set_enabled(true).await;
+    }
+
+    // The still-open thread must never keep showing the sent reply's text.
+    loop {
+        if thread.item_by_event_id(reply).await.is_some_and(|item| item.content().is_redacted()) {
+            break;
+        }
+        assert_let_timeout!(timeout, Some(_updates) = updates.next());
+    }
+}
+
+#[async_test]
 async fn test_redacted_replied_to_is_updated() {
     // When we're in a thread, and the thread has one thread reply, and another
     // in-thread reply to the first threaded reply; if the first threaded reply
