@@ -51,7 +51,7 @@ use super::{
             },
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
-                load_linked_chunk_metadata, send_updates_to_store,
+                load_linked_chunk_metadata, send_updates_to_store, would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -784,6 +784,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
             if let Some(mut bundled_thread) = event.bundled_latest_thread_event() {
+                if would_overwrite_redaction(&self.store, &self.state.weak_room, &bundled_thread)
+                    .await?
+                {
+                    continue;
+                }
                 // Attempt to decrypt the bundled thread event in place. No-op
                 // if unencrypted or we know concretely why it
                 // can't be decrypted.
@@ -979,6 +984,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         Ok(())
     }
 
+    pub(super) async fn would_overwrite_redaction(
+        &self,
+        event: &Event,
+    ) -> Result<bool, EventCacheError> {
+        would_overwrite_redaction(&self.store, &self.state.weak_room, event).await
+    }
+
     #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         EventCacheStoreLockGuard::is_dirty(&self.store)
@@ -989,9 +1001,95 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 mod tests {
     use matrix_sdk_base::RoomState;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
+    #[cfg(not(target_family = "wasm"))]
+    use matrix_sdk_test::JoinedRoomBuilder;
     use ruma::{event_id, room_id, user_id};
 
     use crate::test_utils::logged_in_client;
+    #[cfg(not(target_family = "wasm"))]
+    use crate::test_utils::mocks::MatrixMockServer;
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_bundled_reply_cannot_replace_its_redacted_copy() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let root_id = event_id!("$root");
+        let reply_id = event_id!("$reply");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        let reply = f.text_msg("delete this").event_id(reply_id);
+        let root = f.text_msg("thread").event_id(root_id).with_bundled_thread_summary(
+            reply.into_raw_sync().cast_unchecked(),
+            1,
+            false,
+        );
+        server.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(root)).await;
+
+        let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        let retained = cache.find_event(root_id).await.unwrap().unwrap();
+        assert!(cache.find_event(reply_id).await.unwrap().is_some());
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(f.redaction(reply_id)),
+            )
+            .await;
+        assert!(
+            cache
+                .find_event(reply_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .raw()
+                .deserialize()
+                .unwrap()
+                .is_redacted()
+        );
+
+        // The root still carries the original bundled event when an upsert
+        // of that copy is processed.
+        let mut state = cache.inner.state.write().await.unwrap();
+        state.post_process_upserted_events([&retained].into_iter(), None).await.unwrap();
+        let saved = state.store.find_event(room_id, reply_id).await.unwrap().unwrap();
+        assert!(saved.raw().deserialize().unwrap().is_redacted());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_late_send_queue_echo_cannot_replace_its_redacted_copy() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let id = event_id!("$deleted");
+        let f = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let sent = f.text_msg("delete this").event_id(id);
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("delete this").event_id(id))
+                    .add_timeline_event(f.redaction(id))
+                    .add_timeline_event(f.redaction(event_id!("$first-seen-after-redaction"))),
+            )
+            .await;
+        let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        assert!(
+            cache.find_event(id).await.unwrap().unwrap().raw().deserialize().unwrap().is_redacted()
+        );
+        cache.insert_sent_event_from_send_queue(sent.into_event()).await.unwrap();
+        let saved = cache.find_event(id).await.unwrap().unwrap();
+        assert!(saved.raw().deserialize().unwrap().is_redacted());
+
+        let unknown_id = event_id!("$first-seen-after-redaction");
+        cache
+            .insert_sent_event_from_send_queue(
+                f.text_msg("also deleted").event_id(unknown_id).into_event(),
+            )
+            .await
+            .unwrap();
+        assert!(cache.find_event(unknown_id).await.unwrap().is_none());
+    }
 
     #[async_test]
     async fn test_save_event() {

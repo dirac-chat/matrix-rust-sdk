@@ -47,7 +47,7 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             persistence::{
                 find_event, find_event_with_relations, load_linked_chunk_metadata,
-                send_updates_to_store,
+                send_updates_to_store, would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
         },
@@ -491,6 +491,11 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             // Save a bundled thread event, if there was one.
             #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut))]
             if let Some(mut bundled_thread) = event.bundled_latest_thread_event() {
+                if would_overwrite_redaction(&self.store, &self.state.weak_room, &bundled_thread)
+                    .await?
+                {
+                    continue;
+                }
                 // Attempt to decrypt the bundled thread event in place. No-op
                 // if unencrypted or we know concretely why it
                 // can't be decrypted.

@@ -457,7 +457,9 @@ impl RoomEventCacheInner {
         // pagination logic when detecting the start of the timeline because no
         // gap can be inserted properly: it is impossible to compute a
         // `prev_batch` token here.
-        if state.room_linked_chunk().events().next().is_some() {
+        if state.room_linked_chunk().events().next().is_some()
+            && !state.would_overwrite_redaction(&event).await?
+        {
             return self
                 .handle_timeline_inner(
                     state,

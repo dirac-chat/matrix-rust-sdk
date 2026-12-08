@@ -13,13 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use matrix_sdk_base::{
     deserialized_responses::TimelineEventKind,
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     executor::spawn,
     linked_chunk::{ChunkMetadata, LinkedChunkId, OwnedLinkedChunkId, Update},
+    store::redaction_targets::{REDACTION_TARGETS_CAP, RedactionTargetKind},
 };
 use ruma::{EventId, RoomId, events::relation::RelationType, serde::Raw};
 use tracing::trace;
@@ -30,7 +34,42 @@ use super::{
         EventLocation, event_linked_chunk::EventLinkedChunk, room::RoomEventCacheLinkedChunkUpdate,
     },
 };
-use crate::event_cache::caches::room::LinkedChunkUpdateSender;
+use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
+
+/// Changed for Dirac: check whether a synthetic echo or retained bundle would
+/// restore a deleted event. Call while holding the cache write lock. The
+/// journal also covers a redaction received before its target was cached.
+pub(super) async fn would_overwrite_redaction(
+    store: &EventCacheStoreLockGuard,
+    room: &WeakRoom,
+    event: &Event,
+) -> Result<bool> {
+    let Some(event_id) = event.event_id() else { return Ok(false) };
+    let redacted = |event: &Event| event.raw().deserialize().is_ok_and(|event| event.is_redacted());
+    if redacted(event) {
+        return Ok(false);
+    }
+    let room_id = room.room_id();
+    if store.find_event(room_id, event_id).await?.as_ref().is_some_and(redacted) {
+        return Ok(true);
+    }
+    let Some(room) = room.get() else { return Ok(false) };
+    let journal = room.client().redaction_targets();
+    if journal.pending().is_some_and(|pending| !pending.holds(room_id)) {
+        return Ok(false);
+    }
+    let pending = journal
+        .read(REDACTION_TARGETS_CAP)
+        .await
+        .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?;
+    Ok(pending.into_iter().any(|target| match target.kind {
+        RedactionTargetKind::Everything => true,
+        RedactionTargetKind::Room => target.room_id.as_deref() == Some(room_id),
+        RedactionTargetKind::Event(id) => {
+            target.room_id.as_deref() == Some(room_id) && id == event_id
+        }
+    }))
+}
 
 /// Load a linked chunk's full metadata, making sure the chunks are correct
 /// according to their links.
