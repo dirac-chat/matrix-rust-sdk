@@ -548,6 +548,10 @@ async fn test_notification_client_sliding_sync() {
             "extensions": {
                 "account_data": {
                     "enabled": true,
+                },
+                "receipts": {
+                    "enabled": true,
+                    "rooms": ["*"],
                 }
             }
         })],

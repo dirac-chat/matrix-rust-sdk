@@ -729,6 +729,12 @@ impl NotificationClient {
             .with_account_data_extension(
                 assign!(http::request::AccountData::default(), { enabled: Some(true) }),
             )
+            // Dirac: the account's receipts in the rooms asked about, so that
+            // a notification is checked against what was read since.
+            .with_receipt_extension(assign!(http::request::Receipts::default(), {
+                enabled: Some(true),
+                rooms: Some(vec![http::request::ExtensionRoomConfig::AllSubscribed])
+            }))
             .add_list(invites)
             .build()
             .await?;
