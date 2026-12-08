@@ -2,6 +2,7 @@
 mod backups;
 mod cross_signing;
 mod dehydrated_devices;
+mod failing_store;
 mod prepare_to_encrypt;
 mod recovery;
 mod secret_storage;

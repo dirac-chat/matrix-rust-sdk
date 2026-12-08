@@ -340,15 +340,30 @@ impl BackupDownloadTask {
                     if client.encryption().backups().state() == BackupState::Disabling
                         || !client.encryption().backups().are_enabled().await
                     {
-                        return None;
+                        return Ok(None);
                     }
-                    let generation = backup_generation(&client).await?;
-                    Some((generation, stored_index(&client, &key).await))
+                    let Some(generation) = backup_generation(&client).await? else {
+                        return Ok(None);
+                    };
+                    Ok::<_, matrix_sdk_base::crypto::store::CryptoStoreError>(Some((
+                        generation,
+                        stored_index(&client, &key).await,
+                    )))
                 } => preflight
             };
-            let Some((generation, index)) = preflight else {
-                queue.remove(&key);
-                continue;
+            let (generation, index) = match preflight {
+                Ok(Some(preflight)) => preflight,
+                Ok(None) => {
+                    queue.remove(&key);
+                    continue;
+                }
+                // Nothing was asked yet: the demand stays, and the store is
+                // read again after a pause.
+                Err(error) => {
+                    warn!(?error, "Could not read the backup keys before a room key lookup");
+                    next_start = Instant::now() + FAILURE_COOLDOWN;
+                    continue;
+                }
             };
             // Failures belong to the backup they were met in: a new version,
             // or a new key for it, may well hold what the old one did not.
@@ -450,12 +465,19 @@ struct BackupGeneration {
     key: String,
 }
 
-async fn backup_generation(client: &Client) -> Option<BackupGeneration> {
+/// The backup lookups would ask, `None` when there is none to ask.
+async fn backup_generation(
+    client: &Client,
+) -> Result<Option<BackupGeneration>, matrix_sdk_base::crypto::store::CryptoStoreError> {
     let olm = client.olm_machine().await;
-    let keys = olm.as_ref()?.store().load_backup_keys().await.ok()?;
-    let version = keys.backup_version?;
-    let key = keys.decryption_key?.megolm_v1_public_key().to_base64();
-    Some(BackupGeneration { version, key })
+    let Some(olm) = olm.as_ref() else {
+        return Ok(None);
+    };
+    let keys = olm.store().load_backup_keys().await?;
+    Ok(keys.backup_version.zip(keys.decryption_key).map(|(version, key)| BackupGeneration {
+        version,
+        key: key.megolm_v1_public_key().to_base64(),
+    }))
 }
 
 /// Demand turned away while the queue was full is found again by trying the
@@ -500,13 +522,20 @@ fn request_rescan(client: &Client) {
     }
 }
 
+/// The pause of all automatic lookups after a failure that gave no delay of
+/// its own.
+const FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
+
 /// A slow or unreachable server should see this delay for all automatic
 /// lookups, including work queued while the failing request was in flight.
+/// Changed for Dirac: so should a store that failed to read or write.
 fn lookup_cooldown(error: &Error) -> Option<Duration> {
-    let Error::Http(error) = error else {
-        return None;
+    let error = match error {
+        Error::Http(error) => error,
+        Error::CryptoStoreError(_) => return Some(FAILURE_COOLDOWN),
+        _ => return None,
     };
-    const DEFAULT_COOLDOWN: Duration = Duration::from_secs(2);
+    const DEFAULT_COOLDOWN: Duration = FAILURE_COOLDOWN;
     match error.retry_kind() {
         RetryKind::NetworkFailure => Some(DEFAULT_COOLDOWN),
         RetryKind::Transient { retry_after } => Some(retry_after.unwrap_or(DEFAULT_COOLDOWN)),

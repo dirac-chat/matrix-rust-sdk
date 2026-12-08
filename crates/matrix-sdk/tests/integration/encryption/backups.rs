@@ -1851,6 +1851,48 @@ async fn test_automatic_backup_lookups_forget_misses_of_a_replaced_backup() -> T
     Ok(())
 }
 
+/// Changed for Dirac: a store that fails to read the backup keys before a
+/// lookup leaves the demand queued; the lookup follows once it reads again.
+#[async_test]
+async fn test_automatic_backup_lookups_keep_demand_through_a_store_failure() -> TestResult {
+    let memory = Arc::new(matrix_sdk_base::crypto::store::MemoryStore::new());
+    let (store, failing_reads) = super::failing_store::FailingStore::new(memory);
+    let (client, server, room) = automatic_backup_client_over(Some(store)).await?;
+    let backup_key = BackupDecryptionKey::from_base64(BACKUP_DECRYPTION_KEY_BASE64)?;
+    let (outbound, response) = fixture_backed_up_session(room.room_id(), &backup_key).await?;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // An old message: its demand gets a single lookup.
+    let event = backup_fixture_event(&outbound, 1, false).await?;
+    let session = outbound.session_id().to_owned();
+
+    failing_reads.store(2, std::sync::atomic::Ordering::SeqCst);
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            while client
+                .encryption()
+                .room_key_first_known_index(room.room_id(), &session)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .expect("the key is looked up once the store reads again");
+    assert_eq!(failing_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.verify().await;
+    Ok(())
+}
+
 /// Changed for Dirac: a new session and its backup entry for `backup_key`.
 async fn fixture_backed_up_session(
     room_id: &RoomId,
@@ -1998,8 +2040,24 @@ fn backup_event_session(
 }
 
 async fn automatic_backup_client() -> Result<(Client, wiremock::MockServer, matrix_sdk::Room)> {
+    automatic_backup_client_over(None).await
+}
+
+/// Changed for Dirac: [`automatic_backup_client`], over `crypto_store` if
+/// one is given.
+async fn automatic_backup_client_over(
+    crypto_store: Option<super::failing_store::FailingStore>,
+) -> Result<(Client, wiremock::MockServer, matrix_sdk::Room)> {
     let room_id = room_id!("!backup-fixture:localhost");
-    let (builder, server) = test_client_builder_with_server().await;
+    let (mut builder, server) = test_client_builder_with_server().await;
+    if let Some(crypto_store) = crypto_store {
+        builder = builder.store_config(
+            matrix_sdk::config::StoreConfig::new(
+                matrix_sdk_common::cross_process_lock::CrossProcessLockConfig::SingleProcess,
+            )
+            .crypto_store(crypto_store),
+        );
+    }
     let client = builder
         .request_config(RequestConfig::new().disable_retry())
         .with_encryption_settings(EncryptionSettings {
