@@ -273,6 +273,15 @@ pub enum RestoreError {
     /// stored before stays.
     #[error("the key backup changed while it was being restored")]
     Changed,
+    /// The homeserver's answer held fewer room keys than it says the version
+    /// holds; what was read is stored, and the restore is not over.
+    #[error("the homeserver sent {read} of the {listed} room keys of the key backup")]
+    Incomplete {
+        /// The room keys the answer held.
+        read: usize,
+        /// The room keys the homeserver says the version holds.
+        listed: usize,
+    },
     /// The homeserver's answer is not the list of room keys it should be;
     /// what was read before stays.
     #[error(transparent)]
@@ -899,7 +908,7 @@ impl Backups {
         if policy == RestorePolicy::Trusted
             && !olm_machine
                 .backup_machine()
-                .verify_backup(info, false)
+                .verify_backup(info.clone(), false)
                 .await
                 .map_err(Error::from)?
                 .trusted()
@@ -913,7 +922,9 @@ impl Backups {
         let body = self.client.send(request).await.map_err(Error::from)?.body;
         self.ensure_unchanged(&version, checked.as_ref(), policy, olm_machine).await?;
 
-        let mut total = usize::try_from(u64::from(current.count)).unwrap_or(usize::MAX);
+        // How many room keys the homeserver says the version holds.
+        let listed = usize::try_from(u64::from(current.count)).unwrap_or(usize::MAX);
+        let mut total = listed;
         let mut restore = BackupRestore { version, total, ..Default::default() };
         let mut done = 0;
         progress(done, total);
@@ -1144,16 +1155,48 @@ impl Backups {
         // checked at the start and at every check since. A homeserver that
         // cannot say now whether it changed does not undo that: the restore is
         // over. One that says it changed or lost trust stops it, as before.
-        match self.check_unchanged(&restore.version, checked.as_ref(), policy, olm_machine).await {
-            Ok(()) => {}
+        let listed = match self
+            .check_unchanged(&restore.version, checked.as_ref(), policy, olm_machine)
+            .await
+        {
+            // Room keys added meanwhile are not missing from the answer.
+            Ok(now) => listed.min(now),
             Err(CheckFailure::Unanswered(error)) => {
+                // Whether this device still trusts the backup needs no
+                // answer: the signer may have lost its trust since the last
+                // check, and then the restore is not one to record.
+                if policy == RestorePolicy::Trusted
+                    && !olm_machine
+                        .backup_machine()
+                        .verify_backup(info, false)
+                        .await
+                        .map_err(Error::from)?
+                        .trusted()
+                {
+                    warn!(version = restore.version, "The key backup is no longer trusted");
+                    return Err(RestoreError::Untrusted);
+                }
                 warn!(
                     version = restore.version,
                     ?error,
                     "Could not check the key backup again at the end of its restore; every key was stored"
                 );
+                listed
             }
             Err(failure) => return Err(failure.into()),
+        };
+        // Changed for Dirac: an answer that ends well but holds fewer room
+        // keys than the homeserver says the version holds, at the start and
+        // now, is not the whole backup: what it held is stored, and the
+        // restore is not over, so that it is done again.
+        if done < listed {
+            warn!(
+                version = restore.version,
+                read = done,
+                listed,
+                "The homeserver sent fewer room keys than the key backup holds"
+            );
+            return Err(RestoreError::Incomplete { read: done, listed });
         }
         restore.total = done;
         progress(done, done);
@@ -1176,7 +1219,8 @@ impl Backups {
         policy: RestorePolicy,
         olm_machine: &OlmMachine,
     ) -> Result<(), RestoreError> {
-        self.check_unchanged(version, checked, policy, olm_machine).await.map_err(Into::into)
+        self.check_unchanged(version, checked, policy, olm_machine).await?;
+        Ok(())
     }
 
     /// Changed for Dirac: [`Self::ensure_unchanged()`], telling a homeserver
@@ -1191,7 +1235,7 @@ impl Backups {
         checked: Option<&serde_json::Value>,
         policy: RestorePolicy,
         olm_machine: &OlmMachine,
-    ) -> Result<(), CheckFailure> {
+    ) -> Result<usize, CheckFailure> {
         let mut waits = RECHECK_WAITS.iter();
         let now = loop {
             let request =
@@ -1222,6 +1266,7 @@ impl Backups {
                 }
             }
         };
+        let listed = usize::try_from(u64::from(now.count)).unwrap_or(usize::MAX);
         let info = now.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
         let now = now.algorithm.deserialize_as::<serde_json::Value>().ok();
         if now.is_some() && now.as_ref() == checked && checked.is_some() {
@@ -1241,7 +1286,7 @@ impl Backups {
                     return Err(CheckFailure::Stop(RestoreError::Untrusted));
                 }
             }
-            Ok(())
+            Ok(listed)
         } else {
             warn!(version, "The key backup changed while it was being restored");
             Err(CheckFailure::Stop(RestoreError::Changed))

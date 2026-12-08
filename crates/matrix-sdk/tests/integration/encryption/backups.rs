@@ -3289,6 +3289,184 @@ async fn test_trusted_restore_stops_when_the_signer_loses_trust() {
     assert_matches!(stopped, Err(RestoreError::Untrusted));
 }
 
+/// Changed for Dirac: a trusted restore whose signer loses this device's
+/// trust while the last room keys are stored, and whose last check the
+/// homeserver does not answer, is not over: whether the backup is still
+/// trusted is looked at here, without the homeserver.
+#[async_test]
+async fn test_trusted_restore_stops_when_the_signer_loses_trust_and_the_last_check_goes_unanswered()
+{
+    use matrix_sdk::test_utils::mocks::MatrixMockServer;
+    use matrix_sdk_base::crypto::LocalTrust;
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let other = server
+        .set_up_new_device_for_encryption(
+            &alice,
+            owned_device_id!("ALICEOTHER").as_ref(),
+            vec![&bob],
+        )
+        .await;
+    server.mock_sync().ok_and_run(&alice, |_| {}).await;
+    let alice_id = alice.user_id().unwrap().to_owned();
+    let device = alice
+        .encryption()
+        .get_device(&alice_id, owned_device_id!("ALICEOTHER").as_ref())
+        .await
+        .unwrap()
+        .expect("Alice knows her other device");
+    device.set_local_trust(LocalTrust::Verified).await.unwrap();
+
+    // A backup only the other device signed, whose key Alice holds.
+    let decryption_key = BackupDecryptionKey::new();
+    let mut info = decryption_key.to_backup_info();
+    {
+        let olm = other.olm_machine_for_testing().await;
+        olm.as_ref().unwrap().backup_machine().sign_backup(&mut info).await.unwrap();
+    }
+    {
+        let olm = alice.olm_machine_for_testing().await;
+        let backup_machine = olm.as_ref().unwrap().backup_machine();
+        backup_machine
+            .save_decryption_key(Some(decryption_key), Some("6".to_owned()))
+            .await
+            .unwrap();
+    }
+    let mut version = serde_json::to_value(&info).unwrap();
+    version["count"] = json!(150);
+    version["etag"] = json!("1");
+    version["version"] = json!("6");
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(version.clone()))
+        .mount(server.server())
+        .await;
+    // The check after the download is answered, no later one.
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(version.clone()))
+        .up_to_n_times(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/version/6$"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "down for the test" })),
+        )
+        .mount(server.server())
+        .await;
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let sessions = backup_sessions(&alice, room_id, 150).await;
+    mock_backup_keys(server.server(), room_id, &sessions).await;
+
+    // Once the only batch is stored, Alice stops trusting the signer.
+    let mut stored = Box::pin(alice.encryption().backups().room_keys_for_room_stream(room_id));
+    let revoking = spawn(async move {
+        stored.next().await;
+        device.set_local_trust(LocalTrust::Unset).await.unwrap();
+    });
+    let stopped =
+        alice.encryption().backups().restore_current(RestorePolicy::Trusted, |_, _| {}).await;
+    revoking.await.unwrap();
+    assert_matches!(stopped, Err(RestoreError::Untrusted));
+}
+
+/// Changed for Dirac: serves version 6 of [`mock_query_key_backup`] as
+/// holding `count` room keys, to the restore's first look and to its checks,
+/// ahead of the mocks mounted before.
+async fn mock_version_6_holding(server: &wiremock::MockServer, at_first: u64, at_checks: u64) {
+    for (path, count) in [(r"room_keys/version$", at_first), (r"room_keys/version/6$", at_checks)] {
+        Mock::given(method("GET"))
+            .and(path_regex(path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                "auth_data": auth_data_6(),
+                "count": count,
+                "etag": "1",
+                "version": "6"
+            })))
+            .with_priority(1)
+            .mount(server)
+            .await;
+    }
+}
+
+/// Changed for Dirac: an answer that is well formed but holds fewer room
+/// keys than the homeserver says the backup holds is not the whole backup:
+/// what it held is stored, and the restore fails, so that it is done again
+/// and not recorded as over. Room keys added or counted anew while it ran
+/// do not fail it.
+#[async_test]
+async fn test_restore_of_an_answer_with_fewer_keys_than_the_backup_holds_is_not_over() {
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let restore = |client: Client| async move {
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await
+    };
+
+    // Three of five room keys, then none at all.
+    let (client, server) = client_holding_the_backup_key().await;
+    let sessions = backup_sessions(&client, room_id, 5).await;
+    let three: BackedUpSessions =
+        sessions.iter().take(3).map(|(id, data)| (id.clone(), data.clone())).collect();
+    mock_version_6_holding(&server, 5, 5).await;
+    {
+        let _short = Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/keys$"))
+            .respond_with(backup_answer(&[(room_id, three.clone())]))
+            .mount_as_scoped(&server)
+            .await;
+        assert_matches!(
+            restore(client.clone()).await,
+            Err(RestoreError::Incomplete { read: 3, listed: 5 })
+        );
+    }
+    {
+        let olm = client.olm_machine_for_testing().await;
+        let store = olm.as_ref().unwrap().store();
+        for session_id in three.keys() {
+            let session = store.get_inbound_group_session(room_id, session_id).await.unwrap();
+            assert!(session.is_some(), "what the answer held is stored");
+        }
+    }
+    {
+        let _empty = Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/keys$"))
+            .respond_with(backup_answer(&[]))
+            .mount_as_scoped(&server)
+            .await;
+        assert_matches!(
+            restore(client.clone()).await,
+            Err(RestoreError::Incomplete { read: 0, listed: 5 })
+        );
+    }
+    // The whole backup ends the restore: the three stored before are passed
+    // over or found on the device.
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&[(room_id, sessions.clone())]))
+        .mount(&server)
+        .await;
+    let restored = restore(client).await.unwrap();
+    assert_eq!((restored.total, restored.imported, restored.skipped), (5, 2, 3));
+
+    // A count that grew while the room keys were fetched, or fell, says
+    // nothing is missing from the answer.
+    for (at_first, at_checks) in [(3, 5), (5, 3)] {
+        let (client, server) = client_holding_the_backup_key().await;
+        mock_version_6_holding(&server, at_first, at_checks).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/keys$"))
+            .respond_with(backup_answer(&[(room_id, three.clone())]))
+            .mount(&server)
+            .await;
+        let restored = restore(client).await.unwrap();
+        assert_eq!(restored.total, 3, "with {at_first} and then {at_checks} listed");
+    }
+}
+
 /// Changed for Dirac: a version that changes while its keys are stored stops
 /// the restore at the next check; what was stored stays.
 #[async_test]
