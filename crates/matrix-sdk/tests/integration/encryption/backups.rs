@@ -3141,6 +3141,88 @@ async fn test_a_restore_that_goes_on_reads_a_stored_room_that_changed() {
     }
 }
 
+/// Changed for Dirac: a room key of `room_id` encrypted for the backup the
+/// client holds the key of, as a copy from message 2 on and a better one from
+/// message 0 on: its session ID and both entries.
+async fn backup_copies(client: &Client, room_id: &RoomId) -> (String, Value, Value) {
+    let key = client.encryption().backups().decryption_key().await.unwrap().unwrap();
+    let backup_key = key.megolm_v1_public_key();
+    let signing_key = Ed25519SecretKey::new().public_key();
+    let sender_keys = IdentityKeys {
+        ed25519: signing_key,
+        curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+    };
+    let outbound = OutboundGroupSession::new(
+        owned_device_id!("KIUVQQSDTM"),
+        Arc::new(sender_keys),
+        room_id,
+        matrix_sdk_base::crypto::EncryptionSettings::default(),
+    )
+    .unwrap();
+    let early =
+        inbound_session_from_outbound_session(signing_key, room_id, &outbound).await.unwrap();
+    let late = InboundGroupSession::from_export(&early.export_at_index(2).await).unwrap();
+    let late = serde_json::to_value(backup_key.encrypt(late).await.unwrap()).unwrap();
+    let early = serde_json::to_value(backup_key.encrypt(early).await.unwrap()).unwrap();
+    (outbound.session_id().to_owned(), late, early)
+}
+
+/// Changed for Dirac: a better copy of a room key, uploaded to the backup
+/// after a restore stopped, is taken in when it goes on: in a room it stored
+/// to the end, whose number of keys did not change, and in the room it was
+/// in, among the keys it had stored there.
+#[async_test]
+async fn test_a_restore_that_goes_on_takes_a_better_copy_uploaded_since() {
+    let (client, server) = client_holding_the_backup_key().await;
+    let mut rooms = three_backed_up_rooms(&client).await;
+    let (in_first, late_first, early_first) = backup_copies(&client, rooms[0].0).await;
+    rooms[0].1.insert(in_first.clone(), late_first);
+    // One the first run stores before it stops in the third room: among the
+    // first 999 of its keys as listed.
+    let (in_third, late_third, early_third) = loop {
+        let (id, late, early) = backup_copies(&client, rooms[2].0).await;
+        if rooms[2].1.keys().filter(|other| **other < id).count() < 900 {
+            break (id, late, early);
+        }
+    };
+    rooms[2].1.insert(in_third.clone(), late_third);
+    restore_that_stops_after_5000(&client, &server, &rooms).await;
+    let index_of = |room: &'static RoomId, session_id: String| {
+        let client = client.clone();
+        async move {
+            let olm = client.olm_machine_for_testing().await;
+            let store = olm.as_ref().unwrap().store();
+            store
+                .get_inbound_group_session(room, &session_id)
+                .await
+                .unwrap()
+                .expect("the room key is stored")
+                .first_known_index()
+        }
+    };
+    assert_eq!(index_of(rooms[0].0, in_first.clone()).await, 2);
+    assert_eq!(index_of(rooms[2].0, in_third.clone()).await, 2);
+
+    // Better copies are uploaded meanwhile, the number of keys unchanged.
+    let mut better = rooms.clone();
+    better[0].1.insert(in_first.clone(), early_first);
+    better[2].1.insert(in_third.clone(), early_third);
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&better))
+        .mount(&server)
+        .await;
+    mock_version_6(&server, auth_data_6()).await;
+    client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |_, _| {})
+        .await
+        .unwrap();
+    assert_eq!(index_of(rooms[0].0, in_first).await, 0, "the better copy in a stored room");
+    assert_eq!(index_of(rooms[2].0, in_third).await, 0, "the better copy in the room it was in");
+}
+
 /// Changed for Dirac: a room one of whose room keys failed is not recorded as
 /// stored: a restore that goes on reads it again, and counts the failure
 /// again, instead of passing it over as if it were whole.

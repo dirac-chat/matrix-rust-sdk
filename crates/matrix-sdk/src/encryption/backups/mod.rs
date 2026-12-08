@@ -154,13 +154,15 @@ struct RestoreProgress {
     /// When the first of the runs this records fetched the backup, in
     /// milliseconds since the Unix epoch.
     started: u64,
-    /// The rooms whose room keys were all stored, with how many the answer
-    /// listed: a room listed with another number since is read again.
-    rooms: BTreeMap<String, usize>,
+    /// The rooms whose room keys were all stored, with what the answer
+    /// listed of them (see [`entry_mark()`]): a room listed otherwise since,
+    /// with a key more or fewer, or a better one, is read again.
+    rooms: BTreeMap<String, u64>,
     /// The room that was being read.
     room: Option<String>,
-    /// The room keys of [`Self::room`] that were stored, by session ID.
-    sessions: BTreeSet<String>,
+    /// The room keys of [`Self::room`] that were stored, by session ID, with
+    /// what the answer listed of each (see [`entry_mark()`]).
+    sessions: BTreeMap<String, u64>,
 }
 
 impl RestoreProgress {
@@ -185,12 +187,13 @@ struct RestoringRoom {
     /// Not to be recorded: listed twice in the answer, or one of its room
     /// keys failed. It is read again by a restore that goes on.
     unrecordable: bool,
-    /// Its room keys that an earlier run stored: passed over, unread.
-    stored_before: BTreeSet<String>,
+    /// Its room keys that an earlier run stored: passed over, unread, while
+    /// they are listed as they were.
+    stored_before: BTreeMap<String, u64>,
     /// Its room keys stored so far, by an earlier run and by this one.
-    sessions: BTreeSet<String>,
+    sessions: BTreeMap<String, u64>,
     /// Those read into the batch that is not stored yet.
-    read: Vec<String>,
+    read: Vec<(String, u64)>,
     /// How many are stored since its progress was last recorded.
     unrecorded: usize,
 }
@@ -227,8 +230,8 @@ pub enum RestorePolicy {
 /// Changed for Dirac: how many room keys the whole-backup answer `body` lists
 /// for each room, and the rooms it lists in two places. An answer that is
 /// not well formed is counted up to where it stops.
-fn rooms_listed(body: &[u8]) -> (BTreeMap<String, usize>, BTreeSet<String>) {
-    let mut counts = BTreeMap::<String, usize>::new();
+fn rooms_listed(body: &[u8]) -> (BTreeMap<String, u64>, BTreeSet<String>) {
+    let mut counts = BTreeMap::<String, u64>::new();
     let mut twice = BTreeSet::new();
     let mut last: Option<String> = None;
     let mut entries = download::Entries::new(body);
@@ -239,9 +242,34 @@ fn rooms_listed(body: &[u8]) -> (BTreeMap<String, usize>, BTreeSet<String>) {
             }
             last = Some(entry.room_id.clone());
         }
-        *counts.entry(entry.room_id).or_default() += 1;
+        let mark = entry_mark(&entry);
+        let room = counts.entry(entry.room_id).or_default();
+        // The same whatever order the room keys are listed in.
+        *room = room.wrapping_add(mark);
     }
     (counts, twice)
+}
+
+/// Changed for Dirac: what the backup says of a room key without decrypting
+/// it: its session ID, the first message it reaches, how often it was
+/// forwarded and whether it is verified. A better copy of the key, uploaded
+/// since, is told by another mark.
+fn entry_mark(entry: &download::Entry<'_>) -> u64 {
+    use std::hash::{Hash, Hasher};
+
+    #[derive(Deserialize)]
+    struct Listed {
+        first_message_index: Option<u64>,
+        forwarded_count: Option<u64>,
+        is_verified: Option<bool>,
+    }
+    let listed = serde_json::from_slice::<Listed>(entry.data).ok();
+    let mut hasher = std::hash::DefaultHasher::new();
+    entry.session_id.hash(&mut hasher);
+    listed
+        .map(|listed| (listed.first_message_index, listed.forwarded_count, listed.is_verified))
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Changed for Dirac: gives the other tasks on this thread their turn. In a
@@ -962,10 +990,10 @@ impl Backups {
         let stored_rooms = std::mem::take(&mut record.rooms);
         let mut stored_sessions =
             record.room.take().map(|room_id| (room_id, std::mem::take(&mut record.sessions)));
-        // How many room keys the answer lists for each room, and the rooms it
-        // lists twice, which are neither passed over nor recorded: a room
-        // stored to the end before is passed over only when the answer lists
-        // as many of its room keys as it did then.
+        // What the answer lists of each room (see `entry_mark()`), and the
+        // rooms it lists twice, which are neither passed over nor recorded: a
+        // room stored to the end before is passed over only when the answer
+        // lists its room keys as it did then.
         let (counts, listed_twice) = rooms_listed(&body);
         // The room whose keys are being read, and the rooms read to the end
         // since the last batch was stored.
@@ -1011,13 +1039,13 @@ impl Backups {
                     {
                         stored_sessions.take().map(|(_, sessions)| sessions).unwrap_or_default()
                     } else {
-                        BTreeSet::new()
+                        BTreeMap::new()
                     };
-                    let count = counts.get(&entry.room_id).copied();
+                    let listed_as = counts.get(&entry.room_id).copied();
                     reading = Some(RestoringRoom {
                         stored: !twice
-                            && count.is_some()
-                            && stored_rooms.get(&entry.room_id).copied() == count,
+                            && listed_as.is_some()
+                            && stored_rooms.get(&entry.room_id).copied() == listed_as,
                         unrecordable: twice,
                         sessions: stored_before.clone(),
                         stored_before,
@@ -1027,7 +1055,8 @@ impl Backups {
                     });
                 }
                 let room = reading.as_mut().expect("a room is being read");
-                if room.stored || room.stored_before.contains(&entry.session_id) {
+                let mark = entry_mark(&entry);
+                if room.stored || room.stored_before.get(&entry.session_id) == Some(&mark) {
                     resumed += 1;
                     done += 1;
                     restore.skipped += 1;
@@ -1037,7 +1066,7 @@ impl Backups {
                     }
                     continue;
                 }
-                room.read.push(entry.session_id.clone());
+                room.read.push((entry.session_id.clone(), mark));
                 read += 1;
                 let room_key =
                     OwnedRoomId::try_from(entry.room_id.as_str()).ok().and_then(|room_id| {
@@ -1126,7 +1155,7 @@ impl Backups {
                         room.unrecorded = 0;
                         (Some(room.room_id.clone()), room.sessions.clone())
                     }
-                    _ => (None, BTreeSet::new()),
+                    _ => (None, BTreeMap::new()),
                 };
                 if let Err(error) = olm_machine
                     .store()
