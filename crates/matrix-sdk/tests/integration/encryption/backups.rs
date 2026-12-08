@@ -57,7 +57,7 @@ use vodozemac::{
 };
 use wiremock::{
     Mock, ResponseTemplate,
-    matchers::{header, method, path, path_regex},
+    matchers::{header, method, path, path_regex, query_param},
 };
 
 use crate::{
@@ -1735,6 +1735,140 @@ async fn test_automatic_backup_lookups_recent_event_bypasses_history_backoff() -
     .await
     .expect("recent demand bypasses an old-history miss");
     Ok(())
+}
+
+/// Changed for Dirac: an entry the backup's key cannot read does not
+/// become readable by asking again: one lookup, then the usual backoff.
+#[async_test]
+async fn test_automatic_backup_lookups_do_not_retry_an_unusable_entry() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    // Encrypted for some other backup's key.
+    let (outbound, response) =
+        fixture_backed_up_session(room.room_id(), &BackupDecryptionKey::new()).await?;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .mount(&server)
+        .await;
+    let event = backup_fixture_event(&outbound, 1, true).await?;
+    let session = outbound.session_id().to_owned();
+
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            while client.encryption().backups().room_key_lookup_state(room.room_id(), &session)
+                != Some(matrix_sdk::encryption::backups::BackupLookupState::Failed)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the unusable entry is reported as a failed lookup");
+
+    // A retry of recent demand would come two seconds after the first.
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    assert_eq!(scoped_backup_requests(&server).await, 1, "the unusable entry is asked for once");
+    assert_eq!(
+        client.encryption().room_key_first_known_index(room.room_id(), &session).await?,
+        None
+    );
+    Ok(())
+}
+
+/// Changed for Dirac: a miss in a backup that was since replaced does not
+/// hold back the lookup in the backup that replaced it.
+#[async_test]
+async fn test_automatic_backup_lookups_forget_misses_of_a_replaced_backup() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    let new_key = BackupDecryptionKey::new();
+    let (outbound, response) = fixture_backed_up_session(room.room_id(), &new_key).await?;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .and(query_param("version", "6"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "No key" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .and(query_param("version", "7"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(response))
+        .expect(1)
+        .mount(&server)
+        .await;
+    // An old message: one lookup, then backoff for its session.
+    let event = backup_fixture_event(&outbound, 1, false).await?;
+    let session = outbound.session_id().to_owned();
+
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            while client.encryption().backups().room_key_lookup_state(room.room_id(), &session)
+                != Some(matrix_sdk::encryption::backups::BackupLookupState::NotFound)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the first backup has no key");
+
+    // The backup was replaced elsewhere, and this device now holds the key
+    // of the new one.
+    client
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .backup_machine()
+        .save_decryption_key(Some(new_key), Some("7".to_owned()))
+        .await?;
+
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            while client
+                .encryption()
+                .room_key_first_known_index(room.room_id(), &session)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("the new backup is asked despite the miss in the old one");
+    server.verify().await;
+    Ok(())
+}
+
+/// Changed for Dirac: a new session and its backup entry for `backup_key`.
+async fn fixture_backed_up_session(
+    room_id: &RoomId,
+    backup_key: &BackupDecryptionKey,
+) -> Result<(OutboundGroupSession, ruma::api::client::backup::KeyBackupData)> {
+    let sender = IdentityKeys {
+        ed25519: Ed25519SecretKey::new().public_key(),
+        curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+    };
+    let outbound = OutboundGroupSession::new(
+        owned_device_id!("SENDER"),
+        Arc::new(sender),
+        room_id,
+        matrix_sdk_base::crypto::EncryptionSettings::default(),
+    )?;
+    let inbound = inbound_session_from_outbound_session(sender.ed25519, room_id, &outbound).await?;
+    let response = backup_key.megolm_v1_public_key().encrypt(inbound).await?;
+    Ok((outbound, response))
 }
 
 async fn mount_scoped_backup_misses(server: &wiremock::MockServer) {

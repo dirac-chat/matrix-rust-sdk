@@ -199,6 +199,41 @@ pub struct Backups {
     pub(super) client: Client,
 }
 
+/// Changed for Dirac: what a lookup of one room key in the backup came to.
+#[derive(Debug)]
+pub(crate) enum ScopedLookup {
+    /// There was no backup to ask, or the lookup was stopped.
+    NoBackup,
+    /// The backup's copy was read and given to the store, which keeps it if
+    /// it is better than the copy held.
+    Imported {
+        /// The first message index the backup's copy reaches.
+        first_known_index: u32,
+    },
+    /// The backup's copy cannot be read with the key held, or is not a key
+    /// of the session asked for.
+    Unusable,
+}
+
+/// Changed for Dirac: the first message index of the backup's copy of a
+/// room key, if it can be read and is a key of that session.
+fn backed_up_copy_index(
+    key_data: &Raw<ruma::api::client::backup::KeyBackupData>,
+    decryption_key: &BackupDecryptionKey,
+    room_id: &RoomId,
+    session_id: &str,
+) -> Option<u32> {
+    let room_key = key_data.deserialize().ok()?;
+    let room_key = decryption_key.decrypt_session_data(room_key.session_data).ok()?;
+    let exported = ExportedRoomKey::from_backed_up_room_key(
+        room_id.to_owned(),
+        session_id.to_owned(),
+        room_key,
+    );
+    let session = matrix_sdk_base::crypto::olm::InboundGroupSession::try_from(&exported).ok()?;
+    Some(session.first_known_index())
+}
+
 impl Backups {
     /// Create a new backup version, encrypted with a new backup recovery key.
     ///
@@ -990,7 +1025,8 @@ impl Backups {
         room_id: &RoomId,
         session_id: &str,
     ) -> Result<bool, Error> {
-        self.download_room_key_with_config(room_id, session_id, None, None).await
+        let lookup = self.download_room_key_with_config(room_id, session_id, None, None).await?;
+        Ok(!matches!(lookup, ScopedLookup::NoBackup))
     }
 
     /// Changed for Dirac: stop scheduling room-key backup lookups when this
@@ -1021,7 +1057,7 @@ impl Backups {
         session_id: &str,
         config: Option<crate::config::RequestConfig>,
         cancelled: Option<&tokio_util::sync::CancellationToken>,
-    ) -> Result<bool, Error> {
+    ) -> Result<ScopedLookup, Error> {
         let read_backup = async {
             let olm_guard = self.client.olm_machine().await;
             let olm_machine = olm_guard.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -1031,7 +1067,7 @@ impl Backups {
         let (olm_guard, backup_keys) = if let Some(cancelled) = cancelled {
             tokio::select! {
                 biased;
-                _ = cancelled.cancelled() => return Ok(false),
+                _ = cancelled.cancelled() => return Ok(ScopedLookup::NoBackup),
                 result = read_backup => result?,
             }
         } else {
@@ -1053,15 +1089,20 @@ impl Backups {
                 let response = if let Some(cancelled) = cancelled {
                     tokio::select! {
                         biased;
-                        _ = cancelled.cancelled() => return Ok(false),
+                        _ = cancelled.cancelled() => return Ok(ScopedLookup::NoBackup),
                         result = send => result?,
                     }
                 } else {
                     send.await?
                 };
                 if cancelled.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-                    return Ok(false);
+                    return Ok(ScopedLookup::NoBackup);
                 }
+                let Some(first_known_index) =
+                    backed_up_copy_index(&response.key_data, &decryption_key, room_id, session_id)
+                else {
+                    return Ok(ScopedLookup::Unusable);
+                };
 
                 // Transform response to standard format (map of room ID -> room
                 // key).
@@ -1076,12 +1117,12 @@ impl Backups {
                 self.handle_downloaded_room_keys(response, decryption_key, &version, olm_machine)
                     .await?;
 
-                Ok(true)
+                Ok(ScopedLookup::Imported { first_known_index })
             } else {
-                Ok(false)
+                Ok(ScopedLookup::NoBackup)
             }
         } else {
-            Ok(false)
+            Ok(ScopedLookup::NoBackup)
         }
     }
 

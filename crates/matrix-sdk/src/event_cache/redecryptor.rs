@@ -305,6 +305,8 @@ pub enum RedecryptorReport {
 
 pub(super) struct RedecryptorChannels {
     utd_reporter: Sender<RedecryptorReport>,
+    /// Changed for Dirac: see [`EventCache::retry_undecryptable_in_memory`].
+    rescan: Arc<Notify>,
     pub(super) decryption_request_sender: UnboundedSender<DecryptionRetryRequest>,
     pub(super) decryption_request_receiver:
         Mutex<Option<UnboundedReceiver<DecryptionRetryRequest>>>,
@@ -317,6 +319,7 @@ impl RedecryptorChannels {
 
         Self {
             utd_reporter,
+            rescan: Arc::new(Notify::new()),
             decryption_request_sender,
             decryption_request_receiver: Mutex::new(Some(decryption_request_receiver)),
         }
@@ -638,6 +641,10 @@ impl EventCacheInner {
         push_context: Option<&PushContext>,
         event: &Raw<EncryptedEvent>,
     ) -> Option<(DecryptedRoomEvent, Option<Vec<Action>>)> {
+        #[cfg(test)]
+        if let Ok(Some(event_id)) = event.get_field::<OwnedEventId>("event_id") {
+            *DECRYPTION_ATTEMPTS.lock().unwrap().entry(event_id).or_default() += 1;
+        }
         if let Some(room) = room {
             match room
                 .decrypt_event(
@@ -729,6 +736,68 @@ impl EventCacheInner {
         }
     }
 
+    /// Changed for Dirac: the events of `events` worth an attempt to decrypt
+    /// them: each event once, though it is held both in the store and in an
+    /// event-focused cache, and only the events the stored key of their
+    /// session reaches. A key that came from the backup or a forward can
+    /// start later than an event; trying the event would fail. Such an event
+    /// still asks the backup for its key, as a failed attempt does.
+    async fn events_worth_decrypting(
+        &self,
+        room_id: &RoomId,
+        room: Option<&Room>,
+        events: Vec<EventIdAndUtd>,
+    ) -> Vec<EventIdAndUtd> {
+        let mut seen = BTreeSet::new();
+        let events: Vec<_> =
+            events.into_iter().filter(|(event_id, _)| seen.insert(event_id.clone())).collect();
+
+        let Ok(client) = self.client() else {
+            return events;
+        };
+        let mut first_known: BTreeMap<OwnedSessionId, Option<Option<u32>>> = BTreeMap::new();
+        {
+            let machine = client.olm_machine().await;
+            let Some(machine) = machine.as_ref() else {
+                return events;
+            };
+            for (_, event) in &events {
+                if let Some((session_id, _)) = megolm_position(event)
+                    && !first_known.contains_key(&session_id)
+                {
+                    // A failed read is not taken as a missing key.
+                    let known = machine
+                        .store()
+                        .get_inbound_group_session(room_id, &session_id)
+                        .await
+                        .ok()
+                        .map(|session| session.map(|session| session.first_known_index()));
+                    first_known.insert(session_id, known);
+                }
+            }
+        }
+
+        let mut worth = Vec::with_capacity(events.len());
+        for (event_id, event) in events {
+            let reached = match megolm_position(&event) {
+                Some((session_id, index)) => match first_known.get(&session_id) {
+                    Some(Some(known)) => known.is_some_and(|first| first <= index),
+                    _ => true,
+                },
+                None => true,
+            };
+            if reached {
+                worth.push((event_id, event));
+            } else if room.is_some() {
+                client.encryption().backups().maybe_download_room_key(
+                    room_id.to_owned(),
+                    event.cast_unchecked::<OriginalSyncRoomEncryptedEvent>(),
+                );
+            }
+        }
+        worth
+    }
+
     /// Attempt to redecrypt a chunk of UTDs.
     #[instrument(skip_all, fields(room_id, session_id))]
     async fn retry_decryption_for_events(
@@ -744,6 +813,10 @@ impl EventCacheInner {
         }
 
         let room = self.client().ok().and_then(|client| client.get_room(room_id));
+        let events = self.events_worth_decrypting(room_id, room.as_ref(), events).await;
+        if events.is_empty() {
+            return Ok(());
+        }
         let push_context =
             if let Some(room) = &room { room.push_context().await.ok().flatten() } else { None };
 
@@ -922,6 +995,26 @@ impl EventCacheInner {
     }
 }
 
+/// Changed for Dirac: the Megolm session of an encrypted event and the index
+/// of its message in it.
+fn megolm_position(event: &Raw<AnySyncTimelineEvent>) -> Option<(OwnedSessionId, u32)> {
+    use matrix_sdk_base::crypto::types::events::room::encrypted::{
+        EncryptedEvent, RoomEventEncryptionScheme,
+    };
+    let event = event.cast_ref_unchecked::<EncryptedEvent>().deserialize().ok()?;
+    let RoomEventEncryptionScheme::MegolmV1AesSha2(content) = event.content.scheme else {
+        return None;
+    };
+    Some((content.session_id, content.ciphertext.message_index()))
+}
+
+/// Changed for Dirac: how often each event was given to the crypto machine
+/// to decrypt again, for the tests.
+#[cfg(test)]
+pub(super) static DECRYPTION_ATTEMPTS: std::sync::LazyLock<
+    std::sync::Mutex<BTreeMap<OwnedEventId, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Changed for Dirac: the sessions of `keys` grouped by room, the rooms in
 /// the order in which their first key came.
 fn sessions_by_room<'a>(
@@ -942,6 +1035,14 @@ fn sessions_by_room<'a>(
 }
 
 impl EventCache {
+    /// Changed for Dirac: try every undecryptable event held in memory
+    /// again, in the background. Each one that still cannot be read asks the
+    /// key backup for its key, which lets the backup lookups find again what
+    /// they had to turn away while they were full.
+    pub(crate) fn retry_undecryptable_in_memory(&self) {
+        self.inner.redecryption_channels.rescan.notify_one();
+    }
+
     /// Explicitly request the redecryption of a set of events.
     ///
     /// The redecryption logic in the event cache might sometimes miss that a
@@ -1164,6 +1265,10 @@ impl Redecryptor {
         // tasks, so needs to be behind a shared Mutex.
         let collator = Arc::new(Mutex::new(RoomKeyCollator::default()));
         let collator_notify = Arc::new(Notify::new());
+        let rescan = cache.upgrade().map_or_else(
+            || Arc::new(Notify::new()),
+            |cache| cache.redecryption_channels.rescan.clone(),
+        );
         let collator_task = client
             .task_monitor()
             .spawn_infinite_task(
@@ -1188,6 +1293,7 @@ impl Redecryptor {
                     backup_state_stream,
                     collator,
                     collator_notify,
+                    rescan,
                 )
                 .await;
             })
@@ -1226,6 +1332,7 @@ impl Redecryptor {
         backup_state_stream: impl Stream<Item = Result<BackupState, BroadcastStreamRecvError>>,
         collator: Arc<Mutex<RoomKeyCollator>>,
         collator_notify: Arc<Notify>,
+        rescan: Arc<Notify>,
     ) {
         // We pin the decryption request stream here we don't want to miss
         // messages coming from the stream while recreating it unnecessarily.
@@ -1362,6 +1469,14 @@ impl Redecryptor {
                             }
                         }
                     }
+                }
+                // Changed for Dirac: see
+                // `EventCache::retry_undecryptable_in_memory`.
+                _ = rescan.notified() => {
+                    let Some(cache) = cache.upgrade() else {
+                        break;
+                    };
+                    cache.retry_decryption_for_in_memory_events().await;
                 }
                 Some(backup_state_update) = backup_state_stream.next() => {
                     match backup_state_update {
@@ -2571,6 +2686,98 @@ mod tests {
         // info of the others; one per key would be 40.
         let reads = store.calls_to("get_room_events_of_sessions") - reads_before;
         assert!(reads <= 2, "{EVENT_COUNT} keys of one room took {reads} reads of its events");
+    }
+
+    /// Changed for Dirac: a key that starts after an event is not tried on
+    /// it, and an event held twice is tried once.
+    #[async_test]
+    async fn test_events_are_tried_once_and_only_where_the_key_reaches() {
+        let room_id = room_id!("!reach:localhost");
+        let first_id = event_id!("$reach-first");
+        let second_id = event_id!("$reach-second");
+        let attempts = |event_id: &EventId| {
+            super::DECRYPTION_ATTEMPTS.lock().unwrap().get(event_id).copied().unwrap_or(0)
+        };
+
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let (first, _) = send_encrypted(
+            &matrix_mock_server,
+            &alice,
+            room_id,
+            first_id,
+            RoomMessageEventContent::text_plain("first"),
+        )
+        .await;
+        // The second message of the session shares no new key.
+        let second: Raw<AnySyncTimelineEvent> = {
+            let (event_receiver, mock) = matrix_mock_server
+                .mock_room_send()
+                .ok_with_capture(second_id, alice.user_id().unwrap());
+            let _send_guard = mock.mock_once().mount_as_scoped().await;
+            alice
+                .get_room(room_id)
+                .unwrap()
+                .send(RoomMessageEventContent::text_plain("second"))
+                .await
+                .unwrap();
+            event_receiver.await.unwrap()
+        };
+
+        let event_cache = bob.event_cache().unwrap();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+        sync_room(
+            &matrix_mock_server,
+            &bob,
+            JoinedRoomBuilder::new(room_id).add_timeline_bulk([first, second.clone()]),
+        )
+        .await;
+        assert_appended_as_utds(&mut subscriber, 2).await;
+
+        // Bob gets the session from its second message on, as a backup or a
+        // forward can give it.
+        let session_id =
+            second.get_field::<serde_json::Value>("content").unwrap().unwrap()["session_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        let exported = {
+            let olm = alice.olm_machine_for_testing().await;
+            let store = olm.as_ref().unwrap().store();
+            let session = store.get_inbound_group_session(room_id, &session_id).await.unwrap();
+            session.unwrap().export_at_index(1).await
+        };
+        bob.olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .import_exported_room_keys(vec![exported], |_, _| {})
+            .await
+            .unwrap();
+
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. })) =
+                subscriber.recv()
+        );
+        assert_eq!(diffs.len(), 1);
+        assert_let!(VectorDiff::Set { index, value } = &diffs[0]);
+        assert_eq!(*index, 1);
+        assert_matches!(&value.kind, TimelineEventKind::Decrypted { .. });
+        assert_eq!(attempts(first_id), 0, "the key does not reach the first message");
+
+        // An event both in the store and in a focused cache comes twice.
+        let tried = attempts(second_id);
+        event_cache
+            .inner
+            .retry_decryption_for_events(
+                room_id,
+                vec![(second_id.to_owned(), second.clone()), (second_id.to_owned(), second)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(attempts(second_id), tried + 1, "the event is tried once");
     }
 
     /// Changed for Dirac: a result prepared from a copy read before a

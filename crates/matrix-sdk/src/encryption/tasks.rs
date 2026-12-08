@@ -15,7 +15,10 @@
 
 use std::{
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -46,7 +49,7 @@ use crate::{
     Client, Error, Room,
     client::WeakClient,
     config::RequestConfig,
-    encryption::backups::{BackupState, UploadState},
+    encryption::backups::{BackupState, ScopedLookup, UploadState},
     error::RetryKind,
     executor::{JoinError, JoinHandle, spawn},
     room::shared_room_history,
@@ -284,16 +287,29 @@ impl BackupDownloadTask {
         let mut failures = LookupFailures::new();
         let mut next_start = Instant::now();
         let mut prefer_recent = true;
+        let mut rescan = Rescan::default();
 
         while !closed.is_cancelled() {
             if disabled.next().now_or_never().flatten().is_some() {
                 queue.clear();
+            }
+            if queue.take_overflow() {
+                rescan.request(Instant::now());
+            }
+            if rescan.due(Instant::now()) {
+                let Some(client) = client.get() else {
+                    break;
+                };
+                rescan.started(Instant::now());
+                request_rescan(&client);
+                continue;
             }
             let Some((key, ready_at)) = queue.next(Instant::now(), prefer_recent) else {
                 tokio::select! {
                     _ = closed.cancelled() => break,
                     Some(()) = disabled.next() => { queue.clear(); continue; }
                     _ = queue.changed.notified() => continue,
+                    _ = rescan.wait() => continue,
                 }
             };
             let ready = ready_at.max(next_start);
@@ -305,6 +321,7 @@ impl BackupDownloadTask {
                     Some(()) = disabled.next() => queue.clear(),
                     _ = queue.changed.notified() => {},
                     _ = crate::sleep::sleep(delay) => {},
+                    _ = rescan.wait() => {},
                 }
                 continue;
             }
@@ -315,24 +332,27 @@ impl BackupDownloadTask {
             };
             // The queue's mutex never spans a store read or a request. Demand
             // that arrives during I/O can still lower the required index.
-            let index = tokio::select! {
+            let preflight = tokio::select! {
                 biased;
                 _ = closed.cancelled() => break,
                 Some(()) = disabled.next() => { queue.clear(); continue; }
-                index = async {
+                preflight = async {
                     if client.encryption().backups().state() == BackupState::Disabling
                         || !client.encryption().backups().are_enabled().await
                     {
-                        None
-                    } else {
-                        Some(stored_index(&client, &key).await)
+                        return None;
                     }
-                } => index
+                    let generation = backup_generation(&client).await?;
+                    Some((generation, stored_index(&client, &key).await))
+                } => preflight
             };
-            let Some(index) = index else {
+            let Some((generation, index)) = preflight else {
                 queue.remove(&key);
                 continue;
             };
+            // Failures belong to the backup they were met in: a new version,
+            // or a new key for it, may well hold what the old one did not.
+            failures.set_generation(generation);
             let Some(kind) = queue.uncovered(&key, index) else {
                 failures.remove(&key);
                 continue;
@@ -372,7 +392,7 @@ impl BackupDownloadTask {
                 break;
             }
             let outcome = match &result {
-                Ok(true) => BackupLookupState::Found,
+                Ok(ScopedLookup::Imported { .. }) => BackupLookupState::Found,
                 Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
                     BackupLookupState::NotFound
                 }
@@ -390,7 +410,7 @@ impl BackupDownloadTask {
             }
 
             let index = stored_index(&client, &key).await;
-            if matches!(result, Ok(false)) {
+            if matches!(result, Ok(ScopedLookup::NoBackup)) {
                 queue.remove(&key);
                 continue;
             }
@@ -399,10 +419,19 @@ impl BackupDownloadTask {
                 continue;
             };
 
+            // The backup's copy starts too late for the rows still waiting,
+            // and is no better than the one held: a better one may still be
+            // uploaded. A copy that could not be read, or that the store did
+            // not take, will not change by asking again.
+            let late = match result {
+                Ok(ScopedLookup::Imported { first_known_index }) => {
+                    index.is_some_and(|held| held <= first_known_index)
+                }
+                _ => false,
+            };
             // A lookup gives the historical rows one attempt. Anything still
             // waiting after it is retried only for the recent rows' index.
-            if (cooldown.is_some()
-                || matches!(outcome, BackupLookupState::Found | BackupLookupState::NotFound))
+            if (cooldown.is_some() || late || outcome == BackupLookupState::NotFound)
                 && queue.retry(&key)
             {
                 continue;
@@ -410,6 +439,64 @@ impl BackupDownloadTask {
             failures.insert(key.clone(), kind);
             queue.remove_kind(&key, kind);
         }
+    }
+}
+
+/// Changed for Dirac: which backup a lookup asked, its version and the key
+/// that reads it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BackupGeneration {
+    version: String,
+    key: String,
+}
+
+async fn backup_generation(client: &Client) -> Option<BackupGeneration> {
+    let olm = client.olm_machine().await;
+    let keys = olm.as_ref()?.store().load_backup_keys().await.ok()?;
+    let version = keys.backup_version?;
+    let key = keys.decryption_key?.megolm_v1_public_key().to_base64();
+    Some(BackupGeneration { version, key })
+}
+
+/// Demand turned away while the queue was full is found again by trying the
+/// cached undecryptable rows once there is room: each one that still fails
+/// asks for its key again. At most one such pass every half minute.
+#[derive(Default)]
+struct Rescan {
+    at: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl Rescan {
+    const INTERVAL: Duration = Duration::from_secs(30);
+
+    fn request(&mut self, now: Instant) {
+        if self.at.is_none() {
+            self.at = Some(self.last.map_or(now, |last| (last + Self::INTERVAL).max(now)));
+        }
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.at.is_some_and(|at| at <= now)
+    }
+
+    fn started(&mut self, now: Instant) {
+        self.at = None;
+        self.last = Some(now);
+    }
+
+    async fn wait(&self) {
+        match self.at.and_then(|at| at.checked_duration_since(Instant::now())) {
+            Some(delay) => crate::sleep::sleep(delay).await,
+            None if self.at.is_some() => {}
+            None => std::future::pending().await,
+        }
+    }
+}
+
+fn request_rescan(client: &Client) {
+    if let Some(event_cache) = client.event_cache() {
+        event_cache.retry_undecryptable_in_memory();
     }
 }
 
@@ -440,15 +527,9 @@ enum LookupKind {
     Recent,
 }
 
-#[derive(Clone, Copy)]
-struct RecentDemand {
-    index: u32,
-    deadline: Instant,
-}
-
 struct PendingLookup {
     history: Option<u32>,
-    recent: Option<RecentDemand>,
+    recent: Option<u32>,
     ready: Instant,
     retries: usize,
 }
@@ -462,33 +543,28 @@ impl PendingLookup {
         }
     }
 
-    fn add(&mut self, coverage: KeyCoverage, now: Instant) {
-        if coverage.recent {
+    fn add(&mut self, coverage: KeyCoverage) {
+        let demand = if coverage.recent {
             if self.recent.is_none() {
                 self.retries = 0;
             }
-            let recent = self.recent.get_or_insert(RecentDemand {
-                index: coverage.index,
-                deadline: now + Duration::from_secs(255),
-            });
-            recent.index = recent.index.min(coverage.index);
+            &mut self.recent
         } else {
-            self.history =
-                Some(self.history.map_or(coverage.index, |index| index.min(coverage.index)));
-        }
-    }
-
-    fn forget_expired(&mut self, now: Instant) {
-        if self.recent.is_some_and(|recent| recent.deadline <= now) {
-            self.recent = None;
-            self.retries = 0;
-        }
+            &mut self.history
+        };
+        *demand = Some(demand.map_or(coverage.index, |index| index.min(coverage.index)));
     }
 }
 
+/// Changed for Dirac: demand waits here for its turn, however long a server
+/// cooldown holds every lookup back: recent demand is bounded by its number
+/// of lookups, not by the time it waited, so none is dropped before it was
+/// looked up.
 #[derive(Default)]
 struct LookupQueue {
     pending: Mutex<IndexMap<RoomKeyInfo, PendingLookup>>,
+    /// Demand was turned away because the queue was full.
+    overflowed: AtomicBool,
     changed: Notify,
 }
 
@@ -505,8 +581,7 @@ impl LookupQueue {
             Entry::Occupied(mut entry) => {
                 let pending = entry.get_mut();
                 let previous_kind = pending.kind();
-                pending.forget_expired(now);
-                pending.add(coverage, now);
+                pending.add(coverage);
                 if previous_kind == pending.kind() {
                     return;
                 }
@@ -515,20 +590,24 @@ impl LookupQueue {
                 // Leave ordinary to-device shares a chance to arrive first.
                 let ready = now + Duration::from_millis(100);
                 let mut lookup = PendingLookup { history: None, recent: None, ready, retries: 0 };
-                lookup.add(coverage, now);
+                lookup.add(coverage);
                 entry.insert(lookup);
             }
-            Entry::Vacant(_) => return,
+            Entry::Vacant(_) => {
+                self.overflowed.store(true, Ordering::Relaxed);
+            }
         }
         self.changed.notify_one();
     }
 
+    /// Whether demand was turned away and there is room again for it.
+    fn take_overflow(&self) -> bool {
+        let pending = self.pending.lock().unwrap();
+        pending.len() <= Self::CAPACITY / 2 && self.overflowed.swap(false, Ordering::Relaxed)
+    }
+
     fn next(&self, now: Instant, prefer_recent: bool) -> Option<(RoomKeyInfo, Instant)> {
-        let mut pending = self.pending.lock().unwrap();
-        pending.retain(|_, entry| {
-            entry.forget_expired(now);
-            entry.kind().is_some()
-        });
+        let pending = self.pending.lock().unwrap();
         // The oldest ready entry in each class goes first. When both classes
         // have work, alternate them so a large history cannot starve the
         // live rows and live retries do not prevent history from advancing.
@@ -568,10 +647,9 @@ impl LookupQueue {
     fn uncovered(&self, key: &RoomKeyInfo, index: Option<u32>) -> Option<LookupKind> {
         let mut pending = self.pending.lock().unwrap();
         let entry = pending.get_mut(key).unwrap();
-        entry.forget_expired(Instant::now());
         if let Some(index) = index {
             entry.history = entry.history.filter(|required| index > *required);
-            entry.recent = entry.recent.filter(|recent| index > recent.index);
+            entry.recent = entry.recent.filter(|required| index > *required);
         }
         let kind = entry.kind();
         if kind.is_none() {
@@ -580,13 +658,16 @@ impl LookupQueue {
         kind
     }
 
+    /// Schedule the next lookup of recent demand: after 2, 4 and 8 seconds,
+    /// then every 15 seconds, twenty lookups in all, about four minutes when
+    /// nothing holds the queue back.
     fn retry(&self, key: &RoomKeyInfo) -> bool {
         let mut pending = self.pending.lock().unwrap();
         let entry = pending.get_mut(key).unwrap();
         entry.history = None;
-        let Some(recent) = entry.recent else {
+        if entry.recent.is_none() {
             return false;
-        };
+        }
         let delay = match entry.retries {
             0 => 2,
             1 => 4,
@@ -594,12 +675,8 @@ impl LookupQueue {
             3..19 => 15,
             _ => return false,
         };
-        let ready = Instant::now() + Duration::from_secs(delay);
-        if ready >= recent.deadline {
-            return false;
-        }
         entry.retries += 1;
-        entry.ready = ready;
+        entry.ready = Instant::now() + Duration::from_secs(delay);
         true
     }
 }
@@ -607,6 +684,8 @@ impl LookupQueue {
 type FailureKey = (RoomKeyInfo, LookupKind);
 
 struct LookupFailures {
+    /// The backup the failures were met in.
+    generation: Option<BackupGeneration>,
     entries: IndexSet<FailureKey>,
     backoff: FailuresCache<FailureKey>,
 }
@@ -614,8 +693,17 @@ struct LookupFailures {
 impl LookupFailures {
     fn new() -> Self {
         Self {
+            generation: None,
             entries: IndexSet::new(),
             backoff: FailuresCache::with_settings(Duration::from_secs(60 * 60 * 24), 60),
+        }
+    }
+
+    fn set_generation(&mut self, generation: BackupGeneration) {
+        if self.generation.as_ref() != Some(&generation) {
+            let forgotten: Vec<_> = self.entries.drain(..).collect();
+            self.backoff.remove(forgotten.iter());
+            self.generation = Some(generation);
         }
     }
 
@@ -925,6 +1013,84 @@ mod test {
         assert!(matches!(queue.uncovered(&key, None), Some(LookupKind::Recent)));
         assert!(matches!(queue.uncovered(&key, Some(1)), Some(LookupKind::History)));
         assert!(!queue.retry(&key), "index 1 covers the only recent demand");
+    }
+
+    // Changed for Dirac: a server cooldown longer than the retry schedule
+    // does not drop recent demand before its lookups.
+    #[test]
+    fn recent_demand_outlasts_a_long_server_cooldown() {
+        let queue = LookupQueue::default();
+        let key = (room_id!("!backup-fixture:localhost").to_owned(), "session".to_owned());
+        queue.enqueue(key.clone(), KeyCoverage { index: 0, recent: true });
+
+        // The server asked for ten minutes without automatic lookups.
+        let after_cooldown = Instant::now() + Duration::from_secs(600);
+        assert_eq!(queue.next(after_cooldown, true).map(|(key, _)| key), Some(key.clone()));
+        assert!(matches!(queue.uncovered(&key, None), Some(LookupKind::Recent)));
+        for _ in 0..19 {
+            assert!(queue.retry(&key));
+        }
+        assert!(!queue.retry(&key), "twenty lookups in all");
+    }
+
+    // Changed for Dirac: demand turned away by a full queue is looked for
+    // again once half of the queue is free.
+    #[test]
+    fn turned_away_demand_is_looked_for_again_once_there_is_room() {
+        let queue = LookupQueue::default();
+        let room_id = room_id!("!backup-fixture:localhost");
+        for index in 0..=LookupQueue::HISTORY_LIMIT {
+            queue.enqueue(
+                (room_id.to_owned(), format!("history-{index}")),
+                KeyCoverage { index: 0, recent: false },
+            );
+        }
+        assert_eq!(queue.pending.lock().unwrap().len(), LookupQueue::HISTORY_LIMIT);
+        assert!(!queue.take_overflow(), "no room yet");
+
+        for index in 0..LookupQueue::HISTORY_LIMIT - LookupQueue::CAPACITY / 2 {
+            queue.remove(&(room_id.to_owned(), format!("history-{index}")));
+        }
+        assert!(queue.take_overflow());
+        assert!(!queue.take_overflow(), "one pass for each time demand was turned away");
+    }
+
+    #[test]
+    fn rescans_come_at_most_every_half_minute() {
+        let mut rescan = Rescan::default();
+        let now = Instant::now();
+        rescan.request(now);
+        assert!(rescan.due(now));
+        rescan.started(now);
+
+        rescan.request(now + Duration::from_secs(1));
+        assert!(!rescan.due(now + Duration::from_secs(29)));
+        assert!(rescan.due(now + Rescan::INTERVAL));
+    }
+
+    // Changed for Dirac: a miss in one backup does not hold back a lookup in
+    // a new version, or with a new key.
+    #[test]
+    fn failures_belong_to_the_backup_they_were_met_in() {
+        let generation = |version: &str, key: &str| BackupGeneration {
+            version: version.to_owned(),
+            key: key.to_owned(),
+        };
+        let key = (room_id!("!backup-fixture:localhost").to_owned(), "session".to_owned());
+        let failed = (key.clone(), LookupKind::History);
+        let mut failures = LookupFailures::new();
+        failures.set_generation(generation("6", "first"));
+        failures.insert(key.clone(), LookupKind::History);
+
+        failures.set_generation(generation("6", "first"));
+        assert!(failures.backoff.contains(&failed));
+        failures.set_generation(generation("6", "second"));
+        assert!(!failures.backoff.contains(&failed), "a new key for the backup");
+
+        failures.insert(key, LookupKind::History);
+        failures.set_generation(generation("7", "second"));
+        assert!(!failures.backoff.contains(&failed), "a new version of the backup");
+        assert!(failures.entries.is_empty());
     }
 
     #[test]
