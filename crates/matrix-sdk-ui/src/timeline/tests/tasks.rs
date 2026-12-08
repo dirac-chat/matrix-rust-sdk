@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,14 +18,23 @@
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
-use matrix_sdk::test_utils::mocks::MatrixMockServer;
+use matrix_sdk::{ThreadingSupport, test_utils::mocks::MatrixMockServer};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
-use ruma::{room_id, user_id};
+use ruma::{
+    TransactionId, event_id,
+    events::{
+        relation::Thread,
+        room::message::{Relation, RoomMessageEventContent},
+    },
+    room_id, user_id,
+};
 use tokio::time::timeout;
 
 use crate::timeline::{
-    TimelineController, TimelineFocus, controller::TimelineSettings,
-    subscriber::TimelineSubscriber, tasks::room_event_cache_updates_task,
+    EventSendState, TimelineController, TimelineFocus,
+    controller::TimelineSettings,
+    subscriber::TimelineSubscriber,
+    tasks::{room_event_cache_updates_task, thread_updates_task},
 };
 
 async fn event_count(controller: &TimelineController) -> usize {
@@ -134,5 +144,83 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
     let count = wait_for_event_count(&controller, &mut subscriber, expected_count).await;
     assert_eq!(count, expected_count, "an update after the reset must not be replayed");
 
+    task.abort();
+}
+
+#[async_test]
+async fn test_lagged_thread_cache_subscriber_recovers_a_reply_deletion() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+        })
+        .build()
+        .await;
+    let room_id = room_id!("!room:example.org");
+    let root = event_id!("$root");
+    let reply = event_id!("$reply");
+    let room = server.sync_joined_room(&client, room_id).await;
+    let event_cache = client.event_cache().unwrap();
+    let (thread_cache, _drop_handle) = event_cache.thread(room_id, root).await.unwrap();
+    let (_, lagged_subscriber) = thread_cache.subscribe().await.unwrap();
+    let focus = TimelineFocus::Thread { thread_id: root.to_owned() };
+    let controller = TimelineController::new(
+        room,
+        &focus,
+        event_cache,
+        None,
+        None,
+        false,
+        TimelineSettings::default(),
+    )
+    .await
+    .unwrap();
+
+    let txn_id = TransactionId::new();
+    let mut message = RoomMessageEventContent::text_plain("A sent reply");
+    message.relates_to = Some(Relation::Thread(Thread::plain(root.to_owned(), root.to_owned())));
+    controller.handle_local_event(txn_id.clone(), message.into(), None, None).await;
+    controller
+        .update_event_send_state(&txn_id, EventSendState::Sent { event_id: reply.to_owned() })
+        .await;
+
+    event_cache.apply_known_redactions(room_id, &[reply.to_owned()]).await.unwrap();
+
+    // Let enough updates accumulate to drop the deletion notice from the
+    // thread subscriber's buffer.
+    let factory = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+    for i in 0..40 {
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(
+                    factory.text_msg(format!("Reply {i}")).in_thread(root, root),
+                ),
+            )
+            .await;
+    }
+
+    let (_, mut subscriber) = controller.subscribe().await;
+    let task = matrix_sdk_common::executor::spawn(thread_updates_task(
+        lagged_subscriber,
+        thread_cache,
+        controller.clone(),
+    ));
+    let wait = async {
+        loop {
+            if controller.items().await.iter().any(|item| {
+                item.as_event().is_some_and(|event| {
+                    event.event_id() == Some(reply) && event.content().is_redacted()
+                })
+            }) {
+                break;
+            }
+            subscriber.next().await.expect("the timeline subscriber must stay open");
+        }
+    };
+    timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("the rebuilt thread must show the reply as deleted");
     task.abort();
 }

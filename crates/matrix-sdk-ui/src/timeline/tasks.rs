@@ -182,6 +182,7 @@ pub(in crate::timeline) async fn thread_updates_task(
                 match timeline_controller.init_with_thread_root(&event_cache).await {
                     Ok((_, new_subscriber)) => {
                         thread_event_cache_subscriber = new_subscriber;
+                        timeline_controller.reconcile_thread_echo_redactions().await;
                     }
                     Err(err) => {
                         error!(?err, "Failed to reset the thread timeline after lagging");

@@ -844,6 +844,43 @@ impl<P: RoomDataProvider> TimelineController<P> {
         }
     }
 
+    /// Recover missed deletions when rebuilding the remote part of a thread.
+    /// Sent local echoes survive the rebuild and may still hold their text.
+    pub(super) async fn reconcile_thread_echo_redactions(&self) {
+        let mut state = self.state.write().await;
+        let echoes: Vec<_> = state
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let event = item.as_event()?;
+                let event_id = event.as_local()?.event_id()?;
+                if event.content().is_redacted() && event.unredacted_item.is_none() {
+                    return None;
+                }
+                Some((index, event_id.to_owned()))
+            })
+            .collect();
+        if echoes.is_empty() {
+            return;
+        }
+        let Ok((cache, _)) = state.meta.event_cache.room(self.focus.room_id()).await else {
+            return;
+        };
+        let mut txn = state.transaction();
+        for (index, event_id) in echoes {
+            if cache.knows_deleted(&event_id).await.unwrap_or(false)
+                && let Some(item) = txn.items.get(index)
+                && let Some(event) = item.as_event()
+            {
+                let event = event.redact(&txn.meta.room_version_rules.redaction, false);
+                let item = TimelineItem::new(event, item.unique_id().clone());
+                txn.items.replace(index, item);
+            }
+        }
+        txn.commit();
+    }
+
     /// Handle an update of the thread summary of a single event that is a
     /// thread root.
     pub(super) async fn handle_thread_summary(
