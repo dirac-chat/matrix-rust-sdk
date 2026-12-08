@@ -571,7 +571,7 @@ impl NotificationClient {
     async fn try_sliding_sync(
         &self,
         requests: &[NotificationItemsRequest],
-    ) -> Result<BTreeMap<OwnedEventId, (OwnedRoomId, Option<RawNotificationEvent>)>, Error> {
+    ) -> Result<BTreeMap<OwnedEventId, SyncedNotificationEvent>, Error> {
         const MAX_SLIDING_SYNC_ATTEMPTS: u64 = 3;
         // Serialize all the calls to this method by taking a lock at the
         // beginning, that will be dropped later.
@@ -594,7 +594,13 @@ impl NotificationClient {
 
         let timeline_event_handler = self.client.add_event_handler({
             let requests = requests.clone();
-            move |raw: Raw<AnySyncTimelineEvent>, room: Room| async move {
+            // Dirac: the event's encryption info comes with it. When this
+            // sync decrypts the event itself (its room key is already here),
+            // the raw event is the decrypted one, and the info is the only
+            // record that it was encrypted, and by whom.
+            move |raw: Raw<AnySyncTimelineEvent>,
+                  room: Room,
+                  encryption_info: Option<EncryptionInfo>| async move {
                 match &raw.get_field::<OwnedEventId>("event_id") {
                     Ok(Some(event_id)) => {
                         // The event must come in the room it was asked for.
@@ -612,7 +618,11 @@ impl NotificationClient {
                         // it.
                         handler_raw_notification.lock().unwrap().insert(
                             event_id.to_owned(),
-                            (room_id, Some(RawNotificationEvent::Timeline(raw))),
+                            (
+                                room_id,
+                                Some(RawNotificationEvent::Timeline(raw)),
+                                encryption_info.map(Arc::new),
+                            ),
                         );
                     }
                     Ok(None) => {
@@ -665,7 +675,7 @@ impl NotificationClient {
                         // it.
                         handler_raw_notifications.lock().unwrap().insert(
                             event_id.to_owned(),
-                            (room_id, Some(RawNotificationEvent::Invite(raw))),
+                            (room_id, Some(RawNotificationEvent::Invite(raw)), None),
                         );
                         return;
                     }
@@ -812,7 +822,7 @@ impl NotificationClient {
                 if room.state() == RoomState::Invited {
                     if let Some((_, stripped_event)) = raw_invites.lock().unwrap().pop_first() {
                         notifications
-                            .insert(missing_event_id, (room_id.to_owned(), stripped_event));
+                            .insert(missing_event_id, (room_id.to_owned(), stripped_event, None));
                     }
                 } else {
                     debug!("the room isn't in the invited state");
@@ -889,7 +899,7 @@ impl NotificationClient {
 
         let mut batch_result = BatchNotificationFetchingResult::new();
 
-        for (event_id, (room_id, raw_event)) in raw_events.into_iter() {
+        for (event_id, (room_id, raw_event, synced_info)) in raw_events.into_iter() {
             // At this point it should have been added by the sync, if it's not,
             // give up.
             let Some(room) = self.client.get_room(&room_id) else { return Err(Error::UnknownRoom) };
@@ -932,10 +942,12 @@ impl NotificationClient {
 
                         Ok(None) => {
                             // The event was either not encrypted in the first
-                            // place, or we couldn't decrypt it after retrying.
+                            // place, or we couldn't decrypt it after retrying,
+                            // or (Dirac) the sync that brought it decrypted it
+                            // already: then its encryption info came with it.
                             // Use the raw event as is.
                             match room.event_push_actions(timeline_event).await {
-                                Ok(push_actions) => (raw_event.clone(), push_actions, None),
+                                Ok(push_actions) => (raw_event.clone(), push_actions, synced_info),
                                 Err(err) => {
                                     // Could not get push actions.
                                     batch_result.insert(event_id, Err(err.into()));
@@ -966,8 +978,8 @@ impl NotificationClient {
                 }
             };
 
-            let notification_status_result =
-                self.compute_status(
+            let notification_status_result = self
+                .compute_status(
                     &room,
                     push_actions.as_deref(),
                     raw_event,
@@ -1145,6 +1157,12 @@ pub enum RawNotificationEvent {
     /// StrippedRoomMemberEvent (in raw here)
     Invite(Raw<StrippedRoomMemberEvent>),
 }
+
+/// An event the notification sync brought for a request: its room, the
+/// event (none when not found), and, when the sync decrypted it, its
+/// encryption info.
+type SyncedNotificationEvent =
+    (OwnedRoomId, Option<RawNotificationEvent>, Option<Arc<EncryptionInfo>>);
 
 /// The deserialized Event as it was fetched from remote for the given
 /// `event_id` and after decryption (if possible).
@@ -1504,13 +1522,123 @@ mod tests {
 
         // Try to assert it's the same event (since we don't have an event id)
         // We can check its room, sender and membership state
-        let (in_room_id, event) = &result[&event_id];
+        let (in_room_id, event, _) = &result[&event_id];
         assert_eq!(room_id, in_room_id);
         assert_let!(Some(RawNotificationEvent::Invite(raw_invite)) = event);
 
         let invite = raw_invite.deserialize().expect("Could not deserialize invite event");
         assert_eq!(invite.state_key, user_id.to_string());
         assert_eq!(invite.content.membership, MembershipState::Invite);
+    }
+
+    /// Dirac: the room key is on the device before the notification sync,
+    /// so the sync decrypts the event itself. The item keeps the event's
+    /// encryption info: without it, the message would pass for one sent in
+    /// clear into an encrypted room.
+    #[async_test]
+    async fn test_an_event_the_notification_sync_decrypts_keeps_its_encryption_info() {
+        use std::sync::Arc;
+
+        use matrix_sdk_base::crypto::{
+            olm::{InboundGroupSession, OutboundGroupSession, SenderData},
+            store::CryptoStore,
+            types::EventEncryptionAlgorithm,
+            vodozemac::{
+                Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey, olm::IdentityKeys,
+            },
+        };
+        use ruma::{device_id, serde::Raw};
+        use serde_json::json;
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!encrypted:b.c");
+        let event_id = owned_event_id!("$secret:b.c");
+
+        let sender = IdentityKeys {
+            ed25519: Ed25519SecretKey::new().public_key(),
+            curve25519: Curve25519PublicKey::from(&Curve25519SecretKey::new()),
+        };
+        let outbound = OutboundGroupSession::new(
+            device_id!("SENDER").to_owned(),
+            Arc::new(sender),
+            room_id,
+            matrix_sdk_base::crypto::EncryptionSettings::default(),
+        )
+        .unwrap();
+        let inbound = InboundGroupSession::new(
+            outbound.sender_key(),
+            sender.ed25519,
+            room_id,
+            &outbound.session_key().await,
+            SenderData::unknown(),
+            None,
+            EventEncryptionAlgorithm::MegolmV1AesSha2,
+            None,
+            false,
+        )
+        .unwrap();
+        let content = outbound
+            .encrypt(
+                "m.room.message",
+                &serde_json::from_value(json!({ "msgtype": "m.text", "body": "the secret" }))
+                    .unwrap(),
+            )
+            .await
+            .content;
+        {
+            let machine = client.olm_machine_for_testing().await;
+            CryptoStore::save_inbound_group_sessions(
+                &**machine.as_ref().unwrap().store(),
+                vec![inbound],
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let event = json!({
+            "event_id": event_id, "sender": "@sender:b.c", "origin_server_ts": 1,
+            "type": "m.room.encrypted", "content": content,
+        });
+        // And one sent in clear: it has no encryption info to keep.
+        let clear_id = owned_event_id!("$clear:b.c");
+        let clear = json!({
+            "event_id": clear_id, "sender": "@sender:b.c", "origin_server_ts": 2,
+            "type": "m.room.message", "content": { "msgtype": "m.text", "body": "in clear" },
+        });
+        let mut room = msc4186::response::Room::new();
+        room.timeline = vec![
+            Raw::new(&event).unwrap().cast_unchecked(),
+            Raw::new(&clear).unwrap().cast_unchecked(),
+        ];
+        server
+            .mock_sliding_sync()
+            .ok(assign!(msc4186::Response::new("1".to_owned()), {
+                rooms: BTreeMap::from_iter([(room_id.to_owned(), room)]),
+            }))
+            .mount()
+            .await;
+
+        let notification_client =
+            NotificationClient::new(client.clone(), NotificationProcessSetup::MultipleProcesses)
+                .await
+                .expect("Could not create a notification client");
+        let status = notification_client
+            .get_notification_with_sliding_sync(room_id, &event_id)
+            .await
+            .expect("Could not get notification");
+        assert_let!(NotificationStatus::Event(item) = status);
+        assert!(item.encryption_info.is_some(), "the decrypted event lost its encryption info");
+        assert_let!(RawNotificationEvent::Timeline(raw) = &item.raw_event);
+        assert_eq!(raw.get_field::<String>("type").unwrap().as_deref(), Some("m.room.message"));
+
+        let status = notification_client
+            .get_notification_with_sliding_sync(room_id, &clear_id)
+            .await
+            .expect("Could not get notification");
+        assert_let!(NotificationStatus::Event(item) = status);
+        assert!(item.encryption_info.is_none(), "a message sent in clear has no encryption info");
     }
 
     #[async_test]
