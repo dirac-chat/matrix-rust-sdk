@@ -824,7 +824,7 @@ mod tests {
     /// deletion journal forgot it.
     #[async_test]
     async fn test_a_deletion_learned_elsewhere_reaches_every_cache_and_outlives_the_journal() {
-        use crate::event_cache::persistence::deleted_without_copy;
+        use crate::event_cache::persistence::record_deleted_without_copy;
 
         let server = MatrixMockServer::new().await;
         let client = server.client_builder().build().await;
@@ -898,13 +898,17 @@ mod tests {
         }
 
         // The journal holds nothing of them: the record of the copies that
-        // were not cached still refuses a write that would bring one back.
-        let without_copy = deleted_without_copy(&client, room_id).await.unwrap();
-        assert!(without_copy.contains(absent) && without_copy.contains(focus_only));
-        assert!(!without_copy.contains(target));
+        // were not cached still refuses a write that would bring one back,
+        // however many deletions without a copy come after.
+        let later: Vec<OwnedEventId> = (0..10_001)
+            .map(|n| OwnedEventId::try_from(format!("$later-{n}")).unwrap())
+            .collect();
+        record_deleted_without_copy(&client, room_id, &later).await.unwrap();
         let mut state = caches.room.state().write().await.unwrap();
-        let echo = f.text_msg("back from an echo").event_id(absent).into_event();
-        assert!(state.would_overwrite_redaction(&echo).await.unwrap());
+        for id in [absent, focus_only] {
+            let echo = f.text_msg("back from an echo").event_id(id).into_event();
+            assert!(state.would_overwrite_redaction(&echo).await.unwrap(), "{id}");
+        }
         let other = f.text_msg("a new message").event_id(event_id!("$new")).into_event();
         assert!(!state.would_overwrite_redaction(&other).await.unwrap());
     }

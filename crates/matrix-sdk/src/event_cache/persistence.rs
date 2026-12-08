@@ -26,7 +26,7 @@ use matrix_sdk_base::{
     store::redaction_targets::{REDACTION_TARGETS_CAP, RedactionTargetKind},
 };
 use ruma::{EventId, OwnedEventId, RoomId, UserId, events::relation::RelationType, serde::Raw};
-use tracing::{trace, warn};
+use tracing::trace;
 
 use super::{
     EventCacheError, Result,
@@ -54,7 +54,7 @@ pub(super) async fn would_overwrite_redaction(
         return Ok(true);
     }
     let Some(room) = room.get() else { return Ok(false) };
-    if deleted_without_copy(&room.client(), room_id).await?.contains(event_id) {
+    if is_deleted_without_copy(&room.client(), room_id, event_id).await? {
         return Ok(true);
     }
     let journal = room.client().redaction_targets();
@@ -74,36 +74,23 @@ pub(super) async fn would_overwrite_redaction(
     }))
 }
 
-/// Changed for Dirac: the most deletions kept per room by
-/// [`record_deleted_without_copy`].
-const DELETED_WITHOUT_COPY_CAP: usize = 10_000;
-
-fn deleted_without_copy_key(room_id: &RoomId) -> Vec<u8> {
-    format!("dirac.deleted_without_copy:{room_id}").into_bytes()
+fn deleted_without_copy_key(room_id: &RoomId, event_id: &EventId) -> Vec<u8> {
+    format!("dirac.deleted_without_copy:{room_id}:{event_id}").into_bytes()
 }
 
-/// Changed for Dirac: the events of `room_id` whose deletion was applied
-/// while no cache held a copy of them ([`record_deleted_without_copy`]).
-pub(super) async fn deleted_without_copy(
+/// Changed for Dirac: whether the deletion of `event_id` of `room_id` was
+/// applied while no cache held a copy of it ([`record_deleted_without_copy`]).
+pub(super) async fn is_deleted_without_copy(
     client: &Client,
     room_id: &RoomId,
-) -> Result<HashSet<OwnedEventId>> {
-    let kept = client
+    event_id: &EventId,
+) -> Result<bool> {
+    Ok(client
         .state_store()
-        .get_custom_value(&deleted_without_copy_key(room_id))
+        .get_custom_value(&deleted_without_copy_key(room_id, event_id))
         .await
-        .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?;
-    Ok(kept
-        .and_then(|bytes| {
-            serde_json::from_slice::<Vec<OwnedEventId>>(&bytes)
-                .inspect_err(|error| {
-                    warn!(%room_id, %error, "The deletions kept without a copy cannot be read");
-                })
-                .ok()
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .collect())
+        .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?
+        .is_some())
 }
 
 /// Changed for Dirac: keeps, in the state store, that these events of
@@ -111,35 +98,20 @@ pub(super) async fn deleted_without_copy(
 /// copy of a deleted event, redacted, says it was deleted; these have none,
 /// and the deletion journal forgets an event once its consumers applied it,
 /// so a write that would bring one back later (an echo, a bundled event) is
-/// refused on this record ([`would_overwrite_redaction`]). The newest
-/// [`DELETED_WITHOUT_COPY_CAP`] of a room are kept. Call under the room
-/// cache's write lock: one writer per room.
+/// refused on this record ([`would_overwrite_redaction`]). One entry per
+/// event, kept as long as the account's stores.
 pub(super) async fn record_deleted_without_copy(
     client: &Client,
     room_id: &RoomId,
     event_ids: &[OwnedEventId],
 ) -> Result<()> {
-    if event_ids.is_empty() {
-        return Ok(());
-    }
-    let key = deleted_without_copy_key(room_id);
     let store = client.state_store();
-    let mut kept: Vec<OwnedEventId> = store
-        .get_custom_value(&key)
-        .await
-        .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    let known: HashSet<OwnedEventId> = kept.iter().cloned().collect();
-    kept.extend(event_ids.iter().filter(|id| !known.contains(*id)).cloned());
-    if kept.len() > DELETED_WITHOUT_COPY_CAP {
-        kept.drain(..kept.len() - DELETED_WITHOUT_COPY_CAP);
+    for event_id in event_ids {
+        store
+            .set_custom_value_no_read(&deleted_without_copy_key(room_id, event_id), vec![1])
+            .await
+            .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?;
     }
-    let bytes = serde_json::to_vec(&kept).expect("event IDs serialize");
-    store
-        .set_custom_value_no_read(&key, bytes)
-        .await
-        .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?;
     Ok(())
 }
 
