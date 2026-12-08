@@ -240,6 +240,49 @@ impl RoomEventCacheState {
     }
 }
 
+/// Changed for Dirac: works out a room's unread counts again and saves them,
+/// for an update of its cache that found the state store's lock busy (see
+/// `update_read_receipts`). It holds no lock while it waits for another: the
+/// counts are worked out under the cache's read lock, which is let go before
+/// the state store's lock is taken, and they are saved only if no other save
+/// came in between (that one is newer).
+async fn save_read_receipts_later(room: crate::Room, receipt_event: Option<ReceiptEventContent>) {
+    let client = room.client();
+    let Some(event_cache) = client.event_cache() else { return };
+    let Ok((cache, _handles)) = event_cache.room(room.room_id()).await else { return };
+    let prev_read_receipts = room.read_receipts().clone();
+    let mut read_receipts = prev_read_receipts.clone();
+    {
+        let Ok(state) = cache.inner.state.read().await else { return };
+        let event_filter = RoomReadReceiptEventFilter::new(&state.state, client.state_store());
+        compute_unread_counts(
+            &state.state.own_user_id,
+            receipt_event.as_ref(),
+            &state.state.room_linked_chunk,
+            &event_filter,
+            &mut read_receipts,
+            state.state.back_pagination_queue.as_ref(),
+        )
+        .await;
+    }
+    if prev_read_receipts == read_receipts {
+        return;
+    }
+    let store_guard = client.base_client().state_store_lock().lock().await;
+    if room.read_receipts() != prev_read_receipts {
+        return;
+    }
+    if let Err(error) = room
+        .update_and_save_room_info_with_store_guard(&store_guard, |mut room_info| {
+            room_info.set_read_receipts(read_receipts);
+            (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
+        })
+        .await
+    {
+        error!(room_id = ?room.room_id(), ?error, "Failed to save the read receipts later");
+    }
+}
+
 impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
     /// Return a reference to subscribers handle.
     pub fn subscribers_handle(&self) -> &SubscribersHandle {
@@ -848,11 +891,24 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         .await;
 
         if prev_read_receipts != read_receipts {
+            // Changed for Dirac: this room's cache stays locked for writing
+            // until its update is done, so the state store's lock is taken
+            // here only when it is free. A sync holds that lock while it takes
+            // in room keys, which can wait for this room's cache: waiting for
+            // the lock here had both wait for each other, and every reader of
+            // the room's cache with them. When the lock is busy, the counts
+            // are worked out again and saved by a task that holds no lock
+            // while it waits for another (`save_read_receipts_later`).
+            let Ok(store_guard) = client.base_client().state_store_lock().try_lock() else {
+                let receipt_event = receipt_event.cloned();
+                spawn(save_read_receipts_later(room, receipt_event));
+                return Ok(());
+            };
             // The read receipt has changed! Do a little dance to update the
             // `RoomInfo` in the state store, and then in the room itself, so
             // that observers can be notified of the change.
             let result = room
-                .update_and_save_room_info(|mut room_info| {
+                .update_and_save_room_info_with_store_guard(&store_guard, |mut room_info| {
                     room_info.set_read_receipts(read_receipts);
                     (room_info, RoomInfoNotableUpdateReasons::READ_RECEIPT)
                 })
@@ -1283,6 +1339,79 @@ mod tests {
                 assert!(!bundled(&stored, path), "{case}: the stored {name} kept the deleted edit");
             }
         }
+    }
+
+    /// Changed for Dirac: an update of a room's cache that changes its read
+    /// receipts while the state store's lock is held elsewhere (a sync taking
+    /// in room keys) does not wait for that lock with the cache locked: the
+    /// update ends, the cache can be read, and the counts are saved once the
+    /// lock is free.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_read_receipts_wait_for_the_state_store_without_the_cache_locked() {
+        use std::time::Duration;
+
+        use ruma::events::receipt::{ReceiptThread, ReceiptType};
+
+        use crate::test_utils::mocks::RoomMessagesResponseTemplate;
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let me = client.user_id().unwrap().to_owned();
+        let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("unread").event_id(event_id!("$unread")))
+                    .set_timeline_limited()
+                    .set_timeline_prev_batch("earlier")
+                    .add_receipt(
+                        f.read_receipts()
+                            .add(
+                                event_id!("$read"),
+                                me,
+                                ReceiptType::Read,
+                                ReceiptThread::Unthreaded,
+                            )
+                            .into_event(),
+                    ),
+            )
+            .await;
+        server
+            .mock_room_messages()
+            .ok(RoomMessagesResponseTemplate::default()
+                .events(vec![f.text_msg("read").event_id(event_id!("$read"))]))
+            .mount()
+            .await;
+        let room = client.get_room(room_id).unwrap();
+        let before = room.read_receipts().clone();
+        let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+
+        // The page brings the event the receipt is on: the counts change.
+        let held = client.base_client().state_store_lock().lock().await;
+        tokio::time::timeout(Duration::from_secs(5), cache.pagination().run_backwards_once(20))
+            .await
+            .expect("the page ended while the state store's lock was held")
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cache.find_event(event_id!("$unread")))
+            .await
+            .expect("the cache could be read")
+            .unwrap();
+        drop(held);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while room.read_receipts() == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the counts were saved once the lock was free");
+        assert_eq!(
+            room.read_receipts().latest_active.as_ref().map(|receipt| receipt.event_id.as_str()),
+            Some("$read")
+        );
     }
 
     /// Changed for Dirac: a journal entry for the whole room (targets
