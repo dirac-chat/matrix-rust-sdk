@@ -1006,6 +1006,17 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         let Some((location, mut target_event)) = self.find_event(&target_event_id).await? else {
             trace!("redacted event is missing from the linked chunk");
+            // Changed for Dirac: the deletion is kept, so that a copy of the
+            // event that comes later, or one kept bundled with another event
+            // before carriers were noted, can be told deleted.
+            if let Some(room) = self.state.weak_room.get() {
+                record_deleted_without_copy(
+                    &room.client(),
+                    room.room_id(),
+                    &[target_event_id.clone()],
+                )
+                .await?;
+            }
             return Ok(());
         };
 

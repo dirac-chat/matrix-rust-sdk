@@ -235,6 +235,27 @@ impl RoomEventCache {
             .map(|(_loc, event)| event))
     }
 
+    /// Changed for Dirac: whether the cache knows `event_id` deleted: it holds
+    /// the event redacted, or its deletion was kept while no copy of it was
+    /// held. A copy of the event found elsewhere (bundled with another event,
+    /// kept from before) is then out of date.
+    pub async fn knows_deleted(&self, event_id: &EventId) -> Result<bool> {
+        if self
+            .find_event(event_id)
+            .await?
+            .is_some_and(|event| event.raw().deserialize().is_ok_and(|event| event.is_redacted()))
+        {
+            return Ok(true);
+        }
+        let Some(room) = self.inner.weak_room.get() else { return Ok(false) };
+        crate::event_cache::persistence::is_deleted_without_copy(
+            &room.client(),
+            room.room_id(),
+            event_id,
+        )
+        .await
+    }
+
     /// Changed for Dirac: whether the cache holds `event_id` in the room's
     /// timeline (in memory or in a stored chunk of it), and not only as an
     /// event kept on its own (a thread root's bundled latest reply, an event
@@ -243,11 +264,7 @@ impl RoomEventCache {
     /// alone.
     pub async fn holds_in_timeline(&self, event_id: &EventId) -> Result<bool> {
         let state = self.inner.state.read().await?;
-        if state
-            .room_linked_chunk()
-            .events()
-            .any(|(_, event)| event.event_id() == Some(event_id))
-        {
+        if state.room_linked_chunk().events().any(|(_, event)| event.event_id() == Some(event_id)) {
             return Ok(true);
         }
         Ok(!state
