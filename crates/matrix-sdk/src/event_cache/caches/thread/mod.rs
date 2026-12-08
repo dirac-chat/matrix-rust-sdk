@@ -370,6 +370,11 @@ impl ThreadEventCache {
         resolved_events: &[MaybeResolvedEvent],
     ) -> Result<bool> {
         let mut state = self.inner.state.write().await?;
+        // Changed for Dirac: what is pending (the first chunk of a thread
+        // cache made a moment ago) reaches the store before the replacements'
+        // own updates are dropped below, or the next page has no chunk to go
+        // in.
+        state.state.propagate_changes(&state.store).await?;
         let current = state
             .thread_linked_chunk()
             .current_resolutions(&state.store, self.room_id(), resolved_events)
