@@ -5,6 +5,7 @@ mod dehydrated_devices;
 mod failing_store;
 mod prepare_to_encrypt;
 mod recovery;
+mod room_creation;
 mod secret_storage;
 mod shared_history;
 #[cfg(feature = "experimental-encrypted-state-events")]
