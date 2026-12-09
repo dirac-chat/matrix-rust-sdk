@@ -94,6 +94,11 @@ impl RefreshGate {
     pub async fn close(&self) {
         *self.0.write().await = true;
     }
+
+    /// Whether a renewal still holds the account open.
+    pub fn in_flight(&self) -> bool {
+        self.0.try_write().is_err()
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -123,6 +128,11 @@ pub(crate) struct AuthCtx {
     /// The failed refresh whose rejection of the session was last published:
     /// the requests that waited on the same refresh publish it once.
     pub(crate) published_rejection: std::sync::Mutex<Option<RefreshTokenError>>,
+
+    /// The HTTP answer before checking whether a forbidden refresh was an
+    /// actual rejection of the session. Paired with that refresh's result.
+    pub(crate) observed_refresh_rejection:
+        std::sync::Mutex<Option<(RefreshTokenError, crate::client::RefreshAnswer)>>,
 
     /// Authentication data to keep in memory.
     pub(crate) auth_data: OnceCell<AuthData>,
@@ -163,6 +173,7 @@ impl AuthCtx {
             refresh_token_lock: Arc::new(AsyncMutex::new(Ok(()))),
             session_change_sender: broadcast::Sender::new(1),
             published_rejection: Default::default(),
+            observed_refresh_rejection: Default::default(),
             auth_data: OnceCell::default(),
             tokens: OnceCell::default(),
             reload_session_callback: OnceCell::default(),

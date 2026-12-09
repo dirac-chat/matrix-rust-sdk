@@ -212,6 +212,40 @@ pub struct RefreshRejection {
     pub unknown_token: bool,
     /// Whether it called that a soft logout.
     pub soft_logout: bool,
+    /// The actual refresh response when a second request determined
+    /// whether that response ended the session.
+    pub answer: Option<RefreshAnswer>,
+}
+
+/// A refresh response's fixed, safe diagnostic fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshAnswer {
+    /// The refresh response's HTTP status.
+    pub status: Option<u16>,
+    /// A recognized Matrix error code. Other values are discarded.
+    pub errcode: Option<RefreshErrcode>,
+}
+
+impl From<&HttpError> for RefreshAnswer {
+    fn from(error: &HttpError) -> Self {
+        Self {
+            status: error.as_client_api_error().map(|one| one.status_code.as_u16()),
+            errcode: match error.client_api_error_kind() {
+                Some(ErrorKind::UnknownToken(_)) => Some(RefreshErrcode::UnknownToken),
+                Some(ErrorKind::Forbidden) => Some(RefreshErrcode::Forbidden),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// Matrix errors recognized in a successful end-of-session check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshErrcode {
+    /// The token was unknown (`M_UNKNOWN_TOKEN`).
+    UnknownToken,
+    /// The refresh was forbidden (`M_FORBIDDEN`).
+    Forbidden,
 }
 
 /// Represents changes that can occur to a `Client`s `Session`.
@@ -4538,9 +4572,14 @@ impl Client {
     pub fn published_refresh_rejection(&self) -> Option<RefreshRejection> {
         let published = self.inner.auth_ctx.published_rejection.lock().unwrap();
         let error = published.as_ref()?;
+        let answer = self.inner.auth_ctx.observed_refresh_rejection.lock().unwrap();
+        let answer = answer
+            .as_ref()
+            .filter(|(result, _)| result.is_same_refresh(error))
+            .map(|(_, answer)| *answer);
         let mut rejection =
-            RefreshRejection { status: None, unknown_token: false, soft_logout: false };
-        if let crate::RefreshTokenError::MatrixAuth(http) = error {
+            RefreshRejection { status: None, unknown_token: false, soft_logout: false, answer };
+        if let RefreshTokenError::MatrixAuth(http) = error {
             rejection.status = http.as_client_api_error().map(|e| e.status_code.as_u16());
             if let Some(ErrorKind::UnknownToken(data)) = http.client_api_error_kind() {
                 rejection.unknown_token = true;

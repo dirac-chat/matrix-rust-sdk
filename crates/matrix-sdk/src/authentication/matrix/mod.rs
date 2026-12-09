@@ -514,6 +514,16 @@ impl MatrixAuth {
     /// [restore the session]: Client::restore_session
     /// [`ClientBuilder::handle_refresh_tokens()`]: crate::ClientBuilder::handle_refresh_tokens
     pub async fn refresh_access_token(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false).await
+    }
+
+    /// Makes one deliberate retry after a refused refresh. Ordinary requests
+    /// share a definitive rejection instead of each exchanging the old token.
+    pub async fn retry_rejected_refresh(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(true).await
+    }
+
+    async fn refresh_access_token_guarded(&self, retry: bool) -> Result<(), RefreshTokenError> {
         let auth = self.client.auth_ctx();
         let Ok(mut guard) = auth.refresh_token_lock.clone().try_lock_owned() else {
             // Somebody else is also doing a token refresh; wait for its answer.
@@ -522,6 +532,12 @@ impl MatrixAuth {
         let Some(gate) = auth.refresh_gate.get() else {
             return self.refresh_access_token_locked(guard).await;
         };
+        if !retry
+            && let Err(error @ RefreshTokenError::MatrixAuth(_)) = &*guard
+            && error.session_rejection().is_some()
+        {
+            return Err(error.clone());
+        }
         let open = gate.0.clone().read_owned().await;
         if *open {
             let error = HttpError::Transport("token renewal is closed".to_owned());
@@ -612,6 +628,7 @@ impl MatrixAuth {
                 Ok(())
             }
             Err(error) => {
+                let answer = crate::client::RefreshAnswer::from(&error);
                 let mut error = RefreshTokenError::MatrixAuth(error.into());
                 // Still under the lock: the requests waiting on this refresh
                 // share the one answer, and no other refresh can change the
@@ -624,6 +641,10 @@ impl MatrixAuth {
                          and the access token is unknown: {error}"
                     );
                     error = RefreshTokenError::MatrixAuth(rejection.into());
+                }
+                if error.session_rejection().is_some() {
+                    *self.client.auth_ctx().observed_refresh_rejection.lock().unwrap() =
+                        Some((error.clone(), answer));
                 }
                 fail!(guard, error);
             }
