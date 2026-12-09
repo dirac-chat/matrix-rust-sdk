@@ -240,20 +240,16 @@ impl RoomEventCache {
     /// held. A copy of the event found elsewhere (bundled with another event,
     /// kept from before) is then out of date.
     pub async fn knows_deleted(&self, event_id: &EventId) -> Result<bool> {
-        if self
-            .find_event(event_id)
-            .await?
-            .is_some_and(|event| event.raw().deserialize().is_ok_and(|event| event.is_redacted()))
-        {
+        use crate::event_cache::persistence::{cached_event_is_deleted, is_deleted_without_copy};
+
+        // Unlike the best-effort public finder, an error here means that
+        // a caller cannot yet decide whether the event has been deleted.
+        let cached = self.inner.state.read().await?.find_event(event_id).await?;
+        if cached.is_some_and(|(_, event)| cached_event_is_deleted(&event)) {
             return Ok(true);
         }
         let Some(room) = self.inner.weak_room.get() else { return Ok(false) };
-        crate::event_cache::persistence::is_deleted_without_copy(
-            &room.client(),
-            room.room_id(),
-            event_id,
-        )
-        .await
+        is_deleted_without_copy(&room.client(), room.room_id(), event_id).await
     }
 
     /// Changed for Dirac: whether the cache holds `event_id` in the room's

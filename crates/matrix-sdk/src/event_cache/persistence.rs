@@ -25,7 +25,12 @@ use matrix_sdk_base::{
     linked_chunk::{ChunkMetadata, LinkedChunkId, OwnedLinkedChunkId, Update},
     store::redaction_targets::{REDACTION_TARGETS_CAP, RedactionTargetKind},
 };
-use ruma::{EventId, OwnedEventId, RoomId, UserId, events::relation::RelationType, serde::Raw};
+use ruma::{
+    EventId, OwnedEventId, RoomId, UserId,
+    events::{MessageLikeEventType, relation::RelationType},
+    serde::Raw,
+};
+use serde_json::value::RawValue;
 use tracing::trace;
 
 use super::{
@@ -36,6 +41,30 @@ use super::{
 };
 use crate::{Client, event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
+/// A homeserver can return the stripped copy of a message without
+/// `unsigned.redacted_because`. Recognize only message types whose original
+/// content cannot be empty.
+pub(super) fn is_stripped_message(event: &Event) -> bool {
+    matches!(
+        event.raw().get_field::<MessageLikeEventType>("type"),
+        Ok(Some(
+            MessageLikeEventType::RoomMessage
+                | MessageLikeEventType::RoomEncrypted
+                | MessageLikeEventType::Sticker
+        ))
+    ) && event
+        .raw()
+        .get_field::<&RawValue>("content")
+        .ok()
+        .flatten()
+        .and_then(|value| value.get().strip_prefix('{')?.strip_suffix('}'))
+        .is_some_and(|fields| fields.trim().is_empty())
+}
+
+pub(super) fn cached_event_is_deleted(event: &Event) -> bool {
+    event.raw().deserialize().is_ok_and(|event| event.is_redacted()) || is_stripped_message(event)
+}
+
 /// Changed for Dirac: check whether a synthetic echo or retained bundle would
 /// restore a deleted event. Call while holding the cache write lock. The
 /// journal also covers a redaction received before its target was cached.
@@ -45,12 +74,11 @@ pub(super) async fn would_overwrite_redaction(
     event: &Event,
 ) -> Result<bool> {
     let Some(event_id) = event.event_id() else { return Ok(false) };
-    let redacted = |event: &Event| event.raw().deserialize().is_ok_and(|event| event.is_redacted());
-    if redacted(event) {
+    if cached_event_is_deleted(event) {
         return Ok(false);
     }
     let room_id = room.room_id();
-    if store.find_event(room_id, event_id).await?.as_ref().is_some_and(redacted) {
+    if store.find_event(room_id, event_id).await?.as_ref().is_some_and(cached_event_is_deleted) {
         return Ok(true);
     }
     let Some(room) = room.get() else { return Ok(false) };

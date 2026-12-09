@@ -18,6 +18,7 @@ use std::{
     fmt,
     ops::Deref,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 
 use as_variant::as_variant;
@@ -35,6 +36,7 @@ use matrix_sdk::{
         ThreadEventCacheUpdate,
     },
     send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate, SendHandle},
+    sleep::sleep,
     task_monitor::BackgroundTaskHandle,
 };
 use ruma::{
@@ -52,7 +54,7 @@ use ruma::{
     },
     room_version_rules::RoomVersionRules,
 };
-use tokio::sync::{RwLock, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLock, RwLockWriteGuard};
 use tracing::{
     Instrument as _, Span, debug, error, field::debug, info, info_span, instrument, trace, warn,
 };
@@ -158,6 +160,9 @@ pub(in crate::timeline) enum TimelineFocusKind {
 
         /// The cache holding all the events for this focus.
         event_cache: ThreadEventCache,
+
+        /// Wakes the thread task when a deletion lookup needs another try.
+        redaction_retry: Notify,
     },
 
     PinnedEvents {
@@ -469,6 +474,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
             TimelineFocus::Thread { thread_id, .. } => TimelineFocusKind::Thread {
                 event_cache: event_cache.thread(room_id, thread_id).await?.0,
                 thread_id: thread_id.clone(),
+                redaction_retry: Notify::new(),
             },
 
             TimelineFocus::PinnedEvents => TimelineFocusKind::PinnedEvents {
@@ -864,12 +870,9 @@ impl<P: RoomDataProvider> TimelineController<P> {
         if echoes.is_empty() {
             return;
         }
-        let Ok((cache, _)) = state.meta.event_cache.room(self.focus.room_id()).await else {
-            return;
-        };
         let mut txn = state.transaction();
         for (index, event_id) in echoes {
-            if cache.knows_deleted(&event_id).await.unwrap_or(false)
+            if self.thread_echo_is_deleted(&txn.meta.event_cache, &event_id).await
                 && let Some(item) = txn.items.get(index)
                 && let Some(event) = item.as_event()
             {
@@ -879,6 +882,38 @@ impl<P: RoomDataProvider> TimelineController<P> {
             }
         }
         txn.commit();
+    }
+
+    async fn thread_echo_is_deleted(&self, event_cache: &EventCache, event_id: &EventId) -> bool {
+        let TimelineFocusKind::Thread { redaction_retry, .. } = &*self.focus else {
+            return false;
+        };
+        let result = async {
+            let (room_cache, _) = event_cache.room(self.focus.room_id()).await?;
+            room_cache.knows_deleted(event_id).await
+        }
+        .await;
+        match result {
+            Ok(deleted) => deleted,
+            Err(error) => {
+                debug!(%event_id, ?error, "Retrying a thread reply deletion lookup");
+                redaction_retry.notify_one();
+                false
+            }
+        }
+    }
+
+    /// Retry an interrupted lookup even if the homeserver sends no more
+    /// updates. The thread subscription owns this task's lifetime.
+    pub(super) async fn retry_thread_echo_redactions(&self) {
+        let TimelineFocusKind::Thread { redaction_retry, .. } = &*self.focus else {
+            return;
+        };
+        loop {
+            redaction_retry.notified().await;
+            sleep(Duration::from_secs(1)).await;
+            self.reconcile_thread_echo_redactions().await;
+        }
     }
 
     /// Handle an update of the thread summary of a single event that is a
@@ -1144,9 +1179,7 @@ impl<P: RoomDataProvider> TimelineController<P> {
         // The confirmation may have reached the room before the send queue
         // assigned this echo its server event ID.
         let new_item = if let Some(event_id) = new_event_id
-            && matches!(&*self.focus, TimelineFocusKind::Thread { .. })
-            && let Ok((cache, _)) = txn.meta.event_cache.room(self.focus.room_id()).await
-            && cache.knows_deleted(event_id).await.unwrap_or(false)
+            && self.thread_echo_is_deleted(&txn.meta.event_cache, event_id).await
         {
             TimelineItem::new(
                 item.redact(&txn.meta.room_version_rules.redaction, false).with_kind(kind),

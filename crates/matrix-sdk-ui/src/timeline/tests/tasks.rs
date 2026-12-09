@@ -19,6 +19,11 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use matrix_sdk::{ThreadingSupport, test_utils::mocks::MatrixMockServer};
+use matrix_sdk_base::{
+    event_cache::store::{ControlledMemoryStore, EventCacheStore},
+    store::StoreConfig,
+};
+use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     TransactionId, event_id,
@@ -149,11 +154,31 @@ async fn test_lagged_room_cache_subscriber_does_not_replay_updates() {
 
 #[async_test]
 async fn test_lagged_thread_cache_subscriber_recovers_a_reply_deletion() {
+    thread_recovers_a_reply_deletion(true, false).await;
+}
+
+#[async_test]
+async fn test_lagged_thread_cache_subscriber_retries_a_failed_deletion_lookup() {
+    thread_recovers_a_reply_deletion(true, true).await;
+}
+
+#[async_test]
+async fn test_thread_send_confirmation_retries_a_failed_deletion_lookup() {
+    thread_recovers_a_reply_deletion(false, true).await;
+}
+
+async fn thread_recovers_a_reply_deletion(lagged: bool, fail_lookup: bool) {
     let server = MatrixMockServer::new().await;
+    let store = ControlledMemoryStore::new();
     let client = server
         .client_builder()
         .on_builder(|builder| {
-            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+            builder
+                .with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+                .store_config(
+                    StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                        .event_cache_store(store.clone()),
+                )
         })
         .build()
         .await;
@@ -163,7 +188,7 @@ async fn test_lagged_thread_cache_subscriber_recovers_a_reply_deletion() {
     let room = server.sync_joined_room(&client, room_id).await;
     let event_cache = client.event_cache().unwrap();
     let (thread_cache, _drop_handle) = event_cache.thread(room_id, root).await.unwrap();
-    let (_, lagged_subscriber) = thread_cache.subscribe().await.unwrap();
+    let (_, mut cache_subscriber) = thread_cache.subscribe().await.unwrap();
     let focus = TimelineFocus::Thread { thread_id: root.to_owned() };
     let controller = TimelineController::new(
         room,
@@ -181,29 +206,52 @@ async fn test_lagged_thread_cache_subscriber_recovers_a_reply_deletion() {
     let mut message = RoomMessageEventContent::text_plain("A sent reply");
     message.relates_to = Some(Relation::Thread(Thread::plain(root.to_owned(), root.to_owned())));
     controller.handle_local_event(txn_id.clone(), message.into(), None, None).await;
-    controller
-        .update_event_send_state(&txn_id, EventSendState::Sent { event_id: reply.to_owned() })
-        .await;
+    if lagged {
+        controller
+            .update_event_send_state(&txn_id, EventSendState::Sent { event_id: reply.to_owned() })
+            .await;
+    }
 
+    let factory = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+    if fail_lookup {
+        // Keep the room's copy outside the linked chunk. Only the store
+        // can tell that the copy is deleted.
+        store
+            .save_event(room_id, factory.text_msg("A sent reply").event_id(reply).into_event())
+            .await
+            .unwrap();
+    }
     event_cache.apply_known_redactions(room_id, &[reply.to_owned()]).await.unwrap();
 
-    // Let enough updates accumulate to drop the deletion notice from the
-    // thread subscriber's buffer.
-    let factory = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
-    for i in 0..40 {
-        server
-            .sync_room(
-                &client,
-                JoinedRoomBuilder::new(room_id).add_timeline_event(
-                    factory.text_msg(format!("Reply {i}")).in_thread(root, root),
-                ),
-            )
+    if lagged {
+        // Let enough updates accumulate to drop the deletion notice from the
+        // thread subscriber's buffer.
+        for i in 0..40 {
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(
+                        factory.text_msg(format!("Reply {i}")).in_thread(root, root),
+                    ),
+                )
+                .await;
+        }
+    } else {
+        // The notice came before the timeline had the ID of the local echo.
+        cache_subscriber = thread_cache.subscribe().await.unwrap().1;
+    }
+    if fail_lookup {
+        store.fail_next_event_lookup_for(reply.to_owned());
+    }
+    if !lagged {
+        controller
+            .update_event_send_state(&txn_id, EventSendState::Sent { event_id: reply.to_owned() })
             .await;
     }
 
     let (_, mut subscriber) = controller.subscribe().await;
     let task = matrix_sdk_common::executor::spawn(thread_updates_task(
-        lagged_subscriber,
+        cache_subscriber,
         thread_cache,
         controller.clone(),
     ));
@@ -219,8 +267,9 @@ async fn test_lagged_thread_cache_subscriber_recovers_a_reply_deletion() {
             subscriber.next().await.expect("the timeline subscriber must stay open");
         }
     };
-    timeout(Duration::from_secs(5), wait)
-        .await
-        .expect("the rebuilt thread must show the reply as deleted");
+    timeout(Duration::from_secs(5), wait).await.expect("the thread must show the reply as deleted");
+    if fail_lookup {
+        assert_eq!(store.calls_to("failed_find_event"), 1);
+    }
     task.abort();
 }

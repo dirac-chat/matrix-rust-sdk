@@ -548,6 +548,8 @@ impl Caches {
     }
 
     async fn forward_sync_redactions_to_thread_echoes(&self, events: &[Event]) {
+        use super::persistence::{is_stripped_message, local_redaction};
+
         #[derive(serde::Deserialize)]
         struct RedactedUnsigned {
             redacted_because: Option<Raw<AnySyncTimelineEvent>>,
@@ -562,14 +564,20 @@ impl Caches {
             }
             // A limited sync can send just the stripped reply.
             let Some(target) = event.event_id() else { continue };
-            if let Ok(Some(RedactedUnsigned { redacted_because: Some(redaction) })) =
-                event.raw().get_field::<RedactedUnsigned>("unsigned")
-            {
+            let redaction = event
+                .raw()
+                .get_field::<RedactedUnsigned>("unsigned")
+                .ok()
+                .flatten()
+                .and_then(|unsigned| unsigned.redacted_because);
+            if redaction.is_some() || is_stripped_message(event) {
                 redactions.entry(target.to_owned()).or_insert_with(|| {
-                    if extract_redaction_target(&redaction, rules).as_deref() == Some(target) {
+                    if let Some(redaction) = redaction
+                        && extract_redaction_target(&redaction, rules).as_deref() == Some(target)
+                    {
                         Event::from_plaintext(redaction)
                     } else {
-                        super::persistence::local_redaction(target, self.room.own_user_id())
+                        local_redaction(target, self.room.own_user_id())
                     }
                 });
             }

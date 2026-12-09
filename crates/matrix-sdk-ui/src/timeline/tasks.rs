@@ -158,9 +158,20 @@ pub(in crate::timeline) async fn event_focused_task(
 /// For a thread-focused timeline, a long-lived task that will listen to the
 /// underlying thread updates.
 pub(in crate::timeline) async fn thread_updates_task(
-    mut thread_event_cache_subscriber: Subscriber<ThreadEventCacheUpdate>,
+    thread_event_cache_subscriber: Subscriber<ThreadEventCacheUpdate>,
     event_cache: ThreadEventCache,
     timeline_controller: TimelineController,
+) {
+    tokio::select! {
+        () = run_thread_updates(thread_event_cache_subscriber, event_cache, &timeline_controller) => {},
+        () = timeline_controller.retry_thread_echo_redactions() => {},
+    }
+}
+
+async fn run_thread_updates(
+    mut thread_event_cache_subscriber: Subscriber<ThreadEventCacheUpdate>,
+    event_cache: ThreadEventCache,
+    timeline_controller: &TimelineController,
 ) {
     trace!("Spawned the thread event subscriber task.");
 

@@ -2192,6 +2192,11 @@ async fn test_stripped_thread_reply_sync_echo() {
 }
 
 #[async_test]
+async fn test_markerless_stripped_thread_reply_sync_echo() {
+    thread_local_echo_redaction(ReplyDeletion::StrippedEchoWithoutMarker).await;
+}
+
+#[async_test]
 async fn test_thread_local_echo_redacted_from_the_journal() {
     thread_local_echo_redaction(ReplyDeletion::Journal).await;
 }
@@ -2204,6 +2209,7 @@ async fn test_thread_local_echo_redacted_before_send_confirmation() {
 enum ReplyDeletion {
     Sync,
     StrippedEcho,
+    StrippedEchoWithoutMarker,
     Journal,
     BeforeSendConfirmation,
 }
@@ -2275,6 +2281,22 @@ async fn thread_local_echo_redaction(deletion: ReplyDeletion) {
                 )
                 .await;
         }
+        ReplyDeletion::StrippedEchoWithoutMarker => {
+            let stripped = ruma::serde::Raw::<AnySyncTimelineEvent>::from_json_string(
+                serde_json::json!({
+                    "type": "m.room.message",
+                    "event_id": reply,
+                    "sender": own_user,
+                    "origin_server_ts": 9,
+                    "content": {},
+                })
+                .to_string(),
+            )
+            .unwrap();
+            server
+                .sync_room(&client, update.set_timeline_limited().add_timeline_bulk([stripped]))
+                .await;
+        }
         ReplyDeletion::Journal | ReplyDeletion::BeforeSendConfirmation => {
             client
                 .event_cache()
@@ -2308,6 +2330,10 @@ async fn thread_local_echo_redaction(deletion: ReplyDeletion) {
             break;
         }
         assert_let_timeout!(timeout, Some(_updates) = updates.next());
+    }
+    if matches!(deletion, ReplyDeletion::StrippedEchoWithoutMarker) {
+        let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        assert!(cache.knows_deleted(reply).await.unwrap());
     }
 }
 

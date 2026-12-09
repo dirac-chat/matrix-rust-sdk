@@ -48,10 +48,9 @@ use super::{
 /// does while the store is slow, or when it returns an error.
 ///
 /// Only [`EventCacheStore::handle_linked_chunk_updates`],
-/// [`EventCacheStore::load_last_chunk`] and
-/// [`EventCacheStore::filter_duplicated_events`] are affected. All the other methods are
-/// forwarded to the inner [`MemoryStore`] as is. Some calls are counted, see
-/// [`Self::calls_to`].
+/// [`EventCacheStore::load_last_chunk`], [`EventCacheStore::filter_duplicated_events`]
+/// and [`EventCacheStore::find_event`] are affected. Other methods are
+/// forwarded to the inner [`MemoryStore`]. See [`Self::calls_to`] for counts.
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
     inner: MemoryStore,
@@ -59,6 +58,7 @@ pub struct ControlledMemoryStore {
     writes_failing: Arc<AtomicBool>,
     fail_last_chunk_load: Arc<AtomicBool>,
     fail_duplicate_lookups: Arc<AtomicBool>,
+    fail_event_lookup: Arc<Mutex<Option<OwnedEventId>>>,
     write_started: Arc<Notify>,
     write_finished: Arc<Notify>,
     calls: Arc<Mutex<BTreeMap<&'static str, usize>>>,
@@ -118,9 +118,14 @@ impl ControlledMemoryStore {
         self.fail_duplicate_lookups.store(false, Ordering::SeqCst);
     }
 
+    /// Fail the next lookup of this event, then let later lookups succeed.
+    pub fn fail_next_event_lookup_for(&self, event_id: OwnedEventId) {
+        *self.fail_event_lookup.lock().unwrap() = Some(event_id);
+    }
+
     /// How many times the method named `method` was called on this store.
     /// Counted are `try_take_leased_lock`, `load_all_chunks_metadata`,
-    /// `load_last_chunk` and `filter_duplicated_events`.
+    /// `load_last_chunk`, `filter_duplicated_events` and `failed_find_event`.
     pub fn calls_to(&self, method: &str) -> usize {
         self.calls.lock().unwrap().get(method).copied().unwrap_or(0)
     }
@@ -271,6 +276,18 @@ impl EventCacheStore for ControlledMemoryStore {
         room_id: &RoomId,
         event_id: &EventId,
     ) -> Result<Option<Event>, Self::Error> {
+        if self
+            .fail_event_lookup
+            .lock()
+            .unwrap()
+            .take_if(|id| id.as_str() == event_id.as_str())
+            .is_some()
+        {
+            self.count("failed_find_event");
+            return Err(EventCacheStoreError::backend(std::io::Error::other(
+                "`find_event` failure requested by the test",
+            )));
+        }
         self.inner.find_event(room_id, event_id).await
     }
 
