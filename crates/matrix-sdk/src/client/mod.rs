@@ -4514,8 +4514,7 @@ impl Client {
 
     /// Changed for Dirac: sets where a refreshed pair of tokens is stored
     /// before the client takes it up. A refresh whose new pair cannot be
-    /// stored fails, and the new pair is not used: the previous refresh token
-    /// stays one the homeserver takes again. Set once.
+    /// stored fails, and the new pair is not used. Set once.
     pub fn set_refreshed_tokens_store(
         &self,
         store: Box<crate::authentication::StoreRefreshedTokens>,
@@ -4525,6 +4524,12 @@ impl Client {
             .store_refreshed_tokens
             .set(store)
             .map_err(|_| Error::MultipleSessionCallbacks)
+    }
+
+    /// Keeps Matrix token renewals alive until the new pair has been stored.
+    /// The caller closes the gate before handing the session to another worker.
+    pub fn set_refresh_gate(&self, gate: crate::authentication::RefreshGate) -> Result<()> {
+        self.inner.auth_ctx.refresh_gate.set(gate).map_err(|_| Error::MultipleSessionCallbacks)
     }
 
     /// Changed for Dirac: the failed refresh whose rejection of the session

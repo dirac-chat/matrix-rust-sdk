@@ -20,7 +20,7 @@ use std::{fmt, sync::Arc};
 use matrix_sdk_base::{SessionMeta, locks::Mutex};
 use matrix_sdk_common::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, broadcast};
 
 pub mod matrix;
 pub mod oauth;
@@ -83,6 +83,19 @@ pub type StoreRefreshedTokens =
 pub type StoreRefreshedTokens =
     dyn Fn(SessionTokens) -> BoxFuture<'static, Result<(), SessionCallbackError>>;
 
+/// Keeps a Matrix token renewal alive until the new pair has been stored,
+/// even if the request that started it is cancelled. Close it before
+/// another process or worker is allowed to start with the stored session.
+#[derive(Clone, Debug, Default)]
+pub struct RefreshGate(Arc<RwLock<bool>>);
+
+impl RefreshGate {
+    /// Waits for ongoing renewals and prevents further renewals.
+    pub async fn close(&self) {
+        *self.0.write().await = true;
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) type ReloadSessionCallback =
     dyn Fn(Client) -> Result<SessionTokens, SessionCallbackError> + Send + Sync;
@@ -138,6 +151,8 @@ pub(crate) struct AuthCtx {
     /// the app stopped between that use and its own write of the new pair,
     /// its next start would hold a refresh token nothing can use any more.
     pub(crate) store_refreshed_tokens: OnceCell<Box<StoreRefreshedTokens>>,
+
+    pub(crate) refresh_gate: OnceCell<RefreshGate>,
 }
 
 impl AuthCtx {
@@ -153,6 +168,7 @@ impl AuthCtx {
             reload_session_callback: OnceCell::default(),
             save_session_callback: OnceCell::default(),
             store_refreshed_tokens: OnceCell::default(),
+            refresh_gate: OnceCell::default(),
             oauth: OAuthCtx::new(allow_insecure_oauth),
         }
     }

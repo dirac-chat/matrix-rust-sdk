@@ -40,6 +40,7 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::OwnedMutexGuard;
 use tracing::{debug, error, info, instrument};
 
 use crate::{
@@ -48,6 +49,7 @@ use crate::{
     client::SessionChange,
     config::RequestConfig,
     error::{HttpError, HttpResult},
+    executor::spawn,
     utils::UrlOrQuery,
 };
 
@@ -512,6 +514,38 @@ impl MatrixAuth {
     /// [restore the session]: Client::restore_session
     /// [`ClientBuilder::handle_refresh_tokens()`]: crate::ClientBuilder::handle_refresh_tokens
     pub async fn refresh_access_token(&self) -> Result<(), RefreshTokenError> {
+        let auth = self.client.auth_ctx();
+        let Ok(mut guard) = auth.refresh_token_lock.clone().try_lock_owned() else {
+            // Somebody else is also doing a token refresh; wait for its answer.
+            return auth.refresh_token_lock.lock().await.clone();
+        };
+        let Some(gate) = auth.refresh_gate.get() else {
+            return self.refresh_access_token_locked(guard).await;
+        };
+        let open = gate.0.clone().read_owned().await;
+        if *open {
+            let error = HttpError::Transport("token renewal is closed".to_owned());
+            let error = RefreshTokenError::MatrixAuth(error.into());
+            *guard = Err(error.clone());
+            return Err(error);
+        }
+        let auth = self.clone();
+        spawn(async move {
+            let _open = open;
+            auth.refresh_access_token_locked(guard).await
+        })
+        .await
+        .map_err(|error| {
+            RefreshTokenError::MatrixAuth(
+                HttpError::Transport(format!("token renewal stopped: {error}")).into(),
+            )
+        })?
+    }
+
+    async fn refresh_access_token_locked(
+        &self,
+        mut guard: OwnedMutexGuard<Result<(), RefreshTokenError>>,
+    ) -> Result<(), RefreshTokenError> {
         macro_rules! fail {
             ($lock:expr, $err:expr) => {
                 let error = $err;
@@ -519,13 +553,6 @@ impl MatrixAuth {
                 return Err(error);
             };
         }
-
-        let refresh_token_lock = &self.client.auth_ctx().refresh_token_lock;
-        let Ok(mut guard) = refresh_token_lock.try_lock() else {
-            // Somebody else is also doing a token refresh; wait for it to
-            // finish first.
-            return refresh_token_lock.lock().await.clone();
-        };
 
         let Some(mut session_tokens) = self.client.session_tokens() else {
             fail!(guard, RefreshTokenError::RefreshTokenRequired);
@@ -546,9 +573,9 @@ impl MatrixAuth {
 
                 // Changed for Dirac: the new pair is stored before anything
                 // uses it, the requests that wait on this refresh included.
-                // Not stored, it is not used: the previous refresh token
-                // stays one the homeserver takes again, as long as the new
-                // access token has not been used.
+                // If the pair cannot be stored, do not use it. Some
+                // homeservers take the previous pair until the new access
+                // token is used. Others spend the refresh token immediately.
                 if let Some(store) = self.client.inner.auth_ctx.store_refreshed_tokens.get()
                     && let Err(err) = store(session_tokens.clone()).await
                 {
