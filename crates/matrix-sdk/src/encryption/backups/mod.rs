@@ -3465,4 +3465,169 @@ mod test {
         assert!(!backups.sign_current_with_identity().await.unwrap());
         assert_eq!(updates().await, 2);
     }
+
+    /// Changed for Dirac: for the refusals of
+    /// [`Backups::sign_current_with_identity()`]: a homeserver whose current
+    /// key backup is the auth data in the returned cell, kept as the last
+    /// update left it, and a client of `@example:localhost` that holds the
+    /// backup key of it and the private keys of its identity.
+    async fn signing_fixture()
+    -> (MatrixMockServer, Client, String, std::sync::Arc<std::sync::Mutex<serde_json::Value>>) {
+        use std::sync::{Arc, Mutex};
+
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let me = ruma::user_id!("@example:localhost");
+        let client = server
+            .client_builder_for_crypto_end_to_end(me, ruma::device_id!("DEVICEID"))
+            .build()
+            .await;
+        let key = BackupDecryptionKey::new();
+        let public_key = derive_public_key_from(&key).to_base64();
+        let auth_data = Arc::new(Mutex::new(json!({ "public_key": public_key, "signatures": {} })));
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/room_keys/version"))
+            .respond_with({
+                let auth_data = auth_data.clone();
+                move |_: &wiremock::Request| {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                        "auth_data": *auth_data.lock().unwrap(),
+                        "count": 1,
+                        "etag": "1",
+                        "version": "1",
+                    }))
+                }
+            })
+            .mount(server.server())
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/_matrix/client/v3/room_keys/version/1"))
+            .respond_with({
+                let auth_data = auth_data.clone();
+                move |request: &wiremock::Request| {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    *auth_data.lock().unwrap() = body["auth_data"].clone();
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                }
+            })
+            .mount(server.server())
+            .await;
+        client.encryption().bootstrap_cross_signing(None).await.unwrap();
+        client.encryption().request_user_identity(me).await.unwrap();
+        assert!(
+            client.encryption().backups().maybe_enable_backups(&key.to_base64()).await.unwrap()
+        );
+        (server, client, public_key, auth_data)
+    }
+
+    /// Changed for Dirac: how many updates of a backup version the
+    /// homeserver of a [`signing_fixture()`] was sent.
+    async fn backup_updates(server: &MatrixMockServer) -> usize {
+        let requests = server.server().received_requests().await.unwrap_or_default();
+        requests.iter().filter(|r| r.method == wiremock::http::Method::PUT).count()
+    }
+
+    /// Changed for Dirac: the identity never signs a backup whose key is not
+    /// the one this device holds, as one the homeserver made with a key of
+    /// its own: every device of the account would trust it.
+    #[async_test]
+    async fn test_the_identity_signs_no_backup_of_another_key() {
+        let (server, client, _, auth_data) = signing_fixture().await;
+        let backups = client.encryption().backups();
+        let other = derive_public_key_from(&BackupDecryptionKey::new()).to_base64();
+        auth_data.lock().unwrap()["public_key"] = json!(other);
+
+        assert!(!backups.sign_current_with_identity().await.unwrap());
+        assert_eq!(backup_updates(&server).await, 0);
+        assert!(!backups.current_backup().await.unwrap().unwrap().trusted);
+    }
+
+    /// Changed for Dirac: a signature of the identity that is there but does
+    /// not verify is not replaced by a good one: the auth data it covers may
+    /// not be what the identity signed.
+    #[async_test]
+    async fn test_the_identity_does_not_sign_over_a_signature_of_its_own_that_fails() {
+        let (server, client, _, auth_data) = signing_fixture().await;
+        let me = ruma::user_id!("@example:localhost");
+        let identity = client.encryption().get_user_identity(me).await.unwrap().unwrap();
+        let master_key_id =
+            format!("ed25519:{}", identity.master_key().get_first_key().unwrap().to_base64());
+        auth_data.lock().unwrap()["signatures"] =
+            json!({ me.as_str(): { master_key_id.clone(): "A".repeat(86) } });
+
+        assert!(!client.encryption().backups().sign_current_with_identity().await.unwrap());
+        assert_eq!(backup_updates(&server).await, 0);
+        assert_eq!(
+            auth_data.lock().unwrap()["signatures"][me.as_str()][&master_key_id],
+            json!("A".repeat(86))
+        );
+    }
+
+    /// Changed for Dirac: a master key this device kept from an identity the
+    /// account no longer has signs nothing: its signature would vouch for
+    /// the backup to no device.
+    #[async_test]
+    async fn test_a_master_key_of_a_replaced_identity_signs_nothing() {
+        let (server, client, _, _) = signing_fixture().await;
+        let me = ruma::user_id!("@example:localhost");
+        let kept = client
+            .olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .export_cross_signing_keys()
+            .await
+            .unwrap()
+            .and_then(|keys| keys.master_key.clone())
+            .expect("the private master key");
+
+        // Another device gives the account a new identity, which this
+        // device's store takes as the account's.
+        let other = server
+            .set_up_new_device_for_encryption(&client, ruma::device_id!("OTHER"), vec![])
+            .await;
+        other.encryption().bootstrap_cross_signing(None).await.unwrap();
+        let replacement = other
+            .olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .get_user_identity(me)
+            .await
+            .unwrap()
+            .expect("the new identity");
+        client
+            .olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .save_changes(Changes {
+                identities: matrix_sdk_base::crypto::store::types::IdentityChanges {
+                    changed: vec![replacement],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let held = client
+            .olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .export_cross_signing_keys()
+            .await
+            .unwrap()
+            .and_then(|keys| keys.master_key.clone());
+        assert_eq!(held, Some(kept), "this device still holds the replaced identity's master key");
+        let current = client.encryption().get_user_identity(me).await.unwrap().unwrap();
+        let other_master = other.encryption().get_user_identity(me).await.unwrap().unwrap();
+        assert_eq!(current.master_key(), other_master.master_key());
+
+        assert!(!client.encryption().backups().sign_current_with_identity().await.unwrap());
+        assert_eq!(backup_updates(&server).await, 0);
+    }
 }
