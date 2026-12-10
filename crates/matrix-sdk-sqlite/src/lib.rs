@@ -219,6 +219,19 @@ impl SqliteStoreConfig {
         self
     }
 
+    /// Encrypts the whole database files with SQLCipher, under this raw
+    /// 256-bit key, applied to every connection before anything is read.
+    ///
+    /// This needs SQLite built as SQLCipher: opening fails otherwise, rather
+    /// than keeping the files in the clear. A file made without the key, or
+    /// with another, does not open. It is independent of
+    /// [`SqliteStoreConfig::key`], which encrypts values inside the
+    /// database.
+    pub fn database_key(mut self, key: Option<&[u8; 32]>) -> Self {
+        self.runtime_config.database_key = key.copied().map(DatabaseKey);
+        self
+    }
+
     /// Define the maximum pool size for [`deadpool`].
     ///
     /// See [`deadpool::managed::PoolConfig::max_size`] to learn more.
@@ -375,6 +388,44 @@ pub(crate) struct RuntimeConfig {
     /// Regardless of the value, `PRAGMA synchronous` will always be set to this
     /// value.
     synchronous: Synchronous,
+
+    /// SQLCipher's raw key, applied first on every connection
+    /// ([`SqliteStoreConfig::database_key`]).
+    database_key: Option<DatabaseKey>,
+}
+
+/// SQLCipher's raw key for the database files. Never printed.
+#[derive(Clone, Copy)]
+pub(crate) struct DatabaseKey([u8; 32]);
+
+impl fmt::Debug for DatabaseKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("DatabaseKey(..)")
+    }
+}
+
+impl DatabaseKey {
+    /// Gives a new connection the key, before anything else is read, and
+    /// makes sure SQLite took it: SQLite that is not SQLCipher ignores the
+    /// statement and would keep the files in the clear.
+    pub(crate) fn apply(&self, conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+        let mut statement = Zeroizing::new(String::with_capacity(80));
+        statement.push_str("PRAGMA key = \"x'");
+        for byte in self.0 {
+            statement.push_str(&format!("{byte:02x}"));
+        }
+        statement.push_str("'\";");
+        conn.execute_batch(&statement)?;
+        let version: Option<String> =
+            conn.query_row("PRAGMA cipher_version", [], |row| row.get(0)).ok();
+        if version.is_none_or(|version| version.is_empty()) {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISUSE),
+                Some("this build of SQLite cannot encrypt the database".to_owned()),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl RuntimeConfig {
@@ -405,6 +456,7 @@ impl Default for RuntimeConfig {
             // A limit of 10Mib.
             journal_size_limit: 10_000_000,
             synchronous: Synchronous::default(),
+            database_key: None,
         }
     }
 }
@@ -494,6 +546,52 @@ mod tests {
         let store_config = SqliteStoreConfig::new(Path::new("foo")).path(Path::new("bar"));
 
         assert_eq!(store_config.path, PathBuf::from("bar"));
+    }
+
+    /// With a database key, the files hold nothing readable and open only
+    /// with that key; a build whose SQLite cannot encrypt refuses the key
+    /// rather than keep the files in the clear.
+    #[cfg(feature = "state-store")]
+    #[matrix_sdk_test::async_test]
+    async fn test_database_key_encrypts_the_files_or_is_refused() {
+        use matrix_sdk_base::{StateStore as _, store::StateStoreDataKey};
+
+        use crate::SqliteStateStore;
+
+        let cipher = rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .query_row("PRAGMA cipher_version", [], |row| row.get::<_, String>(0))
+            .is_ok_and(|version| !version.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let key = [7u8; 32];
+        let config = SqliteStoreConfig::new(dir.path()).database_key(Some(&key));
+        assert!(!format!("{config:?}").contains("0707"));
+        let opened = SqliteStateStore::open_with_config(&config).await;
+        if !cipher {
+            assert!(opened.is_err(), "a key SQLite cannot use must not be ignored");
+            return;
+        }
+        let store = opened.unwrap();
+        store
+            .set_kv_data(
+                StateStoreDataKey::SyncToken,
+                matrix_sdk_base::store::StateStoreDataValue::SyncToken(
+                    "plain-text-token".to_owned(),
+                ),
+            )
+            .await
+            .unwrap();
+        drop(store);
+        let file = std::fs::read(dir.path().join("matrix-sdk-state.sqlite3")).unwrap();
+        assert!(!file.starts_with(b"SQLite format 3"));
+        assert!(!file.windows(16).any(|w| w == b"plain-text-token"));
+        let wrong = SqliteStoreConfig::new(dir.path()).database_key(Some(&[8u8; 32]));
+        assert!(SqliteStateStore::open_with_config(&wrong).await.is_err());
+        assert!(
+            SqliteStateStore::open_with_config(&SqliteStoreConfig::new(dir.path())).await.is_err()
+        );
+        let again = SqliteStateStore::open_with_config(&config).await.unwrap();
+        assert!(again.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap().is_some());
     }
 
     #[test]

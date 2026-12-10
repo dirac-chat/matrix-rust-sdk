@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -109,9 +110,13 @@ impl managed::Manager for Manager {
     async fn create(&self) -> Result<Self::Type, Self::Error> {
         let path = self.database_path.clone();
         let pragmas = self.runtime_config.connection_pragmas();
+        let database_key = self.runtime_config.database_key;
 
         SyncWrapper::new(RUNTIME, move || {
             let conn = rusqlite::Connection::open(path)?;
+            if let Some(key) = database_key {
+                key.apply(&conn)?;
+            }
             conn.execute_batch(&pragmas)?;
 
             Ok(conn)

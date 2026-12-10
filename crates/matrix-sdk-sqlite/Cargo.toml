@@ -1,3 +1,4 @@
+# Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 [package]
 name = "matrix-sdk-sqlite"
 version = "0.20.0"
@@ -15,6 +16,9 @@ default = ["state-store", "event-cache-store", "media-store"]
 testing = ["matrix-sdk-crypto?/testing"]
 
 bundled = ["rusqlite/bundled"]
+# SQLite built as SQLCipher, with its own OpenSSL, so that
+# `SqliteStoreConfig::database_key` can encrypt the files.
+sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
 crypto-store = ["dep:matrix-sdk-base", "dep:matrix-sdk-crypto"]
 event-cache-store = ["dep:matrix-sdk-base"]
 media-store = ["dep:matrix-sdk-base"]
