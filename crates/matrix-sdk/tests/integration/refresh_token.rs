@@ -467,6 +467,47 @@ async fn test_refresh_token_refused_for_good_is_not_asked_again() {
     auth.retry_rejected_refresh().await.unwrap_err();
 }
 
+/// Changed for Dirac: the gate tells a host that a renewal is under way,
+/// from its request until its answer is stored, and no longer after it. A
+/// host that cannot hold its process open asks not to be ended meanwhile.
+#[async_test]
+async fn test_refresh_gate_tells_a_renewal_under_way_until_it_is_stored() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    let gate = matrix_sdk::authentication::RefreshGate::default();
+    client.set_refresh_gate(gate.clone()).unwrap();
+    let mut renewals = gate.renewals();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (watched, stored) = (gate.renewals(), seen.clone());
+    client
+        .set_refreshed_tokens_store(Box::new(move |_| {
+            stored.lock().unwrap().push(*watched.borrow());
+            Box::pin(async { Ok(()) })
+        }))
+        .unwrap();
+    let auth = client.matrix_auth();
+    auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    assert!(!*renewals.borrow_and_update());
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .ok_with_both_tokens(TestAuthToken::AccessAlt1, TestAuthToken::RefreshAlt1)
+        .expect(1)
+        .named("`POST /refresh`")
+        .mount()
+        .await;
+    auth.refresh_access_token().await.unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), [true], "under way while its answer is stored");
+    assert!(renewals.has_changed().unwrap());
+    assert!(!*renewals.borrow_and_update(), "no longer once it is stored");
+}
+
 #[async_test]
 async fn test_refresh_token_transient_failure_is_not_a_logout() {
     let server = MatrixMockServer::new().await;

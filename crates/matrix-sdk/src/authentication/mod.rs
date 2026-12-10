@@ -20,7 +20,7 @@ use std::{fmt, sync::Arc};
 use matrix_sdk_base::{SessionMeta, locks::Mutex};
 use matrix_sdk_common::BoxFuture;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, broadcast, watch};
 
 pub mod matrix;
 pub mod oauth;
@@ -86,10 +86,37 @@ pub type StoreRefreshedTokens =
 /// Keeps a Matrix token renewal alive until the new pair has been stored,
 /// even if the request that started it is cancelled. Close it before
 /// another process or worker is allowed to start with the stored session.
-#[derive(Clone, Debug, Default)]
-pub struct RefreshGate(Arc<RwLock<bool>>);
+#[derive(Clone, Debug)]
+pub struct RefreshGate(Arc<RwLock<bool>>, Arc<watch::Sender<bool>>);
+
+impl Default for RefreshGate {
+    fn default() -> Self {
+        Self(Default::default(), Arc::new(watch::Sender::new(false)))
+    }
+}
+
+/// Says a renewal is under way while it lives (`RefreshGate::renewals`).
+pub(crate) struct Renewing(Arc<watch::Sender<bool>>);
+
+impl Drop for Renewing {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
 
 impl RefreshGate {
+    /// Whether a renewal is under way, from its request to the store of its
+    /// answer, as it changes: a host that cannot hold its process open
+    /// through one can at least ask not to be ended meanwhile.
+    pub fn renewals(&self) -> watch::Receiver<bool> {
+        self.1.subscribe()
+    }
+
+    pub(crate) fn renewing(&self) -> Renewing {
+        self.1.send_replace(true);
+        Renewing(self.1.clone())
+    }
+
     /// Waits for ongoing renewals and prevents further renewals.
     pub async fn close(&self) {
         *self.0.write().await = true;

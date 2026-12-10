@@ -551,8 +551,10 @@ impl MatrixAuth {
             return Err(error);
         }
         let auth = self.clone();
+        let renewing = gate.renewing();
         spawn(async move {
             let _open = open;
+            let _renewing = renewing;
             auth.refresh_access_token_locked(guard).await
         })
         .await
