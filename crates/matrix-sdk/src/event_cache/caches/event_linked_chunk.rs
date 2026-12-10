@@ -57,6 +57,16 @@ impl Default for EventLinkedChunk {
     }
 }
 
+/// Changed for Dirac: a gap between loaded events, see
+/// [`EventLinkedChunk::inner_gaps`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InnerGap {
+    /// The gap's previous-batch token.
+    pub token: String,
+    /// The events loaded after the gap, oldest first, to the newest.
+    pub events_after: Vec<ruma::OwnedEventId>,
+}
+
 impl EventLinkedChunk {
     /// Build a new [`EventLinkedChunk`] struct with zero events.
     pub fn new() -> Self {
@@ -408,7 +418,10 @@ impl EventLinkedChunk {
         // empty chunks), so tweak the `reached_start` value so that it reflects
         // the disk state in priority instead.
 
-        let has_gaps = self.chunks().any(|chunk| chunk.is_gap());
+        // Changed for Dirac: only a gap before every loaded event keeps the
+        // start out of reach; a held room may keep gaps between its events
+        // (see `RoomEventCache::hold`), which are filled on their own.
+        let has_gaps = self.front_gap().is_some();
 
         // Whether the first chunk has no predecessors or not.
         let first_chunk_is_definitive_head =
@@ -545,6 +558,63 @@ impl EventLinkedChunk {
         }
 
         replaced_some
+    }
+
+    /// Changed for Dirac: the gap before every loaded event, if any: the
+    /// first chunk that is not an empty items chunk, when it is a gap. This is
+    /// where a back-pagination goes on from.
+    pub fn front_gap(&self) -> Option<(ChunkIdentifier, Gap)> {
+        self.chunks().find(|chunk| !(chunk.is_items() && chunk.num_items() == 0)).and_then(
+            |chunk| match chunk.content() {
+                ChunkContent::Gap(gap) => Some((chunk.identifier(), gap.clone())),
+                ChunkContent::Items(_) => None,
+            },
+        )
+    }
+
+    /// Changed for Dirac: removes every gap after the chunk of `position`:
+    /// what a timeline that starts at the event there brings closes them.
+    pub fn remove_gaps_after(&mut self, position: Position) {
+        let gaps: Vec<ChunkIdentifier> = self
+            .chunks()
+            .skip_while(|chunk| chunk.identifier() != position.chunk_identifier())
+            .filter(|chunk| chunk.is_gap())
+            .map(|chunk| chunk.identifier())
+            .collect();
+        for gap in gaps {
+            // Only a lone chunk cannot go, and a gap after `position` is never
+            // one.
+            let _ = self.chunks.remove_empty_chunk_at(gap);
+        }
+    }
+
+    /// Changed for Dirac: the gaps between loaded events, oldest first, each
+    /// with the identifiers of all the events loaded after it, oldest first:
+    /// an observer that does not show the first of them shows the gap before
+    /// the first it shows. A gap with no loaded event before it (the front
+    /// gap), or none after it, is not one of them.
+    pub fn inner_gaps(&self) -> Vec<InnerGap> {
+        let mut gaps: Vec<InnerGap> = Vec::new();
+        let mut seen_events = false;
+        for chunk in self.chunks() {
+            match chunk.content() {
+                ChunkContent::Gap(gap) => {
+                    if seen_events {
+                        gaps.push(InnerGap { token: gap.token.clone(), events_after: Vec::new() });
+                    }
+                }
+                ChunkContent::Items(events) => {
+                    seen_events |= !events.is_empty();
+                    for event_id in events.iter().filter_map(|event| event.event_id()) {
+                        for gap in &mut gaps {
+                            gap.events_after.push(event_id.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        gaps.retain(|gap| !gap.events_after.is_empty());
+        gaps
     }
 
     /// Return the first chunk as a gap, if it's one.

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -57,14 +58,17 @@ pub(super) async fn ignore_user_list_update_task(
         // the first update is always the ignore user list being loaded from the
         // store in `BaseClient::activate`, not an actual change made by the
         // user: skip it.
-        let _ = ignore_user_list_stream.next().await;
+        let mut before = ignore_user_list_stream.next().await.unwrap_or_default();
 
-        while ignore_user_list_stream.next().await.is_some() {
+        while let Some(now) = ignore_user_list_stream.next().await {
             info!("Received an ignore user list change");
 
-            if let Err(err) = inner.clear_all_rooms().await {
+            // Changed for Dirac: rooms that are shown keep their events, see
+            // `EventCacheInner::apply_ignore_list_change`.
+            if let Err(err) = inner.apply_ignore_list_change(&before, &now).await {
                 error!("when clearing room storage after ignore user list change: {err}");
             }
+            before = now;
         }
 
         info!("Ignore user list stream has closed");
@@ -107,6 +111,24 @@ pub(super) async fn auto_shrink_linked_chunk_task(
                 else {
                     continue;
                 };
+
+                // Changed for Dirac: a room a change of the ignored users came
+                // to while it was held is cleared now that it is no longer
+                // held, as it would have been then.
+                let stale = match caches.room().state().write().await {
+                    Ok(mut state) => state.take_stale_if_released(),
+                    Err(_) => false,
+                };
+                if stale {
+                    drop(caches);
+                    let caches_for_all_rooms = inner.by_room.write().await;
+                    if let Err(err) =
+                        inner.state.clear_and_reload(&caches_for_all_rooms, Some(&room_id)).await
+                    {
+                        error!(%room_id, ?err, "clearing a room after an ignore user list change");
+                    }
+                    continue;
+                }
 
                 match caches.room().state().write().await {
                     Ok(mut state) => state.auto_shrink_if_no_subscribers().await,

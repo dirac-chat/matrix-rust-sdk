@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -179,6 +180,37 @@ impl<T> Deref for Subscriber<T> {
 impl<T> DerefMut for Subscriber<T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.subscriber_receiver
+    }
+}
+
+/// Changed for Dirac: a hold on a cache's loaded events while they are shown,
+/// see `RoomEventCache::hold` and `ThreadEventCache::hold`. Dropping the last
+/// one lets the auto-shrinker know.
+#[allow(missing_debug_implementations)]
+pub struct EventCacheHold {
+    handle: Option<SubscriberHandle>,
+    message: Option<AutoShrinkMessage>,
+    auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+}
+
+impl EventCacheHold {
+    pub(super) fn new(
+        handle: SubscriberHandle,
+        message: AutoShrinkMessage,
+        auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+    ) -> Self {
+        Self { handle: Some(handle), message: Some(message), auto_shrink_sender }
+    }
+}
+
+impl Drop for EventCacheHold {
+    fn drop(&mut self) {
+        let holds = self.handle.take().map_or(0, |handle| handle.count());
+        if holds == 1 {
+            if let Some(message) = self.message.take() {
+                let _ = self.auto_shrink_sender.try_send(message);
+            }
+        }
     }
 }
 

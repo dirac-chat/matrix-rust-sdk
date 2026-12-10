@@ -41,6 +41,7 @@ pub use self::{
         RoomEventCacheUpdate, RoomEventCacheUpdateSender,
     },
 };
+use super::event_linked_chunk::InnerGap;
 use super::{
     super::{
         EventsOrigin, Result,
@@ -50,7 +51,7 @@ use super::{
     event_linked_chunk::sort_positions_descending,
     pagination::SharedPaginationStatus,
     read_receipts::MaybeReceiptEventContent,
-    subscriber::{AutoShrinkMessage, Subscriber},
+    subscriber::{AutoShrinkMessage, EventCacheHold, Subscriber},
 };
 use crate::room::WeakRoom;
 
@@ -157,6 +158,64 @@ impl RoomEventCache {
         trace!("added a room event cache subscriber; new count: {}", subscribers_handle.count());
 
         Ok((events, subscriber))
+    }
+
+    /// Changed for Dirac: hold the room's loaded events while the returned
+    /// value lives, for a room that is shown.
+    ///
+    /// A sync with a gap (a `limited` timeline with a previous-batch token)
+    /// normally unloads every chunk but the last, which observers see as a
+    /// clear followed by the newest events. While the room is held, the loaded
+    /// events stay where they are instead, the gap is kept between them and
+    /// the sync's events, and the holder fills it with
+    /// [`RoomPagination::fill_gap_before`]. Once the last hold is gone, the
+    /// next sync with a gap, or the last subscriber leaving, shrinks the room
+    /// again.
+    pub async fn hold(&self) -> Result<EventCacheHold> {
+        let state = self.inner.state.read().await?;
+        Ok(EventCacheHold::new(
+            state.holds_handle().new_subscriber_handle(),
+            AutoShrinkMessage::Room { room_id: self.inner.room_id.clone() },
+            self.inner.auto_shrink_sender.clone(),
+        ))
+    }
+
+    /// Changed for Dirac: whether the room is held, see
+    /// [`RoomEventCache::hold`].
+    pub(crate) async fn is_held(&self) -> Result<bool> {
+        Ok(self.inner.state.read().await?.holds_handle().count() > 0)
+    }
+
+    /// Changed for Dirac: for a held room, after a change of the ignored
+    /// users: the events of `senders` (newly ignored) go, from memory and from
+    /// the store, in place; the others stay where they are. The room is
+    /// cleared as every other room once the last hold is gone (see
+    /// `EventCacheInner::apply_ignore_list_change`).
+    pub(crate) async fn forget_senders(&self, senders: &[OwnedUserId]) -> Result<()> {
+        let mut state = self.inner.state.write().await?;
+        state.mark_stale_until_released();
+        if senders.is_empty() {
+            return Ok(());
+        }
+        let diffs = state.remove_events_of_senders(senders).await?;
+        if !diffs.is_empty() {
+            self.inner.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs,
+                    origin: EventsOrigin::Cache,
+                }),
+                Some(RoomEventCacheGenericUpdate { room_id: self.inner.room_id.clone() }),
+            );
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: the gaps between the loaded events, oldest first,
+    /// each with the events after it: what a held room shows as missing (see
+    /// [`RoomEventCache::hold`]).
+    pub async fn inner_gaps(&self) -> Result<Vec<InnerGap>> {
+        let state = self.inner.state.read().await?;
+        Ok(state.room_linked_chunk().inner_gaps())
     }
 
     /// Return a [`RoomPagination`] type useful for running back-pagination
@@ -1855,7 +1914,10 @@ mod timed_tests {
 
         let ev1 = f.text_msg("hello world").event_id(evid1).into_event();
         let ev2 = f.text_msg("howdy").sender(User::Bob).event_id(evid2).into_event();
-        let ev3 = f.text_msg("yo").event_id(evid3).into_event();
+        // Changed for Dirac: sent by the own user, so that the limited sync
+        // below that starts with it still has a gap (an own event may have
+        // come from the send queue, see `handle_sync`).
+        let ev3 = f.text_msg("yo").sender(User::Default).event_id(evid3).into_event();
 
         // Fill the event cache store with an initial linked chunk with 2 events
         // chunks.

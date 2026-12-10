@@ -48,7 +48,7 @@ use super::{
     EventsOrigin, TimelineVectorDiffs,
     read_receipts::MaybeReceiptEventContent,
     room::RoomEventCacheGenericUpdate,
-    subscriber::{AutoShrinkMessage, Subscriber},
+    subscriber::{AutoShrinkMessage, EventCacheHold, Subscriber},
 };
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
@@ -232,6 +232,42 @@ impl ThreadEventCache {
         trace!("added a thread event cache subscriber; new count: {}", subscribers_handle.count());
 
         Ok((events, subscriber))
+    }
+
+    /// Changed for Dirac: holds the thread's loaded events while it is shown:
+    /// a sync with a gap leaves them in place, with the gap after them, instead
+    /// of keeping only the newest. Dropping the last hold lets the thread
+    /// shrink again.
+    pub async fn hold(&self) -> Result<EventCacheHold> {
+        let state = self.inner.state.read().await?;
+        Ok(EventCacheHold::new(
+            state.holds_handle().new_subscriber_handle(),
+            AutoShrinkMessage::Thread {
+                room_id: self.inner.room_id.clone(),
+                thread_id: self.inner.thread_id.clone(),
+            },
+            self.inner.auto_shrink_sender.clone(),
+        ))
+    }
+
+    /// Changed for Dirac: the events of `senders` (newly ignored) go from the
+    /// thread, in place, see `RoomEventCache::forget_senders`.
+    pub(crate) async fn forget_senders(&self, senders: &[OwnedUserId]) -> Result<()> {
+        if senders.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.inner.state.write().await?;
+        let diffs = state.remove_events_of_senders(senders).await?;
+        if !diffs.is_empty() {
+            self.inner.update_sender.send(
+                ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs,
+                    origin: EventsOrigin::Cache,
+                }),
+                Some(RoomEventCacheGenericUpdate { room_id: self.inner.room_id.clone() }),
+            );
+        }
+        Ok(())
     }
 
     /// Return a [`ThreadPagination`] useful for running back-pagination queries

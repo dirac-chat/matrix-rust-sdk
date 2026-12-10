@@ -29,7 +29,7 @@
 #![forbid(missing_docs)]
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     num::NonZeroUsize,
     ops::Deref,
@@ -49,7 +49,7 @@ use matrix_sdk_base::{
     sync::RoomUpdates,
     task_monitor::BackgroundTaskHandle,
 };
-use ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::sync::{
     OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
     broadcast::{Receiver, Sender, channel},
@@ -86,13 +86,14 @@ pub use self::{
     caches::{
         TimelineVectorDiffs,
         event_focused::{EventFocusThreadMode, EventFocusedCache, EventFocusedCacheKey},
+        event_linked_chunk::InnerGap,
         pagination::{BackPaginationOutcome, PaginationStatus},
         pinned_events::PinnedEventsCache,
         room::{
             RoomEventCache, RoomEventCacheGenericUpdate, RoomEventCacheUpdate,
-            pagination::RoomPagination,
+            pagination::{GapFill, RoomPagination},
         },
-        subscriber::Subscriber,
+        subscriber::{EventCacheHold, Subscriber},
         thread::{ThreadEventCache, ThreadEventCacheUpdate, pagination::ThreadPagination},
     },
     search_backfill::SearchBackfillStrategy,
@@ -859,6 +860,62 @@ impl EventCacheInner {
 
         // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
+
+        Ok(())
+    }
+
+    /// Changed for Dirac: applies a change of the ignored users from `before`
+    /// to `now`. A room that is held (shown, see [`RoomEventCache::hold`])
+    /// keeps its events: those of the newly ignored users go, in place, and if
+    /// some users are no longer ignored, its events are forgotten once it is no
+    /// longer held, so that theirs come again. Every other room is cleared, as
+    /// [`Self::clear_all_rooms`] clears them all when none is held.
+    async fn apply_ignore_list_change(
+        &self,
+        before: &[OwnedUserId],
+        now: &[OwnedUserId],
+    ) -> Result<()> {
+        let newly: Vec<OwnedUserId> =
+            now.iter().filter(|user| !before.contains(user)).cloned().collect();
+        let unignored = before.iter().any(|user| !now.contains(user));
+
+        let held = {
+            let by_room = self.by_room.read().await;
+            let mut held = Vec::new();
+            for caches in by_room.values() {
+                if caches.room.is_held().await? {
+                    let threads: Vec<_> = caches.threads.read().await.values().cloned().collect();
+                    held.push((caches.room.clone(), threads));
+                }
+            }
+            held
+        };
+        if held.is_empty() {
+            return self.clear_all_rooms().await;
+        }
+
+        // Users no longer ignored need nothing until the room is cleared: their
+        // events were never received.
+        let _ = unignored;
+        for (room, threads) in &held {
+            room.forget_senders(&newly).await?;
+            for thread in threads {
+                thread.forget_senders(&newly).await?;
+            }
+        }
+        let held: Vec<_> = held.into_iter().map(|(room, _)| room).collect();
+
+        let Some(client) = self.client.get() else {
+            return Ok(());
+        };
+        let held: HashSet<OwnedRoomId> =
+            held.iter().map(|room| room.room_id().to_owned()).collect();
+        let caches_for_all_rooms = self.by_room.write().await;
+        for room in client.rooms() {
+            if !held.contains(room.room_id()) {
+                self.state.clear_and_reload(&caches_for_all_rooms, Some(room.room_id())).await?;
+            }
+        }
 
         Ok(())
     }

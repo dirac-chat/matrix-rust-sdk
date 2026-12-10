@@ -1,0 +1,506 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+//! A held room (`RoomEventCache::hold`) keeps its loaded events over a sync
+//! with a gap, and fills the gap in place.
+
+use assert_matches::assert_matches;
+use eyeball_im::VectorDiff;
+use matrix_sdk::{
+    ThreadingSupport, assert_let_timeout,
+    event_cache::{
+        GapFill, InnerGap, RoomEventCacheUpdate, ThreadEventCacheUpdate, TimelineVectorDiffs,
+    },
+    test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
+};
+use matrix_sdk_base::event_cache::Event;
+use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use ruma::{OwnedEventId, OwnedUserId, event_id, room_id, user_id};
+use tokio::sync::broadcast;
+
+/// The next timeline diffs of the room, skipping its other updates.
+async fn next_diffs(
+    stream: &mut broadcast::Receiver<RoomEventCacheUpdate>,
+) -> Vec<VectorDiff<Event>> {
+    loop {
+        assert_let_timeout!(Ok(update) = stream.recv());
+        if let RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) =
+            update
+        {
+            return diffs;
+        }
+    }
+}
+
+fn ids(events: &[Event]) -> Vec<String> {
+    events.iter().map(|event| event.event_id().unwrap().to_string()).collect()
+}
+
+fn owned(ids: &[&str]) -> Vec<OwnedEventId> {
+    ids.iter().map(|id| OwnedEventId::try_from(*id).unwrap()).collect()
+}
+
+#[async_test]
+async fn test_a_held_room_keeps_its_events_over_a_gap_and_fills_it_in_place() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!held:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .set_timeline_prev_batch("front".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2"]);
+
+    let hold = room_event_cache.hold().await.unwrap();
+
+    // Away for longer than the sync's limit: the sync has a gap.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")))
+                .add_timeline_event(f.text_msg("6").event_id(event_id!("$6")))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let diffs = next_diffs(&mut stream).await;
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs[0], VectorDiff::Append { values } => {
+        assert_eq!(ids(&values.iter().cloned().collect::<Vec<_>>()), ["$5", "$6"]);
+    });
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$5", "$6"]);
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "gap".to_owned(), events_after: owned(&["$5", "$6"]) }]
+    );
+
+    // The first part of the gap comes in before the events after it.
+    server
+        .mock_room_messages()
+        .match_from("gap")
+        .ok(RoomMessagesResponseTemplate::default()
+            .end_token("gap2")
+            .events(vec![f.text_msg("4").event_id(event_id!("$4"))]))
+        .mock_once()
+        .mount()
+        .await;
+    let filled = room_event_cache.pagination().fill_gap_before(event_id!("$6"), 20).await.unwrap();
+    assert_eq!(filled, GapFill::Narrowed);
+    let diffs = next_diffs(&mut stream).await;
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs[0], VectorDiff::Insert { index: 2, value } => {
+        assert_eq!(value.event_id(), Some(event_id!("$4")));
+    });
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "gap2".to_owned(), events_after: owned(&["$4", "$5", "$6"]) }]
+    );
+
+    // The rest reaches the events loaded before the gap: the batch is cut
+    // there, none of them moves, and the gap is gone.
+    server
+        .mock_room_messages()
+        .match_from("gap2")
+        .ok(RoomMessagesResponseTemplate::default().end_token("gap3").events(vec![
+            f.text_msg("3").event_id(event_id!("$3")),
+            f.text_msg("2").event_id(event_id!("$2")),
+            f.text_msg("1").event_id(event_id!("$1")),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    let filled = room_event_cache.pagination().fill_gap_before(event_id!("$4"), 20).await.unwrap();
+    assert_eq!(filled, GapFill::Closed);
+    let diffs = next_diffs(&mut stream).await;
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs[0], VectorDiff::Insert { index: 2, value } => {
+        assert_eq!(value.event_id(), Some(event_id!("$3")));
+    });
+    assert_eq!(
+        ids(&room_event_cache.events().await.unwrap()),
+        ["$1", "$2", "$3", "$4", "$5", "$6"]
+    );
+    assert!(room_event_cache.inner_gaps().await.unwrap().is_empty());
+    assert_eq!(
+        room_event_cache.pagination().fill_gap_before(event_id!("$4"), 20).await.unwrap(),
+        GapFill::NoGap
+    );
+
+    // A back-pagination goes on from the oldest loaded event.
+    server
+        .mock_room_messages()
+        .match_from("front")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("0").event_id(event_id!("$0"))]))
+        .mock_once()
+        .mount()
+        .await;
+    let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+    assert!(outcome.reached_start);
+    let diffs = next_diffs(&mut stream).await;
+    assert_matches!(&diffs[0], VectorDiff::Insert { index: 0, value } => {
+        assert_eq!(value.event_id(), Some(event_id!("$0")));
+    });
+
+    // Let go, the room shrinks again on the next gap.
+    drop(hold);
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("9").event_id(event_id!("$9")))
+                .set_timeline_prev_batch("gap4".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let diffs = next_diffs(&mut stream).await;
+    assert_matches!(&diffs[0], VectorDiff::Clear, "{diffs:?}");
+}
+
+#[async_test]
+async fn test_a_held_room_fills_the_gap_its_back_pagination_does_not_take() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!held:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .set_timeline_prev_batch("front".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    let _hold = room_event_cache.hold().await.unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    next_diffs(&mut stream).await;
+
+    // The homeserver says the room starts before `$1`: the start is reached,
+    // though the gap between `$1` and `$5` is still there.
+    server
+        .mock_room_messages()
+        .match_from("front")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("0").event_id(event_id!("$0"))]))
+        .mock_once()
+        .mount()
+        .await;
+    let outcome = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+    assert!(outcome.reached_start);
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$0", "$1", "$5"]);
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "gap".to_owned(), events_after: owned(&["$5"]) }]
+    );
+}
+
+#[async_test]
+async fn test_a_limited_sync_from_a_loaded_event_has_no_gap() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!restart:example.org");
+    let own = client.user_id().unwrap().to_owned();
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .set_timeline_prev_batch("front".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+
+    // A sync started again repeats the newest events, limited: it starts at
+    // `$2`, which is loaded, so nothing is missing before it, held or not.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .set_timeline_prev_batch("again".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let diffs = next_diffs(&mut stream).await;
+    assert!(diffs.iter().all(|diff| !matches!(diff, VectorDiff::Clear)), "{diffs:?}");
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3"]);
+    assert!(room_event_cache.inner_gaps().await.unwrap().is_empty());
+
+    // An own event may have come from the send queue ahead of events still
+    // unknown: starting from it proves nothing, the gap stays.
+    let _hold = room_event_cache.hold().await.unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("mine").sender(&own).event_id(event_id!("$mine"))),
+        )
+        .await;
+    next_diffs(&mut stream).await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("mine").sender(&own).event_id(event_id!("$mine")))
+                .add_timeline_event(f.text_msg("4").event_id(event_id!("$4")))
+                .set_timeline_prev_batch("again2".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    next_diffs(&mut stream).await;
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "again2".to_owned(), events_after: owned(&["$mine", "$4"]) }]
+    );
+}
+
+#[async_test]
+async fn test_ignoring_a_user_removes_their_events_from_a_held_room_in_place() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!held:example.org");
+    let other_room_id = room_id!("!other:example.org");
+    let dexter = user_id!("@dexter:example.org");
+    let ivan = user_id!("@ivan:example.org");
+    let f = EventFactory::new().room(room_id);
+
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").sender(ivan).event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").sender(dexter).event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("3").sender(ivan).event_id(event_id!("$3"))),
+        )
+        .await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(other_room_id).add_timeline_event(
+                f.text_msg("4").sender(ivan).room(other_room_id).event_id(event_id!("$4")),
+            ),
+        )
+        .await;
+
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3"]);
+    let hold = room_event_cache.hold().await.unwrap();
+
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+
+    // Only dexter's event goes, in place: no clear, the others stay.
+    let diffs = next_diffs(&mut stream).await;
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs[0], VectorDiff::Remove { index: 1 });
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$3"]);
+
+    // A room that is not held is cleared, as upstream does.
+    let (other_cache, _other_drop_handles) = event_cache.room(other_room_id).await.unwrap();
+    assert!(other_cache.events().await.unwrap().is_empty());
+
+    // Dexter is no longer ignored: their events were never received, so the
+    // held room shows what it shows until it is let go, and then forgets.
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list(Vec::<OwnedUserId>::new()));
+        })
+        .await;
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$3"]);
+    drop(hold);
+    let diffs = next_diffs(&mut stream).await;
+    assert_matches!(&diffs[0], VectorDiff::Clear);
+    assert!(room_event_cache.events().await.unwrap().is_empty());
+}
+
+/// The next timeline diffs of the thread, skipping its other updates.
+async fn next_thread_diffs(
+    stream: &mut matrix_sdk::event_cache::Subscriber<ThreadEventCacheUpdate>,
+) -> Vec<VectorDiff<Event>> {
+    loop {
+        assert_let_timeout!(Ok(update) = stream.recv());
+        if let ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { diffs, .. }) =
+            update
+        {
+            return diffs;
+        }
+    }
+}
+
+#[async_test]
+async fn test_a_held_thread_keeps_its_replies_over_a_gap_and_loses_ignored_ones_in_place() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+        })
+        .build()
+        .await;
+    let room_id = room_id!("!held:example.org");
+    let root = event_id!("$root");
+    let ivan = user_id!("@ivan:example.org");
+    let dexter = user_id!("@dexter:example.org");
+    let f = EventFactory::new().room(room_id);
+    let reply = |text: &str, id: &str, sender: &ruma::UserId| {
+        f.text_msg(text)
+            .sender(sender)
+            .in_thread(root, root)
+            .event_id(&OwnedEventId::try_from(id).unwrap())
+            .into_raw_sync()
+    };
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_bulk(vec![reply("1", "$1", ivan), reply("2", "$2", dexter)]),
+        )
+        .await;
+    let event_cache = client.event_cache().unwrap();
+    let (room_event_cache, _room_drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (thread, _drop_handles) = event_cache.thread(room_id, root).await.unwrap();
+    let (events, mut stream) = thread.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_thread_diffs(&mut stream).await;
+    }
+    let _room_hold = room_event_cache.hold().await.unwrap();
+    let _hold = thread.hold().await.unwrap();
+
+    // Away for longer than the sync's limit: the replies before stay.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_bulk(vec![reply("5", "$5", ivan), reply("6", "$6", ivan)])
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let diffs = next_thread_diffs(&mut stream).await;
+    assert!(diffs.iter().all(|diff| !matches!(diff, VectorDiff::Clear)), "{diffs:?}");
+    let (events, _) = thread.subscribe().await.unwrap();
+    assert_eq!(ids(&events), ["$1", "$2", "$5", "$6"]);
+
+    // Ignoring dexter takes their reply out, in place.
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+    let diffs = next_thread_diffs(&mut stream).await;
+    assert_eq!(diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs[0], VectorDiff::Remove { index: 1 });
+    let (events, _) = thread.subscribe().await.unwrap();
+    assert_eq!(ids(&events), ["$1", "$5", "$6"]);
+}
+
+#[async_test]
+async fn test_a_timeline_from_a_loaded_event_closes_the_gaps_after_it() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!held:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2"))),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    let _hold = room_event_cache.hold().await.unwrap();
+
+    // A sync started again: the room list's answer carries the newest event
+    // alone, with a gap before it,
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("4").event_id(event_id!("$4")))
+                .set_timeline_prev_batch("list".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    next_diffs(&mut stream).await;
+    assert_eq!(room_event_cache.inner_gaps().await.unwrap().len(), 1);
+
+    // and the room's own answer goes back to an event already loaded: nothing
+    // is missing any more.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .add_timeline_event(f.text_msg("4").event_id(event_id!("$4")))
+                .set_timeline_prev_batch("room".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let diffs = next_diffs(&mut stream).await;
+    assert!(diffs.iter().all(|diff| !matches!(diff, VectorDiff::Clear)), "{diffs:?}");
+    assert_eq!(room_event_cache.inner_gaps().await.unwrap(), []);
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3", "$4"]);
+}

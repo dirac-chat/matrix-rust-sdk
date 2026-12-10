@@ -113,6 +113,16 @@ pub struct RoomEventCacheState {
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
 
+    /// Changed for Dirac: a handle for the holds on the loaded events, see
+    /// [`super::RoomEventCache::hold`]. While any is alive, a sync with a gap
+    /// keeps every loaded chunk and the gap between them, instead of shrinking
+    /// to the last chunk.
+    holds_handle: SubscribersHandle,
+
+    /// Changed for Dirac: a change of the ignored users came while the room
+    /// was held; its events are forgotten once the last hold is gone.
+    stale_until_released: bool,
+
     /// A handle to the shared back-pagination queue.
     back_pagination_queue: Option<BackPaginationQueue>,
 
@@ -230,6 +240,8 @@ impl RoomEventCacheState {
             room_version_rules,
             waited_for_initial_prev_token: false,
             subscribers_handle: Default::default(),
+            holds_handle: Default::default(),
+            stale_until_released: false,
             back_pagination_queue,
             in_step_with_store: true,
         })
@@ -295,6 +307,12 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
         &self.state.subscribers_handle
     }
 
+    /// Changed for Dirac: return a reference to the holds handle, see
+    /// [`super::RoomEventCache::hold`].
+    pub fn holds_handle(&self) -> &SubscribersHandle {
+        &self.state.holds_handle
+    }
+
     /// See documentation of [`find_event`].
     pub async fn find_event(
         &self,
@@ -358,18 +376,23 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
     where
         P: FnMut(&Event) -> Option<O>,
     {
-        if let Some(found) = self.rfind_map_event_in_memory_by(&mut predicate) {
-            return Ok(RFindMapOutcome::Found(found));
+        // Changed for Dirac: the loaded events are searched up to the newest
+        // gap only. A held room keeps the events from before a gap (see
+        // `RoomEventCache::hold`), and the unknown events behind the gap may be
+        // newer than any of them.
+        for chunk in self.state.room_linked_chunk.rchunks() {
+            match chunk.content() {
+                ChunkContent::Gap(_) => return Ok(RFindMapOutcome::ReachedGap),
+                ChunkContent::Items(events) => {
+                    if let Some(found) = events.iter().rev().find_map(&mut predicate) {
+                        return Ok(RFindMapOutcome::Found(found));
+                    }
+                }
+            }
         }
 
         if max_stored_chunks == 0 {
             return Ok(RFindMapOutcome::ReachedLimit);
-        }
-
-        // Events behind an in-memory gap are unknown, so they may be newer than
-        // anything stored before it.
-        if self.state.room_linked_chunk.rgap().is_some() {
-            return Ok(RFindMapOutcome::ReachedGap);
         }
 
         let linked_chunk_id = LinkedChunkId::Room(&self.state.room_id);
@@ -590,6 +613,57 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         }
     }
 
+    /// Changed for Dirac: see `RoomEventCache::forget_senders`.
+    pub fn mark_stale_until_released(&mut self) {
+        self.state.stale_until_released = true;
+    }
+
+    /// Changed for Dirac: whether the room was left stale by a change of the
+    /// ignored users while it was held, and is no longer held; the flag goes.
+    pub fn take_stale_if_released(&mut self) -> bool {
+        let released = self.state.stale_until_released && self.state.holds_handle.count() == 0;
+        if released {
+            self.state.stale_until_released = false;
+        }
+        released
+    }
+
+    /// Changed for Dirac: removes the events of `senders`, loaded or only
+    /// stored, from memory and from the store, and returns the diffs of the
+    /// loaded ones.
+    #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
+    pub async fn remove_events_of_senders(
+        &mut self,
+        senders: &[OwnedUserId],
+    ) -> Result<Vec<VectorDiff<Event>>, EventCacheError> {
+        let of = |event: &Event| event.sender().is_some_and(|sender| senders.contains(&sender));
+        let in_memory: Vec<(OwnedEventId, Position)> = self
+            .state
+            .room_linked_chunk
+            .events()
+            .filter(|(_, event)| of(event))
+            .filter_map(|(position, event)| Some((event.event_id()?.to_owned(), position)))
+            .collect();
+        let loaded: std::collections::HashSet<_> =
+            self.state.room_linked_chunk.chunks().map(|chunk| chunk.identifier()).collect();
+        let mut in_store = Vec::new();
+        for chunk in self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await? {
+            if loaded.contains(&chunk.identifier) {
+                continue;
+            }
+            if let ChunkContent::Items(events) = &chunk.content {
+                for (index, event) in events.iter().enumerate() {
+                    if let Some(event_id) = event.event_id().filter(|_| of(event)) {
+                        in_store
+                            .push((event_id.to_owned(), Position::new(chunk.identifier, index)));
+                    }
+                }
+            }
+        }
+        self.remove_events(in_memory, in_store).await?;
+        Ok(self.state.room_linked_chunk.updates_as_vector_diffs())
+    }
+
     /// Remove events by their position, in `EventLinkedChunk` and in
     /// `EventCacheStore`.
     ///
@@ -751,6 +825,31 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             prev_batch_token = None;
         }
 
+        // Changed for Dirac: a limited timeline that starts with an event
+        // already loaded from a sync or a pagination joins the loaded events
+        // there: everything after it is in the timeline, so there is no gap
+        // before it. This is the first answer of a sync started again, which
+        // repeats the newest events. An own event may have been loaded from the
+        // send queue instead, ahead of events still unknown, so it proves
+        // nothing.
+        // The gaps after that event close too: an answer before this one
+        // (the room list's, with a timeline of one event) may have left one
+        // that this timeline covers.
+        let joined_at = events
+            .first()
+            .filter(|first| first.sender().is_some_and(|sender| sender != self.state.own_user_id))
+            .and_then(|first| first.event_id())
+            .and_then(|first| {
+                in_memory_duplicated_event_ids
+                    .iter()
+                    .find(|(event_id, _)| event_id.as_str() == first.as_str())
+                    .map(|(_, position)| *position)
+            });
+        if let Some(position) = joined_at.filter(|_| timeline.limited) {
+            prev_batch_token = None;
+            self.state.room_linked_chunk.remove_gaps_after(position);
+        }
+
         if all_duplicates {
             // No new events and no gap (per the previous check), thus no need
             // to change the room state. We're done!
@@ -801,6 +900,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 self.state
                     .pagination_status
                     .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
+            } else if self.state.holds_handle.count() > 0 {
+                // Changed for Dirac: the room is held (shown): its loaded
+                // events stay, with the gap between them and this sync's
+                // events. The holder shows the gap, and fills it with
+                // `RoomPagination::fill_gap_before`; back-paginations go on
+                // from the first chunk.
+                trace!("held room: keeping the loaded chunks and the new gap");
             } else {
                 // If there was a previous batch token for a limited timeline,
                 // unload the chunks so it only contains the last one;

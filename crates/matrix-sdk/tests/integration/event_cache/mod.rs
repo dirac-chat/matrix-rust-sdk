@@ -42,6 +42,8 @@ use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
 
 // Changed for Dirac: the media of deleted events.
 mod deleted_media;
+// Changed for Dirac: rooms and threads held while shown.
+mod held;
 mod read_receipts;
 mod threads;
 

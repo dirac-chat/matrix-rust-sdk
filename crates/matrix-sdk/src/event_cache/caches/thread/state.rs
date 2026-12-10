@@ -22,7 +22,8 @@ use matrix_sdk_base::{
     deserialized_responses::ThreadSummary,
     event_cache::{Event, Gap, store::EventCacheStoreLockGuard, thread::ThreadInfo},
     linked_chunk::{
-        ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position, Update, lazy_loader,
+        ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
+        Update, lazy_loader,
     },
     serde_helpers::{extract_redaction_target, extract_thread_root},
     sync::Timeline,
@@ -108,6 +109,11 @@ pub struct ThreadEventCacheState {
 
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
+
+    /// Changed for Dirac: a handle for the holds on the loaded events, taken
+    /// while the thread is shown (see `ThreadEventCache::hold`). A held thread
+    /// keeps them over a sync with a gap.
+    holds_handle: SubscribersHandle,
 }
 
 impl ThreadEventCacheState {
@@ -205,6 +211,7 @@ impl ThreadEventCacheState {
             linked_chunk_update_sender,
             waited_for_initial_prev_token: false,
             subscribers_handle: SubscribersHandle::default(),
+            holds_handle: SubscribersHandle::default(),
         })
     }
 
@@ -313,6 +320,11 @@ impl<'a> StateLockReadGuard<'a, ThreadEventCacheState> {
     /// Return a reference to subscribers handle.
     pub fn subscribers_handle(&self) -> &SubscribersHandle {
         &self.state.subscribers_handle
+    }
+
+    /// Changed for Dirac: see `ThreadEventCache::hold`.
+    pub fn holds_handle(&self) -> &SubscribersHandle {
+        &self.state.holds_handle
     }
 
     /// See documentation of [`find_event`].
@@ -462,7 +474,10 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         // Post-process newly inserted events.
         self.post_process_upserted_events(events.iter(), read_receipts.as_ref()).await?;
 
-        if timeline.limited && has_new_gap {
+        // Changed for Dirac: a held thread keeps its loaded events, and the
+        // gap between them and the new ones; its back-pagination takes the
+        // newest gap first.
+        if timeline.limited && has_new_gap && self.state.holds_handle.count() == 0 {
             // If there was a previous batch token for a limited timeline,
             // unload the chunks so it only contains the last one; otherwise,
             // there might be a valid gap in between, and observers may not
@@ -870,6 +885,43 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         .expect("joining failed")?;
 
         Ok(())
+    }
+
+    /// Changed for Dirac: removes the events of `senders`, loaded or only
+    /// stored, from memory and from the store, and returns the diffs of the
+    /// loaded ones.
+    #[must_use = "Propagate `VectorDiff` updates via `ThreadEventCacheUpdate`"]
+    pub async fn remove_events_of_senders(
+        &mut self,
+        senders: &[OwnedUserId],
+    ) -> Result<Vec<VectorDiff<Event>>> {
+        let of = |event: &Event| event.sender().is_some_and(|sender| senders.contains(&sender));
+        let in_memory: Vec<(OwnedEventId, Position)> = self
+            .state
+            .thread_linked_chunk
+            .events()
+            .filter(|(_, event)| of(event))
+            .filter_map(|(position, event)| Some((event.event_id()?.to_owned(), position)))
+            .collect();
+        let loaded: std::collections::HashSet<_> =
+            self.state.thread_linked_chunk.chunks().map(|chunk| chunk.identifier()).collect();
+        let mut in_store = Vec::new();
+        let linked_chunk_id = LinkedChunkId::Thread(&self.state.room_id, &self.state.thread_id);
+        for chunk in self.store.load_all_chunks(linked_chunk_id).await? {
+            if loaded.contains(&chunk.identifier) {
+                continue;
+            }
+            if let ChunkContent::Items(events) = &chunk.content {
+                for (index, event) in events.iter().enumerate() {
+                    if let Some(event_id) = event.event_id().filter(|_| of(event)) {
+                        in_store
+                            .push((event_id.to_owned(), Position::new(chunk.identifier, index)));
+                    }
+                }
+            }
+        }
+        self.remove_events(in_memory, in_store).await?;
+        Ok(self.state.thread_linked_chunk.updates_as_vector_diffs())
     }
 
     /// Remove events by their position, in `EventLinkedChunk`.

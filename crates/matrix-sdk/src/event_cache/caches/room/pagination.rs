@@ -102,6 +102,17 @@ impl Stream for PaginationStatusSubscriber {
     }
 }
 
+/// Changed for Dirac: what [`RoomPagination::fill_gap_before`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapFill {
+    /// There was no gap before the event (any more): nothing was asked.
+    NoGap,
+    /// Events came in, and the gap, smaller, is still before them.
+    Narrowed,
+    /// The gap is gone: the events before and after it are joined.
+    Closed,
+}
+
 /// An API object to run pagination queries on a [`RoomEventCache`].
 ///
 /// Can be created with [`RoomEventCache::pagination()`].
@@ -144,6 +155,122 @@ impl RoomPagination {
         self.0.run_backwards_once(batch_size).await
     }
 
+    /// Changed for Dirac: fill, with one request to the homeserver, the gap
+    /// nearest before `event_id` among the loaded events: a gap a held room
+    /// kept after a sync (see [`super::RoomEventCache::hold`]).
+    ///
+    /// The events are asked for backwards from the gap, so they come in just
+    /// before the events after it, and the gap, with the homeserver's next
+    /// token, stays before them, until they reach an event loaded before the
+    /// gap: then the gap is gone. Loaded events never move: a batch that
+    /// reaches one is cut there, as everything older is loaded already.
+    pub async fn fill_gap_before(
+        &self,
+        event_id: &ruma::EventId,
+        batch_size: u16,
+    ) -> Result<GapFill> {
+        let cache = &self.0.cache;
+
+        let token = {
+            let state = cache.state.read().await?;
+            let mut token = None;
+            let mut found = false;
+            'chunks: for chunk in state.room_linked_chunk().chunks() {
+                match chunk.content() {
+                    ChunkContent::Gap(gap) => token = Some(gap.token.clone()),
+                    ChunkContent::Items(events) => {
+                        if events.iter().any(|event| event.event_id() == Some(event_id)) {
+                            found = true;
+                            break 'chunks;
+                        }
+                    }
+                }
+            }
+            match (found, token) {
+                (true, Some(token)) => token,
+                _ => return Ok(GapFill::NoGap),
+            }
+        };
+
+        let Some(room) = cache.weak_room.get() else {
+            // The client is shutting down.
+            return Ok(GapFill::NoGap);
+        };
+        let mut options = MessagesOptions::new(Direction::Backward).from(Some(token.as_str()));
+        options.limit = batch_size.into();
+        let response = room
+            .messages(options)
+            .await
+            .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
+
+        let mut state = cache.state.write().await?;
+
+        // The gap may have been filled or dropped meanwhile.
+        let Some(gap_id) = state.room_linked_chunk().chunk_identifier(|chunk| {
+            matches!(chunk.content(), ChunkContent::Gap(Gap { token: gap_token }) if *gap_token == token)
+        }) else {
+            return Ok(GapFill::NoGap);
+        };
+
+        // Newest first. Cut at the first one loaded already: from there on,
+        // the events are those before the gap.
+        let mut events = response.chunk;
+        let mut closed = response.end.is_none();
+        let loaded = |event: &Event| {
+            event.event_id().is_some_and(|id| state.room_linked_chunk().find_event(id).is_some())
+        };
+        if let Some(at) = events.iter().position(loaded) {
+            events.truncate(at);
+            closed = true;
+        }
+
+        // What is left is not loaded; some of it may be stored only (an older
+        // part of the room the held room did not load), which goes from the
+        // store, as for any back-pagination.
+        let DeduplicationOutcome {
+            all_events: events,
+            in_memory_duplicated_event_ids,
+            in_store_duplicated_event_ids,
+            non_empty_all_duplicates: _,
+            media_of_redacted,
+        } = filter_duplicate_events(
+            &state.state.own_user_id,
+            &state.store,
+            LinkedChunkId::Room(&state.state.room_id),
+            state.room_linked_chunk(),
+            events,
+        )
+        .await?;
+        // A deleted copy takes the media of the copy it replaces out of the
+        // media store, as in any back-pagination.
+        forget_media_in(&cache.weak_room, media_of_redacted).await;
+        debug_assert!(in_memory_duplicated_event_ids.is_empty());
+        state.remove_events(Vec::new(), in_store_duplicated_event_ids).await?;
+
+        let topo_ordered_events = events.iter().rev().cloned().collect::<Vec<_>>();
+        let new_gap = if closed { None } else { response.end.map(|token| Gap { token }) };
+        let _ = state.room_linked_chunk_mut().push_backwards_pagination_events(
+            Some(gap_id),
+            new_gap,
+            &topo_ordered_events,
+        );
+        state.propagate_changes().await?;
+        state.post_process_upserted_events(topo_ordered_events.iter(), None).await?;
+
+        let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+        if !timeline_event_diffs.is_empty() {
+            cache.update_sender.send(
+                RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs: timeline_event_diffs,
+                    origin: EventsOrigin::Pagination,
+                }),
+                Some(RoomEventCacheGenericUpdate { room_id: cache.room_id.clone() }),
+            );
+        }
+
+        Ok(if closed { GapFill::Closed } else { GapFill::Narrowed })
+    }
+
     /// Returns a subscriber to the pagination status.
     pub fn status(&self) -> PaginationStatusSubscriber {
         PaginationStatusSubscriber { subscriber: self.0.cache.status().subscribe() }
@@ -165,9 +292,14 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
     async fn load_more_events_backwards(&self) -> Result<LoadMoreEventsBackwardsOutcome> {
         let mut state = self.state.write().await?;
 
-        // If any in-memory chunk is a gap, don't load more events, and let the
-        // caller resolve the gap.
-        if let Some(prev_token) = state.room_linked_chunk().rgap().map(|gap| gap.token) {
+        // If the first in-memory chunk is a gap, don't load more events, and let
+        // the caller resolve the gap.
+        //
+        // Changed for Dirac: the gap before every loaded event, not the newest
+        // one: a held room keeps gaps between its loaded events (see
+        // `RoomEventCache::hold`), which `RoomPagination::fill_gap_before`
+        // fills, and a back-pagination goes on from the oldest loaded event.
+        if let Some(prev_token) = state.room_linked_chunk().front_gap().map(|(_, gap)| gap.token) {
             return Ok(LoadMoreEventsBackwardsOutcome::Gap {
                 prev_token: Some(prev_token),
                 waited_for_initial_prev_token: state.waited_for_initial_prev_token(),
