@@ -140,6 +140,19 @@ where
                 return Ok(RetryRequest::No);
             }
 
+            // Changed for Dirac: the request carried a token that another
+            // request's refresh has replaced meanwhile (the answer is marked
+            // on the token only while it is the current one, see
+            // `Client::send_inner`): it is sent again with the current token.
+            // Refreshing once more would replace the token the other requests
+            // carry now, and an authentication service that revokes an access
+            // token as soon as its refresh token is used (MAS does) would
+            // refuse each of them, which would refresh in turn.
+            if client.inner.auth_ctx.has_valid_access_token() {
+                trace!("Token refresh: the token was refreshed meanwhile, retrying request.");
+                return Ok(RetryRequest::Yes);
+            }
+
             // Try to refresh the token and retry the request.
             if let Err(refresh_error) = client.refresh_access_token().await {
                 match &refresh_error {

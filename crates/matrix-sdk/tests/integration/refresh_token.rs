@@ -780,6 +780,80 @@ async fn test_refresh_token_handled_multi_success() {
     }
 }
 
+/// Changed for Dirac: a request whose `M_UNKNOWN_TOKEN` answer comes after
+/// another request's refresh went through carried the token that refresh
+/// replaced: it is sent again with the new token, and the session is not
+/// refreshed once more. An authentication service that revokes an access
+/// token as soon as its refresh token is used (MAS does) would otherwise
+/// refuse the new token that the other requests carry now, and each of
+/// them would refresh in turn.
+#[async_test]
+async fn test_refresh_token_answer_after_a_refresh_is_retried_with_the_new_token() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .ok_with_access_token(TestAuthToken::AccessAlt1)
+        .expect(1)
+        .named("`POST /refresh`")
+        .mount()
+        .await;
+    // The slow answer to the old token comes after the refresh.
+    server
+        .mock_who_am_i()
+        .expect_default_access_token()
+        .with_delay(Duration::from_secs(1))
+        .error_unknown_token(false)
+        .expect(1)
+        .named("`GET /whoami` old token, answered late")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .expect_access_token(TestAuthToken::AccessAlt1)
+        .ok()
+        .expect(1)
+        .named("`GET /whoami` new token")
+        .mount()
+        .await;
+    server
+        .mock_devices()
+        .expect_default_access_token()
+        .error_unknown_token(false)
+        .expect(1)
+        .named("`GET /devices` old token")
+        .mount()
+        .await;
+    server
+        .mock_devices()
+        .expect_access_token(TestAuthToken::AccessAlt1)
+        .ok()
+        .expect(1)
+        .named("`GET /devices` new token")
+        .mount()
+        .await;
+
+    let slow = spawn({
+        let client = client.clone();
+        async move { client.whoami().await }
+    });
+    // Sent after the slow request, answered before it: its refresh goes
+    // through while the slow request waits for its answer.
+    sleep(Duration::from_millis(100)).await;
+    client.devices().await.unwrap();
+    assert_eq!(client.access_token().as_deref(), Some(TestAuthToken::AccessAlt1.as_str()));
+
+    slow.await.unwrap().unwrap();
+    assert_eq!(client.access_token().as_deref(), Some(TestAuthToken::AccessAlt1.as_str()));
+}
+
 #[async_test]
 async fn test_refresh_token_handled_multi_failure() {
     let server = MatrixMockServer::new().await;
