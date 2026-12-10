@@ -476,6 +476,10 @@ impl Room {
             return (Err(e.into()), self);
         }
 
+        // Changed for Dirac: the media of the room's events leave the media
+        // store, also on a homeserver whose sync never tells of the leave.
+        self.forget_media_of_left_room().await;
+
         if should_forget {
             trace!("Trying to forget the room");
 
@@ -5066,6 +5070,11 @@ impl Room {
             .base_client()
             .settle_own_membership(&self.inner, ticket, said, still_valid)
             .await?;
+        // Changed for Dirac: a room the answer says the account is out of
+        // takes its media out of the media store, as a leave does.
+        if settled && matches!(self.state(), RoomState::Left | RoomState::Banned) {
+            self.forget_media_of_left_room().await;
+        }
         // A room the answer forgot goes from the event cache too, as a
         // forget's does.
         if settled
@@ -5075,6 +5084,16 @@ impl Room {
             event_cache.forget_room(self.room_id()).await?;
         }
         Ok(settled)
+    }
+
+    /// Changed for Dirac: see [`EventCache::forget_media_of_room`]. A failure
+    /// is logged: the media store's own retention removes what stays.
+    async fn forget_media_of_left_room(&self) {
+        if let Some(event_cache) = self.client.event_cache()
+            && let Err(error) = event_cache.forget_media_of_room(self.room_id()).await
+        {
+            warn!(room_id = %self.room_id(), %error, "could not remove the media of a room left");
+        }
     }
 
     fn ensure_room_joined(&self) -> Result<()> {

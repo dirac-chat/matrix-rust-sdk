@@ -45,6 +45,7 @@ use super::{
         super::{
             EventCacheError, Result, bundles,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            media::{forget_media_in, forget_media_of_redacted},
             persistence::{
                 find_event, find_event_with_relations, load_linked_chunk_metadata,
                 record_deleted_without_copy, send_updates_to_store, would_overwrite_redaction,
@@ -409,6 +410,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
+            media_of_redacted,
         } = filter_duplicate_events(
             &self.state.own_user_id,
             &self.store,
@@ -417,6 +419,9 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             timeline.events,
         )
         .await?;
+        // Changed for Dirac: a deleted copy brought by this sync takes the
+        // media of the copy it replaces out of the media store.
+        forget_media_in(&self.state.weak_room, media_of_redacted).await;
 
         if all_duplicates {
             // If all events are duplicates, we don't need to do anything;
@@ -721,9 +726,12 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             //   under the hood.
             // - or it wasn't, and it's a plain `AnySyncTimelineEvent` in this
             //   case.
+            let before = target_event.clone();
             target_event.replace_raw(redacted_event.cast_unchecked());
 
             self.replace_event_at(location, target_event.clone()).await?;
+            // Changed for Dirac: its media leave the media store.
+            forget_media_of_redacted(&self.state.weak_room, &before, &target_event).await;
         }
 
         if let Some(replaced) = replaced {

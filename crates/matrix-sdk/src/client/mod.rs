@@ -577,6 +577,12 @@ pub(crate) struct ClientInner {
 
     pub(crate) media_fetcher: RwLock<Arc<dyn MediaFetcher>>,
 
+    /// Changed for Dirac: the media of events deleted while this client ran,
+    /// which [`crate::media::Media::get_media_content`] no longer keeps in
+    /// the media store: a fetch made just before the deletion must not cache
+    /// them again.
+    pub(crate) deleted_media: StdMutex<BTreeSet<ruma::OwnedMxcUri>>,
+
     /// Told of the redactions [`Room::redact`] sends.
     pub(crate) redaction_observer:
         std::sync::RwLock<Option<Arc<dyn crate::room::RedactionObserver>>>,
@@ -678,6 +684,7 @@ impl ClientInner {
             #[cfg(feature = "e2e-encryption")]
             duplicate_key_upload_error_sender: broadcast::channel(1).0,
             media_fetcher: RwLock::new(media_fetcher),
+            deleted_media: Default::default(),
             redaction_observer: Default::default(),
             #[cfg(feature = "unstable-msc4426")]
             automatic_call_status: StdMutex::new(None),

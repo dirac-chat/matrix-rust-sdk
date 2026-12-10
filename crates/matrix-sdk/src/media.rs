@@ -475,16 +475,49 @@ impl Media {
             .fetch_media_content(&self.client, request)
             .await?;
 
-        if use_cache {
-            self.client
-                .media_store()
-                .lock()
-                .await?
-                .add_media_content(request, content.clone(), IgnoreMediaRetentionPolicy::No)
-                .await?;
+        // Changed for Dirac: the media of a deleted event is not kept, also
+        // when its fetch began before the deletion.
+        if use_cache && !self.is_deleted_media(&request.source) {
+            let store = self.client.media_store().lock().await?;
+            if !self.is_deleted_media(&request.source) {
+                store
+                    .add_media_content(request, content.clone(), IgnoreMediaRetentionPolicy::No)
+                    .await?;
+            }
         }
 
         Ok(content)
+    }
+
+    /// Changed for Dirac: removes every format of these media from the media
+    /// store, for good while this client runs: a fetch that began before
+    /// does not store them again.
+    pub async fn forget_deleted_media(
+        &self,
+        uris: impl IntoIterator<Item = OwnedMxcUri>,
+    ) -> Result<()> {
+        let uris: Vec<OwnedMxcUri> = uris.into_iter().collect();
+        if uris.is_empty() {
+            return Ok(());
+        }
+        self.client.inner.deleted_media.lock().unwrap().extend(uris.iter().cloned());
+        let store = self.client.media_store().lock().await?;
+        for uri in &uris {
+            store.remove_media_content_for_uri(uri).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: whether these media were removed by
+    /// [`Self::forget_deleted_media`] while this client ran. A caller that
+    /// writes into the media store itself asks while it holds the store's
+    /// lock, and keeps nothing when they were.
+    pub fn is_deleted_media(&self, source: &MediaSource) -> bool {
+        let uri = match source {
+            MediaSource::Plain(uri) => uri,
+            MediaSource::Encrypted(file) => &file.url,
+        };
+        self.client.inner.deleted_media.lock().unwrap().contains(uri)
     }
 
     /// Get a media file's content from the cache only, without fetching it

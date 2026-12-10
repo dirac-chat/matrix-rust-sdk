@@ -68,6 +68,8 @@ pub(crate) mod back_pagination_queue;
 mod bundles;
 mod caches;
 mod deduplicator;
+// Changed for Dirac: the media of a deleted event leaves the media store.
+pub mod media;
 mod persistence;
 #[cfg(feature = "e2e-encryption")]
 mod redecryptor;
@@ -658,8 +660,21 @@ impl EventCache {
     /// Forget all caches related to a single room.
     ///
     /// This will notify any live observers that the room has been cleared.
+    ///
+    /// Changed for Dirac: the media its events name leave the media store
+    /// first ([`Self::forget_media_of_room`]).
     pub async fn forget_room(&self, room_id: &RoomId) -> Result<()> {
         self.inner.forget_room(room_id).await
+    }
+
+    /// Changed for Dirac: removes from the media store every media an event
+    /// of `room_id` that the caches hold names, in the store or only in
+    /// memory (an event-focused cache), as a deletion does
+    /// ([`media::forget_media`]). The media store keeps media by URI alone,
+    /// so a media another room's event names as well goes too; it is
+    /// fetched again when shown.
+    pub async fn forget_media_of_room(&self, room_id: &RoomId) -> Result<()> {
+        self.inner.forget_media_of_room(room_id).await
     }
 
     /// Cleanly clear all the rooms' event caches.
@@ -802,10 +817,40 @@ impl EventCacheInner {
         self.client.get().ok_or(EventCacheError::ClientDropped)
     }
 
+    /// Changed for Dirac: see [`EventCache::forget_media_of_room`].
+    async fn forget_media_of_room(&self, room_id: &RoomId) -> Result<()> {
+        let client = self.client()?;
+        let mut uris = std::collections::BTreeSet::new();
+        {
+            let store = client.event_cache_store().lock().await?;
+            if let Some(store) = store.as_clean() {
+                for event in store.get_room_events(room_id, None, None).await? {
+                    uris.extend(media::media_uris(event.raw()));
+                }
+            }
+        }
+        if let Some(caches) = self.by_room.read().await.get(room_id) {
+            for cache in caches.event_focused.read().await.values() {
+                for event in cache.events().await? {
+                    uris.extend(media::media_uris(event.raw()));
+                }
+            }
+        }
+        media::forget_media(&client, uris).await;
+        Ok(())
+    }
+
     /// Clear a single room's data.
     async fn forget_room(&self, room_id: &RoomId) -> Result<()> {
         // The constraints are very similar to what we do in `clear_all_rooms`.
         // See this information to understand them.
+
+        // Changed for Dirac: read while the events are still there. The room
+        // is forgotten all the same; the media store's own retention removes
+        // what stays.
+        if let Err(error) = self.forget_media_of_room(room_id).await {
+            tracing::warn!(%room_id, %error, "could not remove the media of a forgotten room");
+        }
 
         let mut caches_for_all_rooms = self.by_room.write().await;
 
@@ -886,6 +931,13 @@ impl EventCacheInner {
                 .await?
                 .handle_left_room_update(left_room_update)
                 .await?;
+
+            // Changed for Dirac: the account left the room, by its own act,
+            // another device's, a kick or a ban: the media of the room's
+            // events leave the media store.
+            if let Err(error) = self.forget_media_of_room(&room_id).await {
+                tracing::warn!(%room_id, %error, "could not remove the media of a room left");
+            }
         }
 
         // Changed for Dirac: the timeline of a room kept as invited or

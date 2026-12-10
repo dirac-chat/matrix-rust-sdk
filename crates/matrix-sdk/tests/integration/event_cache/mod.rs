@@ -40,6 +40,8 @@ use ruma::{
 use strass::assert_let;
 use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
 
+// Changed for Dirac: the media of deleted events.
+mod deleted_media;
 mod read_receipts;
 mod threads;
 

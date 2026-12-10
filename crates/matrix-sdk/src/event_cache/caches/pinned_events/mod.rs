@@ -43,6 +43,7 @@ use super::{
     super::{
         EventCacheError, EventsOrigin, Result,
         deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+        media::{forget_media_in, forget_media_of_redacted},
         persistence::{find_event, send_updates_to_store},
         states::{
             CacheStateLock, ReloadPreprocessing, StateLock, StateLockWriteGuard,
@@ -85,6 +86,10 @@ pub struct PinnedEventsCacheState {
     ///
     /// See also [`super::super::EventCacheInner::linked_chunk_update_sender`].
     linked_chunk_update_sender: LinkedChunkUpdateSender,
+
+    /// Changed for Dirac: the room, whose client removes the media of the
+    /// events deleted here.
+    weak_room: WeakRoom,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -132,6 +137,7 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
+            media_of_redacted,
         } = filter_duplicate_events(
             &self.state.own_user_id,
             &self.store,
@@ -140,6 +146,9 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             timeline.events,
         )
         .await?;
+        // Changed for Dirac: a deleted copy brought by this sync takes the
+        // media of the copy it replaces out of the media store.
+        forget_media_in(&self.state.weak_room, media_of_redacted).await;
 
         if all_duplicates {
             // If all events are duplicates, we don't need to do anything;
@@ -257,9 +266,12 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             //   under the hood.
             // - or it wasn't, and it's a plain `AnySyncTimelineEvent` in this
             //   case.
+            let before = target_event.clone();
             target_event.replace_raw(redacted_event.cast_unchecked());
 
             self.replace_event_at(location, target_event.clone()).await?;
+            // Changed for Dirac: its media leave the media store.
+            forget_media_of_redacted(&self.state.weak_room, &before, &target_event).await;
         }
 
         Ok(())
@@ -518,6 +530,7 @@ impl PinnedEventsCache {
                         chunk: EventLinkedChunk::new(),
                         update_sender: PinnedEventsCacheUpdateSender::new(),
                         linked_chunk_update_sender,
+                        weak_room: weak_room.clone(),
                     })
                 },
             )

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +28,7 @@ use super::{
         super::{
             EventCacheError, EventsOrigin, Result, TimelineVectorDiffs,
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
+            media::forget_media,
         },
         pagination::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
@@ -344,6 +346,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
+            media_of_redacted,
         } = filter_duplicate_events(
             &state.own_user_id,
             &state.store,
@@ -352,6 +355,9 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             events,
         )
         .await?;
+        // Changed for Dirac: a deleted copy in this page takes the media of
+        // the copy it replaces out of the media store.
+        forget_media(&room.client(), media_of_redacted).await;
 
         // If not all the events have been back-paginated, we need to remove the
         // previous ones, otherwise we can end up with misordered events.

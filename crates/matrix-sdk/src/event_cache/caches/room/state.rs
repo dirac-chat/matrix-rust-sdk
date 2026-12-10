@@ -50,6 +50,7 @@ use super::{
                 DeduplicationOutcome, filter_duplicate_events,
                 filter_duplicate_events_of_empty_linked_chunk,
             },
+            media::{forget_media_in, forget_media_of_redacted},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
                 load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
@@ -715,6 +716,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             in_memory_duplicated_event_ids,
             in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
+            media_of_redacted,
         } = if held_nothing {
             filter_duplicate_events_of_empty_linked_chunk(timeline.events)
         } else {
@@ -727,6 +729,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             )
             .await?
         };
+        // Changed for Dirac: a deleted copy brought by this sync takes the
+        // media of the copy it replaces out of the media store.
+        forget_media_in(&self.state.weak_room, media_of_redacted).await;
 
         // If the timeline isn't limited, and we already knew about some past
         // events, then this definitely knows what the timeline head is (either
@@ -985,8 +990,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         ) else {
             return Ok(None);
         };
+        let before = event.clone();
         event.replace_raw(redacted.cast_unchecked());
         self.replace_event_at(location, event.clone()).await?;
+        // Changed for Dirac: its media leave the media store.
+        forget_media_of_redacted(&self.state.weak_room, &before, &event).await;
         if let Some(replaced) = replaced {
             self.drop_bundled_edit(&replaced, target).await?;
         }
@@ -1049,9 +1057,12 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             //   under the hood.
             // - or it wasn't, and it's a plain `AnySyncTimelineEvent` in this
             //   case.
+            let before = target_event.clone();
             target_event.replace_raw(redacted_event.cast_unchecked());
 
             self.replace_event_at(location, target_event.clone()).await?;
+            // Changed for Dirac: its media leave the media store.
+            forget_media_of_redacted(&self.state.weak_room, &before, &target_event).await;
         }
 
         if let Some(replaced) = replaced {

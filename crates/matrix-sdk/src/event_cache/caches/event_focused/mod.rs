@@ -47,6 +47,7 @@ use ruma::{
 use tokio::sync::broadcast::{Receiver, Sender};
 use tracing::{instrument, trace};
 
+use super::super::media::forget_media_of_redacted;
 #[cfg(feature = "e2e-encryption")]
 use super::super::{
     persistence::would_overwrite_redaction,
@@ -698,7 +699,10 @@ impl EventFocusedCache {
                 redaction.raw().cast_ref_unchecked::<SyncRoomRedactionEvent>(),
                 rules,
             ) {
+                let before = event.clone();
                 event.replace_raw(raw.cast_unchecked());
+                // Changed for Dirac: its media leave the media store.
+                forget_media_of_redacted(&state.room, &before, &event).await;
                 state.chunk.replace_event_at(position, event).expect("event position is valid");
                 changed = true;
             }
