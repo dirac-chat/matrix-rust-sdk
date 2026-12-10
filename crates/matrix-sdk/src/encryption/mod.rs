@@ -2342,6 +2342,30 @@ impl Encryption {
         Ok(session.map(|session| session.first_known_index()))
     }
 
+    /// Changed for Dirac: how the Megolm session this device holds under the
+    /// room and session ID of `session` compares with `session`, by the
+    /// ratchet alone ([`InboundGroupSession::compare_ratchet`]): `Better` or
+    /// `Equal` when the one held here reads at least as far back, `Worse`
+    /// when `session` reads further back, `Unconnected` when the two are not
+    /// the same session under one ID. None when this device holds none.
+    ///
+    /// [`InboundGroupSession::compare_ratchet`]: matrix_sdk_base::crypto::olm::InboundGroupSession::compare_ratchet
+    pub async fn compare_room_key(
+        &self,
+        session: &matrix_sdk_base::crypto::olm::InboundGroupSession,
+    ) -> Result<Option<vodozemac::megolm::SessionOrdering>, CryptoStoreError> {
+        let olm = self.client.olm_machine().await;
+        let Some(machine) = olm.as_ref() else { return Ok(None) };
+        let Some(held) = machine
+            .store()
+            .get_inbound_group_session(session.room_id(), session.session_id())
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(held.compare_ratchet(session).await))
+    }
+
     /// A convenience method to retrieve your own device from the store.
     ///
     /// This is the same as calling [`Encryption::get_device()`] with your own
@@ -5161,6 +5185,74 @@ mod tests {
         assert_matches::assert_matches!(
             failed,
             Err(crate::error::RoomKeyImportError::Export(super::KeyExportError::KeyDerivation(_)))
+        );
+    }
+
+    /// Changed for Dirac: a room key is compared with the one held here by
+    /// its ratchet: one under the same ID that does not connect is told
+    /// apart from a copy that reads less far back.
+    #[async_test]
+    async fn test_room_keys_compare_by_their_ratchet() {
+        use matrix_sdk_base::crypto::{
+            olm::{InboundGroupSession, SenderData},
+            types::EventEncryptionAlgorithm,
+            vodozemac::{
+                Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey,
+                megolm::{ExportedSessionKey, GroupSession, SessionConfig, SessionOrdering},
+            },
+        };
+
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let encryption = client.encryption();
+        let room_id = ruma::room_id!("!room:example.org");
+        let sender = Curve25519PublicKey::from(&Curve25519SecretKey::new());
+        let signing = Ed25519SecretKey::new().public_key();
+        let mut outbound = GroupSession::new(SessionConfig::version_1());
+        let at = |index: u32, outbound: &mut GroupSession| {
+            while outbound.message_index() < index {
+                outbound.encrypt(b"earlier");
+            }
+            InboundGroupSession::new(
+                sender,
+                signing,
+                room_id,
+                &outbound.session_key(),
+                SenderData::unknown(),
+                None,
+                EventEncryptionAlgorithm::MegolmV1AesSha2,
+                None,
+                false,
+            )
+            .unwrap()
+        };
+        let first = at(0, &mut outbound);
+        let later = at(3, &mut outbound);
+        assert_eq!(encryption.compare_room_key(&later).await.unwrap(), None);
+
+        let export =
+            matrix_sdk_base::crypto::encrypt_room_key_export(&[later.export().await], "kettle", 1)
+                .unwrap();
+        encryption.import_room_keys_from_string(export, "kettle").await.unwrap();
+        assert_eq!(
+            encryption.compare_room_key(&later).await.unwrap(),
+            Some(SessionOrdering::Equal)
+        );
+        assert_eq!(
+            encryption.compare_room_key(&first).await.unwrap(),
+            Some(SessionOrdering::Worse)
+        );
+
+        // The same ID and index, another ratchet.
+        let mut exported = later.export().await;
+        let mut bytes = exported.session_key.to_bytes();
+        bytes[10] ^= 0xff;
+        exported.session_key = ExportedSessionKey::from_bytes(&bytes).unwrap();
+        let forged = InboundGroupSession::from_export(&exported).unwrap();
+        assert_eq!(forged.session_id(), later.session_id());
+        assert_eq!(
+            encryption.compare_room_key(&forged).await.unwrap(),
+            Some(SessionOrdering::Unconnected)
         );
     }
 
