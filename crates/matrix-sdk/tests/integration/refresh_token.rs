@@ -422,6 +422,51 @@ async fn test_refresh_token_handled_failure() {
     }
 }
 
+/// Changed for Dirac: once the homeserver refused a refresh for good, the
+/// requests that follow and are refused too share that answer: none of them
+/// exchanges the refresh token again, and the session's end is told once.
+/// Only a deliberate retry asks the homeserver again. Each request used to
+/// exchange it anew, several times a second while requests kept failing.
+#[async_test]
+async fn test_refresh_token_refused_for_good_is_not_asked_again() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client.set_refresh_gate(matrix_sdk::authentication::RefreshGate::default()).unwrap();
+    let auth = client.matrix_auth();
+    auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .error_unknown_token(false)
+        .expect(2)
+        .named("`POST /refresh`")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .error_unknown_token(false)
+        .named("`GET /whoami` refused")
+        .mount()
+        .await;
+
+    for _ in 0..8 {
+        let res = client.whoami().await;
+        assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::MatrixAuth(http_err))) = res);
+        assert_let!(Some(ErrorKind::UnknownToken(_)) = http_err.client_api_error_kind());
+    }
+    assert_let!(Ok(SessionChange::UnknownToken(_)) = session_changes.try_recv());
+    assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
+
+    // The one deliberate retry asks the homeserver again.
+    auth.retry_rejected_refresh().await.unwrap_err();
+}
+
 #[async_test]
 async fn test_refresh_token_transient_failure_is_not_a_logout() {
     let server = MatrixMockServer::new().await;
