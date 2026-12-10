@@ -32,7 +32,7 @@ use futures_util::StreamExt;
 use matrix_sdk_base::crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_base::crypto::{
     OlmMachine, RoomKeyImportResult,
-    backups::MegolmV1BackupKey,
+    backups::{MegolmV1BackupKey, SignatureState},
     store::types::BackupDecryptionKey,
     types::{RoomKeyBackupInfo, requests::KeysBackupRequest},
 };
@@ -46,6 +46,7 @@ use ruma::{
         client::backup::{
             RoomKeyBackup, add_backup_keys, create_backup_version, get_backup_keys,
             get_backup_keys_for_room, get_backup_keys_for_session, get_latest_backup_info,
+            update_backup_version,
         },
         error::ErrorKind,
     },
@@ -890,6 +891,78 @@ impl Backups {
             key_matches,
             trusted,
         }))
+    }
+
+    /// Changed for Dirac: adds the account identity's signature to the
+    /// homeserver's current key backup, when this device holds the backup
+    /// key that opens it and the identity's private master key, and the
+    /// identity has not signed it yet. Returns whether it did.
+    ///
+    /// A backup made before the identity was, as the one made at the first
+    /// login of a new account, or kept across a reset of the identity, is
+    /// signed only by the device that made it. Once that device is gone, no
+    /// other device trusts its signature. The backup key this device holds
+    /// came from a trusted source (this device, recovery or a verified
+    /// device), so the backup it opens is the account's, as the spec has
+    /// it, and the identity vouches for it to every device.
+    #[instrument(skip_all)]
+    pub async fn sign_current_with_identity(&self) -> Result<bool, Error> {
+        let _guard = self.client.locks().backup_modify_lock.lock().await;
+        let Some(current) = self.get_current_version().await? else { return Ok(false) };
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        if !olm_machine.cross_signing_status().await.has_master {
+            return Ok(false);
+        }
+        let Ok(mut info) = current.algorithm.deserialize_as::<RoomKeyBackupInfo>() else {
+            return Ok(false);
+        };
+        let Some(key) = olm_machine.store().load_backup_keys().await?.decryption_key else {
+            return Ok(false);
+        };
+        if !key.backup_key_matches(&info) {
+            return Ok(false);
+        }
+        let backup_machine = olm_machine.backup_machine();
+        let before = backup_machine.verify_backup(info.clone(), false).await?;
+        if before.user_identity_signature != SignatureState::Missing {
+            return Ok(false);
+        }
+        backup_machine.sign_backup(&mut info).await?;
+        // Only the identity in use, verified here, is worth its signature: a
+        // master key this device kept from an identity replaced since would
+        // sign it again at every look.
+        let after = backup_machine.verify_backup(info.clone(), false).await?;
+        if !after.user_identity_signature.trusted() {
+            return Ok(false);
+        }
+        let algorithm = Raw::new(&info)?.cast();
+        let request = update_backup_version::v3::Request::new(current.version.clone(), algorithm);
+        self.client.send(request).await?;
+        // A homeserver that answers but keeps the old signatures would have
+        // it signed again at every look.
+        let kept = match self.get_current_version().await? {
+            Some(now) if now.version == current.version => {
+                match now.algorithm.deserialize_as::<RoomKeyBackupInfo>() {
+                    Ok(now) => backup_machine
+                        .verify_backup(now, false)
+                        .await?
+                        .user_identity_signature
+                        .trusted(),
+                    Err(_) => false,
+                }
+            }
+            _ => false,
+        };
+        if kept {
+            info!(version = current.version, "Signed the key backup with the account's identity");
+        } else {
+            warn!(
+                version = current.version,
+                "The key backup does not show the identity's signature"
+            );
+        }
+        Ok(kept)
     }
 
     /// Changed for Dirac: fetch every room key the homeserver's current
@@ -3276,5 +3349,120 @@ mod test {
             .await
             .expect("an export after the new machine waits")
             .unwrap();
+    }
+
+    /// Changed for Dirac: a key backup this device holds the key of, which
+    /// the account's identity has not signed, is signed by the identity once
+    /// this device holds the identity's private master key, and is trusted
+    /// for that signature; one signed already is left alone, and so is one
+    /// whose homeserver does not keep the signature, so that it is not sent
+    /// again at every look.
+    #[async_test]
+    async fn test_the_identity_signs_a_backup_it_had_not_signed() {
+        use std::sync::{Arc, Mutex};
+
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let me = ruma::user_id!("@example:localhost");
+        let client = server
+            .client_builder_for_crypto_end_to_end(me, ruma::device_id!("DEVICEID"))
+            .build()
+            .await;
+        let backups = client.encryption().backups();
+        let key = BackupDecryptionKey::new();
+        let public_key = derive_public_key_from(&key).to_base64();
+
+        // The homeserver's backup, as the last update left it, signed by a
+        // device that is gone.
+        let auth_data = Arc::new(Mutex::new(json!({
+            "public_key": public_key,
+            "signatures": { me: { "ed25519:GONEDEVICE": "c2lnbmVkIGJ5IGEgZ29uZSBkZXZpY2U" } },
+        })));
+        let keeps = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/room_keys/version"))
+            .respond_with({
+                let auth_data = auth_data.clone();
+                move |_: &wiremock::Request| {
+                    ResponseTemplate::new(200).set_body_json(json!({
+                        "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                        "auth_data": *auth_data.lock().unwrap(),
+                        "count": 1,
+                        "etag": "1",
+                        "version": "1",
+                    }))
+                }
+            })
+            .mount(server.server())
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/_matrix/client/v3/room_keys/version/1"))
+            .respond_with({
+                let auth_data = auth_data.clone();
+                let keeps = keeps.clone();
+                move |request: &wiremock::Request| {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    if keeps.load(std::sync::atomic::Ordering::SeqCst) {
+                        *auth_data.lock().unwrap() = body["auth_data"].clone();
+                    }
+                    ResponseTemplate::new(200).set_body_json(json!({}))
+                }
+            })
+            .mount(server.server())
+            .await;
+        let updates = || async {
+            let requests = server.server().received_requests().await.unwrap_or_default();
+            requests.iter().filter(|r| r.method == wiremock::http::Method::PUT).count()
+        };
+        assert!(backups.maybe_enable_backups(&key.to_base64()).await.unwrap());
+
+        // Without the identity's private master key, nothing is signed.
+        assert!(!backups.sign_current_with_identity().await.unwrap());
+        assert_eq!(updates().await, 0);
+        assert!(!backups.current_backup().await.unwrap().unwrap().trusted);
+
+        client.encryption().bootstrap_cross_signing(None).await.unwrap();
+        client.encryption().request_user_identity(me).await.unwrap();
+        assert!(backups.sign_current_with_identity().await.unwrap());
+        assert_eq!(updates().await, 1);
+        let master = client
+            .encryption()
+            .cross_signing_status()
+            .await
+            .map(|status| status.has_master)
+            .unwrap_or_default();
+        assert!(master);
+        let signed = auth_data.lock().unwrap().clone();
+        assert_eq!(signed["public_key"], json!(public_key));
+        assert!(
+            signed["signatures"][me.as_str()]["ed25519:GONEDEVICE"].is_string(),
+            "the signatures it had are kept: {signed}"
+        );
+        let identity = client.encryption().get_user_identity(me).await.unwrap().unwrap();
+        let master_key_id =
+            format!("ed25519:{}", identity.master_key().get_first_key().unwrap().to_base64());
+        assert!(
+            signed["signatures"][me.as_str()][&master_key_id].is_string(),
+            "signed by the master key {master_key_id}: {signed}"
+        );
+        // Signed by the identity, the backup is trusted, and not signed again.
+        auth_data.lock().unwrap()["signatures"][me.as_str()]
+            .as_object_mut()
+            .unwrap()
+            .retain(|id, _| id == &master_key_id || id == "ed25519:GONEDEVICE");
+        assert!(backups.current_backup().await.unwrap().unwrap().trusted);
+        assert!(!backups.sign_current_with_identity().await.unwrap());
+        assert_eq!(updates().await, 1);
+
+        // A homeserver that answers the update but does not keep the
+        // signature: none is counted as made, so that nobody looks at the
+        // backup again at once for it.
+        auth_data.lock().unwrap()["signatures"][me.as_str()]
+            .as_object_mut()
+            .unwrap()
+            .remove(&master_key_id);
+        keeps.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!backups.sign_current_with_identity().await.unwrap());
+        assert_eq!(updates().await, 2);
     }
 }
