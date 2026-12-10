@@ -288,7 +288,14 @@ impl SyncTaskSupervisor {
                 //
                 // We only use /versions to check whether the server is
                 // reachable, we can skip authentication for this.
-                let request_config = RequestConfig::default().retry_limit(5).skip_auth();
+                //
+                // Changed for Dirac: and never answered from a cache. Synapse
+                // lets a browser keep its answer for ten minutes, so a browser
+                // would answer every check from its cache while the server
+                // cannot be reached: the syncs would be started again and fail
+                // at once, again and again, ever further apart, and would
+                // start long after the server is back.
+                let request_config = RequestConfig::default().retry_limit(5).skip_auth().uncached();
 
                 // We're in an infinite loop, but our request sending already
                 // has an exponential backoff set up. This will kick in for any
