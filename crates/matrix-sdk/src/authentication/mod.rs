@@ -87,11 +87,15 @@ pub type StoreRefreshedTokens =
 /// even if the request that started it is cancelled. Close it before
 /// another process or worker is allowed to start with the stored session.
 #[derive(Clone, Debug)]
-pub struct RefreshGate(Arc<RwLock<bool>>, Arc<watch::Sender<bool>>);
+pub struct RefreshGate(Arc<RwLock<bool>>, Arc<watch::Sender<bool>>, Arc<watch::Sender<bool>>);
 
 impl Default for RefreshGate {
     fn default() -> Self {
-        Self(Default::default(), Arc::new(watch::Sender::new(false)))
+        Self(
+            Default::default(),
+            Arc::new(watch::Sender::new(false)),
+            Arc::new(watch::Sender::new(false)),
+        )
     }
 }
 
@@ -117,9 +121,17 @@ impl RefreshGate {
         Renewing(self.1.clone())
     }
 
-    /// Waits for ongoing renewals and prevents further renewals.
+    /// Waits for ongoing renewals and prevents further renewals. A renewal
+    /// under way sends nothing more after this: it waits for the answer to
+    /// a send already made, but does not send again after a failure.
     pub async fn close(&self) {
+        self.2.send_replace(true);
         *self.0.write().await = true;
+    }
+
+    /// Whether the gate is being closed (`close`), as it changes.
+    pub(crate) fn closing(&self) -> watch::Receiver<bool> {
+        self.2.subscribe()
     }
 
     /// Whether a renewal still holds the account open.

@@ -565,6 +565,89 @@ impl MatrixAuth {
         })?
     }
 
+    /// Changed for Dirac: sends a renewal, and again after a failure for a
+    /// while (a 429, a 5xx) as the client's other requests are, but here
+    /// rather than in the HTTP client, which cannot tell a closing gate
+    /// (`RefreshGate::close`): once it closes nothing more is sent, and the
+    /// host ending the process waits for the answer to one send at most.
+    /// In the browser a request is sent once, and so is this one.
+    async fn send_refresh(
+        &self,
+        request: refresh_token::v3::Request,
+        config: RequestConfig,
+    ) -> HttpResult<refresh_token::v3::Response> {
+        #[cfg(target_family = "wasm")]
+        return self.client.send_inner(request, Some(config), Default::default(), None).await;
+
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use backon::BackoffBuilder as _;
+            use futures_util::future::{Either, select};
+
+            use crate::{authentication::RefreshGate, error::RetryKind};
+
+            // Patience with refusals is the HTTP client's own to keep.
+            if config.refusal_patience.is_some() {
+                return self
+                    .client
+                    .send_inner(request, Some(config), Default::default(), None)
+                    .await;
+            }
+            let once = config.disable_retry();
+            // The HTTP client's own policy (`http_client::native`): as many
+            // sends as the retry limit allows, a network failure sent again
+            // only under one, and a wait the homeserver asks for kept.
+            let mut waits = backon::ExponentialBuilder::new()
+                .with_min_delay(Duration::from_millis(500))
+                .with_max_delay(config.max_retry_time.unwrap_or(Duration::from_secs(60)))
+                .with_total_delay(Some(Duration::from_secs(15 * 60)))
+                .without_max_times();
+            if let Some(limit) = config.retry_limit {
+                waits = waits.with_max_times(limit.saturating_sub(1));
+            }
+            let mut waits = waits.build();
+            let mut closing = self.client.auth_ctx().refresh_gate.get().map(RefreshGate::closing);
+            loop {
+                if closing.as_ref().is_some_and(|closing| *closing.borrow()) {
+                    return Err(HttpError::Transport("token renewal is closed".to_owned()));
+                }
+                let res = self
+                    .client
+                    .send_inner(request.clone(), Some(once), Default::default(), None)
+                    .await;
+                let wait = match &res {
+                    Err(error) => match error.retry_kind() {
+                        RetryKind::Transient { retry_after } => {
+                            waits.next().map(|wait| retry_after.unwrap_or(wait))
+                        }
+                        RetryKind::NetworkFailure if config.retry_limit.is_some() => waits.next(),
+                        RetryKind::NetworkFailure | RetryKind::Permanent => None,
+                    },
+                    Ok(_) => None,
+                };
+                let (Some(wait), Err(error)) = (wait, &res) else { return res };
+                tracing::warn!("Token refresh: {error}, sent again in {wait:?}");
+                let sleep = std::pin::pin!(matrix_sdk_common::sleep::sleep(wait));
+                match closing.as_mut() {
+                    Some(closing) => {
+                        let closed = std::pin::pin!(closing.wait_for(|closed| *closed));
+                        // What `wait_for` gives is not kept past this.
+                        let woken = match select(sleep, closed).await {
+                            Either::Left(_) => None,
+                            Either::Right((closed, sleep)) => Some((closed.is_ok(), sleep)),
+                        };
+                        match woken {
+                            Some((true, _)) => return res,
+                            Some((false, sleep)) => sleep.await,
+                            None => {}
+                        }
+                    }
+                    None => sleep.await,
+                }
+            }
+        }
+    }
+
     async fn refresh_access_token_locked(
         &self,
         mut guard: OwnedMutexGuard<Result<(), RefreshTokenError>>,
@@ -591,7 +674,7 @@ impl MatrixAuth {
         // again (Matrix Authentication Service's compatibility layer).
         let mut config = self.client.request_config();
         config.timeout = config.timeout.map(|timeout| timeout.max(REFRESH_ANSWER_PATIENCE));
-        let res = self.client.send_inner(request, Some(config), Default::default(), None).await;
+        let res = self.send_refresh(request, config).await;
 
         match res {
             Ok(res) => {
