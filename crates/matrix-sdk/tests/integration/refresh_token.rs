@@ -223,6 +223,38 @@ async fn test_refresh_token() {
     assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
 }
 
+/// A renewal waits for a slow answer past the client's usual timeout: the
+/// homeserver may already have spent the refresh token on it.
+#[async_test]
+async fn test_refresh_token_waits_for_a_slow_answer() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| {
+            builder.request_config(
+                RequestConfig::new().disable_retry().timeout(Duration::from_millis(300)),
+            )
+        })
+        .build()
+        .await;
+    let auth = client.matrix_auth();
+    auth.restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .with_delay(Duration::from_millis(1500))
+        .ok_with_both_tokens(TestAuthToken::AccessAlt1, TestAuthToken::RefreshAlt1)
+        .mock_once()
+        .mount()
+        .await;
+
+    auth.refresh_access_token().await.unwrap();
+    let tokens = client.session_tokens().unwrap();
+    assert_eq!(tokens.access_token, TestAuthToken::AccessAlt1);
+    assert_variant_eq!(tokens.refresh_token, Some(TestAuthToken::RefreshAlt1));
+}
+
 #[async_test]
 async fn test_refresh_token_not_handled() {
     let server = MatrixMockServer::new().await;

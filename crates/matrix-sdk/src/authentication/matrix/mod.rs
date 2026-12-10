@@ -60,6 +60,11 @@ pub use self::login_builder::LoginBuilder;
 pub use self::login_builder::SsoLoginBuilder;
 use super::SessionTokens;
 
+/// Changed for Dirac: how long a renewal of the access token waits for its
+/// answer at least, past the client's usual timeout: a gateway in front of a
+/// slow homeserver gives up within it, and its answer comes back.
+const REFRESH_ANSWER_PATIENCE: Duration = Duration::from_secs(120);
+
 /// A high-level API to interact with the native Matrix authentication API.
 ///
 /// To access this API, use [`Client::matrix_auth()`].
@@ -578,7 +583,13 @@ impl MatrixAuth {
         };
 
         let request = refresh_token::v3::Request::new(refresh_token);
-        let res = self.client.send_inner(request, None, Default::default(), None).await;
+        // Changed for Dirac: a renewal waits long for its answer. A homeserver
+        // can carry it out, spending the refresh token, and answer slowly; a
+        // renewal given up on then leaves a refresh token that some never take
+        // again (Matrix Authentication Service's compatibility layer).
+        let mut config = self.client.request_config();
+        config.timeout = config.timeout.map(|timeout| timeout.max(REFRESH_ANSWER_PATIENCE));
+        let res = self.client.send_inner(request, Some(config), Default::default(), None).await;
 
         match res {
             Ok(res) => {
