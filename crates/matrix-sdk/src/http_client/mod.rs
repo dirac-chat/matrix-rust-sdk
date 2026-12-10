@@ -127,6 +127,29 @@ pub struct HttpClient {
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
+    /// Changed for Dirac: see [`Self::refusals`].
+    refusals: SharedObservable<Option<Refusals>>,
+}
+
+/// Changed for Dirac: refusals of requests sent with patience with refusals
+/// ([`RequestConfig::patient_with_refusals`], the sync's) since the last
+/// such request the homeserver answered ([`HttpClient::refusals`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusals {
+    /// When the first came.
+    pub first: ruma::time::Instant,
+    /// When the latest came.
+    pub last: ruma::time::Instant,
+}
+
+impl Refusals {
+    /// How long the homeserver is known to have refused: from the first
+    /// refusal to the latest. A homeserver that takes requests again is
+    /// known to only once it answers one, which may be some seconds after
+    /// the latest refusal; that wait does not count.
+    pub fn lasted(&self) -> Duration {
+        self.last.saturating_duration_since(self.first)
+    }
 }
 
 impl HttpClient {
@@ -139,7 +162,30 @@ impl HttpClient {
                 request_config.max_concurrent_requests,
             ),
             next_request_id: AtomicU64::new(0).into(),
+            refusals: SharedObservable::new(None),
         }
+    }
+
+    /// Changed for Dirac: the refusals of requests sent with patience with
+    /// refusals ([`RequestConfig::patient_with_refusals`], the sync's) since
+    /// the last such request the homeserver answered; `None` once one is.
+    /// A refusal that lasts is told by this rather than by the request,
+    /// which goes on being sent.
+    pub fn refusals(&self) -> eyeball::Subscriber<Option<Refusals>> {
+        self.refusals.subscribe()
+    }
+
+    /// Changed for Dirac: notes what came of a send of a request sent with
+    /// patience with refusals ([`Self::refusals`]): a refusal for a while, or
+    /// an answer. Any other failure changes nothing.
+    pub(crate) fn note_patient_send(&self, refused: bool) {
+        if !refused {
+            self.refusals.set_if_not_eq(None);
+            return;
+        }
+        let now = ruma::time::Instant::now();
+        let first = self.refusals.get().map_or(now, |refusals| refusals.first);
+        self.refusals.set(Some(Refusals { first, last: now }));
     }
 
     /// The underlying [`reqwest::Client`].
@@ -813,6 +859,52 @@ mod tests {
         // Sent again within its patience, never after it.
         assert!(started.elapsed() <= patience + Duration::from_secs(1), "{:?}", started.elapsed());
         assert!(asked.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_says_since_when_it_is_refused_until_answered() {
+        let (client, _asked, _server) = refused_whoami(patient(), 3, overloaded).await;
+        let since = client.http_client().refusals();
+        assert_eq!(since.get(), None);
+        let asking = spawn({
+            let client = client.clone();
+            async move { client.whoami().await }
+        });
+        let mut first = None;
+        while first.is_none() && !asking.is_finished() {
+            first = since.get();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let first = first.expect("a refusal is told while the request is sent again");
+        // Each refusal is told, counted from the first.
+        while since.get().is_some_and(|refusals| refusals.last == first.last)
+            && !asking.is_finished()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if let Some(later) = since.get() {
+            assert_eq!(later.first, first.first);
+            assert!(later.last > first.last);
+        }
+        asking.await.unwrap().expect("answered on the fourth send");
+        assert_eq!(since.get(), None, "an answer ends the refusal");
+
+        // A refusal that outlasts the request's patience is still told,
+        // since its first send.
+        let (client, _asked, _server) = refused_whoami(
+            RequestConfig::default().retry_limit(3).patient_with_refusals(Duration::from_secs(1)),
+            u8::MAX,
+            overloaded,
+        )
+        .await;
+        let since = client.http_client().refusals();
+        let started = ruma::time::Instant::now();
+        client.whoami().await.expect_err("refused throughout");
+        let refusals = since.get().expect("the refusal goes on");
+        assert!(
+            refusals.first >= started && refusals.first <= started + Duration::from_millis(500)
+        );
+        assert!(refusals.lasted() > Duration::ZERO, "refused more than once");
     }
 
     #[test]

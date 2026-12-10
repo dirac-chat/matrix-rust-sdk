@@ -230,15 +230,23 @@ impl HttpClient {
             other_failures: &other_failures,
         });
 
-        send_request
+        let answered = send_request
             .retry(make_backoff(&config))
             .adjust(|err, backon_suggested_timeout| {
+                // Changed for Dirac: see `HttpClient::refusals`.
+                if patience.is_some() && super::refused_for_a_while(err) {
+                    self.note_patient_send(true);
+                }
                 adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)
             })
             .notify(|error, duration| {
                 warn!("Error {error:?} received, will retry in {duration:?}");
             })
-            .await
+            .await;
+        if patience.is_some() && answered.is_ok() {
+            self.note_patient_send(false);
+        }
+        answered
     }
 }
 

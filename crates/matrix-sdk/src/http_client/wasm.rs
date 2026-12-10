@@ -56,11 +56,15 @@ impl HttpClient {
                 .send_once::<R>(request.clone(), config, send_progress.clone(), guard.clone())
                 .await
             {
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    self.note_patient_send(false);
+                    return Ok(response);
+                }
                 Err(error) => error,
             };
             let wait = match error.retry_kind() {
                 RetryKind::Transient { retry_after } if super::refused_for_a_while(&error) => {
+                    self.note_patient_send(true);
                     super::within_patience(patience, first_sent, retry_after, Some(backoff))
                 }
                 _ => None,
