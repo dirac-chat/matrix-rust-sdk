@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -37,6 +38,19 @@ use crate::{
     error::{HttpError, RetryKind},
 };
 
+/// Changed for Dirac: what a request sent with patience with refusals
+/// (`RequestConfig::patient_with_refusals`) keeps across its sends.
+#[derive(Clone, Copy)]
+struct Patience<'a> {
+    patience: Duration,
+    first_sent: ruma::time::Instant,
+    /// The most sends after failures other than refusals for a while, the
+    /// first send included.
+    retry_limit: usize,
+    /// How many such failures there were.
+    other_failures: &'a std::sync::atomic::AtomicUsize,
+}
+
 impl HttpClient {
     pub(super) async fn send_request<R>(
         &self,
@@ -66,7 +80,17 @@ impl HttpClient {
                 backoff = backoff.with_max_delay(max_delay)
             }
 
-            if let Some(max_times) = config.retry_limit {
+            if config.refusal_patience.is_some() {
+                // Changed for Dirac: under patience with refusals the waits
+                // stay short, and the retry limit counts only the failures
+                // other than refusals for a while (`adjust_backoff`).
+                backoff = backoff.with_max_delay(
+                    config
+                        .max_retry_time
+                        .unwrap_or(super::PATIENT_WAIT_MAX)
+                        .min(super::PATIENT_WAIT_MAX),
+                );
+            } else if let Some(max_times) = config.retry_limit {
                 // Backon behaves a bit differently to our own handcrafted max
                 // retry logic. We were counting from one while `backon` counts
                 // from zero.
@@ -119,7 +143,35 @@ impl HttpClient {
             err: &HttpError,
             backon_suggested_timeout: Option<Duration>,
             has_retry_limit: bool,
+            patience: Option<Patience<'_>>,
         ) -> Option<Duration> {
+            // Changed for Dirac: see `RequestConfig::patient_with_refusals`.
+            if let Some(patience) = patience {
+                return match err.retry_kind() {
+                    RetryKind::Transient { retry_after } if super::refused_for_a_while(err) => {
+                        super::within_patience(
+                            patience.patience,
+                            patience.first_sent,
+                            retry_after,
+                            backon_suggested_timeout,
+                        )
+                    }
+                    RetryKind::Transient { retry_after } => {
+                        // The first send is not a retry.
+                        let retries = patience.other_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                        (retries < patience.retry_limit)
+                            .then(|| retry_after.or(backon_suggested_timeout))
+                            .flatten()
+                    }
+                    RetryKind::NetworkFailure => {
+                        let retries = patience.other_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                        (retries < patience.retry_limit)
+                            .then_some(backon_suggested_timeout)
+                            .flatten()
+                    }
+                    RetryKind::Permanent => None,
+                };
+            }
             match err.retry_kind() {
                 RetryKind::Transient { retry_after } => {
                     // This bit is somewhat tricky but it's necessary so we
@@ -169,11 +221,19 @@ impl HttpClient {
         };
 
         let has_retry_limit = config.retry_limit.is_some();
+        let first_sent = ruma::time::Instant::now();
+        let other_failures = std::sync::atomic::AtomicUsize::new(0);
+        let patience = config.refusal_patience.map(|patience| Patience {
+            patience,
+            first_sent,
+            retry_limit: config.retry_limit.unwrap_or(0),
+            other_failures: &other_failures,
+        });
 
         send_request
             .retry(make_backoff(&config))
             .adjust(|err, backon_suggested_timeout| {
-                adjust_backoff(err, backon_suggested_timeout, has_retry_limit)
+                adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)
             })
             .notify(|error, duration| {
                 warn!("Error {error:?} received, will retry in {duration:?}");

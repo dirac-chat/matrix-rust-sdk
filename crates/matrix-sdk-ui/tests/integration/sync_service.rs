@@ -593,6 +593,61 @@ async fn requests_until(
     panic!("the requests never got there: {:?}", requests.lock().unwrap());
 }
 
+// Changed for Dirac: an overloaded proxy in front of the homeserver answers
+// 429 with `M_UNKNOWN` for a while. The syncs go on asking rather than end,
+// which told the user the connection was lost after a second of it.
+#[async_test]
+async fn test_sync_service_stays_running_while_the_homeserver_refuses_for_a_while() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let refused = Arc::new(Mutex::new(0));
+    let pos = Arc::new(Mutex::new(0));
+    let (counted, answered) = (refused.clone(), pos.clone());
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
+            // More refusals than the three sends each connection's request
+            // has, between the two.
+            let mut refused = counted.lock().unwrap();
+            if *refused < 8 {
+                *refused += 1;
+                return ResponseTemplate::new(429).set_body_json(json!({
+                    "errcode": "M_UNKNOWN",
+                    "error": "Server is unavailable",
+                }));
+            }
+            let mut pos = answered.lock().unwrap();
+            *pos += 1;
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "txn_id": partial_request.txn_id, "pos": pos.to_string() }))
+                .set_delay(Duration::from_millis(50))
+        })
+        .mount(&server)
+        .await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+
+    // Both connections get through once the refusals stop.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while *pos.lock().unwrap() < 4 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the syncs got through");
+    assert_eq!(*refused.lock().unwrap(), 8);
+
+    // And the state never left `Running`.
+    assert_pending!(states);
+    assert_matches!(sync_service.state().get(), State::Running);
+
+    sync_service.stop().await;
+}
+
 // Changed for Dirac: a homeserver that fails every request at one position
 // (Continuwuity's sliding sync, at a position right after a room's creation
 // in a room the user joined since) held the encryption sync there for good,

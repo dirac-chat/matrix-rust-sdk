@@ -527,6 +527,40 @@ pub(crate) fn browser_deadline(timeout: Option<Duration>) -> Option<Duration> {
     timeout.filter(|limit| u32::try_from(limit.as_millis()).is_ok())
 }
 
+/// Changed for Dirac: the longest wait between two sends of a request
+/// refused for a while ([`RequestConfig::patient_with_refusals`]) that gave
+/// no wait of its own.
+pub(crate) const PATIENT_WAIT_MAX: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: whether `error` is an answer saying the homeserver
+/// cannot take requests for a while ([`RequestConfig::patient_with_refusals`]):
+/// a rate limit, whatever its error code, or the homeserver or a proxy in
+/// front of it saying it is unavailable for now (503). A gateway that cannot
+/// reach the homeserver (502, 504) is not: the homeserver may be down, which
+/// the user is to learn soon. Nor is an internal error (500): it may be this
+/// very request that the homeserver fails on, every time.
+pub(crate) fn refused_for_a_while(error: &HttpError) -> bool {
+    error
+        .as_client_api_error()
+        .is_some_and(|error| matches!(error.status_code.as_u16(), 429 | 503))
+}
+
+/// Changed for Dirac: the wait before a request refused for a while is sent
+/// again under [`RequestConfig::patient_with_refusals`]: as long as the
+/// refusal asked (`asked`), else the back-off's (`backoff`), else
+/// [`PATIENT_WAIT_MAX`]; none when the request would be sent again only
+/// after its `patience`, counted from `first_sent`, has passed.
+pub(crate) fn within_patience(
+    patience: Duration,
+    first_sent: ruma::time::Instant,
+    asked: Option<Duration>,
+    backoff: Option<Duration>,
+) -> Option<Duration> {
+    let wait = asked.or(backoff).unwrap_or(PATIENT_WAIT_MAX);
+    let waited = ruma::time::Instant::now().saturating_duration_since(first_sent);
+    (waited.saturating_add(wait) <= patience).then_some(wait)
+}
+
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
     #[test]
@@ -678,5 +712,124 @@ mod tests {
 
         assert_eq!(counter.load(Ordering::SeqCst), 254, "Not all requests passed through");
         bg_task.abort();
+    }
+
+    /// The answer of an overloaded proxy in front of the homeserver: a rate
+    /// limit with `M_UNKNOWN`, and no wait asked.
+    fn overloaded() -> ResponseTemplate {
+        ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "errcode": "M_UNKNOWN",
+            "error": "Server is unavailable",
+        }))
+    }
+
+    /// A client whose `whoami` the homeserver answers `refusal` the first
+    /// `refusals` times, then answers; how many times it was asked; and the
+    /// server, which answers while it is kept.
+    async fn refused_whoami(
+        config: RequestConfig,
+        refusals: u8,
+        refusal: fn() -> ResponseTemplate,
+    ) -> (crate::Client, Arc<AtomicU8>, wiremock::MockServer) {
+        let (client_builder, server) = test_client_builder_with_server().await;
+        let client = client_builder.request_config(config).build().await.unwrap();
+        set_client_session(&client).await;
+        let asked = Arc::new(AtomicU8::new(0));
+        let counted = asked.clone();
+        Mock::given(method("GET"))
+            .and(path("_matrix/client/r0/account/whoami"))
+            .respond_with(move |_: &Request| {
+                if counted.fetch_add(1, Ordering::SeqCst) < refusals {
+                    refusal()
+                } else {
+                    ResponseTemplate::new(200).set_body_json(&*test_json::WHOAMI)
+                }
+            })
+            .mount(&server)
+            .await;
+        (client, asked, server)
+    }
+
+    fn patient() -> RequestConfig {
+        RequestConfig::default().retry_limit(3).patient_with_refusals(Duration::from_secs(30))
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_outlasts_refusals_beyond_its_retry_limit() {
+        // Without patience, three sends and the refusal.
+        let (client, asked, _server) =
+            refused_whoami(RequestConfig::default().retry_limit(3), 3, overloaded).await;
+        let refused = client.whoami().await.expect_err("refused three times");
+        assert_eq!(refused.as_client_api_error().map(|e| e.status_code.as_u16()), Some(429));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+        // With it, sent until answered.
+        let (client, asked, _server) = refused_whoami(patient(), 3, overloaded).await;
+        client.whoami().await.expect("answered on the fourth send");
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // Also when the proxy's answer is not Matrix's.
+        let (client, asked, _server) = refused_whoami(patient(), 3, || {
+            ResponseTemplate::new(503).set_body_string("<html>Service Unavailable</html>")
+        })
+        .await;
+        client.whoami().await.expect("answered on the fourth send");
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_still_gives_up_on_other_errors_at_its_retry_limit() {
+        let (client, asked, _server) = refused_whoami(patient(), u8::MAX, || {
+            ResponseTemplate::new(500)
+                .set_body_json(serde_json::json!({ "errcode": "M_UNKNOWN", "error": "Internal" }))
+        })
+        .await;
+        let failed = client.whoami().await.expect_err("an internal error each time");
+        assert_eq!(failed.as_client_api_error().map(|e| e.status_code.as_u16()), Some(500));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+
+        // A gateway that cannot reach the homeserver: it may be down.
+        let (client, asked, _server) = refused_whoami(patient(), u8::MAX, || {
+            ResponseTemplate::new(502).set_body_string("<html>Bad Gateway</html>")
+        })
+        .await;
+        let failed = client.whoami().await.expect_err("a bad gateway each time");
+        assert_eq!(failed.as_client_api_error().map(|e| e.status_code.as_u16()), Some(502));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_ends_with_the_refusal_once_its_patience_is_over() {
+        let patience = Duration::from_secs(2);
+        let (client, asked, _server) = refused_whoami(
+            RequestConfig::default().retry_limit(3).patient_with_refusals(patience),
+            u8::MAX,
+            overloaded,
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let refused = client.whoami().await.expect_err("refused throughout");
+        assert_eq!(refused.as_client_api_error().map(|e| e.status_code.as_u16()), Some(429));
+        // Sent again within its patience, never after it.
+        assert!(started.elapsed() <= patience + Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(asked.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn test_the_wait_of_a_patient_request_keeps_within_its_patience() {
+        use super::{PATIENT_WAIT_MAX, within_patience};
+        let now = ruma::time::Instant::now();
+        let patience = Duration::from_secs(30);
+        let second = Duration::from_secs(1);
+        // The refusal's own wait first, then the back-off's, then the longest.
+        assert_eq!(
+            within_patience(patience, now, Some(2 * second), Some(second)),
+            Some(2 * second)
+        );
+        assert_eq!(within_patience(patience, now, None, Some(second)), Some(second));
+        assert_eq!(within_patience(patience, now, None, None), Some(PATIENT_WAIT_MAX));
+        // Never past the patience.
+        assert_eq!(within_patience(patience, now, Some(31 * second), None), None);
+        assert_eq!(within_patience(Duration::ZERO, now, None, Some(second)), None);
     }
 }

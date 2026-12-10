@@ -60,6 +60,11 @@ pub use self::{builder::*, client::VersionBuilderError, error::*, list::*};
 use self::{cache::restore_sliding_sync_state, client::SlidingSyncResponseProcessor};
 use crate::{Client, Result, config::RequestConfig};
 
+/// Changed for Dirac: how long a sync request the homeserver keeps refusing
+/// for a while is sent again before the sync ends with the refusal
+/// ([`RequestConfig::patient_with_refusals`]).
+const SYNC_REFUSAL_PATIENCE: Duration = Duration::from_secs(30);
+
 /// The Sliding Sync instance.
 ///
 /// It is OK to clone this type as much as you need: cloning it is cheap.
@@ -624,7 +629,12 @@ impl SlidingSync {
             // itself, and extra time for the network delays.
             RequestConfig::default()
                 .timeout(self.inner.poll_timeout + self.inner.network_timeout)
-                .retry_limit(3),
+                .retry_limit(3)
+                // Changed for Dirac: a homeserver that refuses the sync for
+                // a while (overloaded, limiting the rate) is reachable: the
+                // sync goes on asking rather than end, which would tell the
+                // user the connection was lost.
+                .patient_with_refusals(SYNC_REFUSAL_PATIENCE),
             position_guard,
         ))
     }

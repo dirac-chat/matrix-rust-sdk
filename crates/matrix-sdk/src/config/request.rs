@@ -54,6 +54,8 @@ pub struct RequestConfig {
     pub(crate) no_replay: bool,
     /// Changed for Dirac: see [`RequestConfig::uncached()`].
     pub(crate) uncached: bool,
+    /// Changed for Dirac: see [`RequestConfig::patient_with_refusals()`].
+    pub(crate) refusal_patience: Option<Duration>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -69,6 +71,7 @@ impl Debug for RequestConfig {
             skip_auth: skip_optional_auth,
             no_replay,
             uncached,
+            refusal_patience,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -76,7 +79,8 @@ impl Debug for RequestConfig {
             .maybe_field("read_timeout", read_timeout)
             .maybe_field("retry_limit", retry_limit)
             .maybe_field("max_retry_time", retry_timeout)
-            .maybe_field("max_concurrent_requests", max_concurrent_requests);
+            .maybe_field("max_concurrent_requests", max_concurrent_requests)
+            .maybe_field("refusal_patience", refusal_patience);
 
         if *force_auth {
             res.field("force_auth", &true);
@@ -110,6 +114,7 @@ impl Default for RequestConfig {
             skip_auth: false,
             no_replay: false,
             uncached: false,
+            refusal_patience: None,
         }
     }
 }
@@ -147,6 +152,24 @@ impl RequestConfig {
     #[must_use]
     pub fn uncached(mut self) -> Self {
         self.uncached = true;
+        self
+    }
+
+    /// Changed for Dirac: while the homeserver, or a proxy in front of it,
+    /// refuses the request for a while (a rate limit, whatever its error
+    /// code, or 503: unavailable for now), send it again until `patience`
+    /// has passed since it was first sent, waiting as the back-off says or
+    /// as long as the refusal asks, whatever [`RequestConfig::retry_limit`]
+    /// allows. Any other failure (no answer at all, a gateway that cannot
+    /// reach the homeserver, an internal error) is sent again only as the
+    /// retry limit allows. Honored in a browser too, where requests are otherwise sent
+    /// once: there only the refusals are sent again, and any other failure
+    /// stands. For a request whose failure ends something the user sees, such
+    /// as a sync: a homeserver that answers, even with a refusal, is
+    /// reachable.
+    #[must_use]
+    pub fn patient_with_refusals(mut self, patience: Duration) -> Self {
+        self.refusal_patience = Some(patience);
         self
     }
 

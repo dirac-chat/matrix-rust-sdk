@@ -24,10 +24,57 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{ProgressEvent, XmlHttpRequest, XmlHttpRequestResponseType};
 
 use super::{HttpClient, TransmissionProgress, parse_header_lines, response_to_http_response};
-use crate::{config::RequestConfig, error::HttpError};
+use crate::{
+    config::RequestConfig,
+    error::{HttpError, RetryKind},
+};
 
 impl HttpClient {
+    /// Changed for Dirac: the request is sent once, unless the `config`
+    /// asks for patience with refusals
+    /// ([`RequestConfig::patient_with_refusals`]): then a refusal for a
+    /// while is sent again as it says. Any other failure stands, as for a
+    /// request sent once.
     pub(super) async fn send_request<R>(
+        &self,
+        request: http::Request<Bytes>,
+        config: RequestConfig,
+        send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<super::DispatchGuard>,
+    ) -> Result<R, HttpError>
+    where
+        R: IncomingResponse,
+        HttpError: From<FromHttpResponseError<R::EndpointError>>,
+    {
+        let Some(patience) = config.refusal_patience else {
+            return self.send_once(request, config, send_progress, guard).await;
+        };
+        let first_sent = ruma::time::Instant::now();
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            let error = match self
+                .send_once::<R>(request.clone(), config, send_progress.clone(), guard.clone())
+                .await
+            {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            let wait = match error.retry_kind() {
+                RetryKind::Transient { retry_after } if super::refused_for_a_while(&error) => {
+                    super::within_patience(patience, first_sent, retry_after, Some(backoff))
+                }
+                _ => None,
+            };
+            let Some(wait) = wait else {
+                return Err(error);
+            };
+            tracing::warn!("Error {error:?} received, will retry in {wait:?}");
+            matrix_sdk_common::sleep::sleep(wait).await;
+            backoff = (backoff * 2).min(super::PATIENT_WAIT_MAX);
+        }
+    }
+
+    async fn send_once<R>(
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
