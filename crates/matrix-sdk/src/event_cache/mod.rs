@@ -867,11 +867,33 @@ impl EventCacheInner {
     /// Changed for Dirac: applies a change of the ignored users from `before`
     /// to `now`. A room that is held (shown, see [`RoomEventCache::hold`])
     /// keeps its events: those of the newly ignored users go, in place (from
-    /// its threads and event-focused timelines too), and if
+    /// its threads, event-focused timelines and pinned list too), and if
     /// some users are no longer ignored, its events are forgotten once it is no
     /// longer held, so that theirs come again. Every other room is cleared, as
     /// [`Self::clear_all_rooms`] clears them all when none is held.
     async fn apply_ignore_list_change(
+        &self,
+        before: &[OwnedUserId],
+        now: &[OwnedUserId],
+    ) -> Result<()> {
+        // Every loaded pinned list loads again, in place, once the rest is
+        // done: its rows of the newly ignored go, those of users no longer
+        // ignored come back. A cleared room's list is filled again too.
+        let pinned: Vec<_> = {
+            let by_room = self.by_room.read().await;
+            by_room.values().filter_map(|caches| caches.pinned_events.get().cloned()).collect()
+        };
+        self.apply_ignore_list_change_to_timelines(before, now).await?;
+        for list in pinned {
+            if let Err(error) = list.refresh().await {
+                tracing::warn!(room_id = %list.room_id(), %error, "could not load the pinned events again");
+            }
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: see [`Self::apply_ignore_list_change`].
+    async fn apply_ignore_list_change_to_timelines(
         &self,
         before: &[OwnedUserId],
         now: &[OwnedUserId],
@@ -900,7 +922,6 @@ impl EventCacheInner {
         // Users no longer ignored need nothing until the room is cleared: their
         // events were never received.
         let _ = unignored;
-        // Its pinned events stay: a clear would fetch the same ones again.
         for (room, threads, focused) in &held {
             room.forget_senders(&newly).await?;
             for thread in threads {

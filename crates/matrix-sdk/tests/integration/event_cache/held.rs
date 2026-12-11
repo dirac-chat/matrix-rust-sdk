@@ -2,19 +2,23 @@
 //! A held room (`RoomEventCache::hold`) keeps its loaded events over a sync
 //! with a gap, and fills the gap in place.
 
+use std::sync::Arc;
+
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use matrix_sdk::{
-    ThreadingSupport, assert_let_timeout,
+    MemoryStore as MemoryStateStore, ThreadingSupport, assert_let_timeout,
+    cross_process_lock::CrossProcessLockConfig,
     event_cache::{
         EventFocusThreadMode, GapFill, InnerGap, RoomEventCacheUpdate, ThreadEventCacheUpdate,
         TimelineVectorDiffs,
     },
+    store::StoreConfig,
     test_utils::mocks::{
         MatrixMockServer, RoomContextResponseTemplate, RoomMessagesResponseTemplate,
     },
 };
-use matrix_sdk_base::event_cache::Event;
+use matrix_sdk_base::event_cache::{Event, store::MemoryStore};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{OwnedEventId, OwnedUserId, event_id, room_id, user_id};
 use tokio::sync::broadcast;
@@ -423,10 +427,7 @@ async fn test_ignoring_a_user_removes_their_events_from_an_event_focused_timelin
     // Dexter's events go, in place: no clear and no new `/context` (mocked
     // once), the others stay.
     assert_let_timeout!(Ok(TimelineVectorDiffs { diffs, .. }) = stream.recv());
-    assert!(
-        diffs.iter().all(|diff| matches!(diff, VectorDiff::Remove { .. })),
-        "{diffs:?}"
-    );
+    assert!(diffs.iter().all(|diff| matches!(diff, VectorDiff::Remove { .. })), "{diffs:?}");
     assert_eq!(ids(&focused.events().await.unwrap()), ["$a", "$c"]);
 }
 
@@ -511,6 +512,82 @@ async fn test_a_held_thread_keeps_its_replies_over_a_gap_and_loses_ignored_ones_
     assert_matches!(&diffs[0], VectorDiff::Remove { index: 1 });
     let (events, _) = thread.subscribe().await.unwrap();
     assert_eq!(ids(&events), ["$1", "$5", "$6"]);
+}
+
+#[async_test]
+async fn test_a_thread_loaded_from_the_store_never_shows_an_ignored_user() {
+    let state_store = Arc::new(MemoryStateStore::new());
+    let event_cache_store = MemoryStore::new();
+    let server = MatrixMockServer::new().await;
+    let client_on_the_stores = || {
+        let state_store = state_store.clone();
+        let event_cache_store = event_cache_store.clone();
+        server
+            .client_builder()
+            .on_builder(move |builder| {
+                builder
+                    .with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+                    .store_config(
+                        StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                            holder_name: "one".to_owned(),
+                        })
+                        .state_store(state_store)
+                        .event_cache_store(event_cache_store),
+                    )
+            })
+            .build()
+    };
+    let room_id = room_id!("!held:example.org");
+    let root = event_id!("$root");
+    let ivan = user_id!("@ivan:example.org");
+    let dexter = user_id!("@dexter:example.org");
+    let f = EventFactory::new().room(room_id);
+    let reply = |text: &str, id: &str, sender: &ruma::UserId| {
+        f.text_msg(text)
+            .sender(sender)
+            .in_thread(root, root)
+            .event_id(&OwnedEventId::try_from(id).unwrap())
+            .into_raw_sync()
+    };
+
+    // A run that stores the thread.
+    {
+        let client = client_on_the_stores().await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_bulk(vec![reply("1", "$1", ivan), reply("2", "$2", dexter)]),
+            )
+            .await;
+        let (thread, _drop_handles) =
+            client.event_cache().unwrap().thread(room_id, root).await.unwrap();
+        let (events, mut stream) = thread.subscribe().await.unwrap();
+        if events.len() < 2 {
+            next_thread_diffs(&mut stream).await;
+        }
+        assert_eq!(ids(&thread.subscribe().await.unwrap().0), ["$1", "$2"]);
+    }
+
+    // The next run holds the room, and dexter is ignored before the thread is
+    // opened: its events are only in the store.
+    let client = client_on_the_stores().await;
+    let event_cache = client.event_cache().unwrap();
+    let (room_event_cache, _room_drop_handles) = event_cache.room(room_id).await.unwrap();
+    let _hold = room_event_cache.hold().await.unwrap();
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+
+    let (thread, _drop_handles) = event_cache.thread(room_id, root).await.unwrap();
+    let (events, _stream) = thread.subscribe().await.unwrap();
+    assert_eq!(ids(&events), ["$1"]);
+    // Nor does paging back bring it.
+    let _ = thread.pagination().run_backwards_once(20).await;
+    assert_eq!(ids(&thread.subscribe().await.unwrap().0), ["$1"]);
 }
 
 #[async_test]

@@ -487,3 +487,78 @@ async fn test_a_change_of_the_pinned_events_goes_in_place() {
         .await;
     assert_eq!(wait_for(&["$z", "$a", "$c"], &mut events).await, 0);
 }
+
+/// Changed for Dirac: an ignored user's pinned message is not shown, in place,
+/// and comes back in place once they are no longer ignored; the pin stays.
+#[async_test]
+async fn test_an_ignored_users_pinned_event_is_hidden_in_place() {
+    use eyeball_im::VectorDiff;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let dexter = ruma::user_id!("@dexter:example.org");
+    let f = EventFactory::new().default_room().sender(User::Alice);
+    for (id, ms, sender) in [("$a", 10, None), ("$d", 20, Some(dexter)), ("$c", 30, None)] {
+        let event = f.text_msg(id).event_id(&OwnedEventId::try_from(id).unwrap()).server_ts(ms);
+        let event = match sender {
+            Some(sender) => event.sender(sender),
+            None => event,
+        };
+        server.mock_room_event().match_event_id().ok(event.into_event()).mount().await;
+    }
+    let pinned_ids: Vec<OwnedEventId> =
+        ["$a", "$d", "$c"].iter().map(|id| OwnedEventId::try_from(*id).unwrap()).collect();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default()
+                .add_state_bulk(vec![f.room_pinned_events(pinned_ids).into()]),
+        )
+        .await;
+
+    let event_cache = client.event_cache().unwrap();
+    let (room_event_cache, _room_drop_handles) =
+        event_cache.room(TestRoom::Default.into()).await.unwrap();
+    let _hold = room_event_cache.hold().await.unwrap();
+    let (pinned, _drop_handles) =
+        event_cache.pinned_events(TestRoom::Default.into()).await.unwrap();
+    let (events, mut subscriber) = pinned.subscribe().await.unwrap();
+    let mut events: imbl::Vector<_> = events.into();
+    let ids = |events: &imbl::Vector<matrix_sdk_base::event_cache::Event>| {
+        events.iter().map(|event| event.event_id().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let mut wait_for = async |want: &[&str], events: &mut imbl::Vector<_>| {
+        let mut resets = 0;
+        while ids(events) != want {
+            let up = timeout(subscriber.recv(), Duration::from_secs(5))
+                .await
+                .expect("the pinned events changed")
+                .unwrap();
+            for diff in up.diffs {
+                if matches!(diff, VectorDiff::Clear | VectorDiff::Reset { .. }) {
+                    resets += 1;
+                }
+                diff.apply(events);
+            }
+        }
+        resets
+    };
+    assert_eq!(wait_for(&["$a", "$d", "$c"], &mut events).await, 0);
+
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+    assert_eq!(wait_for(&["$a", "$c"], &mut events).await, 0);
+
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder
+                .add_global_account_data(f.ignored_user_list(Vec::<ruma::OwnedUserId>::new()));
+        })
+        .await;
+    assert_eq!(wait_for(&["$a", "$d", "$c"], &mut events).await, 0);
+}

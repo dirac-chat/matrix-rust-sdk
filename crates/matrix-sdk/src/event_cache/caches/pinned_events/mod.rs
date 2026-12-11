@@ -90,6 +90,12 @@ pub struct PinnedEventsCacheState {
     /// Changed for Dirac: the room, whose client removes the media of the
     /// events deleted here.
     weak_room: WeakRoom,
+
+    /// Changed for Dirac: the events left out because their sender is
+    /// ignored, or because they relate to such an event; they count as
+    /// loaded (`has_exactly_pinned_events`), so that they are not fetched
+    /// again and again.
+    hidden: BTreeSet<OwnedEventId>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -374,6 +380,29 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
         // Empty store updates, since we just reloaded from storage.
         self.state.chunk.store_updates().take();
 
+        // Changed for Dirac: what the store holds of users ignored since it
+        // was written goes before anyone sees it, from the store too.
+        let hidden = hidden_events(
+            &self.state.chunk.events().map(|(_, event)| event).collect::<Vec<_>>(),
+            &ignored_users(&self.state.weak_room),
+            &self.state.room_version_rules,
+        );
+        if !hidden.is_empty() {
+            let positions: Vec<Position> = self
+                .state
+                .chunk
+                .events()
+                .filter(|(_, event)| event.event_id().is_some_and(|id| hidden.contains(id)))
+                .map(|(position, _)| position)
+                .collect();
+            self.state
+                .chunk
+                .remove_events_by_position(positions)
+                .expect("the positions of loaded events are valid");
+            self.propagate_changes().await?;
+            self.state.hidden.extend(hidden);
+        }
+
         // Let observers know about it.
         self.notify_subscribers(EventsOrigin::Cache);
 
@@ -388,6 +417,16 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
         // linked chunk either: otherwise the positions in memory and in
         // the store would diverge.
         new_events.retain(is_valid_event);
+
+        // Changed for Dirac: an ignored user's events are not shown, nor what
+        // relates to them; the pins themselves stay, as room state.
+        let hidden = hidden_events(
+            &new_events.iter().collect::<Vec<_>>(),
+            &ignored_users(&self.state.weak_room),
+            &self.state.room_version_rules,
+        );
+        new_events.retain(|event| event.event_id().is_none_or(|id| !hidden.contains(id)));
+        self.state.hidden = hidden;
 
         let previous_pinned_event_ids = self.state.current_event_ids();
 
@@ -504,8 +543,11 @@ impl PinnedEventsCacheState {
             pinned_event_ids.iter().map(|event_id| &**event_id).collect();
         let event_ids: BTreeSet<&EventId> =
             self.chunk.events().filter_map(|(_position, event)| event.event_id()).collect();
+        // Changed for Dirac: a hidden event counts as loaded.
+        let loaded: BTreeSet<&EventId> =
+            event_ids.iter().copied().chain(self.hidden.iter().map(|id| &**id)).collect();
 
-        if !pinned_event_ids.is_subset(&event_ids) {
+        if !pinned_event_ids.is_subset(&loaded) {
             return false;
         }
 
@@ -570,6 +612,7 @@ impl PinnedEventsCache {
                         update_sender: PinnedEventsCacheUpdateSender::new(),
                         linked_chunk_update_sender,
                         weak_room: weak_room.clone(),
+                        hidden: BTreeSet::new(),
                     })
                 },
             )
@@ -592,6 +635,17 @@ impl PinnedEventsCache {
     /// Get the room ID of this cache.
     pub fn room_id(&self) -> &RoomId {
         &self.inner.room_id
+    }
+
+    /// Changed for Dirac: loads the pinned events again (mostly from the
+    /// caches) and applies them in place, after a change of the ignored
+    /// users: the events of the newly ignored go, those of users no longer
+    /// ignored come back, the others stay.
+    pub(crate) async fn refresh(&self) -> Result<()> {
+        let room = self.inner.state.read().await?.state.weak_room.get();
+        let room = room.ok_or(EventCacheError::ClientDropped)?;
+        let events = Self::reload_pinned_events(room).await?.unwrap_or_default();
+        self.inner.state.write().await?.replace_all_events(events).await
     }
 
     /// Return a reference to the state.
@@ -868,6 +922,42 @@ fn pinned_event_ids_to_load(
     pinned_event_ids: Vec<OwnedEventId>,
 ) -> Vec<OwnedEventId> {
     pinned_event_ids.into_iter().rev().take(max_events_to_load).rev().collect()
+}
+
+/// Changed for Dirac: the users the client ignores.
+fn ignored_users(weak_room: &WeakRoom) -> Vec<OwnedUserId> {
+    weak_room
+        .get()
+        .map(|room| room.client().subscribe_to_ignore_user_list_changes().get())
+        .unwrap_or_default()
+}
+
+/// Changed for Dirac: the IDs of the events of `ignored` users among
+/// `events`, and of those relating to them (edits, reactions, redactions).
+fn hidden_events(
+    events: &[&Event],
+    ignored: &[OwnedUserId],
+    rules: &RoomVersionRules,
+) -> BTreeSet<OwnedEventId> {
+    if ignored.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut hidden: BTreeSet<OwnedEventId> = events
+        .iter()
+        .filter(|event| event.sender().is_some_and(|sender| ignored.contains(&sender)))
+        .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+        .collect();
+    let related: Vec<OwnedEventId> = events
+        .iter()
+        .filter(|event| {
+            extract_relation(event.raw()).is_some_and(|(_, target)| hidden.contains(&target))
+                || extract_redaction_target(event.raw(), &rules.redaction)
+                    .is_some_and(|target| hidden.contains(&target))
+        })
+        .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+        .collect();
+    hidden.extend(related);
+    hidden
 }
 
 fn compare_pinned_items(a: &Event, b: &Event) -> Ordering {

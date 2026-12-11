@@ -236,6 +236,16 @@ impl Caches {
                     )
                     .await?;
 
+                    // Changed for Dirac: an ignored user's replies never
+                    // show. The store can hold some from before they were
+                    // ignored, when this thread was not loaded (and so not
+                    // cleaned, see `EventCacheInner::apply_ignore_list_change`):
+                    // they go from it before anyone sees the thread.
+                    if let Some(room) = room.weak_room().get() {
+                        let ignored = room.client().subscribe_to_ignore_user_list_changes().get();
+                        cache.forget_senders(&ignored).await?;
+                    }
+
                     threads.insert(thread_id.clone(), cache);
 
                     OwnedRwLockWriteGuard::downgrade_map(threads, |threads| {
@@ -968,9 +978,8 @@ mod tests {
         // The journal holds nothing of them: the record of the copies that
         // were not cached still refuses a write that would bring one back,
         // however many deletions without a copy come after.
-        let later: Vec<OwnedEventId> = (0..10_001)
-            .map(|n| OwnedEventId::try_from(format!("$later-{n}")).unwrap())
-            .collect();
+        let later: Vec<OwnedEventId> =
+            (0..10_001).map(|n| OwnedEventId::try_from(format!("$later-{n}")).unwrap()).collect();
         record_deleted_without_copy(&client, room_id, &later).await.unwrap();
         let mut state = caches.room.state().write().await.unwrap();
         for id in [absent, focus_only] {
