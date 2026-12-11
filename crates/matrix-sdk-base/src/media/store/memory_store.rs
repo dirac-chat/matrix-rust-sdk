@@ -27,7 +27,7 @@ use matrix_sdk_common::{
     },
     ring_buffer::RingBuffer,
 };
-use ruma::{MxcUri, OwnedMxcUri, time::SystemTime};
+use ruma::{EventId, MxcUri, OwnedEventId, OwnedMxcUri, OwnedRoomId, RoomId, time::SystemTime};
 
 use super::Result;
 use crate::media::{
@@ -50,6 +50,8 @@ pub struct MemoryMediaStore {
 #[derive(Debug)]
 struct MemoryMediaStoreInner {
     media: RingBuffer<MediaContent>,
+    /// What [`MediaStore::add_media_owner`] noted.
+    owners: Vec<(OwnedMxcUri, OwnedRoomId, Option<OwnedEventId>)>,
     leases: HashMap<String, Lease>,
     media_retention_policy: Option<MediaRetentionPolicy>,
     last_media_cleanup_time: SystemTime,
@@ -87,6 +89,7 @@ impl Default for MemoryMediaStore {
         Self {
             inner: Arc::new(StdRwLock::new(MemoryMediaStoreInner {
                 media: RingBuffer::new(NUMBER_OF_MEDIAS),
+                owners: Vec::new(),
                 leases: Default::default(),
                 media_retention_policy: None,
                 last_media_cleanup_time,
@@ -188,6 +191,7 @@ impl MediaStore for MemoryMediaStore {
         for position in positions.into_iter().rev() {
             inner.media.remove(position);
         }
+        inner.owners.retain(|(owned, _, _)| owned != uri);
 
         Ok(())
     }
@@ -198,7 +202,43 @@ impl MediaStore for MemoryMediaStore {
     }
 
     async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
-        self.inner.write().unwrap().media.retain(|media_content| media_content.ignore_policy);
+        let mut inner = self.inner.write().unwrap();
+        inner.media.retain(|media_content| media_content.ignore_policy);
+        inner.owners.clear();
+        Ok(())
+    }
+
+    async fn add_media_owner(
+        &self,
+        uri: &MxcUri,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error> {
+        let owner = (uri.to_owned(), room_id.to_owned(), event_id.map(ToOwned::to_owned));
+        let mut inner = self.inner.write().unwrap();
+        if !inner.owners.contains(&owner) {
+            inner.owners.push(owner);
+        }
+        Ok(())
+    }
+
+    async fn remove_media_content_owned_by(
+        &self,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error> {
+        let mut inner = self.inner.write().unwrap();
+        let owned_by = |(_, room, event): &(OwnedMxcUri, OwnedRoomId, Option<OwnedEventId>)| {
+            room == room_id && event_id.is_none_or(|event_id| event.as_deref() == Some(event_id))
+        };
+        let uris: Vec<OwnedMxcUri> = inner
+            .owners
+            .iter()
+            .filter(|owner| owned_by(owner))
+            .map(|(uri, _, _)| uri.clone())
+            .collect();
+        inner.owners.retain(|owner| !owned_by(owner));
+        inner.media.retain(|media_content| !uris.contains(&media_content.uri));
         Ok(())
     }
 
@@ -451,6 +491,6 @@ mod tests {
     }
 
     media_store_inner_integration_tests!();
-    media_store_integration_tests!();
+    media_store_integration_tests!(with_media_owners);
     media_store_integration_tests_time!();
 }

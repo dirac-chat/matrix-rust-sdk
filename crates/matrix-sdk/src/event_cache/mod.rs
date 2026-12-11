@@ -671,9 +671,11 @@ impl EventCache {
     /// Changed for Dirac: removes from the media store every media an event
     /// of `room_id` that the caches hold names, in the store or only in
     /// memory (an event-focused cache), as a deletion does
-    /// ([`media::forget_media`]). The media store keeps media by URI alone,
-    /// so a media another room's event names as well goes too; it is
-    /// fetched again when shown.
+    /// ([`media::forget_media`]), and every media noted as fetched for
+    /// anything in the room ([`crate::Media::note_media_owner`]), which
+    /// covers events the caches no longer hold. The media store keeps media
+    /// by URI alone, so a media another room's event names as well goes too;
+    /// it is fetched again when shown.
     pub async fn forget_media_of_room(&self, room_id: &RoomId) -> Result<()> {
         self.inner.forget_media_of_room(room_id).await
     }
@@ -838,6 +840,9 @@ impl EventCacheInner {
             }
         }
         media::forget_media(&client, uris).await;
+        if let Err(error) = client.media().forget_media_of_room(room_id).await {
+            tracing::warn!(%error, "could not remove the media fetched for a room");
+        }
         Ok(())
     }
 

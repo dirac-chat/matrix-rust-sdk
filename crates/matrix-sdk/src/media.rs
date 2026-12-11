@@ -30,7 +30,8 @@ pub use matrix_sdk_base::media::{store::MediaRetentionPolicy, *};
 use matrix_sdk_common::{BoxFuture, SendOutsideWasm, SyncOutsideWasm};
 use mime::Mime;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, TransactionId, UInt,
+    EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedMxcUri, RoomId, TransactionId,
+    UInt,
     api::{
         Metadata,
         client::{authenticated_media, media},
@@ -506,6 +507,80 @@ impl Media {
             store.remove_media_content_for_uri(uri).await?;
         }
         Ok(())
+    }
+
+    /// Changed for Dirac: removes every media noted as fetched for these
+    /// events of `room_id` ([`Self::note_media_owner`]), in every format, for
+    /// good while this client runs: media noted for them later, by a fetch
+    /// that began before or one asked for a copy shown before, are removed
+    /// at once instead.
+    pub async fn forget_media_of_deleted_events(
+        &self,
+        room_id: &RoomId,
+        events: impl IntoIterator<Item = OwnedEventId>,
+    ) -> Result<()> {
+        let events: Vec<OwnedEventId> = events.into_iter().collect();
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.client
+            .inner
+            .deleted_media_events
+            .lock()
+            .unwrap()
+            .extend(events.iter().map(|event_id| (room_id.to_owned(), event_id.clone())));
+        let store = self.client.media_store().lock().await?;
+        for event_id in &events {
+            store.remove_media_content_owned_by(room_id, Some(event_id)).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: removes every media noted as fetched for anything
+    /// in `room_id` ([`Self::note_media_owner`]), in every format: what a
+    /// room that is left or forgotten takes out of the media store.
+    pub async fn forget_media_of_room(&self, room_id: &RoomId) -> Result<()> {
+        let store = self.client.media_store().lock().await?;
+        store.remove_media_content_owned_by(room_id, None).await?;
+        Ok(())
+    }
+
+    /// Changed for Dirac: notes that the media of `source` were fetched for
+    /// the event `event_id` of `room_id`, or for the room itself without
+    /// one, so that the media store removes them when that event is deleted
+    /// or the room is left, whether or not the event is still cached then.
+    /// When the event was deleted already while this client ran, the media
+    /// are removed instead.
+    pub async fn note_media_owner(
+        &self,
+        source: &MediaSource,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<()> {
+        let uri = match source {
+            MediaSource::Plain(uri) => uri,
+            MediaSource::Encrypted(file) => &file.url,
+        };
+        let store = self.client.media_store().lock().await?;
+        if event_id.is_some_and(|event_id| self.is_deleted_event(room_id, event_id)) {
+            self.client.inner.deleted_media.lock().unwrap().insert(uri.clone());
+            store.remove_media_content_for_uri(uri).await?;
+        } else {
+            store.add_media_owner(uri, room_id, event_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: whether the event `event_id` of `room_id` was
+    /// deleted while this client ran ([`Self::forget_media_of_deleted_events`]):
+    /// nothing fetched for it is to be kept or shown again.
+    pub fn is_deleted_event(&self, room_id: &RoomId, event_id: &EventId) -> bool {
+        self.client
+            .inner
+            .deleted_media_events
+            .lock()
+            .unwrap()
+            .contains(&(room_id.to_owned(), event_id.to_owned()))
     }
 
     /// Changed for Dirac: whether these media were removed by

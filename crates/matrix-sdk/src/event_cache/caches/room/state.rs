@@ -50,7 +50,7 @@ use super::{
                 DeduplicationOutcome, filter_duplicate_events,
                 filter_duplicate_events_of_empty_linked_chunk,
             },
-            media::{forget_media_in, forget_media_of_redacted},
+            media::{DeletedMedia, forget_media_in, forget_media_of_redacted},
             persistence::{
                 find_event, find_event_relations, find_event_with_relations,
                 load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
@@ -1082,6 +1082,10 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ) -> Result<Option<Event>, EventCacheError> {
         // Changed for Dirac: a deleted edit leaves the copies that carry it.
         self.drop_edit_from_carriers(target).await?;
+        // Changed for Dirac: the media noted as fetched for it leave the
+        // media store, also when the cache holds no copy of it.
+        let deleted = DeletedMedia { events: [target.to_owned()].into(), ..Default::default() };
+        forget_media_in(&self.state.weak_room, deleted).await;
         let Some((location, mut event)) = self.find_event(target).await? else {
             return Ok(None);
         };

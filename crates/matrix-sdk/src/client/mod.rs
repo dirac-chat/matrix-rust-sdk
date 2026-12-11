@@ -583,6 +583,11 @@ pub(crate) struct ClientInner {
     /// them again.
     pub(crate) deleted_media: StdMutex<BTreeSet<ruma::OwnedMxcUri>>,
 
+    /// Changed for Dirac: the events deleted while this client ran, by room,
+    /// whose media noted later are removed at once
+    /// ([`crate::media::Media::note_media_owner`]).
+    pub(crate) deleted_media_events: StdMutex<BTreeSet<(OwnedRoomId, OwnedEventId)>>,
+
     /// Told of the redactions [`Room::redact`] sends.
     pub(crate) redaction_observer:
         std::sync::RwLock<Option<Arc<dyn crate::room::RedactionObserver>>>,
@@ -685,6 +690,7 @@ impl ClientInner {
             duplicate_key_upload_error_sender: broadcast::channel(1).0,
             media_fetcher: RwLock::new(media_fetcher),
             deleted_media: Default::default(),
+            deleted_media_events: Default::default(),
             redaction_observer: Default::default(),
             #[cfg(feature = "unstable-msc4426")]
             automatic_call_status: StdMutex::new(None),

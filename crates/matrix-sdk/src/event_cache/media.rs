@@ -18,16 +18,62 @@
 //! The media store is keyed by the media's `mxc://` URI alone, and a redacted
 //! copy of an event no longer names its media. So the URIs are read from the
 //! copy the cache held before the deletion was applied to it, and every
-//! format kept of each (the file and its thumbnails) is removed.
+//! format kept of each (the file and its thumbnails) is removed. The media
+//! the store noted as fetched for the deleted event go too
+//! ([`crate::Media::note_media_owner`]), which finds them also when the cache
+//! holds no copy of the event.
 
 use std::collections::BTreeSet;
 
 use matrix_sdk_base::event_cache::Event;
-use ruma::{OwnedMxcUri, events::AnySyncTimelineEvent, serde::Raw};
+use ruma::{OwnedEventId, OwnedMxcUri, events::AnySyncTimelineEvent, serde::Raw};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::{Client, room::WeakRoom};
+use crate::{Client, Room, room::WeakRoom};
+
+/// What deletions take out of the media store.
+#[derive(Debug, Default)]
+pub struct DeletedMedia {
+    /// The media that copies of the deleted events named.
+    pub uris: BTreeSet<OwnedMxcUri>,
+    /// The deleted events, whose media noted as fetched for them go.
+    pub events: BTreeSet<OwnedEventId>,
+}
+
+impl DeletedMedia {
+    /// Whether nothing is to be taken out.
+    pub fn is_empty(&self) -> bool {
+        self.uris.is_empty() && self.events.is_empty()
+    }
+}
+
+/// The events that `events` tell deleted: the target of each redaction, and
+/// each event that comes redacted itself.
+pub(super) fn deleted_events(events: &[Event]) -> BTreeSet<OwnedEventId> {
+    let mut deleted = BTreeSet::new();
+    for event in events {
+        let raw = event.raw();
+        if is_redacted(raw) {
+            deleted.extend(event.event_id().map(ToOwned::to_owned));
+        }
+        if raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.redaction") {
+            // In the content since room version 11, at the top before.
+            let target = raw
+                .get_field::<Value>("content")
+                .ok()
+                .flatten()
+                .and_then(|content| content.get("redacts").cloned())
+                .or_else(|| raw.get_field::<Value>("redacts").ok().flatten());
+            if let Some(Value::String(target)) = target
+                && let Ok(target) = OwnedEventId::try_from(target)
+            {
+                deleted.insert(target);
+            }
+        }
+    }
+    deleted
+}
 
 /// The `mxc://` URIs `event` names as media: `url` and `thumbnail_url`
 /// anywhere in its content, which covers an encrypted file's `file.url`
@@ -73,16 +119,31 @@ pub(super) async fn forget_media_of_redacted(room: &WeakRoom, before: &Event, af
     if is_redacted(before.raw()) || !is_redacted(after.raw()) {
         return;
     }
-    forget_media_in(room, media_uris(before.raw())).await;
+    let deleted = DeletedMedia {
+        uris: media_uris(before.raw()),
+        events: after.event_id().map(ToOwned::to_owned).into_iter().collect(),
+    };
+    forget_media_in(room, deleted).await;
 }
 
-/// [`forget_media`] with the client of `room`, if it still runs.
-pub(super) async fn forget_media_in(room: &WeakRoom, uris: BTreeSet<OwnedMxcUri>) {
-    if uris.is_empty() {
+/// [`forget_deleted`] in `room`, if it still runs.
+pub(super) async fn forget_media_in(room: &WeakRoom, deleted: DeletedMedia) {
+    if deleted.is_empty() {
         return;
     }
     if let Some(room) = room.get() {
-        forget_media(&room.client(), uris).await;
+        forget_deleted(&room, deleted).await;
+    }
+}
+
+/// Removes from the media store what deletions in `room` take out of it,
+/// and keeps a fetch already under way from storing it again. A failure is
+/// logged: the store's own retention removes them later.
+pub(super) async fn forget_deleted(room: &Room, deleted: DeletedMedia) {
+    let media = room.client().media();
+    forget_media(&room.client(), deleted.uris).await;
+    if let Err(error) = media.forget_media_of_deleted_events(room.room_id(), deleted.events).await {
+        warn!(%error, "could not remove the media fetched for a deleted event");
     }
 }
 

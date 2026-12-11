@@ -36,7 +36,7 @@ use matrix_sdk_base::{
     timer,
 };
 use matrix_sdk_store_encryption::StoreCipher;
-use ruma::{MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, time::SystemTime};
+use ruma::{EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, RoomId, time::SystemTime};
 use rusqlite::{OptionalExtension, params_from_iter};
 use tokio::{
     fs,
@@ -64,6 +64,7 @@ mod keys {
 
     // Tables
     pub const MEDIA: &str = "media";
+    pub const MEDIA_OWNER: &str = "media_owner";
 }
 
 /// The database name.
@@ -308,6 +309,15 @@ async fn run_migrations(conn: &SqliteAsyncConn, version: u8) -> Result<()> {
         .await?;
     }
 
+    if version < 3 {
+        debug!("Upgrading database to version 3");
+        conn.with_immediate_transaction(|txn| {
+            txn.execute_batch(include_str!("../migrations/media_store/003_media_owner.sql"))?;
+            txn.set_db_version(3)
+        })
+        .await?;
+    }
+
     Ok(())
 }
 
@@ -423,7 +433,12 @@ impl MediaStore for SqliteMediaStore {
         let uri = self.encode_key(keys::MEDIA, uri);
 
         let conn = self.write().await?;
-        conn.execute("DELETE FROM media WHERE uri = ?", (uri,)).await?;
+        conn.with_immediate_transaction(move |txn| {
+            txn.execute("DELETE FROM media WHERE uri = ?", (&uri,))?;
+            txn.execute("DELETE FROM media_owner WHERE uri = ?", (&uri,))?;
+            Ok::<_, Error>(())
+        })
+        .await?;
 
         Ok(())
     }
@@ -443,7 +458,77 @@ impl MediaStore for SqliteMediaStore {
         let _timer = timer!("method");
 
         let conn = self.write().await?;
-        conn.execute("DELETE FROM media WHERE ignore_policy IS FALSE", ()).await?;
+        conn.with_immediate_transaction(move |txn| {
+            txn.execute("DELETE FROM media WHERE ignore_policy IS FALSE", ())?;
+            txn.execute("DELETE FROM media_owner", ())?;
+            Ok::<_, Error>(())
+        })
+        .await?;
+
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
+    async fn add_media_owner(
+        &self,
+        uri: &MxcUri,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<()> {
+        let _timer = timer!("method");
+
+        let uri = self.encode_key(keys::MEDIA, uri);
+        let room = self.encode_key(keys::MEDIA_OWNER, room_id.as_str());
+        // The room itself is noted as an empty event.
+        let event = self.encode_key(keys::MEDIA_OWNER, event_id.map(EventId::as_str).unwrap_or(""));
+
+        let conn = self.write().await?;
+        conn.execute(
+            "INSERT OR IGNORE INTO media_owner (uri, room, event) VALUES (?, ?, ?)",
+            (uri, room, event),
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
+    async fn remove_media_content_owned_by(
+        &self,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<()> {
+        let _timer = timer!("method");
+
+        let room = self.encode_key(keys::MEDIA_OWNER, room_id.as_str());
+        let event = event_id.map(|event_id| self.encode_key(keys::MEDIA_OWNER, event_id.as_str()));
+
+        let conn = self.write().await?;
+        conn.with_immediate_transaction(move |txn| {
+            match &event {
+                Some(event) => {
+                    txn.execute(
+                        "DELETE FROM media WHERE uri IN \
+                         (SELECT uri FROM media_owner WHERE room = ? AND event = ?)",
+                        (&room, event),
+                    )?;
+                    txn.execute(
+                        "DELETE FROM media_owner WHERE room = ? AND event = ?",
+                        (&room, event),
+                    )?;
+                }
+                None => {
+                    txn.execute(
+                        "DELETE FROM media WHERE uri IN \
+                         (SELECT uri FROM media_owner WHERE room = ?)",
+                        (&room,),
+                    )?;
+                    txn.execute("DELETE FROM media_owner WHERE room = ?", (&room,))?;
+                }
+            }
+            Ok::<_, Error>(())
+        })
+        .await?;
 
         Ok(())
     }
@@ -764,6 +849,14 @@ impl MediaStoreInner for SqliteMediaStore {
                     }
                 }
 
+                // What was noted of media no longer kept goes with them.
+                if removed {
+                    txn.execute(
+                        "DELETE FROM media_owner WHERE uri NOT IN (SELECT uri FROM media)",
+                        (),
+                    )?;
+                }
+
                 txn.set_serialized_kv(keys::LAST_MEDIA_CLEANUP_TIME, current_time)?;
 
                 Ok(removed)
@@ -827,7 +920,7 @@ mod tests {
         Ok(SqliteMediaStore::open(tmpdir_path.to_str().unwrap(), None).await.unwrap())
     }
 
-    media_store_integration_tests!();
+    media_store_integration_tests!(with_media_owners);
     media_store_integration_tests_time!();
     media_store_inner_integration_tests!();
 
@@ -1185,7 +1278,7 @@ mod encrypted_tests {
             .unwrap())
     }
 
-    media_store_integration_tests!();
+    media_store_integration_tests!(with_media_owners);
     media_store_integration_tests_time!();
     media_store_inner_integration_tests!();
 }

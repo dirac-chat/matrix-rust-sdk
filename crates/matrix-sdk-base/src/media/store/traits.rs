@@ -19,7 +19,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use async_trait::async_trait;
 use matrix_sdk_common::{AsyncTraitDeps, cross_process_lock::CrossProcessLockGeneration};
-use ruma::{MxcUri, OwnedMxcUri, time::SystemTime};
+use ruma::{EventId, MxcUri, OwnedMxcUri, RoomId, time::SystemTime};
 
 #[cfg(doc)]
 use crate::media::store::MediaService;
@@ -125,6 +125,28 @@ pub trait MediaStore: AsyncTraitDeps {
     /// marked, with [`IgnoreMediaRetentionPolicy::No`]: the whole cache but
     /// the files the send queue still needs.
     async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error>;
+
+    /// Changed for Dirac: note that the media at `uri` were fetched for the
+    /// event `event_id` of `room_id`, or for the room itself without one, so
+    /// that [`Self::remove_media_content_owned_by`] finds them once that
+    /// event is deleted or the room is left, whether or not the event itself
+    /// is still known then. What is noted goes with the media it names.
+    async fn add_media_owner(
+        &self,
+        uri: &MxcUri,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error>;
+
+    /// Changed for Dirac: remove the content of every media file noted for
+    /// the event `event_id` of `room_id` by [`Self::add_media_owner`], or
+    /// noted for anything in `room_id` without one, in every format, with
+    /// what was noted of them.
+    async fn remove_media_content_owned_by(
+        &self,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error>;
 
     /// Set the `MediaRetentionPolicy` to use for deciding whether to store or
     /// keep media content.
@@ -366,6 +388,23 @@ impl<T: MediaStore> MediaStore for EraseMediaStoreError<T> {
 
     async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
         self.0.remove_unpinned_media_content().await.map_err(Into::into)
+    }
+
+    async fn add_media_owner(
+        &self,
+        uri: &MxcUri,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error> {
+        self.0.add_media_owner(uri, room_id, event_id).await.map_err(Into::into)
+    }
+
+    async fn remove_media_content_owned_by(
+        &self,
+        room_id: &RoomId,
+        event_id: Option<&EventId>,
+    ) -> Result<(), Self::Error> {
+        self.0.remove_media_content_owned_by(room_id, event_id).await.map_err(Into::into)
     }
 
     async fn set_media_retention_policy(

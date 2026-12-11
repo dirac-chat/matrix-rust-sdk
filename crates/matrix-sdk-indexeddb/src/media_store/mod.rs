@@ -45,7 +45,7 @@ use matrix_sdk_base::{
     },
     timer,
 };
-use ruma::{MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, time::SystemTime};
+use ruma::{EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedMxcUri, RoomId, time::SystemTime};
 use tracing::instrument;
 
 use crate::{
@@ -240,6 +240,26 @@ impl MediaStore for IndexeddbMediaStore {
         )?;
         transaction.delete_pinned_media().await?;
         transaction.commit().await.map_err(Into::into)
+    }
+
+    /// Changed for Dirac: nothing is noted in a browser, where the page
+    /// fetches its media itself and never through this store.
+    async fn add_media_owner(
+        &self,
+        _uri: &MxcUri,
+        _room_id: &RoomId,
+        _event_id: Option<&EventId>,
+    ) -> Result<(), IndexeddbMediaStoreError> {
+        Ok(())
+    }
+
+    /// Changed for Dirac: see [`Self::add_media_owner`].
+    async fn remove_media_content_owned_by(
+        &self,
+        _room_id: &RoomId,
+        _event_id: Option<&EventId>,
+    ) -> Result<(), IndexeddbMediaStoreError> {
+        Ok(())
     }
 
     #[instrument(skip_all)]

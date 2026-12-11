@@ -17,9 +17,10 @@
 //! implementations.
 
 use ruma::{
+    event_id,
     events::room::MediaSource,
     media::Method,
-    mxc_uri, owned_mxc_uri,
+    mxc_uri, owned_mxc_uri, room_id,
     time::{Duration, SystemTime},
     uint,
 };
@@ -1090,6 +1091,9 @@ pub trait MediaStoreIntegrationTests {
 
     /// Test removing every media but those that ignore the retention policy.
     async fn test_remove_unpinned_media_content(&self);
+
+    /// Test removing the media noted for an event or a room.
+    async fn test_remove_media_content_owned_by(&self);
 }
 
 impl<Store> MediaStoreIntegrationTests for Store
@@ -1350,6 +1354,96 @@ where
         assert!(self.get_media_content(&queued).await.unwrap().is_some());
     }
 
+    async fn test_remove_media_content_owned_by(&self) {
+        let file = |uri: &str| MediaRequestParameters {
+            source: MediaSource::Plain(ruma::OwnedMxcUri::from(uri)),
+            format: MediaFormat::File,
+        };
+        let thumbnail = |request: &MediaRequestParameters| MediaRequestParameters {
+            source: request.source.clone(),
+            format: MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+                Method::Scale,
+                uint!(16),
+                uint!(16),
+            )),
+        };
+        let uri = |request: &MediaRequestParameters| match &request.source {
+            MediaSource::Plain(uri) => uri.clone(),
+            MediaSource::Encrypted(file) => file.url.clone(),
+        };
+        let room = room_id!("!pictures:example.org");
+        let other_room = room_id!("!elsewhere:example.org");
+        let deleted = file("mxc://example.org/deleted");
+        let deleted_thumbnail = thumbnail(&deleted);
+        let kept = file("mxc://example.org/kept");
+        let of_the_room = file("mxc://example.org/room-avatar");
+        let elsewhere = file("mxc://example.org/elsewhere");
+        let unnoted = file("mxc://example.org/unnoted");
+
+        for request in [&deleted, &deleted_thumbnail, &kept, &of_the_room, &elsewhere, &unnoted] {
+            self.add_media_content(request, b"bytes".to_vec(), IgnoreMediaRetentionPolicy::No)
+                .await
+                .expect("adding media failed");
+        }
+        for (request, room, event) in [
+            (&deleted, room, Some(event_id!("$deleted"))),
+            (&kept, room, Some(event_id!("$kept"))),
+            (&of_the_room, room, None),
+            (&elsewhere, other_room, Some(event_id!("$elsewhere"))),
+        ] {
+            // Noting it twice is the same as once.
+            for _ in 0..2 {
+                self.add_media_owner(&uri(request), room, event).await.expect("noting failed");
+            }
+        }
+        let held = async |request: &MediaRequestParameters| {
+            self.get_media_content(request).await.unwrap().is_some()
+        };
+
+        // A deleted event takes its media, every format, and nothing else.
+        self.remove_media_content_owned_by(room, Some(event_id!("$deleted")))
+            .await
+            .expect("removing the media of an event failed");
+        assert!(!held(&deleted).await);
+        assert!(!held(&deleted_thumbnail).await);
+        for request in [&kept, &of_the_room, &elsewhere, &unnoted] {
+            assert!(held(request).await, "{request:?} went");
+        }
+
+        // What was noted goes with the media it names: kept again later,
+        // they are not taken for an event they were noted for before.
+        self.remove_media_content_for_uri(&uri(&kept)).await.unwrap();
+        self.add_media_content(&kept, b"bytes".to_vec(), IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        self.remove_media_content_owned_by(room, Some(event_id!("$kept"))).await.unwrap();
+        assert!(held(&kept).await, "media were taken for what was noted before they went");
+        self.add_media_owner(&uri(&kept), room, Some(event_id!("$kept"))).await.unwrap();
+
+        // A room left takes every media noted in it, for an event or for the
+        // room itself, and nothing of another room.
+        self.remove_media_content_owned_by(room, None)
+            .await
+            .expect("removing the media of a room failed");
+        assert!(!held(&kept).await);
+        assert!(!held(&of_the_room).await);
+        assert!(held(&elsewhere).await);
+        assert!(held(&unnoted).await);
+
+        // Nothing left to remove is fine.
+        self.remove_media_content_owned_by(room, None).await.unwrap();
+        self.remove_media_content_owned_by(other_room, Some(event_id!("$unknown"))).await.unwrap();
+        assert!(held(&elsewhere).await);
+
+        // An emptied cache forgets what was noted.
+        self.remove_unpinned_media_content().await.unwrap();
+        self.add_media_content(&elsewhere, b"bytes".to_vec(), IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        self.remove_media_content_owned_by(other_room, None).await.unwrap();
+        assert!(held(&elsewhere).await, "what was noted outlived an emptied cache");
+    }
+
     async fn test_media_sizes(&self) {
         let uri = mxc_uri!("mxc://localhost/media");
         let other_uri = mxc_uri!("mxc://localhost/media-other");
@@ -1453,6 +1547,20 @@ where
 #[macro_export]
 macro_rules! media_store_integration_tests {
     () => {
+        $crate::media_store_integration_tests!(@tests {});
+    };
+    // Changed for Dirac: for a store that notes which event or room media
+    // were fetched for.
+    (with_media_owners) => {
+        $crate::media_store_integration_tests!(@tests {
+            #[async_test]
+            async fn test_remove_media_content_owned_by() {
+                let media_store = get_media_store().await.unwrap();
+                media_store.test_remove_media_content_owned_by().await;
+            }
+        });
+    };
+    (@tests { $($extra:tt)* }) => {
         mod media_store_integration_tests {
             use matrix_sdk_test::async_test;
             use $crate::media::store::integration_tests::MediaStoreIntegrationTests;
@@ -1488,6 +1596,8 @@ macro_rules! media_store_integration_tests {
                 let media_store = get_media_store().await.unwrap();
                 media_store.test_remove_unpinned_media_content().await;
             }
+
+            $($extra)*
         }
     };
 }

@@ -26,7 +26,7 @@ use matrix_sdk::{
 use matrix_sdk_base::media::store::IgnoreMediaRetentionPolicy;
 use matrix_sdk_test::{JoinedRoomBuilder, LeftRoomBuilder, async_test};
 use ruma::{
-    OwnedMxcUri, RoomId,
+    OwnedEventId, OwnedMxcUri, RoomId,
     events::{AnySyncTimelineEvent, AnyTimelineEvent, room::MediaSource},
     owned_event_id, room_id,
     serde::Raw,
@@ -362,4 +362,140 @@ async fn test_a_fetch_begun_before_the_deletion_does_not_keep_the_media() {
     let other = &requests("other", false)[0];
     client.media().get_media_content(other, true).await.unwrap();
     assert_eq!(kept(&client, "other", false).await, 1);
+}
+
+/// The client keeps the media of `image(id)`, noted as fetched for that
+/// event of `room_id` (`Some`) or for the room itself (`None`), while its
+/// cache holds no copy of the event.
+async fn keep_noted(client: &Client, room_id: &RoomId, id: &str, sealed: bool, for_event: bool) {
+    keep_media(client, id, sealed).await;
+    let event_id = OwnedEventId::try_from(format!("${id}")).unwrap();
+    for request in requests(id, sealed) {
+        client
+            .media()
+            .note_media_owner(&request.source, room_id, for_event.then_some(&*event_id))
+            .await
+            .unwrap();
+    }
+}
+
+#[async_test]
+async fn test_a_redaction_synced_takes_the_media_noted_for_an_event_the_cache_does_not_hold() {
+    let (server, client, room_id) = setup(&[("cached", false)]).await;
+    keep_noted(&client, room_id, "plain", false, true).await;
+    keep_noted(&client, room_id, "sealed", true, true).await;
+    keep_noted(&client, room_id, "kept", false, true).await;
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(sync_event(redaction(room_id, "plain")))
+                .add_timeline_event(sync_event(redaction(room_id, "sealed"))),
+        )
+        .await;
+
+    wait_gone(&client, "plain", false, "plain").await;
+    wait_gone(&client, "sealed", true, "encrypted").await;
+    assert_eq!(kept(&client, "kept", false).await, 3, "the media of another event are kept");
+}
+
+#[async_test]
+async fn test_a_redacted_event_in_a_page_of_history_takes_the_media_noted_for_it() {
+    let (server, client, room_id) = setup(&[("cached", false)]).await;
+    keep_noted(&client, room_id, "plain", false, true).await;
+    keep_noted(&client, room_id, "sealed", true, true).await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .set_timeline_limited()
+                .set_timeline_prev_batch("before")
+                .add_timeline_event(sync_event(text(room_id, "later"))),
+        )
+        .await;
+    let (room_cache, _drop) = client.event_cache().unwrap().room(room_id).await.unwrap();
+
+    // The page brings the events already deleted, never seen before.
+    server
+        .mock_room_messages()
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            page_event(text(room_id, "between")),
+            page_event(redacted(room_id, "sealed")),
+            page_event(redacted(room_id, "plain")),
+        ]))
+        .mount()
+        .await;
+    for _ in 0..4 {
+        if kept(&client, "plain", false).await + kept(&client, "sealed", true).await == 0 {
+            break;
+        }
+        room_cache.pagination().run_backwards_once(20).await.unwrap();
+    }
+
+    wait_gone(&client, "plain", false, "plain").await;
+    wait_gone(&client, "sealed", true, "encrypted").await;
+}
+
+#[async_test]
+async fn test_a_deletion_learned_elsewhere_takes_the_media_noted_for_its_event() {
+    let (_server, client, room_id) = setup(&[("cached", false)]).await;
+    keep_noted(&client, room_id, "plain", false, true).await;
+    keep_noted(&client, room_id, "sealed", true, true).await;
+
+    client
+        .event_cache()
+        .unwrap()
+        .apply_known_redactions(room_id, &[owned_event_id!("$plain"), owned_event_id!("$sealed")])
+        .await
+        .unwrap();
+
+    wait_gone(&client, "plain", false, "plain").await;
+    wait_gone(&client, "sealed", true, "encrypted").await;
+}
+
+#[async_test]
+async fn test_media_noted_for_an_event_deleted_before_are_not_kept() {
+    let (server, client, room_id) = setup(&[("cached", false)]).await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(sync_event(redaction(room_id, "plain"))),
+        )
+        .await;
+    for _ in 0..100 {
+        if client.media().is_deleted_event(room_id, &owned_event_id!("$plain")) {
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    // A copy shown before the deletion asks for its media afterwards.
+    keep_noted(&client, room_id, "plain", false, true).await;
+
+    assert_eq!(kept(&client, "plain", false).await, 0, "the media of a deleted event are kept");
+}
+
+#[async_test]
+async fn test_leaving_a_room_takes_the_media_noted_in_it() {
+    let (server, client, room_id) = setup(&[("cached", false)]).await;
+    keep_noted(&client, room_id, "plain", false, true).await;
+    keep_noted(&client, room_id, "avatar", false, false).await;
+    let other = room_id!("!other:example.org");
+    fill(&server, &client, other, &[("cached-elsewhere", false)]).await;
+    keep_noted(&client, other, "elsewhere", false, true).await;
+
+    let leave = json!({
+        "type": "m.room.member", "event_id": "$left", "room_id": room_id,
+        "sender": "@example:localhost", "state_key": "@example:localhost",
+        "origin_server_ts": 4_000, "content": { "membership": "leave" },
+    });
+    server
+        .sync_room(&client, LeftRoomBuilder::new(room_id).add_timeline_event(sync_event(leave)))
+        .await;
+
+    wait_gone(&client, "plain", false, "noted for an event").await;
+    wait_gone(&client, "avatar", false, "noted for the room").await;
+    assert_eq!(kept(&client, "elsewhere", false).await, 3, "another room keeps its media");
 }

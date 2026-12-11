@@ -22,7 +22,7 @@ use matrix_sdk_base::{
     event_cache::store::EventCacheStoreLockGuard,
     linked_chunk::{LinkedChunkId, Position},
 };
-use ruma::{OwnedEventId, OwnedMxcUri, UserId};
+use ruma::{OwnedEventId, UserId};
 
 use super::{
     EventCacheError,
@@ -89,8 +89,10 @@ pub async fn filter_duplicate_events(
     let non_empty_all_duplicates = at_least_one_event_not_sent_by_me && all_duplicates;
 
     // Changed for Dirac: a deleted copy that takes the place of one that was
-    // not takes its media out of the media store.
-    let mut media_of_redacted = BTreeSet::new();
+    // not takes its media out of the media store, and so does every event
+    // these tell deleted, with the media noted as fetched for it.
+    let mut media_of_redacted =
+        media::DeletedMedia { events: media::deleted_events(&new_events), ..Default::default() };
     for (event_id, position) in
         in_memory_duplicated_event_ids.iter().chain(&in_store_duplicated_event_ids)
     {
@@ -107,7 +109,7 @@ pub async fn filter_duplicate_events(
             None => store_guard.find_event(linked_chunk_id.room_id(), event_id).await?,
         };
         if let Some(old) = old.filter(|old| !media::is_redacted(old.raw())) {
-            media_of_redacted.extend(media::media_uris(old.raw()));
+            media_of_redacted.uris.extend(media::media_uris(old.raw()));
         }
     }
 
@@ -127,13 +129,15 @@ pub fn filter_duplicate_events_of_empty_linked_chunk(
     mut new_events: Vec<Event>,
 ) -> DeduplicationOutcome {
     retain_valid_and_unique_events(&mut new_events);
+    let media_of_redacted =
+        media::DeletedMedia { events: media::deleted_events(&new_events), ..Default::default() };
 
     DeduplicationOutcome {
         all_events: new_events,
         in_memory_duplicated_event_ids: Vec::new(),
         in_store_duplicated_event_ids: Vec::new(),
         non_empty_all_duplicates: false,
-        media_of_redacted: BTreeSet::new(),
+        media_of_redacted,
     }
 }
 
@@ -211,9 +215,10 @@ pub(super) struct DeduplicationOutcome {
     pub non_empty_all_duplicates: bool,
 
     /// Changed for Dirac: the media named by copies of events that are
-    /// replaced by a deleted copy of the same event. They leave the media
-    /// store ([`media::forget_media`]).
-    pub media_of_redacted: BTreeSet<OwnedMxcUri>,
+    /// replaced by a deleted copy of the same event, and the events the new
+    /// ones tell deleted. They leave the media store
+    /// ([`media::forget_media_in`]).
+    pub media_of_redacted: media::DeletedMedia,
 }
 
 #[cfg(test)]
