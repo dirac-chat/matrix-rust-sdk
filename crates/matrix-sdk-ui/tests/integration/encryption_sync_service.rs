@@ -1,3 +1,5 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+
 use std::{
     collections::{BTreeMap, HashSet},
     pin::pin,
@@ -459,6 +461,8 @@ async fn test_notification_client_does_not_upload_duplicate_one_time_keys() -> a
         .notification_client(CrossProcessLockConfig::multi_process("tests"))
         .await
         .expect("We should be able to build a notification client");
+    // Changed for Dirac: as its `EncryptionSyncService` does.
+    notification_client.encryption().enable_cross_process_store_lock("tests".to_owned()).await?;
 
     let sync_permit = Arc::new(AsyncMutex::new(EncryptionSyncPermit::new_for_testing()));
     let sync_permit_guard = sync_permit.lock_owned().await;
@@ -538,15 +542,21 @@ async fn test_notification_client_does_not_upload_duplicate_one_time_keys() -> a
                     trace!("No duplicate one-time keys found.");
                     uploaded_key_ids.extend(new_key_ids);
 
-                    ResponseTemplate::new(200).set_body_json(json!({
-                        "one_time_key_counts": {
-                            "signed_curve25519": 50
-                        }
-                    }))
+                    // Changed for Dirac: slowly, so that whoever uploads
+                    // meanwhile does so before these are marked as sent.
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "one_time_key_counts": {
+                                "signed_curve25519": 50
+                            }
+                        }))
+                        .set_delay(std::time::Duration::from_millis(500))
                 }
             }
         })
-        .expect(4)
+        // Changed for Dirac: the main sync uploads beside its loop, and one
+        // upload can cover what two of its answers asked for.
+        .expect(2..=4)
         .mount(server.server())
         .await;
 
@@ -595,10 +605,16 @@ async fn test_notification_client_does_not_upload_duplicate_one_time_keys() -> a
 
     info!("The notification client now syncs and tries to upload some one-time keys");
 
+    // Changed for Dirac: with the store's lock, as `run_iterations` has it
+    // while it syncs. The main sync uploads beside its loop, which nothing but
+    // the lock keeps apart from this.
+    let store = notification_client.encryption().spin_lock_store(Some(60000)).await?;
+    assert!(store.is_some());
     notification_client
         .sync_once(Default::default())
         .await
         .expect("The notification client should be able to sync successfully");
+    drop(store);
 
     info!("Back to the main sync");
 
@@ -646,6 +662,9 @@ async fn test_notification_client_does_not_upload_duplicate_one_time_keys() -> a
             }
         },
     };
+
+    // Changed for Dirac: what is sent beside the loop is under way still.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
     assert!(
         !found_duplicate.load(Ordering::SeqCst),

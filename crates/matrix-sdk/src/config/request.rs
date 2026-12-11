@@ -56,6 +56,8 @@ pub struct RequestConfig {
     pub(crate) uncached: bool,
     /// Changed for Dirac: see [`RequestConfig::patient_with_refusals()`].
     pub(crate) refusal_patience: Option<Duration>,
+    /// Changed for Dirac: see [`RequestConfig::renewed_by_caller()`].
+    pub(crate) renewed_by_caller: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -72,6 +74,7 @@ impl Debug for RequestConfig {
             no_replay,
             uncached,
             refusal_patience,
+            renewed_by_caller,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -98,6 +101,10 @@ impl Debug for RequestConfig {
             res.field("uncached", &true);
         }
 
+        if *renewed_by_caller {
+            res.field("renewed_by_caller", &true);
+        }
+
         res.finish()
     }
 }
@@ -115,6 +122,7 @@ impl Default for RequestConfig {
             no_replay: false,
             uncached: false,
             refusal_patience: None,
+            renewed_by_caller: false,
         }
     }
 }
@@ -170,6 +178,17 @@ impl RequestConfig {
     #[must_use]
     pub fn patient_with_refusals(mut self, patience: Duration) -> Self {
         self.refusal_patience = Some(patience);
+        self
+    }
+
+    /// Changed for Dirac: when the connections are renewed
+    /// ([`HttpClient::renew_if_silent`]), the caller sends the request again
+    /// itself, as it wants it then.
+    ///
+    /// [`HttpClient::renew_if_silent`]: crate::HttpClient::renew_if_silent
+    #[must_use]
+    pub(crate) fn renewed_by_caller(mut self) -> Self {
+        self.renewed_by_caller = true;
         self
     }
 

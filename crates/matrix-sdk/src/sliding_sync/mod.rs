@@ -20,7 +20,10 @@ mod builder;
 mod cache;
 mod client;
 mod error;
+mod health;
 mod list;
+#[cfg(feature = "e2e-encryption")]
+mod outgoing;
 #[cfg(target_family = "wasm")]
 mod poll_slot;
 
@@ -42,7 +45,7 @@ use futures_core::stream::Stream;
 use matrix_sdk_base::{MembershipTicket, RequestedRequiredStates};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::executor::JoinHandleExt as _;
-use matrix_sdk_common::{executor::spawn, timer};
+use matrix_sdk_common::{executor::spawn, sleep::sleep, timer};
 #[cfg(feature = "e2e-encryption")]
 use ruma::api::error::{ErrorBody, StandardErrorBody};
 use ruma::{
@@ -53,23 +56,100 @@ use ruma::{
 use tokio::{
     select,
     sync::{
-        Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock, broadcast::Sender, oneshot,
+        Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock,
+        broadcast::{Sender, error::RecvError},
+        oneshot, watch,
     },
 };
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
+#[cfg(feature = "e2e-encryption")]
+use self::outgoing::{Outgoing, Wake};
 #[cfg(target_family = "wasm")]
 pub use self::poll_slot::{
     set_browser_poll_foreground, start_browser_poll_scheduler, stop_browser_poll_scheduler,
 };
-pub use self::{builder::*, client::VersionBuilderError, error::*, list::*};
-use self::{cache::restore_sliding_sync_state, client::SlidingSyncResponseProcessor};
-use crate::{Client, Result, config::RequestConfig};
+pub use self::{
+    builder::*,
+    client::VersionBuilderError,
+    error::*,
+    health::{SyncFailure, SyncHealth, SyncPhase},
+    list::*,
+};
+use self::{
+    cache::restore_sliding_sync_state,
+    client::SlidingSyncResponseProcessor,
+    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN},
+};
+use crate::{
+    Client, HttpError, Result, client::SyncRenewed, config::RequestConfig, error::RetryKind,
+    http_client::refused_for_a_while,
+};
 
 /// Changed for Dirac: how long a sync request the homeserver keeps refusing
 /// for a while is sent again before the sync ends with the refusal
 /// ([`RequestConfig::patient_with_refusals`]).
 const SYNC_REFUSAL_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Changed for Dirac: who sends a sync request, and what that means for it.
+#[derive(Clone)]
+enum Driver {
+    /// [`SlidingSync::sync_once`]: the request is sent again as its
+    /// [`RequestConfig`] says, and the outgoing E2EE requests are sent, and
+    /// waited for, around it.
+    Once,
+    /// A [`SlidingSync::sync`] loop: it plans its requests by its
+    /// [`Health`], and sends them again itself.
+    Loop {
+        /// Whether this request follows an answered one.
+        ongoing: bool,
+        /// Sends the outgoing E2EE requests, when they are sent beside the
+        /// loop ([`SlidingSync::sync_continuously`]).
+        #[cfg(feature = "e2e-encryption")]
+        outgoing: Option<Wake>,
+    },
+}
+
+impl Driver {
+    #[cfg(target_family = "wasm")]
+    fn ongoing(&self) -> bool {
+        matches!(self, Self::Loop { ongoing: true, .. })
+    }
+
+    fn is_loop(&self) -> bool {
+        matches!(self, Self::Loop { .. })
+    }
+
+    /// What sends the outgoing E2EE requests beside the loop, if anything.
+    #[cfg(feature = "e2e-encryption")]
+    fn outgoing(&self) -> Option<&Wake> {
+        match self {
+            Self::Loop { outgoing, .. } => outgoing.as_ref(),
+            Self::Once => None,
+        }
+    }
+}
+
+/// Changed for Dirac: marks a loop's [`Health`] as stopped when the loop
+/// ends, however it does.
+struct Running<'a>(&'a Health);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.stopped();
+    }
+}
+
+/// Changed for Dirac: whether a sync request that failed with `error` is
+/// worth sending again at once: the connection or the homeserver failed,
+/// rather than the request. A refusal that lasts has been waited for
+/// already ([`RequestConfig::patient_with_refusals`]).
+fn worth_sending_again(error: &crate::Error) -> bool {
+    let crate::Error::Http(error) = error else { return false };
+    !matches!(**error, HttpError::RefreshToken(_))
+        && !refused_for_a_while(error)
+        && matches!(error.retry_kind(), RetryKind::NetworkFailure | RetryKind::Transient { .. })
+}
 
 /// The Sliding Sync instance.
 ///
@@ -141,6 +221,9 @@ pub(super) struct SlidingSyncInner {
     /// Internal channel used to pass messages between Sliding Sync and other
     /// types.
     internal_channel: Sender<SlidingSyncInternalMessage>,
+
+    /// Changed for Dirac: what the sync loop waits for, and since when.
+    health: Health,
 }
 
 impl SlidingSync {
@@ -501,8 +584,16 @@ impl SlidingSync {
         Ok(update_summary)
     }
 
+    #[cfg(test)]
     async fn generate_sync_request(
         &self,
+    ) -> Result<(http::Request, RequestConfig, OwnedMutexGuard<SlidingSyncPositionMarkers>)> {
+        self.plan_sync_request(&Driver::Once).await
+    }
+
+    async fn plan_sync_request(
+        &self,
+        driver: &Driver,
     ) -> Result<(http::Request, RequestConfig, OwnedMutexGuard<SlidingSyncPositionMarkers>)> {
         // Collect requests for lists.
         let mut requests_lists = BTreeMap::new();
@@ -603,6 +694,14 @@ impl SlidingSync {
             PollTimeout::Some(timeout) => Some(Duration::from_secs(timeout.into())),
             PollTimeout::Default => Some(self.inner.poll_timeout),
         };
+        // Changed for Dirac: a loop that must know whether the homeserver
+        // answers does not ask it to wait.
+        let timeout = if driver.is_loop() {
+            timeout.map(|poll| self.inner.health.poll(poll))
+        } else {
+            timeout
+        };
+        let first = pos.is_none();
 
         Span::current()
             .record("pos", &pos)
@@ -628,19 +727,34 @@ impl SlidingSync {
                 restored_fields.and_then(|fields| fields.to_device_token);
         }
 
+        // Configure long-polling. We need some time for the long-poll itself,
+        // and extra time for the network delays.
+        let whole = self.inner.poll_timeout + self.inner.network_timeout;
+        let request_config = if driver.is_loop() {
+            // Changed for Dirac: the loop gives a request up as soon as its
+            // answer is overdue, and sends it again itself.
+            let poll = timeout.unwrap_or_default();
+            let margin = if first {
+                // The answer may take the homeserver long to put together.
+                whole.saturating_sub(poll)
+            } else {
+                let margin = if poll.is_zero() { PROOF_MARGIN } else { ANSWER_MARGIN };
+                margin.min(self.inner.network_timeout)
+            };
+            let wait = self.inner.health.sent(poll, margin, first);
+            RequestConfig::default().timeout(wait).retry_limit(1).renewed_by_caller()
+        } else {
+            RequestConfig::default().timeout(whole).retry_limit(3)
+        };
+
         Ok((
             // The request itself.
             request,
-            // Configure long-polling. We need some time for the long-poll
-            // itself, and extra time for the network delays.
-            RequestConfig::default()
-                .timeout(self.inner.poll_timeout + self.inner.network_timeout)
-                .retry_limit(3)
-                // Changed for Dirac: a homeserver that refuses the sync for
-                // a while (overloaded, limiting the rate) is reachable: the
-                // sync goes on asking rather than end, which would tell the
-                // user the connection was lost.
-                .patient_with_refusals(SYNC_REFUSAL_PATIENCE),
+            // Changed for Dirac: a homeserver that refuses the sync for a
+            // while (overloaded, limiting the rate) is reachable: the sync
+            // goes on asking rather than end, which would tell the user the
+            // connection was lost.
+            request_config.patient_with_refusals(SYNC_REFUSAL_PATIENCE),
             position_guard,
         ))
     }
@@ -653,7 +767,7 @@ impl SlidingSync {
         request: http::Request,
         request_config: RequestConfig,
         mut position_guard: OwnedMutexGuard<SlidingSyncPositionMarkers>,
-        _ongoing: bool,
+        driver: &Driver,
         handling: Handling,
     ) -> Result<UpdateSummary> {
         debug!("Sending request");
@@ -663,7 +777,7 @@ impl SlidingSync {
         #[cfg(not(target_family = "wasm"))]
         let request = self.inner.client.send(request).with_request_config(request_config);
         #[cfg(target_family = "wasm")]
-        let request = self.send_browser_sync(request, request_config, _ongoing);
+        let request = self.send_browser_sync(request, request_config, driver.ongoing());
 
         // Send the request and get a response with end-to-end encryption
         // support.
@@ -674,7 +788,12 @@ impl SlidingSync {
 
         #[cfg(feature = "e2e-encryption")]
         let response = {
-            if self.is_e2ee_enabled() {
+            if let Some(outgoing) = driver.outgoing() {
+                // Changed for Dirac: sent beside the loop, which waits for
+                // none of them.
+                outgoing.wake();
+                request.await?
+            } else if self.is_e2ee_enabled() {
                 // Here, we need to run 2 things:
                 //
                 // 1. Send the sliding sync request and get a response,
@@ -742,6 +861,10 @@ impl SlidingSync {
         // That's why we are running the handling of the response in a spawned
         // future that cannot be cancelled by anything.
         let this = self.clone();
+        let driver = driver.clone();
+        if driver.is_loop() {
+            self.inner.health.answered();
+        }
 
         // Changed for Dirac: from here on, what the response brought is told of
         // also when the sync loop is asked to move on meanwhile.
@@ -767,7 +890,14 @@ impl SlidingSync {
             // can be generated and then handled later.
             drop(position_guard);
 
-            // Changed for Dirac: whoever waits for no more than the handling.
+            // Changed for Dirac: told here, where nothing cancels it. A loop
+            // that went on meanwhile, with a request for something else, has
+            // still heard from the homeserver.
+            this.inner.client.inner.sync_beat.notify(usize::MAX);
+            if driver.is_loop() {
+                this.inner.health.handled();
+            }
+            // Whoever waits for no more than the handling.
             let _ = handling.done.send(updates.clone());
 
             // Handling the response can queue new E2EE requests (e.g. SAS
@@ -776,11 +906,14 @@ impl SlidingSync {
             //
             // Fixes https://github.com/element-hq/element-x-ios/issues/2428
             #[cfg(feature = "e2e-encryption")]
-            if this.is_e2ee_enabled() {
+            if let Some(outgoing) = driver.outgoing() {
+                outgoing.wake();
+            } else if this.is_e2ee_enabled() {
                 if let Err(error) = this.inner.client.send_outgoing_requests().await {
                     error!(?error, "Error while sending outgoing E2EE requests");
                 }
-            } else if let Err(error) = this.inner.client.send_outgoing_verification_requests().await
+            } else if let Err(error) =
+                this.inner.client.send_outgoing_verification_requests(false).await
             {
                 // Changed for Dirac: what a verification in a room sends by
                 // itself on the events this connection carries would otherwise
@@ -831,22 +964,28 @@ impl SlidingSync {
     #[doc(hidden)]
     #[instrument(skip_all, fields(conn_id = self.inner.id, pos, timeout))]
     pub async fn sync_once(&self) -> Result<UpdateSummary> {
-        self.sync_iteration(false, Handling::new().0).await
+        self.sync_iteration(Driver::Once, Handling::new().0).await
     }
 
-    async fn sync_iteration(&self, ongoing: bool, handling: Handling) -> Result<UpdateSummary> {
-        let (request, request_config, position_guard) = self.generate_sync_request().await?;
-        let ongoing = ongoing && request.pos.is_some();
+    /// Changed for Dirac: how the sync loop ([`Self::sync`]) fares: what it
+    /// waits for, and whether that is overdue.
+    pub fn health(&self) -> SyncHealth {
+        self.inner.health.get()
+    }
 
-        // Send the request.
-        let summaries = self
-            .send_sync_request(request, request_config, position_guard, ongoing, handling)
-            .await?;
+    async fn sync_iteration(
+        &self,
+        mut driver: Driver,
+        handling: Handling,
+    ) -> Result<UpdateSummary> {
+        let (request, request_config, position_guard) = self.plan_sync_request(&driver).await?;
+        if let Driver::Loop { ongoing, .. } = &mut driver {
+            *ongoing &= request.pos.is_some();
+        }
 
-        // Notify a new sync was received.
-        self.inner.client.inner.sync_beat.notify(usize::MAX);
-
-        Ok(summaries)
+        // Send the request. The sync beat is told where its answer is
+        // handled.
+        self.send_sync_request(request, request_config, position_guard, &driver, handling).await
     }
 
     /// Changed for Dirac: reserve browser connections for interactive work
@@ -864,6 +1003,7 @@ impl SlidingSync {
         match poll_slot::browser_poll_plan(&origin, timeout, ongoing).as_str() {
             "immediate" => request.timeout = Some(Duration::ZERO),
             "limited" => loop {
+                self.inner.health.queued();
                 let slot = poll_slot::PollSlot::acquire(&origin).await.ok_or_else(|| {
                     crate::HttpError::Transport("the browser poll scheduler stopped".to_owned())
                 })?;
@@ -871,6 +1011,9 @@ impl SlidingSync {
                 if slot.background {
                     next.timeout = Some(Duration::from_secs(5));
                 }
+                let poll = next.timeout.unwrap_or_default();
+                let wait = self.inner.health.sent(poll, ANSWER_MARGIN, false);
+                let request_config = request_config.timeout(wait);
                 select! {
                     biased;
                     response = client.send(next).with_request_config(request_config) => {
@@ -898,13 +1041,49 @@ impl SlidingSync {
     #[allow(unknown_lints, clippy::let_with_type_underscore)] // triggered by instrument macro
     #[instrument(name = "sync_stream", skip_all, fields(conn_id = self.inner.id, with_e2ee = self.is_e2ee_enabled()))]
     pub fn sync(&self) -> impl Stream<Item = Result<UpdateSummary, crate::Error>> + '_ {
+        self.sync_loop(false)
+    }
+
+    /// Changed for Dirac: [`Self::sync`] for a loop that runs for as long as
+    /// the app does: what the end-to-end encryption has to send goes out
+    /// beside it, and nothing of that (a key query that gets no answer, an
+    /// upload the homeserver refuses for minutes) keeps the next sync, or an
+    /// answer already here, waiting. A loop run for a few answers only should
+    /// use [`Self::sync`], which sends all of it before the next answer is
+    /// given.
+    pub fn sync_continuously(
+        &self,
+    ) -> impl Stream<Item = Result<UpdateSummary, crate::Error>> + '_ {
+        self.sync_loop(true)
+    }
+
+    fn sync_loop(
+        &self,
+        continuous: bool,
+    ) -> impl Stream<Item = Result<UpdateSummary, crate::Error>> + '_ {
         debug!("Starting sync stream");
 
         let mut internal_channel_receiver = self.inner.internal_channel.subscribe();
+        let mut renewed = self.inner.client.inner.sync_renewed.subscribe();
+        let mut connections = self.inner.client.inner.http_client.renewals();
 
         stream! {
+            let _running = Running(&self.inner.health);
+            #[cfg(feature = "e2e-encryption")]
+            let outgoing =
+                continuous.then(|| Outgoing::start(&self.inner.client, self.is_e2ee_enabled()));
+            #[cfg(not(feature = "e2e-encryption"))]
+            let _ = continuous;
+
             let mut ongoing = false;
+            // How long the next request waits after a failed one.
+            let mut wait = Duration::ZERO;
             loop {
+                let driver = Driver::Loop {
+                    ongoing,
+                    #[cfg(feature = "e2e-encryption")]
+                    outgoing: outgoing.as_ref().map(Outgoing::waker),
+                };
                 debug!("Sync stream is running");
 
                 // Changed for Dirac: a request that is to be sent again is
@@ -920,9 +1099,17 @@ impl SlidingSync {
                 // still tell of the response.
                 let mut move_on = false;
                 let mut may_tell = true;
+                let mut left = false;
 
                 let update_summary = {
-                    let mut iteration = pin!(self.sync_iteration(ongoing, handling));
+                    let mut iteration = pin!(async {
+                        if !wait.is_zero() {
+                            sleep(wait).await;
+                        }
+                        self.sync_iteration(driver, handling).await
+                    });
+                    let mut left_connection =
+                        pin!(self.left_connection(&mut renewed, &mut connections));
 
                     loop {
                         select! {
@@ -934,8 +1121,14 @@ impl SlidingSync {
                                 debug!(?internal_message, "Sync stream has received an internal message");
 
                                 match internal_message {
-                                    Err(_) | Ok(SyncLoopStop) => break None,
-                                    Ok(SyncLoopSkipOverCurrentIteration) => move_on = true,
+                                    Err(RecvError::Closed) | Ok(SyncLoopStop) => break None,
+                                    // Changed for Dirac: so many changes of
+                                    // what is asked for that the oldest are
+                                    // gone; the next request carries all of
+                                    // them. It does not end the loop.
+                                    Err(RecvError::Lagged(_)) | Ok(SyncLoopSkipOverCurrentIteration) => {
+                                        move_on = true;
+                                    }
                                 }
                             }
 
@@ -946,12 +1139,21 @@ impl SlidingSync {
                                 move_on = true;
                             }
 
+                            // Changed for Dirac: the connection is to be left;
+                            // the request under way is sent again over a new
+                            // one, and answered at once.
+                            () = &mut left_connection, if !left => {
+                                debug!("Sync stream: the connection was left, sending again");
+                                self.inner.health.prove();
+                                left = true;
+                                move_on = true;
+                            }
+
                             // Only the handling is waited for, not what is sent
                             // after it.
                             updates = &mut handled, if move_on && may_tell => {
                                 match updates {
                                     Ok(updates) => {
-                                        self.inner.client.inner.sync_beat.notify(usize::MAX);
                                         break Some(Some(Ok(updates)));
                                     }
                                     // It failed: the iteration says how.
@@ -975,10 +1177,14 @@ impl SlidingSync {
                     // Nothing was received: send the request again.
                     Some(None) => {
                         ongoing = false;
+                        if left {
+                            wait = Duration::ZERO;
+                        }
                         continue;
                     }
 
                     Some(Some(update_summary)) => {
+                        wait = Duration::ZERO;
                         match update_summary {
                             Ok(updates) => {
                                 ongoing = !move_on;
@@ -1005,6 +1211,23 @@ impl SlidingSync {
                                     }
                                 }
 
+                                // Changed for Dirac: a request that got no answer,
+                                // or whose connection failed, is sent again.
+                                let failure = SyncFailure::of(&error);
+                                let again = worth_sending_again(&error);
+                                let next = self.inner.health.failed(failure, again);
+                                if failure == SyncFailure::NoAnswer {
+                                    // What the other loop waits for on the same
+                                    // connection will not come either.
+                                    self.inner.client.renew_sync_after_silence();
+                                }
+                                if let AfterFailure::Again(after) = next {
+                                    warn!(?error, ?after, "A sync request failed, sending it again");
+                                    ongoing = false;
+                                    wait = after;
+                                    continue;
+                                }
+
                                 yield Err(error);
 
                                 // Terminates the loop, and terminates the stream.
@@ -1016,6 +1239,36 @@ impl SlidingSync {
             }
 
             debug!("Sync stream has exited.");
+        }
+    }
+
+    /// Changed for Dirac: resolves when the request under way must be sent
+    /// again over a new connection. After another request's silence, not when
+    /// the one under way already asks for an answer at once: cutting it short
+    /// again and again would keep a slow homeserver from ever answering.
+    async fn left_connection(
+        &self,
+        renewed: &mut watch::Receiver<SyncRenewed>,
+        connections: &mut watch::Receiver<u64>,
+    ) {
+        // What came before this is in the request, which is sent after it.
+        let asked = renewed.borrow_and_update().asked;
+        connections.mark_unchanged();
+        let health = &self.inner.health;
+        loop {
+            let changed = select! {
+                biased;
+                changed = renewed.changed() => changed,
+                // Renewed for another request, a push's for one.
+                changed = connections.changed() => changed,
+            };
+            if changed.is_err() {
+                // The client is gone, and this loop with it.
+                std::future::pending::<()>().await;
+            }
+            if renewed.borrow_and_update().asked != asked || !health.proving() {
+                return;
+            }
         }
     }
 
@@ -3509,6 +3762,53 @@ mod tests {
 
         // The sync beat listener should be notified shortly after
         assert!(sync_beat_listener.wait_timeout(Duration::from_secs(1)).is_some());
+        Ok(())
+    }
+
+    // Changed for Dirac: key requests that get no answer hold up neither the
+    // answer already here nor the next request.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_continuous_sync_waits_for_no_key_request() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        // The first thing a new device sends is its keys.
+        Mock::given(wiremock::matchers::path_regex("/keys/"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "pos": "0",
+                "lists": {},
+                "rooms": {}
+            })))
+            .mount(&server)
+            .await;
+
+        let sliding_sync = client
+            .sliding_sync("test")?
+            .with_to_device_extension(
+                assign!(http::request::ToDevice::default(), { enabled: true }),
+            )
+            .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true }))
+            .build()
+            .await?;
+
+        let mut sync = Box::pin(sliding_sync.sync_continuously());
+        for _ in 0..3 {
+            let answer = tokio::time::timeout(Duration::from_secs(20), sync.next()).await;
+            assert_matches!(answer, Ok(Some(Ok(_))), "the sync goes on");
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.iter().any(|request| request.url.path().contains("/keys/")),
+            "a key request is under way"
+        );
+        assert!(sliding_sync.health().answered.is_some());
+        drop(sync);
+        assert_eq!(sliding_sync.health().phase, super::SyncPhase::Stopped);
         Ok(())
     }
 

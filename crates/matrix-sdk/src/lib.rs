@@ -23,9 +23,9 @@
 pub use async_trait::async_trait;
 pub use bytes;
 // Changed for Dirac: `Refusals`.
-pub use http_client::{HttpClient, Refusals};
 #[cfg(not(target_family = "wasm"))]
 pub use http_client::HttpSettings;
+pub use http_client::{HttpClient, Refusals};
 pub use matrix_sdk_base::{
     CallIntentConsensus, ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent,
     DraftThumbnail, EncryptionState, PredecessorRoom, QueueWedgeError, Room as BaseRoom,
@@ -111,7 +111,8 @@ pub use room::Room;
 pub use ruma::{IdParseError, OwnedServerName, ServerName};
 pub use sliding_sync::{
     SlidingSync, SlidingSyncBuilder, SlidingSyncList, SlidingSyncListBuilder,
-    SlidingSyncListLoadingState, SlidingSyncMode, UpdateSummary,
+    SlidingSyncListLoadingState, SlidingSyncMode, SyncFailure, SyncHealth, SyncPhase,
+    UpdateSummary,
 };
 
 #[cfg(feature = "uniffi")]

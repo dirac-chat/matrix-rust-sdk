@@ -1320,21 +1320,36 @@ impl Client {
         &self,
         users: impl Iterator<Item = &UserId>,
     ) -> Result<()> {
+        self.claim_one_time_keys_if_missing(users).await.map(drop)
+    }
+
+    /// Changed for Dirac: [`Self::claim_one_time_keys`] for the sessions that
+    /// must be made anew, without being asked for a user's; whether any were
+    /// claimed.
+    pub(crate) async fn claim_missing_one_time_keys(&self) -> Result<bool> {
+        self.claim_one_time_keys_if_missing(iter::empty()).await
+    }
+
+    async fn claim_one_time_keys_if_missing(
+        &self,
+        users: impl Iterator<Item = &UserId>,
+    ) -> Result<bool> {
         let _lock = self.locks().key_claim_lock.lock().await;
 
-        if let Some((request_id, request)) = self
+        // Changed for Dirac: the machine is not held while the request is
+        // under way.
+        let missing = self
             .olm_machine()
             .await
             .as_ref()
             .ok_or(Error::NoOlmMachine)?
             .get_missing_sessions(users)
-            .await?
-        {
-            let response = self.send(request).await?;
-            self.mark_request_as_sent(&request_id, &response).await?;
-        }
+            .await?;
+        let Some((request_id, request)) = missing else { return Ok(false) };
+        let response = self.send(request).await?;
+        self.mark_request_as_sent(&request_id, &response).await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Upload the E2E encryption keys.
@@ -1515,8 +1530,14 @@ impl Client {
     /// room messages, and the signatures of what it verified. A room message
     /// is sent with its transaction ID and a signature can be uploaded twice,
     /// so a second sender of the same request does no harm.
+    ///
+    /// With `to_device`, also what a verification between devices sends; for
+    /// the sender beside the connection with the E2EE extension only.
+    ///
+    /// Every request is tried, in the order they were made; the first failure
+    /// is given back.
     #[instrument(skip_all)]
-    pub(crate) async fn send_outgoing_verification_requests(&self) -> Result<()> {
+    pub(crate) async fn send_outgoing_verification_requests(&self, to_device: bool) -> Result<()> {
         use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
 
         // Only the verification queue: building the general list would also
@@ -1529,36 +1550,56 @@ impl Client {
             .as_ref()
             .ok_or(Error::NoOlmMachine)?
             .outgoing_verification_requests();
+        let mut sent = Ok(());
         for request in requests {
-            if matches!(
-                request.request(),
-                AnyOutgoingRequest::RoomMessage(_) | AnyOutgoingRequest::SignatureUpload(_)
-            ) {
-                self.send_outgoing_request(request).await?;
+            if to_device
+                || matches!(
+                    request.request(),
+                    AnyOutgoingRequest::RoomMessage(_) | AnyOutgoingRequest::SignatureUpload(_)
+                )
+            {
+                sent = sent.and(self.send_outgoing_request(request).await);
             }
         }
-        Ok(())
+        sent
+    }
+
+    /// Changed for Dirac: [`Self::send_outgoing_requests`] without what has a
+    /// sender of its own beside a sync loop: the claim of missing one-time
+    /// keys ([`Self::claim_missing_one_time_keys`]) and what verifications
+    /// send ([`Self::send_outgoing_verification_requests`]).
+    #[instrument(skip_all)]
+    pub(crate) async fn send_outgoing_key_requests(&self) -> Result<()> {
+        self.send_general_outgoing_requests(false).await
     }
 
     #[instrument(skip_all)]
     pub(crate) async fn send_outgoing_requests(&self) -> Result<()> {
-        const MAX_CONCURRENT_REQUESTS: usize = 20;
-
         // This is needed because sometimes we need to automatically claim some
         // one-time keys to unwedge an existing Olm session.
         if let Err(e) = self.claim_one_time_keys(iter::empty()).await {
             warn!("Error while claiming one-time keys {:?}", e);
         }
 
-        let outgoing_requests = stream::iter(
-            self.olm_machine()
-                .await
-                .as_ref()
-                .ok_or(Error::NoOlmMachine)?
-                .outgoing_requests()
-                .await?,
-        )
-        .map(|r| self.send_outgoing_request(r));
+        self.send_general_outgoing_requests(true).await
+    }
+
+    async fn send_general_outgoing_requests(&self, verifications: bool) -> Result<()> {
+        const MAX_CONCURRENT_REQUESTS: usize = 20;
+
+        let outgoing = {
+            let machine = self.olm_machine().await;
+            let machine = machine.as_ref().ok_or(Error::NoOlmMachine)?;
+            let mut outgoing = machine.outgoing_requests().await?;
+            if !verifications {
+                let others = machine.outgoing_verification_requests();
+                outgoing.retain(|request| {
+                    !others.iter().any(|other| other.request_id() == request.request_id())
+                });
+            }
+            outgoing
+        };
+        let outgoing_requests = stream::iter(outgoing).map(|r| self.send_outgoing_request(r));
 
         let requests = outgoing_requests.buffer_unordered(MAX_CONCURRENT_REQUESTS);
 
@@ -2298,7 +2339,7 @@ impl Encryption {
         // cache does not wait for the homeserver to read its other events.
         let client = self.client.clone();
         spawn(async move {
-            if let Err(error) = client.send_outgoing_verification_requests().await {
+            if let Err(error) = client.send_outgoing_verification_requests(false).await {
                 warn!(?error, "Couldn't send what a verification answers to an event read late");
             }
         });

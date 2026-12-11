@@ -323,7 +323,7 @@ impl RoomListService {
     pub fn sync(&self) -> impl Stream<Item = Result<(), Error>> + '_ {
         // Listen for a stop from now on, not from the first poll: a stop asked
         // for in between would otherwise be lost.
-        let sync = self.sliding_sync.sync();
+        let sync = self.sliding_sync.sync_continuously();
 
         stream! {
             let mut sync = pin!(sync);
@@ -603,8 +603,8 @@ impl RoomListService {
         }
     }
 
-    #[cfg(test)]
-    pub fn sliding_sync(&self) -> &SlidingSync {
+    /// The sliding sync behind this service.
+    pub(crate) fn sliding_sync(&self) -> &SlidingSync {
         &self.sliding_sync
     }
 }

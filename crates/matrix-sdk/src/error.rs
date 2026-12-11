@@ -115,6 +115,10 @@ pub enum HttpError {
     Cached(Arc<HttpError>),
 }
 
+/// Changed for Dirac: what [`HttpError::Transport`] says of a request that got
+/// no answer in time ([`HttpError::is_unanswered`]).
+pub(crate) const REQUEST_TIMED_OUT: &str = "the request timed out";
+
 #[rustfmt::skip] // stop rustfmt breaking the `<code>` in docs across multiple lines
 impl HttpError {
     /// If `self` is
@@ -199,6 +203,16 @@ impl HttpError {
             }
 
             _ => RetryKind::Permanent,
+        }
+    }
+
+    /// Changed for Dirac: whether the request ended because no answer came in
+    /// time, rather than with an answer or a failure of the connection.
+    pub fn is_unanswered(&self) -> bool {
+        match self {
+            HttpError::Reqwest(error) => error.is_timeout(),
+            HttpError::Transport(error) => error == REQUEST_TIMED_OUT,
+            _ => false,
         }
     }
 

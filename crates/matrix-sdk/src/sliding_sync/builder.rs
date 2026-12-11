@@ -281,7 +281,7 @@ impl SlidingSyncBuilder {
             return Err(crate::error::Error::SlidingSync(Box::new(Error::VersionIsMissing)));
         }
 
-        let (internal_channel_sender, _internal_channel_receiver) = channel(8);
+        let (internal_channel_sender, _internal_channel_receiver) = channel(64);
 
         let mut lists = BTreeMap::new();
 
@@ -336,6 +336,7 @@ impl SlidingSyncBuilder {
 
             poll_timeout: self.poll_timeout,
             network_timeout: self.network_timeout,
+            health: super::health::Health::new(),
         }))
     }
 }

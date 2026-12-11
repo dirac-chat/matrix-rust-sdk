@@ -211,6 +211,7 @@ impl HttpClient {
                 // sent again over the one that replaces it, where it can be.
                 let (send_progress, guard) = (send_progress, guard);
                 let again = guard.is_none()
+                    && !config.renewed_by_caller
                     && super::sent_again_when_renewed(request.method(), request.uri().path());
                 let response = loop {
                     let mut renewals = self.connections.renewals.subscribe();

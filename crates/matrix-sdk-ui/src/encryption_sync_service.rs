@@ -35,7 +35,7 @@ use std::{
 use async_stream::stream;
 use futures_core::stream::Stream;
 use futures_util::StreamExt;
-use matrix_sdk::{Client, LEASE_DURATION_MS, SlidingSync, sleep::sleep};
+use matrix_sdk::{Client, LEASE_DURATION_MS, SlidingSync, SyncHealth, sleep::sleep};
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use ruma::{api::client::sync::sync_events::msc4186 as http, assign};
 use tokio::sync::OwnedMutexGuard;
@@ -234,7 +234,11 @@ impl EncryptionSyncService {
     ) -> impl Stream<Item = Result<(), Error>> + '_ {
         // Listen for a stop from now on, not from the first poll: a stop asked
         // for in between would otherwise be lost.
-        let sync = self.sliding_sync.sync();
+        //
+        // Changed for Dirac: nothing the encryption sends (a key query, a
+        // claim, an upload) may keep this loop waiting: the room keys and
+        // verification requests it receives would be late by as much.
+        let sync = self.sliding_sync.sync_continuously();
 
         stream!({
             // Move the permit into the stream, so that it's held for as long as
@@ -305,6 +309,11 @@ impl EncryptionSyncService {
         self.sliding_sync.stop_sync().map_err(Error::SlidingSync)?;
 
         Ok(())
+    }
+
+    /// Changed for Dirac: how this sync fares.
+    pub(crate) fn health(&self) -> SyncHealth {
+        self.sliding_sync.health()
     }
 
     pub(crate) async fn expire_sync_session(&self) {

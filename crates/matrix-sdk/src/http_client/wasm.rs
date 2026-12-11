@@ -141,7 +141,7 @@ impl HttpClient {
         let response = match timeout {
             Some(limit) => matrix_sdk_common::timeout::timeout(send, limit)
                 .await
-                .map_err(|_| HttpError::Transport("the request timed out".to_owned()))??,
+                .map_err(|_| HttpError::Transport(crate::error::REQUEST_TIMED_OUT.to_owned()))??,
             None => send.await?,
         };
 

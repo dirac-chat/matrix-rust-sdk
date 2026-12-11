@@ -40,7 +40,7 @@ use futures_util::{
     future::{Either, select},
 };
 use matrix_sdk::{
-    Client,
+    Client, SyncHealth,
     config::RequestConfig,
     executor::{JoinHandle, spawn},
     sleep::sleep,
@@ -60,7 +60,14 @@ use crate::{
     },
 };
 
-const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_secs(1);
+const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_millis(500);
+
+/// Changed for Dirac: the longest wait between two checks; it doubles from
+/// [`OFFLINE_MODE_SLEEP_TIME`].
+const OFFLINE_MODE_SLEEP_MAX: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: how long every other check waits for its answer.
+const OFFLINE_MODE_SHORT_CHECK: Duration = Duration::from_secs(10);
 
 /// Changed for Dirac: how many server errors in a row the encryption sync may
 /// meet at one position before it leaves that position for a new one.
@@ -276,7 +283,9 @@ impl SyncTaskSupervisor {
 
         let wait_for_termination_report = Self::supervisor_report(receiver);
 
-        let wait_to_be_online = async move {
+        let wait_to_be_online = || async {
+            let mut patient = false;
+            let mut wait = OFFLINE_MODE_SLEEP_TIME;
             loop {
                 // Encountering network failures when sending a request which
                 // has with no retry limit set in the `RequestConfig` are
@@ -295,7 +304,17 @@ impl SyncTaskSupervisor {
                 // cannot be reached: the syncs would be started again and fail
                 // at once, again and again, ever further apart, and would
                 // start long after the server is back.
-                let request_config = RequestConfig::default().retry_limit(5).skip_auth().uncached();
+                //
+                // Changed for Dirac: an answer that does not come is waited
+                // for a short while first, and over new connections after
+                // that: a request sent into a connection that died would
+                // otherwise keep the syncs off for half a minute after the
+                // homeserver can be reached again. Every other time it gets
+                // as long as any request, for a homeserver that needs it.
+                let config = RequestConfig::default().retry_limit(1).skip_auth().uncached();
+                let request_config =
+                    if patient { config } else { config.timeout(OFFLINE_MODE_SHORT_CHECK) };
+                patient = !patient;
 
                 // We're in an infinite loop, but our request sending already
                 // has an exponential backoff set up. This will kick in for any
@@ -308,13 +327,29 @@ impl SyncTaskSupervisor {
                 // in the Error case.
                 match client.fetch_server_versions(Some(request_config)).await {
                     Ok(_) => break,
-                    Err(_) => sleep(OFFLINE_MODE_SLEEP_TIME).await,
+                    Err(error) => {
+                        if error.is_unanswered() {
+                            client.http_client().renew_connections();
+                        }
+                        sleep(wait).await;
+                        wait = (wait * 2).min(OFFLINE_MODE_SLEEP_MAX);
+                    }
                 }
             }
         };
 
         let wait_for_termination_report = pin!(wait_for_termination_report);
-        let wait_to_be_online = pin!(wait_to_be_online);
+        // Changed for Dirac: asked again at once, over new connections, when
+        // the caller knows that something changed (`Client::renew_sync`).
+        let wait_to_be_online = pin!(async {
+            loop {
+                let renewal = pin!(client.next_sync_renewal());
+                match select(pin!(wait_to_be_online()), renewal).await {
+                    Either::Left(_) => break,
+                    Either::Right(_) => {}
+                }
+            }
+        });
 
         let maybe_termination_report = select(wait_for_termination_report, wait_to_be_online).await;
 
@@ -356,6 +391,7 @@ impl SyncTaskSupervisor {
     /// until a termination report from the supervisor, which it returns.
     async fn wait_before_restart(
         delay: Duration,
+        client: &Client,
         receiver: &mut Receiver<TerminationReport>,
     ) -> Option<TerminationReport> {
         if delay.is_zero() {
@@ -365,7 +401,9 @@ impl SyncTaskSupervisor {
         info!(?delay, "Waiting before the syncs are restarted");
 
         let report = pin!(Self::supervisor_report(receiver));
-        let wait = pin!(sleep(delay));
+        // Changed for Dirac: not waited for once the caller knows that
+        // something changed (`Client::renew_sync`).
+        let wait = select(Box::pin(sleep(delay)), Box::pin(client.next_sync_renewal()));
 
         match select(report, wait).await {
             Either::Left((report, _)) => Some(report),
@@ -418,7 +456,7 @@ impl SyncTaskSupervisor {
 
                 sync_permit_guard = MaybeAcquiredPermit::Unacquired(encryption_sync_permit.clone());
 
-                let report = if let Some(report) = receiver.recv().await {
+                let mut report = if let Some(report) = receiver.recv().await {
                     report
                 } else {
                     info!("internal channel has been closed?");
@@ -426,6 +464,17 @@ impl SyncTaskSupervisor {
                     // scenario that our receiver died.
                     TerminationReport::supervisor_error()
                 };
+
+                // Changed for Dirac: a sync that ended by itself is started
+                // again like one that failed. Nothing else would: the state
+                // it leads to otherwise looks like one the caller asked for.
+                if offline_mode
+                    && report.error.is_none()
+                    && !matches!(report.origin, TerminationOrigin::Supervisor)
+                {
+                    warn!(?report, "A sync ended by itself, starting it again");
+                    report.error = Some(Error::Ended);
+                }
 
                 // If one service failed, make sure to request stopping the
                 // other one.
@@ -490,6 +539,7 @@ impl SyncTaskSupervisor {
 
                         let stopped = match Self::wait_before_restart(
                             restarts.delay(),
+                            client,
                             &mut receiver,
                         )
                         .await
@@ -578,6 +628,7 @@ impl SyncTaskSupervisor {
         listening: oneshot::Sender<()>,
         progress: Arc<AtomicBool>,
     ) {
+        let mut unreported = Unreported::new(&sender, TerminationOrigin::EncryptionSync);
         let encryption_sync_stream = encryption_sync.sync(sync_permit_guard);
         let _ = listening.send(());
         let mut encryption_sync_stream = pin!(encryption_sync_stream);
@@ -606,6 +657,7 @@ impl SyncTaskSupervisor {
                 }
             }
         };
+        unreported.reported();
 
         if let Err(err) = sender.send(termination_report).await {
             error!("Error while sending termination report: {err:#}");
@@ -618,6 +670,7 @@ impl SyncTaskSupervisor {
         listening: oneshot::Sender<()>,
         progress: Arc<AtomicBool>,
     ) {
+        let mut unreported = Unreported::new(&sender, TerminationOrigin::RoomList);
         let room_list_stream = room_list_service.sync();
         let _ = listening.send(());
         let mut room_list_stream = pin!(room_list_stream);
@@ -646,6 +699,7 @@ impl SyncTaskSupervisor {
                 }
             }
         };
+        unreported.reported();
 
         if let Err(err) = sender.send(termination_report).await {
             error!("Error while sending termination report: {err:#}");
@@ -806,6 +860,19 @@ pub struct SyncService {
     /// lifetime (under the assumption that there is at most one [`SyncService`]
     /// per application).
     encryption_sync_permit: Arc<AsyncMutex<EncryptionSyncPermit>>,
+
+    /// Changed for Dirac: for [`Self::health`], which waits for nothing.
+    encryption_sync_service: Arc<EncryptionSyncService>,
+}
+
+/// Changed for Dirac: how the syncs of a [`SyncService`] fare
+/// ([`SyncService::health`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncServiceHealth {
+    /// The sync that brings the rooms and their messages.
+    pub room_list: SyncHealth,
+    /// The sync that brings room keys and other devices' messages.
+    pub encryption: SyncHealth,
 }
 
 impl SyncService {
@@ -823,6 +890,16 @@ impl SyncService {
     /// Returns the state of the sync service.
     pub fn state(&self) -> Subscriber<State> {
         self.state.subscribe()
+    }
+
+    /// Changed for Dirac: how the two syncs fare, whatever the
+    /// [`state`][Self::state] says: whether an answer is overdue, and since
+    /// when.
+    pub fn health(&self) -> SyncServiceHealth {
+        SyncServiceHealth {
+            room_list: self.room_list_service.sliding_sync().health(),
+            encryption: self.encryption_sync_service.health(),
+        }
     }
 
     /// Start (or restart) the underlying sliding syncs.
@@ -934,6 +1011,31 @@ struct TerminationReport {
 
     /// If the termination is due to an error, this is the cause.
     error: Option<Error>,
+}
+
+/// Changed for Dirac: reports a sync whose task ended without a report of its
+/// own (it panicked), which the supervisor would otherwise wait for forever
+/// while the state says that the syncs run.
+struct Unreported(Option<(Sender<TerminationReport>, TerminationOrigin)>);
+
+impl Unreported {
+    fn new(sender: &Sender<TerminationReport>, origin: TerminationOrigin) -> Self {
+        Self(Some((sender.clone(), origin)))
+    }
+
+    fn reported(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unreported {
+    fn drop(&mut self) {
+        if let Some((sender, origin)) = self.0.take() {
+            // The channel is full only when the supervisor has other reports
+            // to act on, each of which ends both syncs.
+            let _ = sender.try_send(TerminationReport { origin, error: Some(Error::Ended) });
+        }
+    }
 }
 
 impl TerminationReport {
@@ -1128,6 +1230,7 @@ impl SyncServiceBuilder {
             state: state.clone(),
             room_list_service,
             encryption_sync_permit,
+            encryption_sync_service: encryption_sync.clone(),
             inner: Arc::new(AsyncMutex::new(SyncServiceInner {
                 supervisor: None,
                 encryption_sync_service: encryption_sync,
@@ -1153,6 +1256,11 @@ pub enum Error {
     /// An error had occurred in the sync task supervisor, likely due to a bug.
     #[error("the supervisor channel has run into an unexpected error")]
     Supervisor,
+
+    /// Changed for Dirac: one of the syncs ended without having been asked
+    /// to, and without an error.
+    #[error("a sync ended by itself")]
+    Ended,
 }
 
 // Changed for Dirac.

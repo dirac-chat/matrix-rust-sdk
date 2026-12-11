@@ -417,6 +417,16 @@ pub(crate) struct ClientLocks {
     pub(crate) crypto_store_generation: Arc<Mutex<Option<u64>>>,
 }
 
+/// Changed for Dirac: how often the sync requests were to be sent again over
+/// new connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SyncRenewed {
+    /// Because the caller asked ([`Client::renew_sync`]).
+    pub(crate) asked: u64,
+    /// Because a sync request got no answer.
+    pub(crate) silent: u64,
+}
+
 pub(crate) struct ClientInner {
     /// All the data related to authentication and authorization.
     pub(crate) auth_ctx: Arc<AuthCtx>,
@@ -452,6 +462,10 @@ pub(crate) struct ClientInner {
     /// presence of generated sync requests, so that a long-polling sliding
     /// sync request is sent again with it at once.
     pub(crate) sync_presence_changed: Arc<tokio::sync::Notify>,
+
+    /// Changed for Dirac: the times the sync requests under way were to be
+    /// sent again over new connections ([`Client::renew_sync`]).
+    pub(crate) sync_renewed: watch::Sender<SyncRenewed>,
 
     /// The underlying HTTP client.
     pub(crate) http_client: HttpClient,
@@ -658,6 +672,7 @@ impl ClientInner {
             sliding_sync_version: StdRwLock::new(sliding_sync_version),
             sync_presence,
             sync_presence_changed,
+            sync_renewed: watch::Sender::new(SyncRenewed::default()),
             http_client,
             base_client,
             caches,
@@ -4726,6 +4741,41 @@ impl Client {
         };
 
         Ok(client)
+    }
+
+    /// Changed for Dirac: leaves the connections to the homeserver for new
+    /// ones ([`ClientBuilder::renew_http_clients_with`]) and sends the sync requests under
+    /// way again at once, over new ones, to be answered without a long poll.
+    ///
+    /// For when the connection may have died without a word: the device slept
+    /// or changed networks, or a request got no answer. An answer under way
+    /// is not lost: the homeserver gives it again.
+    pub fn renew_sync(&self) {
+        self.inner.http_client.renew_connections();
+        self.inner.sync_renewed.send_modify(|renewed| renewed.asked += 1);
+    }
+
+    /// Changed for Dirac: [`Self::renew_sync`] for a sync request that got no
+    /// answer: another one under way that already asks for an answer at once
+    /// is left alone.
+    pub(crate) fn renew_sync_after_silence(&self) {
+        self.inner.http_client.renew_connections();
+        self.inner.sync_renewed.send_modify(|renewed| renewed.silent += 1);
+    }
+
+    /// Changed for Dirac: resolves the next time the syncs are asked to leave
+    /// their connections ([`Self::renew_sync`]), counting from the call.
+    pub fn next_sync_renewal(&self) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
+        let mut renewed = self.inner.sync_renewed.subscribe();
+        async move {
+            let asked = renewed.borrow().asked;
+            while renewed.changed().await.is_ok() {
+                if renewed.borrow_and_update().asked != asked {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
     }
 
     /// Resolves once the next sync response has been received and

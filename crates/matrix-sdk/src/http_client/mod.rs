@@ -168,9 +168,12 @@ struct Connections {
     #[cfg(not(target_family = "wasm"))]
     make: Option<MakeClients>,
     /// Counts the times the clients were made anew: requests under way that
-    /// can be sent again are ([`sent_again_when_renewed`]).
-    #[cfg(not(target_family = "wasm"))]
+    /// can be sent again are ([`sent_again_when_renewed`]). Never in a
+    /// browser.
     renewals: tokio::sync::watch::Sender<u64>,
+    /// When the clients were last made anew, by the clock on the wall.
+    #[cfg(not(target_family = "wasm"))]
+    renewed: std::sync::Mutex<Option<std::time::SystemTime>>,
 }
 
 /// Changed for Dirac: what [`HttpClient::end_requests`] goes by for a request.
@@ -180,6 +183,12 @@ pub(crate) struct Sends {
     /// Whether it refreshes the session's tokens.
     pub(crate) is_refresh: bool,
 }
+
+/// Changed for Dirac: connections are not left again before this has passed:
+/// several requests that find the same connection dead leave it once
+/// ([`HttpClient::renew_connections`]).
+#[cfg(not(target_family = "wasm"))]
+const RENEWAL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Changed for Dirac: whether a request under way when the connections are
 /// renewed is sent again over the new ones, as after a failed connection: one
@@ -212,8 +221,9 @@ impl Connections {
             heard: std::sync::Mutex::new(std::time::SystemTime::now()),
             #[cfg(not(target_family = "wasm"))]
             make: None,
-            #[cfg(not(target_family = "wasm"))]
             renewals: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            renewed: Default::default(),
         }
     }
 }
@@ -368,7 +378,9 @@ impl HttpClient {
     /// [`ClientBuilder::renew_http_clients_with`]: crate::ClientBuilder::renew_http_clients_with
     #[cfg(not(target_family = "wasm"))]
     pub fn renew_if_silent(&self, silence: Duration) -> bool {
-        let Some(MakeClients(make)) = &self.connections.make else { return false };
+        if self.connections.make.is_none() {
+            return false;
+        }
         // Held throughout: of two callers at once, one renews them.
         let mut heard = self.connections.heard.lock().unwrap();
         let now = std::time::SystemTime::now();
@@ -376,11 +388,43 @@ impl HttpClient {
         if now.duration_since(*heard).is_ok_and(|since| since < silence) {
             return false;
         }
+        self.renew(&mut heard)
+    }
+
+    /// Changed for Dirac: [`Self::renew_if_silent`] whatever was heard: a
+    /// request got no answer, or the device slept or changed networks. Once
+    /// for all that notice it within [`RENEWAL_INTERVAL`]. Does nothing in a
+    /// browser, whose connections are not the page's.
+    pub fn renew_connections(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut heard = self.connections.heard.lock().unwrap();
+            let recent = self.connections.renewed.lock().unwrap().is_some_and(|at| {
+                // A clock set back says nothing about how long it was.
+                at.elapsed().is_ok_and(|since| since < RENEWAL_INTERVAL)
+            });
+            if !recent {
+                self.renew(&mut heard);
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn renew(&self, heard: &mut std::time::SystemTime) -> bool {
+        let Some(MakeClients(make)) = &self.connections.make else { return false };
         let Some(clients) = make() else { return false };
+        debug!("Leaving the connections to the homeserver for new ones");
         *self.connections.clients.write().unwrap() = clients;
+        let now = std::time::SystemTime::now();
         *heard = now;
+        *self.connections.renewed.lock().unwrap() = Some(now);
         self.connections.renewals.send_modify(|renewals| *renewals += 1);
         true
+    }
+
+    /// Changed for Dirac: changes each time the connections are renewed.
+    pub(crate) fn renewals(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.connections.renewals.subscribe()
     }
 
     /// Changed for Dirac: a request was answered.
@@ -779,9 +823,7 @@ pub(crate) const PATIENT_WAIT_MAX: Duration = Duration::from_secs(5);
 /// the user is to learn soon. Nor is an internal error (500): it may be this
 /// very request that the homeserver fails on, every time.
 pub(crate) fn refused_for_a_while(error: &HttpError) -> bool {
-    error
-        .as_client_api_error()
-        .is_some_and(|error| matches!(error.status_code.as_u16(), 429 | 503))
+    error.as_client_api_error().is_some_and(|error| matches!(error.status_code.as_u16(), 429 | 503))
 }
 
 /// Changed for Dirac: the wait before a request refused for a while is sent
@@ -902,10 +944,40 @@ mod tests {
     }
 
     #[test]
+    fn connections_found_dead_by_several_requests_are_left_once() {
+        let made = Arc::new(AtomicU8::new(0));
+        let count = made.clone();
+        let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
+            Some(super::MakeClients(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(super::Clients { inner: named("second"), bodies: None })
+            }))),
+        );
+        // Whatever was heard a moment ago.
+        let mut renewals = client.renewals();
+        client.note_heard();
+        client.renew_connections();
+        assert!(is(&client.raw(), "second"));
+        assert!(renewals.has_changed().unwrap());
+        renewals.mark_unchanged();
+        client.clone().renew_connections();
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert!(!renewals.has_changed().unwrap());
+
+        let ago = std::time::SystemTime::now() - super::RENEWAL_INTERVAL;
+        *client.connections.renewed.lock().unwrap() = Some(ago);
+        client.renew_connections();
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     fn only_what_does_no_harm_twice_is_sent_again() {
         use http::Method;
         let again = super::sent_again_when_renewed;
-        assert!(again(&Method::POST, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"));
+        assert!(again(
+            &Method::POST,
+            "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"
+        ));
         assert!(again(&Method::POST, "/_matrix/client/v3/keys/query"));
         assert!(again(&Method::GET, "/_matrix/client/v3/rooms/!a:b/context/$c"));
         assert!(!again(&Method::POST, "/_matrix/client/v3/keys/claim"));
@@ -982,9 +1054,8 @@ mod tests {
             }))),
         );
         let ask = || {
-            let request = http::Request::get(format!("http://{address}/"))
-                .body(bytes::Bytes::new())
-                .unwrap();
+            let request =
+                http::Request::get(format!("http://{address}/")).body(bytes::Bytes::new()).unwrap();
             let config =
                 RequestConfig::default().disable_retry().timeout(Duration::from_millis(500));
             client.send_raw(request, Some(config))
