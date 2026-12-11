@@ -212,7 +212,8 @@ impl RoomEventCache {
 
     /// Changed for Dirac: the gaps between the loaded events, oldest first,
     /// each with the events after it: what a held room shows as missing (see
-    /// [`RoomEventCache::hold`]).
+    /// [`RoomEventCache::hold`]). A sync that leaves one after the newest
+    /// event sends an update without diffs.
     pub async fn inner_gaps(&self) -> Result<Vec<InnerGap>> {
         let state = self.inner.state.read().await?;
         Ok(state.room_linked_chunk().inner_gaps())
@@ -607,6 +608,10 @@ impl RoomEventCacheInner {
 
         trace!("adding new events");
 
+        // Changed for Dirac: a sync that skipped events and brought none leaves
+        // a held room with a gap after its newest event, which no diff tells.
+        let only_skipped = timeline.events.is_empty() && state.is_held();
+
         let (stored_prev_batch_token, timeline_event_diffs) =
             state.handle_sync(timeline, &read_receipts).await?;
 
@@ -623,7 +628,10 @@ impl RoomEventCacheInner {
         // The diffs must be sent while the state lock is still held: the
         // indices they carry are only valid if no other change to the linked
         // chunk is sent before them.
-        if !timeline_event_diffs.is_empty() {
+        //
+        // Changed for Dirac: sent without diffs when only a gap is new, for the
+        // holder to fill it.
+        if !timeline_event_diffs.is_empty() || (only_skipped && stored_prev_batch_token) {
             state.update_sender.send(
                 RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                     diffs: timeline_event_diffs,

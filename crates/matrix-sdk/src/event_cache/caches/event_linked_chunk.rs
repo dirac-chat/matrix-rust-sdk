@@ -63,7 +63,8 @@ impl Default for EventLinkedChunk {
 pub struct InnerGap {
     /// The gap's previous-batch token.
     pub token: String,
-    /// The events loaded after the gap, oldest first, to the newest.
+    /// The events loaded after the gap, oldest first, to the newest. None for
+    /// a gap after the newest loaded event.
     pub events_after: Vec<ruma::OwnedEventId>,
 }
 
@@ -629,8 +630,10 @@ impl EventLinkedChunk {
     /// Changed for Dirac: the gaps between loaded events, oldest first, each
     /// with the identifiers of all the events loaded after it, oldest first:
     /// an observer that does not show the first of them shows the gap before
-    /// the first it shows. A gap with no loaded event before it (the front
-    /// gap), or none after it, is not one of them.
+    /// the first it shows. The last one may have no event after it: a sync
+    /// that skipped events and brought none itself (the homeserver leaves an
+    /// ignored user's out) leaves it. A gap with no loaded event before it (the
+    /// front gap) is not one of them.
     pub fn inner_gaps(&self) -> Vec<InnerGap> {
         let mut gaps: Vec<InnerGap> = Vec::new();
         let mut seen_events = false;
@@ -651,7 +654,6 @@ impl EventLinkedChunk {
                 }
             }
         }
-        gaps.retain(|gap| !gap.events_after.is_empty());
         gaps
     }
 

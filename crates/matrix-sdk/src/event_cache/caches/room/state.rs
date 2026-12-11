@@ -427,6 +427,12 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
 }
 
 impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
+    /// Changed for Dirac: whether the room is held, see
+    /// [`super::RoomEventCache::hold`].
+    pub fn is_held(&self) -> bool {
+        self.state.holds_handle.count() > 0
+    }
+
     /// Return a mutable reference to the underlying room linked chunk.
     pub fn room_linked_chunk_mut(&mut self) -> &mut EventLinkedChunk {
         &mut self.state.room_linked_chunk
@@ -935,7 +941,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 self.state
                     .pagination_status
                     .set(SharedPaginationStatus::Idle { hit_timeline_start: false });
-            } else if self.state.holds_handle.count() > 0 {
+            } else if self.is_held() {
                 // Changed for Dirac: the room is held (shown): its loaded
                 // events stay, with the gap between them and this sync's
                 // events. The holder shows the gap, and fills it with

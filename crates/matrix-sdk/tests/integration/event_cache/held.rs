@@ -803,3 +803,77 @@ async fn test_the_events_a_sync_left_out_are_told_of_and_older_history_is_not() 
         drop(hold);
     }
 }
+
+/// A sync may tell that it skipped events without bringing any: the homeserver
+/// leaves out what an ignored user wrote last. The gap is then after every
+/// loaded event, and no diff tells of it: the holder is told all the same, and
+/// fills it.
+#[async_test]
+async fn test_a_gap_after_the_newest_event_is_told_and_filled() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!tail:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1"))),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    let _hold = room_event_cache.hold().await.unwrap();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .set_timeline_prev_batch("tail".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    assert!(next_diffs(&mut stream).await.is_empty());
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "tail".to_owned(), events_after: vec![] }]
+    );
+
+    server
+        .mock_room_messages()
+        .match_from("tail")
+        .ok(RoomMessagesResponseTemplate::default()
+            .end_token("tail2")
+            .events(vec![f.text_msg("3").event_id(event_id!("$3"))]))
+        .mock_once()
+        .mount()
+        .await;
+    assert_eq!(
+        room_event_cache.pagination().fill_gap("tail", 20).await.unwrap(),
+        GapFill::Narrowed
+    );
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$3"]);
+    assert_eq!(
+        room_event_cache.inner_gaps().await.unwrap(),
+        [InnerGap { token: "tail2".to_owned(), events_after: owned(&["$3"]) }]
+    );
+
+    server
+        .mock_room_messages()
+        .match_from("tail2")
+        .ok(RoomMessagesResponseTemplate::default().end_token("older").events(vec![
+            f.text_msg("2").event_id(event_id!("$2")),
+            f.text_msg("1").event_id(event_id!("$1")),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    assert_eq!(room_event_cache.pagination().fill_gap("tail2", 20).await.unwrap(), GapFill::Closed);
+    assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3"]);
+    assert_eq!(room_event_cache.inner_gaps().await.unwrap(), []);
+}

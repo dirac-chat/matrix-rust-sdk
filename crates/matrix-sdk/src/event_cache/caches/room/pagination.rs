@@ -33,6 +33,7 @@ use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Position, Update},
 };
+use matrix_sdk_common::executor::spawn;
 use pin_project_lite::pin_project;
 use ruma::{OwnedEventId, api::Direction};
 use tracing::{error, trace};
@@ -52,7 +53,10 @@ use super::{
     },
     RoomEventCacheInner, RoomEventCacheUpdate,
 };
-use crate::{event_cache::caches::pagination::SharedPaginationStatus, room::MessagesOptions};
+use crate::{
+    event_cache::caches::pagination::SharedPaginationStatus,
+    room::{Messages, MessagesOptions},
+};
 
 pin_project! {
     /// A subscriber to a [`PaginationStatus`].
@@ -164,14 +168,8 @@ impl RoomPagination {
     }
 
     /// Changed for Dirac: fill, with one request to the homeserver, the gap
-    /// nearest before `event_id` among the loaded events: a gap a held room
-    /// kept after a sync (see [`super::RoomEventCache::hold`]).
-    ///
-    /// The events are asked for backwards from the gap, so they come in just
-    /// before the events after it, and the gap, with the homeserver's next
-    /// token, stays before them, until they reach an event loaded before the
-    /// gap: then the gap is gone. Loaded events never move: a batch that
-    /// reaches one is cut there, as everything older is loaded already.
+    /// nearest before `event_id` among the loaded events: see
+    /// [`RoomPagination::fill_gap`].
     pub async fn fill_gap_before(
         &self,
         event_id: &ruma::EventId,
@@ -200,17 +198,52 @@ impl RoomPagination {
             }
         };
 
+        self.fill_gap(&token, batch_size).await
+    }
+
+    /// Changed for Dirac: fill, with one request to the homeserver, the gap
+    /// with this token: a gap a held room kept after a sync (see
+    /// [`super::RoomEventCache::hold`] and
+    /// [`super::RoomEventCache::inner_gaps`]).
+    ///
+    /// The events are asked for backwards from the gap, so they come in just
+    /// before the events after it, and the gap, with the homeserver's next
+    /// token, stays before them, until they reach an event loaded before the
+    /// gap: then the gap is gone. Loaded events never move: a batch that
+    /// reaches one is cut there, as everything older is loaded already.
+    ///
+    /// Dropping the future stops the request; an answer that arrived is always
+    /// taken in whole (the store written, the observers told).
+    pub async fn fill_gap(&self, token: &str, batch_size: u16) -> Result<GapFill> {
+        let cache = &self.0.cache;
+
         let Some(room) = cache.weak_room.get() else {
             // The client is shutting down.
             return Ok(GapFill::NoGap);
         };
-        let mut options = MessagesOptions::new(Direction::Backward).from(Some(token.as_str()));
+        let mut options = MessagesOptions::new(Direction::Backward).from(Some(token));
         options.limit = batch_size.into();
         let response = room
             .messages(options)
             .await
             .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
 
+        let taken_in = spawn(Self::take_in(cache.clone(), token.to_owned(), response));
+        match taken_in.await {
+            Ok(filled) => filled,
+            // The runtime is shutting down.
+            Err(err) if err.is_cancelled() => Ok(GapFill::NoGap),
+            Err(err) => panic!("taking in a gap's events panicked: {err}"),
+        }
+    }
+
+    /// Puts the events the homeserver answered with in the place of the gap
+    /// with this token.
+    async fn take_in(
+        cache: Arc<RoomEventCacheInner>,
+        token: String,
+        response: Messages,
+    ) -> Result<GapFill> {
         let mut state = cache.state.write().await?;
 
         // The gap may have been filled or dropped meanwhile.
