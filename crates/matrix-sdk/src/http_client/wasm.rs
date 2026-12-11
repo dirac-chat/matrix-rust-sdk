@@ -120,7 +120,7 @@ impl HttpClient {
                 let request = if config.uncached {
                     // Changed for Dirac: see `RequestConfig::uncached()`.
                     let (parts, body) = request.into_parts();
-                    self.inner
+                    self.raw()
                         .request(parts.method, parts.uri.to_string())
                         .headers(parts.headers)
                         .body(body)
@@ -129,7 +129,7 @@ impl HttpClient {
                 } else {
                     reqwest::Request::try_from(request)?
                 };
-                Ok(response_to_http_response(self.inner.execute(request).await?).await?)
+                Ok(response_to_http_response(self.raw().execute(request).await?).await?)
             }
         };
         // Changed for Dirac: the browser's `fetch` has no timeout of its own;

@@ -121,14 +121,90 @@ impl MaybeSemaphore {
 /// of a [`RequestConfig`].
 #[derive(Clone, Debug)]
 pub struct HttpClient {
-    pub(crate) inner: reqwest::Client,
-    /// The client for requests that carry a body, when one was given.
-    bodies: Option<reqwest::Client>,
+    /// Changed for Dirac: shared by every clone, as they can be replaced
+    /// ([`Self::renew_if_silent`]).
+    connections: Arc<Connections>,
     pub(crate) request_config: RequestConfig,
     concurrent_request_semaphore: MaybeSemaphore,
     next_request_id: Arc<AtomicU64>,
     /// Changed for Dirac: see [`Self::refusals`].
     refusals: SharedObservable<Option<Refusals>>,
+}
+
+/// Changed for Dirac: makes the clients anew, with no connection open yet: the
+/// underlying one, and the one for requests that carry a body, if there is
+/// one. `None` keeps those there are.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone)]
+pub(crate) struct MakeClients(pub(crate) Arc<dyn Fn() -> Option<Clients> + Send + Sync>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Debug for MakeClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MakeClients")
+    }
+}
+
+/// Changed for Dirac: the clients requests go over.
+#[derive(Clone, Debug)]
+pub(crate) struct Clients {
+    pub(crate) inner: reqwest::Client,
+    /// The client for requests that carry a body, when one was given.
+    pub(crate) bodies: Option<reqwest::Client>,
+}
+
+/// Changed for Dirac: the clients in use, and when the homeserver was last
+/// heard over them.
+struct Connections {
+    clients: std::sync::RwLock<Clients>,
+    /// When a request was last answered, or the clients were made. By the
+    /// clock on the wall: the monotonic one stands still while the device
+    /// sleeps.
+    #[cfg(not(target_family = "wasm"))]
+    heard: std::sync::Mutex<std::time::SystemTime>,
+    #[cfg(not(target_family = "wasm"))]
+    make: Option<MakeClients>,
+    /// Counts the times the clients were made anew: requests under way that
+    /// can be sent again are ([`sent_again_when_renewed`]).
+    #[cfg(not(target_family = "wasm"))]
+    renewals: tokio::sync::watch::Sender<u64>,
+}
+
+/// Changed for Dirac: whether a request under way when the connections are
+/// renewed is sent again over the new ones, as after a failed connection: one
+/// that reads, or that the homeserver takes twice as once. Not media, which
+/// would start over, nor anything else that may have been done already.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn sent_again_when_renewed(method: &Method, path: &str) -> bool {
+    match *method {
+        Method::GET | Method::PUT => !path.contains("/media/"),
+        Method::POST => {
+            path.ends_with("/sync")
+                || path.ends_with("/keys/query")
+                || path.ends_with("/keys/upload")
+        }
+        _ => false,
+    }
+}
+
+impl Debug for Connections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Connections").field("clients", &self.clients).finish_non_exhaustive()
+    }
+}
+
+impl Connections {
+    fn new(inner: reqwest::Client, bodies: Option<reqwest::Client>) -> Self {
+        Self {
+            clients: std::sync::RwLock::new(Clients { inner, bodies }),
+            #[cfg(not(target_family = "wasm"))]
+            heard: std::sync::Mutex::new(std::time::SystemTime::now()),
+            #[cfg(not(target_family = "wasm"))]
+            make: None,
+            #[cfg(not(target_family = "wasm"))]
+            renewals: Default::default(),
+        }
+    }
 }
 
 /// Changed for Dirac: refusals of requests sent with patience with refusals
@@ -155,8 +231,7 @@ impl Refusals {
 impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
         HttpClient {
-            inner,
-            bodies: None,
+            connections: Arc::new(Connections::new(inner, None)),
             request_config,
             concurrent_request_semaphore: MaybeSemaphore::new(
                 request_config.max_concurrent_requests,
@@ -188,9 +263,10 @@ impl HttpClient {
         self.refusals.set(Some(Refusals { first, last: now }));
     }
 
-    /// The underlying [`reqwest::Client`].
-    pub fn raw(&self) -> &reqwest::Client {
-        &self.inner
+    /// The underlying [`reqwest::Client`]. Changed for Dirac: the one in use
+    /// now; ask again for later requests ([`Self::renew_if_silent`]).
+    pub fn raw(&self) -> reqwest::Client {
+        self.connections.clients.read().unwrap().inner.clone()
     }
 
     /// The [`reqwest::Client`] for requests that carry a body: the one given
@@ -198,24 +274,67 @@ impl HttpClient {
     /// [`Self::raw`].
     ///
     /// [`ClientBuilder::http_client_for_bodies`]: crate::ClientBuilder::http_client_for_bodies
-    pub fn raw_for_bodies(&self) -> &reqwest::Client {
-        self.bodies.as_ref().unwrap_or(&self.inner)
+    pub fn raw_for_bodies(&self) -> reqwest::Client {
+        let clients = self.connections.clients.read().unwrap();
+        clients.bodies.as_ref().unwrap_or(&clients.inner).clone()
     }
 
     /// Sends the requests that carry a body over `bodies`, when given.
     pub(crate) fn with_client_for_bodies(mut self, bodies: Option<reqwest::Client>) -> Self {
-        self.bodies = bodies;
+        self.connections = Arc::new(Connections::new(self.raw(), bodies));
         self
+    }
+
+    /// Changed for Dirac: gives [`Self::renew_if_silent`] the means to make
+    /// the clients anew.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn renewed_by(mut self, make: Option<MakeClients>) -> Self {
+        let Clients { inner, bodies } = self.connections.clients.read().unwrap().clone();
+        self.connections = Arc::new(Connections { make, ..Connections::new(inner, bodies) });
+        self
+    }
+
+    /// Changed for Dirac: when nothing was heard from the homeserver for
+    /// `silence`, makes the next requests open connections of their own
+    /// instead of taking one left from before. Such a connection may have
+    /// died unnoticed (the device slept, or changed networks), and what is
+    /// sent on it waits until a ping on it goes unanswered for long enough.
+    /// Requests under way are sent again over the new ones where that does no
+    /// harm ([`sent_again_when_renewed`]): one that waited when the device went
+    /// to sleep would hold up whatever waits for it. Others, media and what
+    /// must not be done twice, keep the connection they have. Says whether it
+    /// did; never without a means to make the clients anew
+    /// ([`ClientBuilder::renew_http_clients_with`]).
+    ///
+    /// [`ClientBuilder::renew_http_clients_with`]: crate::ClientBuilder::renew_http_clients_with
+    #[cfg(not(target_family = "wasm"))]
+    pub fn renew_if_silent(&self, silence: Duration) -> bool {
+        let Some(MakeClients(make)) = &self.connections.make else { return false };
+        // Held throughout: of two callers at once, one renews them.
+        let mut heard = self.connections.heard.lock().unwrap();
+        let now = std::time::SystemTime::now();
+        // A clock set back says nothing about how long it was.
+        if now.duration_since(*heard).is_ok_and(|since| since < silence) {
+            return false;
+        }
+        let Some(clients) = make() else { return false };
+        *self.connections.clients.write().unwrap() = clients;
+        *heard = now;
+        self.connections.renewals.send_modify(|renewals| *renewals += 1);
+        true
+    }
+
+    /// Changed for Dirac: a request was answered.
+    #[cfg(not(target_family = "wasm"))]
+    fn note_heard(&self) {
+        *self.connections.heard.lock().unwrap() = std::time::SystemTime::now();
     }
 
     /// The client that sends `request`: the one for bodies when it carries
     /// one and that client was given, else the underlying one.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) fn client_for(&self, request: &http::Request<Bytes>) -> &reqwest::Client {
-        match &self.bodies {
-            Some(bodies) if !request.body().is_empty() => bodies,
-            _ => &self.inner,
-        }
+    pub(crate) fn client_for(&self, request: &http::Request<Bytes>) -> reqwest::Client {
+        if request.body().is_empty() { self.raw() } else { self.raw_for_bodies() }
     }
 
     fn get_request_id(&self) -> String {
@@ -643,18 +762,167 @@ mod tests {
 
     #[test]
     fn a_request_with_a_body_goes_over_the_client_for_bodies() {
-        let plain = reqwest::Client::new();
-        let bodies = reqwest::Client::new();
-        let client = super::HttpClient::new(plain, RequestConfig::default())
-            .with_client_for_bodies(Some(bodies));
+        let client = super::HttpClient::new(named("plain"), RequestConfig::default())
+            .with_client_for_bodies(Some(named("bodies")));
         let with_body = http::Request::new(bytes::Bytes::from_static(b"{\"password\":\"x\"}"));
         let without = http::Request::new(bytes::Bytes::new());
-        assert!(std::ptr::eq(client.client_for(&with_body), client.bodies.as_ref().unwrap()));
-        assert!(std::ptr::eq(client.client_for(&without), &client.inner));
-        assert!(std::ptr::eq(client.raw_for_bodies(), client.bodies.as_ref().unwrap()));
+        assert!(is(&client.client_for(&with_body), "bodies"));
+        assert!(is(&client.client_for(&without), "plain"));
+        assert!(is(&client.raw_for_bodies(), "bodies"));
         // Without a client for bodies, everything goes over the one client.
-        let one = super::HttpClient::new(reqwest::Client::new(), RequestConfig::default());
-        assert!(std::ptr::eq(one.client_for(&with_body), &one.inner));
+        let one = super::HttpClient::new(named("one"), RequestConfig::default());
+        assert!(is(&one.client_for(&with_body), "one"));
+    }
+
+    /// A client recognized by its user agent ([`is`]).
+    fn named(name: &str) -> reqwest::Client {
+        reqwest::Client::builder().user_agent(name).build().unwrap()
+    }
+
+    fn is(client: &reqwest::Client, name: &str) -> bool {
+        format!("{client:?}").contains(&format!("{name:?}"))
+    }
+
+    #[test]
+    fn clients_are_renewed_only_after_a_silence_and_for_every_clone() {
+        let made = Arc::new(AtomicU8::new(0));
+        let count = made.clone();
+        let client = super::HttpClient::new(named("first"), RequestConfig::default())
+            .with_client_for_bodies(Some(named("first bodies")))
+            .renewed_by(Some(super::MakeClients(Arc::new(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                Some(super::Clients {
+                    inner: named("second"),
+                    bodies: Some(named("second bodies")),
+                })
+            }))));
+        let clone = client.clone();
+        let silence = Duration::from_secs(5);
+        let heard = |ago: i64| {
+            let now = std::time::SystemTime::now();
+            let by = Duration::from_secs(ago.unsigned_abs());
+            *client.connections.heard.lock().unwrap() = if ago < 0 { now + by } else { now - by };
+        };
+
+        // Just made, or heard a moment ago: what there is stays.
+        assert!(!client.renew_if_silent(silence));
+        heard(3);
+        assert!(!client.renew_if_silent(silence));
+        assert!(is(&clone.raw(), "first") && is(&clone.raw_for_bodies(), "first bodies"));
+
+        // Silent for long: both are made anew, once.
+        heard(60);
+        assert!(client.renew_if_silent(silence));
+        assert!(!clone.renew_if_silent(silence));
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        assert!(is(&clone.raw(), "second") && is(&clone.raw_for_bodies(), "second bodies"));
+
+        // A clock set back counts as a silence.
+        heard(-60);
+        assert!(client.renew_if_silent(silence));
+
+        // Without the means to, nothing is renewed.
+        let fixed = super::HttpClient::new(named("only"), RequestConfig::default());
+        *fixed.connections.heard.lock().unwrap() = std::time::SystemTime::UNIX_EPOCH;
+        assert!(!fixed.renew_if_silent(silence));
+    }
+
+    #[test]
+    fn only_what_does_no_harm_twice_is_sent_again() {
+        use http::Method;
+        let again = super::sent_again_when_renewed;
+        assert!(again(&Method::POST, "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"));
+        assert!(again(&Method::POST, "/_matrix/client/v3/keys/query"));
+        assert!(again(&Method::GET, "/_matrix/client/v3/rooms/!a:b/context/$c"));
+        assert!(!again(&Method::POST, "/_matrix/client/v3/keys/claim"));
+        assert!(!again(&Method::POST, "/_matrix/client/v3/createRoom"));
+        assert!(!again(&Method::POST, "/_matrix/media/v3/upload"));
+        assert!(!again(&Method::PUT, "/_matrix/media/v3/upload/b/c"));
+        assert!(!again(&Method::GET, "/_matrix/client/v1/media/download/b/c"));
+    }
+
+    #[async_test]
+    async fn test_a_request_under_way_is_sent_again_over_the_new_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Never answers on its first connection, as one that died with a
+        // request on it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        spawn(async move {
+            let mut dead = None;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                arrived.send(()).unwrap();
+                if dead.is_none() {
+                    dead = Some(stream);
+                    continue;
+                }
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+            }
+        });
+        let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
+            Some(super::MakeClients(Arc::new(|| {
+                Some(super::Clients { inner: named("second"), bodies: None })
+            }))),
+        );
+        let asking = {
+            let client = client.clone();
+            spawn(async move {
+                let request = http::Request::get(format!("http://{address}/"))
+                    .body(bytes::Bytes::new())
+                    .unwrap();
+                client.send_raw(request, Some(RequestConfig::default().disable_retry())).await
+            })
+        };
+        arrivals.recv().await.unwrap();
+
+        *client.connections.heard.lock().unwrap() -= Duration::from_secs(60);
+        assert!(client.renew_if_silent(Duration::from_secs(5)));
+        tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap().unwrap();
+    }
+
+    #[async_test]
+    async fn test_a_request_after_a_silence_does_not_wait_on_a_dead_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Answers the first request of its first connection and nothing on
+        // it after that, as one that died unnoticed; every request of the
+        // connections after it is answered.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        spawn(async move {
+            let mut dead = None;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0; 4096];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                dead.get_or_insert(stream);
+            }
+        });
+        let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
+            Some(super::MakeClients(Arc::new(|| {
+                Some(super::Clients { inner: named("second"), bodies: None })
+            }))),
+        );
+        let ask = || {
+            let request = http::Request::get(format!("http://{address}/"))
+                .body(bytes::Bytes::new())
+                .unwrap();
+            let config =
+                RequestConfig::default().disable_retry().timeout(Duration::from_millis(500));
+            client.send_raw(request, Some(config))
+        };
+        ask().await.unwrap();
+        ask().await.unwrap_err();
+
+        *client.connections.heard.lock().unwrap() -= Duration::from_secs(60);
+        assert!(client.renew_if_silent(Duration::from_secs(5)));
+        ask().await.unwrap();
+        // The answer was heard.
+        assert!(!client.renew_if_silent(Duration::from_secs(5)));
     }
 
     #[test]

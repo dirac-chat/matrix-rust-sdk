@@ -205,15 +205,30 @@ impl HttpClient {
             let send_progress = send_progress.clone();
             let guard = guard.clone();
             async {
-                let response = send_request_inner(
-                    self.client_for(&request),
-                    &request,
-                    config.timeout,
-                    &retry_count,
-                    send_progress,
-                    guard,
-                )
-                .await?;
+                // Changed for Dirac: the client in use now, for each send; and
+                // sent again over the one that replaces it, where it can be.
+                let (send_progress, guard) = (send_progress, guard);
+                let again = guard.is_none()
+                    && super::sent_again_when_renewed(request.method(), request.uri().path());
+                let response = loop {
+                    let mut renewals = self.connections.renewals.subscribe();
+                    let client = self.client_for(&request);
+                    let sending = send_request_inner(
+                        &client,
+                        &request,
+                        config.timeout,
+                        &retry_count,
+                        send_progress.clone(),
+                        guard.clone(),
+                    );
+                    tokio::select! {
+                        response = sending => break response?,
+                        Ok(()) = renewals.changed(), if again => {
+                            debug!("The connections were renewed, sending the request again");
+                        }
+                    }
+                };
+                self.note_heard();
                 let (parts, body) = response.into_parts();
                 let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
                 R::try_from_http_response(response).map_err(HttpError::from)

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 Kévin Commaille
 // Copyright 2026 Nordeck IT + Consulting GmbH <info@nordeck.net>
 //
@@ -306,8 +307,8 @@ pub struct OAuth {
 impl OAuth {
     pub(crate) fn new(client: Client) -> Self {
         let http_client = OAuthHttpClient {
-            inner: ReqwestClient::from(client.inner.http_client.inner.clone()),
-            bodies: ReqwestClient::from(client.inner.http_client.raw_for_bodies().clone()),
+            inner: ReqwestClient::from(client.inner.http_client.raw()),
+            bodies: ReqwestClient::from(client.inner.http_client.raw_for_bodies()),
             #[cfg(test)]
             insecure_rewrite_https_to_http: false,
         };

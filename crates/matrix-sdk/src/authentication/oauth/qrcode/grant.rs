@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -406,7 +407,7 @@ impl IntoFuture for GrantLoginWithScannedQrCode {
             let secrets_bundle = export_secrets_bundle(&self.client).await?;
 
             let mut channel = EstablishedSecureChannel::from_qr_code(
-                self.client.inner.http_client.inner.clone(),
+                self.client.inner.http_client.raw(),
                 &self.qr_code_data,
                 QrCodeIntent::Reciprocate,
             )

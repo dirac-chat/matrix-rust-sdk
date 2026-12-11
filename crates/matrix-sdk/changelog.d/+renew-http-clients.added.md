@@ -1,0 +1,1 @@
+Add `HttpClient::renew_if_silent()` and `ClientBuilder::renew_http_clients_with()`, to send the next requests over new connections when the homeserver was not heard for a while; requests under way that can safely be sent twice are sent again over them. `HttpClient::raw()` and `HttpClient::raw_for_bodies()` return the client by value.

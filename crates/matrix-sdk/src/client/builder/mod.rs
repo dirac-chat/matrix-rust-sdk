@@ -123,6 +123,8 @@ pub struct ClientBuilder {
     sliding_sync_version_builder: SlidingSyncVersionBuilder,
     http_cfg: Option<HttpConfig>,
     http_client_for_bodies: Option<reqwest::Client>,
+    #[cfg(not(target_family = "wasm"))]
+    make_http_clients: Option<crate::http_client::MakeClients>,
     store_config: BuilderStoreConfig,
     request_config: RequestConfig,
     respect_login_well_known: bool,
@@ -162,6 +164,8 @@ impl ClientBuilder {
             sliding_sync_version_builder: SlidingSyncVersionBuilder::Unstable,
             http_cfg: None,
             http_client_for_bodies: None,
+            #[cfg(not(target_family = "wasm"))]
+            make_http_clients: None,
             store_config: BuilderStoreConfig::Custom(StoreConfig::new(
                 CrossProcessLockConfig::multi_process(
                     Self::DEFAULT_CROSS_PROCESS_STORE_LOCKS_HOLDER_NAME,
@@ -516,6 +520,23 @@ impl ClientBuilder {
         self
     }
 
+    /// Changed for Dirac: how to make the clients given to
+    /// [`Self::http_client`] and [`Self::http_client_for_bodies`] anew, in
+    /// that order, for [`HttpClient::renew_if_silent`]. They must be the
+    /// same in everything but their open connections; `None` keeps the ones
+    /// in use.
+    #[cfg(not(target_family = "wasm"))]
+    pub fn renew_http_clients_with(
+        mut self,
+        make: impl Fn() -> Option<(reqwest::Client, reqwest::Client)> + Send + Sync + 'static,
+    ) -> Self {
+        self.make_http_clients = Some(crate::http_client::MakeClients(Arc::new(move || {
+            let (inner, bodies) = make()?;
+            Some(crate::http_client::Clients { inner, bodies: Some(bodies) })
+        })));
+        self
+    }
+
     /// Specify the Matrix versions supported by the homeserver manually, rather
     /// than `build()` doing it using a `get_supported_versions` request.
     ///
@@ -764,6 +785,8 @@ impl ClientBuilder {
             self.request_config,
         )
         .with_client_for_bodies(self.http_client_for_bodies);
+        #[cfg(not(target_family = "wasm"))]
+        let http_client = http_client.renewed_by(self.make_http_clients);
 
         #[allow(unused_variables)]
         let HomeserverDiscoveryResult { server, homeserver, supported_versions, well_known } =

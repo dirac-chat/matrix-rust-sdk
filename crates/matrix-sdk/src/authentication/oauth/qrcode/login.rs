@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -440,7 +441,7 @@ impl LoginWithQrCode {
     async fn establish_secure_channel(
         &self,
     ) -> Result<EstablishedSecureChannel, SecureChannelError> {
-        let http_client = self.client.inner.http_client.inner.clone();
+        let http_client = self.client.inner.http_client.raw();
 
         let channel = EstablishedSecureChannel::from_qr_code(
             http_client,
@@ -1038,7 +1039,7 @@ mod test {
         let qr_code_data = qr_receiver.await.expect("Alice should receive the QR code");
 
         let mut channel = EstablishedSecureChannel::from_qr_code(
-            alice.inner.http_client.inner.clone(),
+            alice.inner.http_client.raw(),
             &qr_code_data,
             QrCodeIntent::Reciprocate,
         )
