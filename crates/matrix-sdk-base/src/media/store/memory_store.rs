@@ -197,6 +197,11 @@ impl MediaStore for MemoryMediaStore {
         Ok(())
     }
 
+    async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
+        self.inner.write().unwrap().media.retain(|media_content| media_content.ignore_policy);
+        Ok(())
+    }
+
     async fn set_media_retention_policy(
         &self,
         policy: MediaRetentionPolicy,

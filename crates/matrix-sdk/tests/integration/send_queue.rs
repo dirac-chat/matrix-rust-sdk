@@ -5840,6 +5840,10 @@ impl matrix_sdk_base::media::store::MediaStore for FailingToRemove {
         self.inner.remove_pinned_media_content().await
     }
 
+    async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
+        self.inner.remove_unpinned_media_content().await
+    }
+
     async fn set_media_retention_policy(
         &self,
         policy: matrix_sdk_base::media::store::MediaRetentionPolicy,
@@ -6126,6 +6130,10 @@ mod refusing_media_store {
 
         async fn remove_pinned_media_content(&self) -> Result<(), Self::Error> {
             self.inner.remove_pinned_media_content().await
+        }
+
+        async fn remove_unpinned_media_content(&self) -> Result<(), Self::Error> {
+            self.inner.remove_unpinned_media_content().await
         }
 
         async fn set_media_retention_policy(

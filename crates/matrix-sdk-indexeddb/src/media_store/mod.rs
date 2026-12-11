@@ -243,6 +243,18 @@ impl MediaStore for IndexeddbMediaStore {
     }
 
     #[instrument(skip_all)]
+    async fn remove_unpinned_media_content(&self) -> Result<(), IndexeddbMediaStoreError> {
+        let _timer = timer!("method");
+
+        let transaction = self.transaction(
+            &[MediaMetadata::OBJECT_STORE, MediaContent::OBJECT_STORE],
+            TransactionMode::Readwrite,
+        )?;
+        transaction.delete_unpinned_media().await?;
+        transaction.commit().await.map_err(Into::into)
+    }
+
+    #[instrument(skip_all)]
     async fn set_media_retention_policy(
         &self,
         policy: MediaRetentionPolicy,

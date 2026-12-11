@@ -439,6 +439,16 @@ impl MediaStore for SqliteMediaStore {
     }
 
     #[instrument(skip_all)]
+    async fn remove_unpinned_media_content(&self) -> Result<()> {
+        let _timer = timer!("method");
+
+        let conn = self.write().await?;
+        conn.execute("DELETE FROM media WHERE ignore_policy IS FALSE", ()).await?;
+
+        Ok(())
+    }
+
+    #[instrument(skip_all)]
     async fn set_media_retention_policy(
         &self,
         policy: MediaRetentionPolicy,
