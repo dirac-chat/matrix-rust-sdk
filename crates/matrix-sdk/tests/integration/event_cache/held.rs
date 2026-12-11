@@ -2,7 +2,7 @@
 //! A held room (`RoomEventCache::hold`) keeps its loaded events over a sync
 //! with a gap, and fills the gap in place.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
@@ -588,6 +588,87 @@ async fn test_a_thread_loaded_from_the_store_never_shows_an_ignored_user() {
     // Nor does paging back bring it.
     let _ = thread.pagination().run_backwards_once(20).await;
     assert_eq!(ids(&thread.subscribe().await.unwrap().0), ["$1"]);
+}
+
+/// The room list's first answer brings a room's newest event alone, with a
+/// gap before it; the timeline's limited answer then brings the events
+/// before it too, with a gap of its own. The two gaps stand for the same
+/// missing events: only the newer stays, and paging back leaves no gap
+/// between events that follow each other.
+#[async_test]
+async fn test_two_gaps_in_a_row_are_one() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!two:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+
+    // The room holds an event already (its join, say).
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("x").event_id(event_id!("$x"))),
+        )
+        .await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (events, mut stream) = room_event_cache.subscribe().await.unwrap();
+    if events.is_empty() {
+        next_diffs(&mut stream).await;
+    }
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .set_timeline_prev_batch("single".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    next_diffs(&mut stream).await;
+    let _hold = room_event_cache.hold().await.unwrap();
+
+    // A back-pagination is under way from the first gap (the view opened)
+    // when the timeline's limited answer comes.
+    server
+        .mock_room_messages()
+        .match_from("single")
+        .with_delay(Duration::from_millis(300))
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("2").event_id(event_id!("$2")),
+            f.text_msg("1").event_id(event_id!("$1")),
+            f.text_msg("0").event_id(event_id!("$0")),
+        ]))
+        .mount()
+        .await;
+    server
+        .mock_room_messages()
+        .match_from("batch")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("0").event_id(event_id!("$0"))]))
+        .mount()
+        .await;
+    let pagination = room_event_cache.pagination();
+    let paging = tokio::spawn(async move { pagination.run_backwards_once(20).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .set_timeline_prev_batch("batch".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let _ = paging.await.unwrap();
+    let _ = room_event_cache.pagination().run_backwards_once(20).await;
+    let _ = room_event_cache.pagination().run_backwards_once(20).await;
+    assert_eq!(room_event_cache.inner_gaps().await.unwrap(), []);
+    let events = ids(&room_event_cache.events().await.unwrap());
+    assert_eq!(&events[events.len() - 4..], ["$0", "$1", "$2", "$3"]);
 }
 
 #[async_test]

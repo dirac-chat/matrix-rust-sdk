@@ -882,6 +882,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             prev_batch_token.map(|prev_token| Gap { token: prev_token }),
             &events,
         );
+        // Changed for Dirac: the gap of this sync makes one before it, with
+        // nothing in between (its events were all in this sync), useless.
+        if has_new_gap {
+            self.state.room_linked_chunk.remove_gaps_followed_by_a_gap();
+        }
 
         // Update the store.
         self.propagate_changes().await?;

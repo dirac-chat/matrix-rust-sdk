@@ -584,6 +584,34 @@ impl EventLinkedChunk {
 
     /// Changed for Dirac: removes every gap after the chunk of `position`:
     /// what a timeline that starts at the event there brings closes them.
+    /// Changed for Dirac: removes every gap followed by another gap, with no
+    /// event in between. Both stand for the same missing events, and the
+    /// later one, made last, reaches all of them; paging back from the
+    /// earlier one would bring events that follow each other on either side
+    /// of the later one, which would then stand between them for nothing.
+    pub fn remove_gaps_followed_by_a_gap(&mut self) {
+        let mut previous_gap = None;
+        let mut gaps = Vec::new();
+        for chunk in self.chunks() {
+            match chunk.content() {
+                ChunkContent::Gap(_) => {
+                    if let Some(gap) = previous_gap.replace(chunk.identifier()) {
+                        gaps.push(gap);
+                    }
+                }
+                ChunkContent::Items(items) => {
+                    if !items.is_empty() {
+                        previous_gap = None;
+                    }
+                }
+            }
+        }
+        for gap in gaps {
+            // A gap followed by another is never the lone chunk.
+            let _ = self.chunks.remove_empty_chunk_at(gap);
+        }
+    }
+
     pub fn remove_gaps_after(&mut self, position: Position) {
         let gaps: Vec<ChunkIdentifier> = self
             .chunks()
