@@ -471,6 +471,60 @@ impl NotificationClient {
         }
     }
 
+    /// Run the encryption sync on its own, for to-device messages no event
+    /// waits for, such as a verification request sent to this device, until
+    /// `done` says so after an iteration.
+    ///
+    /// Returns `false` without syncing when the sync service is running, and
+    /// so brings them itself. Ends early when the sync fails.
+    // Changed for Dirac.
+    pub async fn sync_encryption_until(&self, done: impl Fn() -> bool) -> Result<bool, Error> {
+        // Serialized with the syncs that decrypt an event.
+        let _guard = self.encryption_sync_mutex.lock().await;
+
+        let (sync_client, permit) = match &self.process_setup {
+            NotificationProcessSetup::MultipleProcesses => {
+                let permit = Arc::new(AsyncMutex::new(EncryptionSyncPermit::new()));
+                (self.client.clone(), permit.lock_owned().await)
+            }
+            NotificationProcessSetup::SingleProcess { sync_service } => {
+                let Some(permit) = sync_service.try_get_encryption_sync_permit() else {
+                    return Ok(false);
+                };
+                (self.parent_client.clone(), permit)
+            }
+        };
+
+        let encryption_sync = match EncryptionSyncService::new(
+            sync_client,
+            Some((
+                self.timeouts.encryption_sync_poll_timeout,
+                self.timeouts.encryption_sync_network_timeout,
+            )),
+        )
+        .await
+        {
+            Ok(encryption_sync) => encryption_sync,
+            Err(err) => {
+                warn!("Encryption sync build error: {err:#}");
+                return Ok(true);
+            }
+        };
+
+        let mut iterations = pin!(encryption_sync.run_iterations(permit));
+        while let Some(iteration) = iterations.next().await {
+            if let Err(err) = iteration {
+                warn!("Encryption sync error: {err:#}");
+                break;
+            }
+            if done() {
+                break;
+            }
+        }
+
+        Ok(true)
+    }
+
     /// Wait for the main encryption sync to receive the room key needed to
     /// decrypt `raw_event`, then decrypt it.
     ///
