@@ -3177,13 +3177,29 @@ async fn test_backpagination_stops_when_nobody_waits_for_it() {
     let mut status = pagination.status();
 
     // A pagination starts, and its only caller goes away while its request is
-    // under way.
+    // under way. Changed for Dirac: once the request has reached the server,
+    // not as soon as the status says "paginating", which it says from the
+    // start, before the request is sent: a caller gone by then spares the
+    // request, and the count below would be one short.
+    let messages_asked = async || {
+        server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path().ends_with("/messages"))
+            .count()
+    };
     let caller = spawn({
         let pagination = pagination.clone();
         async move { pagination.run_backwards_once(10).await }
     });
     while status.get() != PaginationStatus::Paginating {
         status.next().await;
+    }
+    while messages_asked().await == 0 {
+        sleep(Duration::from_millis(5)).await;
     }
     caller.abort();
 
@@ -3205,15 +3221,7 @@ async fn test_backpagination_stops_when_nobody_waits_for_it() {
     let outcome = pagination.run_backwards_once(10).await.unwrap();
     assert_eq!(outcome.events.len(), 1);
     assert_eq!(outcome.events[0].event_id().unwrap(), "$2");
-    let asked = server
-        .server()
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .filter(|request| request.url.path().ends_with("/messages"))
-        .count();
-    assert_eq!(asked, 2);
+    assert_eq!(messages_asked().await, 2);
 }
 
 /// Changed for Dirac: while one caller still waits for a back-pagination, the
