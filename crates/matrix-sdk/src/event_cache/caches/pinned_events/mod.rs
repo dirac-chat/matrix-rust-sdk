@@ -402,11 +402,50 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
             return Ok(());
         }
 
-        if self.state.chunk.events().next().is_some() {
-            self.state.chunk.reset();
+        // Changed for Dirac: the change goes in place. The events no longer
+        // pinned go, each new one comes before the first loaded event that
+        // sorts after it, and the others stay where they are: a list shown
+        // keeps its rows, where a reset would show every one of them gone and
+        // coming again.
+        if self.state.chunk.events().next().is_none() {
+            // Nothing shown yet: one push, as upstream.
+            self.state.chunk.push_live_events(None, &new_events);
+            self.propagate_changes().await?;
+            self.notify_subscribers(EventsOrigin::Sync);
+            return Ok(());
         }
-
-        self.state.chunk.push_live_events(None, &new_events);
+        let new_ids: BTreeSet<OwnedEventId> =
+            new_events.iter().filter_map(|event| event.event_id().map(ToOwned::to_owned)).collect();
+        let gone: Vec<Position> = self
+            .state
+            .chunk
+            .events()
+            .filter(|(_, event)| event.event_id().is_none_or(|id| !new_ids.contains(id)))
+            .map(|(position, _)| position)
+            .collect();
+        if !gone.is_empty() {
+            self.state.chunk.remove_events_by_position(gone).expect("failed to remove an event");
+        }
+        let loaded: BTreeSet<OwnedEventId> = self.state.current_event_ids().into_iter().collect();
+        for event in new_events
+            .into_iter()
+            .filter(|event| event.event_id().is_some_and(|id| !loaded.contains(id)))
+        {
+            let after = self
+                .state
+                .chunk
+                .events()
+                .find(|(_, other)| compare_pinned_items(other, &event) == Ordering::Greater)
+                .map(|(position, _)| position);
+            match after {
+                Some(position) => self
+                    .state
+                    .chunk
+                    .insert_events_at(vec![event], position)
+                    .expect("failed to insert an event"),
+                None => self.state.chunk.push_live_events(None, &[event]),
+            }
+        }
         self.propagate_changes().await?;
         self.notify_subscribers(EventsOrigin::Sync);
 

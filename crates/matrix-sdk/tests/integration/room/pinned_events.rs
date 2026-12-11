@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{ops::Not as _, sync::Arc};
 
 use matrix_sdk::{
@@ -410,4 +411,79 @@ async fn test_pinned_events_dont_include_thread_responses() {
         pinned_event_id,
         "The pinned event should have been loaded from network"
     );
+}
+
+/// Changed for Dirac: a change of the pinned events goes in place: the rows
+/// that stay pinned are never cleared or reset.
+#[async_test]
+async fn test_a_change_of_the_pinned_events_goes_in_place() {
+    use eyeball_im::VectorDiff;
+
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let f = EventFactory::new().default_room().sender(User::Alice);
+    for (id, ms) in [("$a", 10), ("$b", 20), ("$c", 30), ("$z", 5)] {
+        server
+            .mock_room_event()
+            .match_event_id()
+            .ok(f
+                .text_msg(id)
+                .event_id(&OwnedEventId::try_from(id).unwrap())
+                .server_ts(ms)
+                .into_event())
+            .mount()
+            .await;
+    }
+    let pin = |ids: &[&str]| {
+        f.room_pinned_events(ids.iter().map(|id| OwnedEventId::try_from(*id).unwrap()).collect())
+    };
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_state_bulk(vec![pin(&["$a", "$b"]).into()]),
+        )
+        .await;
+
+    let (pinned, _drop_handles) =
+        client.event_cache().unwrap().pinned_events(TestRoom::Default.into()).await.unwrap();
+    let (events, mut subscriber) = pinned.subscribe().await.unwrap();
+    let mut events: imbl::Vector<_> = events.into();
+    let ids = |events: &imbl::Vector<matrix_sdk_base::event_cache::Event>| {
+        events.iter().map(|event| event.event_id().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    let mut wait_for = async |want: &[&str], events: &mut imbl::Vector<_>| {
+        let mut resets = 0;
+        while ids(events) != want {
+            let up = timeout(subscriber.recv(), Duration::from_secs(5))
+                .await
+                .expect("the pinned events changed")
+                .unwrap();
+            for diff in up.diffs {
+                if matches!(diff, VectorDiff::Clear | VectorDiff::Reset { .. }) {
+                    resets += 1;
+                }
+                diff.apply(events);
+            }
+        }
+        resets
+    };
+    wait_for(&["$a", "$b"], &mut events).await;
+
+    // One unpinned and one pinned: the one that stays is not reset.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_state_bulk(vec![pin(&["$a", "$c"]).into()]),
+        )
+        .await;
+    assert_eq!(wait_for(&["$a", "$c"], &mut events).await, 0);
+
+    // An older one pinned goes before them.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::default().add_state_bulk(vec![pin(&["$a", "$c", "$z"]).into()]),
+        )
+        .await;
+    assert_eq!(wait_for(&["$z", "$a", "$c"], &mut events).await, 0);
 }

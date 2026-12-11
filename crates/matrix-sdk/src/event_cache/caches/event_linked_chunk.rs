@@ -171,6 +171,16 @@ impl EventLinkedChunk {
         Ok(())
     }
 
+    /// Changed for Dirac: inserts `events` at `position`, before the event
+    /// there.
+    pub fn insert_events_at(
+        &mut self,
+        events: Vec<Event>,
+        position: Position,
+    ) -> Result<(), Error> {
+        self.chunks.insert_items_at(position, events)
+    }
+
     /// Replace event at a specified position.
     ///
     /// `position` must point to a valid item, otherwise the method returns an

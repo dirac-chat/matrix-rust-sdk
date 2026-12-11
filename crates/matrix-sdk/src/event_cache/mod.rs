@@ -866,7 +866,8 @@ impl EventCacheInner {
 
     /// Changed for Dirac: applies a change of the ignored users from `before`
     /// to `now`. A room that is held (shown, see [`RoomEventCache::hold`])
-    /// keeps its events: those of the newly ignored users go, in place, and if
+    /// keeps its events: those of the newly ignored users go, in place (from
+    /// its threads and event-focused timelines too), and if
     /// some users are no longer ignored, its events are forgotten once it is no
     /// longer held, so that theirs come again. Every other room is cleared, as
     /// [`Self::clear_all_rooms`] clears them all when none is held.
@@ -885,7 +886,9 @@ impl EventCacheInner {
             for caches in by_room.values() {
                 if caches.room.is_held().await? {
                     let threads: Vec<_> = caches.threads.read().await.values().cloned().collect();
-                    held.push((caches.room.clone(), threads));
+                    let focused: Vec<_> =
+                        caches.event_focused.read().await.values().cloned().collect();
+                    held.push((caches.room.clone(), threads, focused));
                 }
             }
             held
@@ -897,13 +900,17 @@ impl EventCacheInner {
         // Users no longer ignored need nothing until the room is cleared: their
         // events were never received.
         let _ = unignored;
-        for (room, threads) in &held {
+        // Its pinned events stay: a clear would fetch the same ones again.
+        for (room, threads, focused) in &held {
             room.forget_senders(&newly).await?;
             for thread in threads {
                 thread.forget_senders(&newly).await?;
             }
+            for timeline in focused {
+                timeline.forget_senders(&newly).await?;
+            }
         }
-        let held: Vec<_> = held.into_iter().map(|(room, _)| room).collect();
+        let held: Vec<_> = held.into_iter().map(|(room, ..)| room).collect();
 
         let Some(client) = self.client.get() else {
             return Ok(());

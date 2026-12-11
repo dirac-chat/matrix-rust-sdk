@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::{assert_matches, time::Duration};
 
 use eyeball_im::VectorDiff;
@@ -259,18 +260,21 @@ async fn test_new_pinned_event_ids_reload_the_timeline() {
         Duration::from_millis(300),
         Some(timeline_updates) = timeline_stream.next()
     );
-    assert_eq!(timeline_updates.len(), 4);
-
-    assert_let!(VectorDiff::Clear = &timeline_updates[0]);
-
-    assert_let!(VectorDiff::PushBack { value } = &timeline_updates[1]);
-    assert_eq!(value.as_event().unwrap().event_id().unwrap(), "$1");
-
-    assert_let!(VectorDiff::PushBack { value } = &timeline_updates[2]);
-    assert_eq!(value.as_event().unwrap().event_id().unwrap(), "$2");
-
-    assert_let!(VectorDiff::PushFront { value } = &timeline_updates[3]);
-    assert!(value.is_date_divider());
+    // Changed for Dirac: the new pinned event goes in place, with no clear.
+    assert!(
+        !timeline_updates.iter().any(|diff| matches!(diff, VectorDiff::Clear)),
+        "{timeline_updates:?}"
+    );
+    for up in timeline_updates {
+        up.apply(&mut items);
+    }
+    assert!(items[0].is_date_divider());
+    let ids: Vec<_> = items
+        .iter()
+        .filter_map(|item| item.as_event().and_then(|event| event.event_id()))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(ids, ["$1", "$2"]);
 
     assert_pending!(timeline_stream);
 
@@ -282,9 +286,12 @@ async fn test_new_pinned_event_ids_reload_the_timeline() {
         .await
         .expect("Sync failed");
 
+    // Changed for Dirac: every pinned event goes, each in place.
     assert_let_timeout!(Some(timeline_updates) = timeline_stream.next());
-    assert_eq!(timeline_updates.len(), 1);
-    assert_let!(VectorDiff::Clear = &timeline_updates[0]);
+    for up in timeline_updates {
+        up.apply(&mut items);
+    }
+    assert!(items.is_empty(), "{items:?}");
 
     assert_pending!(timeline_stream);
 }
@@ -891,13 +898,11 @@ async fn test_pinned_events_listener_task_reloads_events_when_ids_change() {
         .await
         .expect("Stream timed out")
         .expect("Got stream diff");
-    assert_eq!(diffs.diffs.len(), 2);
-    assert_matches!(&diffs.diffs[0], VectorDiff::Clear);
-
-    assert_let!(VectorDiff::Append { values } = &diffs.diffs[1]);
-    assert_eq!(values.len(), 2);
-    assert_eq!(values[0].event_id(), Some(event_id1));
-    assert_eq!(values[1].event_id(), Some(event_id2));
+    // Changed for Dirac: the change goes in place, with no clear.
+    assert!(!diffs.diffs.iter().any(|diff| matches!(diff, VectorDiff::Clear)), "{diffs:?}");
+    let (events, _) = pinned_events_cache.subscribe().await.unwrap();
+    let ids: Vec<_> = events.iter().filter_map(|e| e.event_id()).collect();
+    assert_eq!(ids, [event_id1, event_id2]);
 
     // Update the pinned event ids by removing the just added event id.
     let joined_room_builder = JoinedRoomBuilder::new(&room_id)
@@ -909,12 +914,8 @@ async fn test_pinned_events_listener_task_reloads_events_when_ids_change() {
         .await
         .expect("Stream timed out")
         .expect("Got stream diff");
-    assert_eq!(diffs.diffs.len(), 2);
-    assert_matches!(&diffs.diffs[0], VectorDiff::Clear);
-
-    assert_let!(VectorDiff::Append { values } = &diffs.diffs[1]);
-    assert_eq!(values.len(), 1);
-    assert_eq!(values[0].event_id(), Some(event_id1));
+    assert_eq!(diffs.diffs.len(), 1, "{diffs:?}");
+    assert_matches!(&diffs.diffs[0], VectorDiff::Remove { index: 1 });
 }
 
 #[async_test]

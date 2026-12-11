@@ -41,7 +41,7 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::{linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root};
 use ruma::{
-    OwnedEventId, OwnedRoomId, RoomId, UInt, api::Direction,
+    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, api::Direction,
     events::room::redaction::SyncRoomRedactionEvent, room_version_rules::RedactionRules,
 };
 use tokio::sync::broadcast::{Receiver, Sender};
@@ -711,6 +711,30 @@ impl EventFocusedCache {
             state.propagate_changes();
             state.notify_subscribers(EventsOrigin::Sync);
         }
+        Ok(())
+    }
+
+    /// Changed for Dirac: the events of `senders` (newly ignored) go from this
+    /// timeline, in place, as a fresh `/context` would no longer return them;
+    /// see `RoomEventCache::forget_senders`. The linked chunk is all in
+    /// memory, so nothing is left in the store to look for.
+    pub(crate) async fn forget_senders(&self, senders: &[OwnedUserId]) -> Result<()> {
+        if senders.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.inner.write().await?;
+        let gone: Vec<_> = state
+            .chunk
+            .events()
+            .filter(|(_, event)| event.sender().is_some_and(|sender| senders.contains(&sender)))
+            .map(|(position, _)| position)
+            .collect();
+        if gone.is_empty() {
+            return Ok(());
+        }
+        state.chunk.remove_events_by_position(gone).expect("event positions are valid");
+        state.propagate_changes();
+        state.notify_subscribers(EventsOrigin::Cache);
         Ok(())
     }
 

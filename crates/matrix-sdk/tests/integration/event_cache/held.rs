@@ -7,9 +7,12 @@ use eyeball_im::VectorDiff;
 use matrix_sdk::{
     ThreadingSupport, assert_let_timeout,
     event_cache::{
-        GapFill, InnerGap, RoomEventCacheUpdate, ThreadEventCacheUpdate, TimelineVectorDiffs,
+        EventFocusThreadMode, GapFill, InnerGap, RoomEventCacheUpdate, ThreadEventCacheUpdate,
+        TimelineVectorDiffs,
     },
-    test_utils::mocks::{MatrixMockServer, RoomMessagesResponseTemplate},
+    test_utils::mocks::{
+        MatrixMockServer, RoomContextResponseTemplate, RoomMessagesResponseTemplate,
+    },
 };
 use matrix_sdk_base::event_cache::Event;
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
@@ -364,6 +367,67 @@ async fn test_ignoring_a_user_removes_their_events_from_a_held_room_in_place() {
     let diffs = next_diffs(&mut stream).await;
     assert_matches!(&diffs[0], VectorDiff::Clear);
     assert!(room_event_cache.events().await.unwrap().is_empty());
+}
+
+#[async_test]
+async fn test_ignoring_a_user_removes_their_events_from_an_event_focused_timeline_in_place() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!held:example.org");
+    let dexter = user_id!("@dexter:example.org");
+    let ivan = user_id!("@ivan:example.org");
+    let f = EventFactory::new().room(room_id);
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("live").sender(ivan).event_id(event_id!("$live"))),
+        )
+        .await;
+    server
+        .mock_room_event_context()
+        .room(room_id)
+        .match_event_id()
+        .ok(RoomContextResponseTemplate::new(
+            f.text_msg("c").sender(ivan).event_id(event_id!("$c")).into_event(),
+        )
+        .events_before(vec![
+            f.text_msg("b").sender(dexter).event_id(event_id!("$b")).into_event(),
+            f.text_msg("a").sender(ivan).event_id(event_id!("$a")).into_event(),
+        ])
+        .events_after(vec![f.text_msg("d").sender(dexter).event_id(event_id!("$d")).into_event()])
+        .start("before")
+        .end("after"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let event_cache = client.event_cache().unwrap();
+    let (room_event_cache, _room_drop_handles) = event_cache.room(room_id).await.unwrap();
+    let (focused, _drop_handles) = event_cache
+        .event_focused(room_id, event_id!("$c"), EventFocusThreadMode::Automatic, 10)
+        .await
+        .unwrap();
+    let (events, mut stream) = focused.subscribe().await.unwrap();
+    assert_eq!(ids(&events), ["$a", "$b", "$c", "$d"]);
+    let _hold = room_event_cache.hold().await.unwrap();
+
+    server
+        .mock_sync()
+        .ok_and_run(&client, |sync_builder| {
+            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+        })
+        .await;
+
+    // Dexter's events go, in place: no clear and no new `/context` (mocked
+    // once), the others stay.
+    assert_let_timeout!(Ok(TimelineVectorDiffs { diffs, .. }) = stream.recv());
+    assert!(
+        diffs.iter().all(|diff| matches!(diff, VectorDiff::Remove { .. })),
+        "{diffs:?}"
+    );
+    assert_eq!(ids(&focused.events().await.unwrap()), ["$a", "$c"]);
 }
 
 /// The next timeline diffs of the thread, skipping its other updates.
