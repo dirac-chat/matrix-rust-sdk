@@ -153,8 +153,20 @@ where
                 return Ok(RetryRequest::Yes);
             }
 
-            // Try to refresh the token and retry the request.
-            if let Err(refresh_error) = client.refresh_access_token().await {
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let hook = client.inner.auth_ctx.unknown_token_hook.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook().await;
+                }
+            }
+
+            // Try to refresh the token and retry the request. Changed for
+            // Dirac: the look above is made again under the refresh lock, and
+            // nothing is sent when a refresh that ended in between replaced
+            // the token: spending the new refresh token again would revoke
+            // the token the other requests carry now.
+            if let Err(refresh_error) = client.refresh_expired_access_token().await {
                 match &refresh_error {
                     RefreshTokenError::RefreshTokenRequired => {
                         trace!("Token refresh: The session doesn't have a refresh token.");

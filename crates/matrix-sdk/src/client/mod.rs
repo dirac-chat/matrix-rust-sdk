@@ -2132,6 +2132,29 @@ impl Client {
         }
     }
 
+    /// Changed for Dirac: refreshes the access token a request found refused,
+    /// unless another refresh replaced it meanwhile, looked at under the
+    /// refresh lock (see
+    /// [`crate::authentication::matrix::MatrixAuth::refresh_access_token_replacing`]).
+    pub(crate) async fn refresh_expired_access_token(&self) -> Result<(), RefreshTokenError> {
+        match self.auth_api() {
+            Some(AuthApi::Matrix(api)) => Box::pin(api.refresh_expired_access_token()).await,
+            _ => self.refresh_access_token().await,
+        }
+    }
+
+    /// Changed for Dirac: for tests, runs `hook` each time a request found its
+    /// token refused, after it looked whether another refresh replaced it
+    /// and before its own refresh: a test holds it there to let another
+    /// refresh end in between.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_unknown_token_hook(
+        &self,
+        hook: impl Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync + 'static,
+    ) {
+        *self.inner.auth_ctx.unknown_token_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
     /// Refresh the access token using the authentication API used to log into
     /// this session.
     ///

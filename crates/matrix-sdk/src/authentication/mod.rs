@@ -202,7 +202,16 @@ pub(crate) struct AuthCtx {
     pub(crate) store_refreshed_tokens: OnceCell<Box<StoreRefreshedTokens>>,
 
     pub(crate) refresh_gate: OnceCell<RefreshGate>,
+
+    /// Changed for Dirac: see `Client::set_unknown_token_hook`.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) unknown_token_hook: std::sync::Mutex<Option<UnknownTokenHook>>,
 }
+
+/// Changed for Dirac: see `Client::set_unknown_token_hook`.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) type UnknownTokenHook =
+    Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 impl AuthCtx {
     /// Construct a new `AuthCtx` with the given settings.
@@ -219,6 +228,8 @@ impl AuthCtx {
             save_session_callback: OnceCell::default(),
             store_refreshed_tokens: OnceCell::default(),
             refresh_gate: OnceCell::default(),
+            #[cfg(any(test, feature = "testing"))]
+            unknown_token_hook: Default::default(),
             oauth: OAuthCtx::new(allow_insecure_oauth),
         }
     }

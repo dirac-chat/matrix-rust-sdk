@@ -972,6 +972,89 @@ async fn test_refresh_token_answer_after_a_refresh_is_retried_with_the_new_token
     assert_eq!(client.access_token().as_deref(), Some(TestAuthToken::AccessAlt1.as_str()));
 }
 
+/// Changed for Dirac: a request whose token was refused looks whether
+/// another refresh replaced it, then refreshes. A refresh that ends between
+/// the two, on another thread, replaced the token already: the request is
+/// sent again with the new one, and the new refresh token is not spent a
+/// second time, which an authentication service that revokes the access
+/// token issued with it (MAS does) would answer by refusing the token every
+/// other request carries now. The test holds the request between its look
+/// and its refresh while the other refresh goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_refresh_token_ending_between_the_look_and_the_refresh_is_not_repeated() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .ok_with_access_token(TestAuthToken::AccessAlt1)
+        .expect(1)
+        .named("`POST /refresh` of the first pair")
+        .mount()
+        .await;
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshAlt1))
+        .ok_with_both_tokens(TestAuthToken::AccessAlt2, TestAuthToken::RefreshAlt2)
+        .expect(0)
+        .named("`POST /refresh` of the pair just issued")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .expect_default_access_token()
+        .error_unknown_token(false)
+        .expect(1)
+        .named("`GET /whoami` old token")
+        .mount()
+        .await;
+    server
+        .mock_who_am_i()
+        .expect_access_token(TestAuthToken::AccessAlt1)
+        .ok()
+        .expect(1)
+        .named("`GET /whoami` new token")
+        .mount()
+        .await;
+
+    // The request stops between its look at the token and its refresh.
+    let (looked, mut looked_rx) = mpsc::unbounded_channel::<()>();
+    let go = Arc::new(tokio::sync::Notify::new());
+    let held = go.clone();
+    client.set_unknown_token_hook(move || {
+        let looked = looked.clone();
+        let held = held.clone();
+        Box::pin(async move {
+            let _ = looked.send(());
+            held.notified().await;
+        })
+    });
+
+    let request = tokio::spawn({
+        let client = client.clone();
+        async move { client.whoami().await }
+    });
+    looked_rx.recv().await.expect("the request looked at its refused token");
+    // Another refresh ends meanwhile, on another thread.
+    tokio::spawn({
+        let client = client.clone();
+        async move { client.refresh_access_token().await }
+    })
+    .await
+    .unwrap()
+    .expect("the other refresh goes through");
+    assert_eq!(client.access_token().as_deref(), Some(TestAuthToken::AccessAlt1.as_str()));
+    go.notify_one();
+
+    request.await.unwrap().expect("the request is sent again with the new token");
+    assert_eq!(client.access_token().as_deref(), Some(TestAuthToken::AccessAlt1.as_str()));
+}
+
 #[async_test]
 async fn test_refresh_token_handled_multi_failure() {
     let server = MatrixMockServer::new().await;

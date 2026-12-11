@@ -60,6 +60,15 @@ pub use self::login_builder::LoginBuilder;
 pub use self::login_builder::SsoLoginBuilder;
 use super::SessionTokens;
 
+/// Changed for Dirac: which access token a refresh is to replace.
+#[derive(Clone, Copy)]
+enum Replacing<'a> {
+    /// This one, refused outside the client's requests.
+    Token(&'a str),
+    /// The current one, as long as a request found it refused.
+    Expired,
+}
+
 /// Changed for Dirac: how long a renewal of the access token waits for its
 /// answer at least, past the client's usual timeout: a gateway in front of a
 /// slow homeserver gives up within it, and its answer comes back.
@@ -519,21 +528,60 @@ impl MatrixAuth {
     /// [restore the session]: Client::restore_session
     /// [`ClientBuilder::handle_refresh_tokens()`]: crate::ClientBuilder::handle_refresh_tokens
     pub async fn refresh_access_token(&self) -> Result<(), RefreshTokenError> {
-        self.refresh_access_token_guarded(false).await
+        self.refresh_access_token_guarded(false, None).await
+    }
+
+    /// Changed for Dirac: refreshes the access token `refused`, which was
+    /// refused outside this client's requests. Nothing is sent when another
+    /// refresh has replaced it by the time this one holds the refresh lock:
+    /// the look at the token and the refresh are one critical section.
+    /// Refreshing the pair just issued would spend its refresh token a second
+    /// time, and an authentication service that revokes an access token as
+    /// soon as its refresh token is used (MAS does) would refuse the token
+    /// the other requests carry now.
+    pub async fn refresh_access_token_replacing(
+        &self,
+        refused: &str,
+    ) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false, Some(Replacing::Token(refused))).await
+    }
+
+    /// Changed for Dirac: refreshes the access token a request found refused
+    /// (marked expired), unless another refresh has replaced it by the time
+    /// this one holds the refresh lock (see
+    /// [`MatrixAuth::refresh_access_token_replacing`]).
+    pub(crate) async fn refresh_expired_access_token(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false, Some(Replacing::Expired)).await
     }
 
     /// Makes one deliberate retry after a refused refresh. Ordinary requests
     /// share a definitive rejection instead of each exchanging the old token.
     pub async fn retry_rejected_refresh(&self) -> Result<(), RefreshTokenError> {
-        self.refresh_access_token_guarded(true).await
+        self.refresh_access_token_guarded(true, None).await
     }
 
-    async fn refresh_access_token_guarded(&self, retry: bool) -> Result<(), RefreshTokenError> {
+    async fn refresh_access_token_guarded(
+        &self,
+        retry: bool,
+        replacing: Option<Replacing<'_>>,
+    ) -> Result<(), RefreshTokenError> {
         let auth = self.client.auth_ctx();
         let Ok(mut guard) = auth.refresh_token_lock.clone().try_lock_owned() else {
             // Somebody else is also doing a token refresh; wait for its answer.
             return auth.refresh_token_lock.lock().await.clone();
         };
+        // Changed for Dirac: looked at under the lock, a refresh that ended
+        // since the caller's look at the token replaced it already.
+        let replaced = match replacing {
+            Some(Replacing::Token(refused)) => {
+                self.client.access_token().as_deref() != Some(refused)
+            }
+            Some(Replacing::Expired) => auth.has_valid_access_token(),
+            None => false,
+        };
+        if replaced {
+            return Ok(());
+        }
         let Some(gate) = auth.refresh_gate.get() else {
             return self.refresh_access_token_locked(guard).await;
         };
