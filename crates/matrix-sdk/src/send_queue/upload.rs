@@ -1344,6 +1344,21 @@ async fn update_media_cache_keys_after_upload(
     let media_store =
         client.media_store().lock().await.map_err(RoomSendQueueStorageError::LockError)?;
 
+    // Changed for Dirac: in a browser the page fetches its media itself and
+    // never through this store, so a file kept there once it is uploaded
+    // would never be read, and would stay behind a deletion of its message
+    // that the event cache no longer holds.
+    if cfg!(target_family = "wasm") {
+        let thumbnail = thumbnail_info.map(|info| Media::make_local_file_media_request(&info.txn));
+        for request in std::iter::once(from_req).chain(thumbnail) {
+            media_store
+                .remove_media_content(&request)
+                .await
+                .map_err(RoomSendQueueStorageError::MediaStoreError)?;
+        }
+        return Ok(());
+    }
+
     // The media file can now be removed during cleanups.
     media_store
         .set_ignore_media_retention_policy(&from_req, IgnoreMediaRetentionPolicy::No)
