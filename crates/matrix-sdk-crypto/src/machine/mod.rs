@@ -54,7 +54,8 @@ use ruma::{
     assign,
     events::{
         AnyMessageLikeEvent, AnyMessageLikeEventContent, AnyTimelineEvent, AnyToDeviceEvent,
-        MessageLikeEventContent, secret::request::SecretName,
+        MessageLikeEventContent, key::verification::request::ToDeviceKeyVerificationRequestEvent,
+        secret::request::SecretName,
     },
     serde::{JsonObject, Raw},
 };
@@ -2119,14 +2120,30 @@ impl OlmMachine {
         sending_device: Option<&DeviceId>,
     ) -> StoreResult<()> {
         self.inner.verification_machine.receive_any_event_from(event, sending_device).await?;
+        self.ask_for_keys_of_waiting_requests().await
+    }
 
-        // Changed for Dirac: a request from a device whose keys we don't have
-        // waits for them; ask for them.
+    /// Changed for Dirac: take in a verification request that was sent to our
+    /// device, once more: the homeserver sends a to-device event once, so an
+    /// application that keeps a request until the user answered it hands it
+    /// over again after a restart. It gets the checks of one from a sync, and
+    /// one that is known already is ignored.
+    pub async fn receive_to_device_verification_request(
+        &self,
+        event: ToDeviceKeyVerificationRequestEvent,
+    ) -> StoreResult<()> {
+        let event = ToDeviceEvents::KeyVerificationRequest(event);
+        self.inner.verification_machine.receive_any_event(&event).await?;
+        self.ask_for_keys_of_waiting_requests().await
+    }
+
+    /// Changed for Dirac: a verification request from a device whose keys we
+    /// don't have waits for them; ask for them.
+    async fn ask_for_keys_of_waiting_requests(&self) -> StoreResult<()> {
         let senders = self.inner.verification_machine.take_senders_awaiting_keys();
         if !senders.is_empty() {
             self.mark_users_as_outdated(senders.iter().map(|user| user.as_ref())).await?;
         }
-
         Ok(())
     }
 
@@ -2616,6 +2633,9 @@ impl OlmMachine {
 
         self.store().save_changes(changes).await?;
         store_transaction.commit().await?;
+
+        // Changed for Dirac: once the transaction let go of the account.
+        self.ask_for_keys_of_waiting_requests().await?;
 
         Ok((events, room_key_updates))
     }

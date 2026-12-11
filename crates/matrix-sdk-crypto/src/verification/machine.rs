@@ -23,8 +23,8 @@ use futures_core::Stream;
 use futures_util::stream;
 use matrix_sdk_common::locks::RwLock as StdRwLock;
 use ruma::{
-    DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedEventId, OwnedRoomId,
-    OwnedUserId, RoomId, SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
+    DeviceId, EventId, MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, RoomId,
+    SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyMessageLikeEvent, AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
         key::verification::VerificationMethod,
@@ -47,8 +47,11 @@ use crate::{
     DeviceData, OtherUserIdentityData,
     olm::{PrivateCrossSigningIdentity, StaticAccountData},
     store::{CryptoStoreError, CryptoStoreWrapper},
-    types::requests::{
-        OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+    types::{
+        events::ToDeviceEvents,
+        requests::{
+            OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+        },
     },
 };
 
@@ -57,44 +60,93 @@ pub struct VerificationMachine {
     pub(crate) store: VerificationStore,
     verifications: VerificationCache,
     requests: Arc<StdRwLock<HashMap<OwnedUserId, HashMap<String, VerificationRequest>>>>,
-    /// Changed for Dirac: in-room requests from a device whose keys we don't
-    /// have yet, see [`VerificationMachine::retry_requests_awaiting_keys()`].
+    /// Changed for Dirac: requests from a device whose keys we don't have
+    /// yet, see [`VerificationMachine::retry_requests_awaiting_keys()`].
     awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
     /// Changed for Dirac: every request another device sends us, see
     /// [`VerificationMachine::incoming_requests()`].
     incoming: broadcast::Sender<VerificationRequest>,
 }
 
-/// Changed for Dirac: in-room verification requests set aside until the
-/// sender's device keys arrive.
+/// Changed for Dirac: a verification request set aside until the sender's
+/// device keys arrive.
+#[derive(Clone, Debug)]
+enum WaitingRequest {
+    /// Sent in a room.
+    Room(AnyMessageLikeEvent),
+    /// Sent to our device, as a device of our own that just logged in does:
+    /// it can ask before the homeserver told us that it exists.
+    ToDevice(Arc<ToDeviceEvents>),
+}
+
+impl WaitingRequest {
+    /// A copy of the event, if it is a request.
+    fn of(event: &AnyEvent<'_>) -> Option<Self> {
+        match event {
+            AnyEvent::Room(event) => Some(Self::Room((*event).clone())),
+            AnyEvent::ToDevice(ToDeviceEvents::KeyVerificationRequest(event)) => {
+                Some(Self::ToDevice(Arc::new(ToDeviceEvents::KeyVerificationRequest(
+                    event.clone(),
+                ))))
+            }
+            AnyEvent::ToDevice(_) => None,
+        }
+    }
+
+    fn sender(&self) -> &UserId {
+        match self {
+            Self::Room(event) => event.sender(),
+            Self::ToDevice(event) => event.sender(),
+        }
+    }
+
+    /// The flow the request starts.
+    fn flow_id(&self) -> Option<FlowId> {
+        FlowId::try_from(&AnyEvent::from(self)).ok()
+    }
+}
+
+impl<'a> From<&'a WaitingRequest> for AnyEvent<'a> {
+    fn from(request: &'a WaitingRequest) -> Self {
+        match request {
+            WaitingRequest::Room(event) => Self::Room(event),
+            WaitingRequest::ToDevice(event) => Self::ToDevice(event),
+        }
+    }
+}
+
+/// Changed for Dirac: verification requests set aside until the sender's
+/// device keys arrive.
 #[derive(Debug, Default)]
 struct AwaitingKeys {
     /// The requests, in the order they came.
-    events: Vec<AnyMessageLikeEvent>,
+    events: Vec<WaitingRequest>,
     /// Their senders whose keys haven't been asked for yet.
     to_query: BTreeSet<OwnedUserId>,
-    /// The in-room requests a cancel or done ended, by room, event ID and
-    /// the user who ended it, and when that came: a request taken out to be
-    /// retried while its end came is not taken in after it. With no user,
+    /// The requests a cancel or done ended, by flow and the user who ended
+    /// it, and when that came: a request taken out to be retried while its
+    /// end came is not taken in after it. With no user, for one in a room,
     /// another device of ours answered, cancelled or finished it, which ends
     /// it whoever asked: a request whose answer came before the request
     /// itself was taken in is not taken in either.
-    ended: Vec<(OwnedRoomId, OwnedEventId, Option<OwnedUserId>, Instant)>,
-    /// The in-room requests being taken in, by room, event ID and sender,
-    /// from the check for their end to being admitted, see [`InFlight`]:
-    /// their ends are kept however many others come.
-    in_flight: Vec<(OwnedRoomId, OwnedEventId, OwnedUserId)>,
+    ended: Vec<(FlowId, Option<OwnedUserId>, Instant)>,
+    /// The requests being taken in, by flow and sender, from the check for
+    /// their end to being admitted, see [`InFlight`]: their ends are kept
+    /// however many others come.
+    in_flight: Vec<(FlowId, OwnedUserId)>,
 }
 
 impl AwaitingKeys {
-    /// Set an in-room request aside, see [`VerificationMachine::await_keys()`].
-    fn set_aside(&mut self, event: &AnyMessageLikeEvent) {
-        let flow_id = FlowId::InRoom(event.room_id().to_owned(), event.event_id().to_owned());
+    /// Set a request aside, see [`VerificationMachine::await_keys()`].
+    fn set_aside(&mut self, event: &WaitingRequest) {
+        let Some(flow_id) = event.flow_id() else { return };
         if self.ended(&flow_id, event.sender()) {
             debug!("The verification request ended while it waited for keys, dropping it");
             return;
         }
-        if self.events.iter().any(|known| known.event_id() == event.event_id()) {
+        if self.events.iter().any(|known| {
+            known.sender() == event.sender() && known.flow_id().as_ref() == Some(&flow_id)
+        }) {
             return;
         }
         if self.events.len() == MAX_AWAITING_KEYS {
@@ -105,52 +157,44 @@ impl AwaitingKeys {
     }
 
     /// Note that a cancel or done from `sender`, or an answer from another
-    /// device of ours, ended the in-room request with the given room and
-    /// event ID, see [`VerificationMachine::forget_awaiting()`].
-    fn note_ended(&mut self, room_id: &RoomId, event_id: &EventId, sender: Option<&UserId>) {
+    /// device of ours, ended the request with the given flow, see
+    /// [`VerificationMachine::forget_awaiting()`].
+    fn note_ended(&mut self, flow_id: &FlowId, sender: Option<&UserId>) {
         // The oldest end makes room, but not that of a request being taken
         // in: it would be admitted after its end. An end noted again, as a
         // room's history read again tells it, only counts from now.
         self.ended.retain(|(.., at)| at.elapsed() < ENDED_KEPT);
-        self.ended.retain(|(room, event, by, _)| {
-            room != room_id || event != event_id || by.as_deref() != sender
-        });
+        self.ended.retain(|(flow, by, _)| flow != flow_id || by.as_deref() != sender);
         if self.ended.len() >= MAX_ENDED {
-            let oldest = self.ended.iter().position(|(room, event, by, _)| {
-                !self.in_flight.iter().any(|(r, e, u)| {
-                    r == room && e == event && by.as_ref().is_none_or(|by| u == by)
-                })
+            let oldest = self.ended.iter().position(|(flow, by, _)| {
+                !self
+                    .in_flight
+                    .iter()
+                    .any(|(f, u)| f == flow && by.as_ref().is_none_or(|by| u == by))
             });
             if let Some(oldest) = oldest {
                 self.ended.remove(oldest);
             }
         }
-        self.ended.push((
-            room_id.to_owned(),
-            event_id.to_owned(),
-            sender.map(ToOwned::to_owned),
-            Instant::now(),
-        ));
+        self.ended.push((flow_id.clone(), sender.map(ToOwned::to_owned), Instant::now()));
     }
 
     /// Whether a cancel or done from the given user ended the request with
     /// the given flow, see [`VerificationMachine::forget_awaiting()`].
     fn ended(&self, flow_id: &FlowId, sender: &UserId) -> bool {
-        let FlowId::InRoom(room_id, event_id) = flow_id else { return false };
-        self.ended.iter().any(|(room, event, by, at)| {
-            room == room_id
-                && event == event_id
+        self.ended.iter().any(|(flow, by, at)| {
+            flow == flow_id
                 && by.as_ref().is_none_or(|by| by == sender)
                 && at.elapsed() < ENDED_KEPT
         })
     }
 }
 
-/// Changed for Dirac: an in-room request being taken in, from the check for
-/// its end to being admitted, until dropped, see [`AwaitingKeys::in_flight`].
+/// Changed for Dirac: a request being taken in, from the check for its end to
+/// being admitted, until dropped, see [`AwaitingKeys::in_flight`].
 struct InFlight {
     awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
-    key: Option<(OwnedRoomId, OwnedEventId, OwnedUserId)>,
+    key: (FlowId, OwnedUserId),
 }
 
 impl InFlight {
@@ -170,24 +214,16 @@ impl InFlight {
         flow_id: &FlowId,
         sender: &UserId,
     ) -> Self {
-        let key = match flow_id {
-            FlowId::InRoom(room_id, event_id) => {
-                Some((room_id.clone(), event_id.clone(), sender.to_owned()))
-            }
-            FlowId::ToDevice(_) => None,
-        };
-        if let Some(key) = &key {
-            awaiting.in_flight.push(key.clone());
-        }
+        let key = (flow_id.clone(), sender.to_owned());
+        awaiting.in_flight.push(key.clone());
         Self { awaiting_keys: awaiting_keys.clone(), key }
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let Some(key) = &self.key else { return };
         let mut awaiting = self.awaiting_keys.write();
-        if let Some(index) = awaiting.in_flight.iter().position(|known| known == key) {
+        if let Some(index) = awaiting.in_flight.iter().position(|known| *known == self.key) {
             awaiting.in_flight.remove(index);
         }
     }
@@ -200,7 +236,7 @@ impl Drop for InFlight {
 /// they ended meanwhile, before their protection ends.
 struct TakenOut {
     awaiting_keys: Arc<StdRwLock<AwaitingKeys>>,
-    left: VecDeque<(AnyMessageLikeEvent, InFlight)>,
+    left: VecDeque<(WaitingRequest, InFlight)>,
     /// The senders of the requests taken out whose keys were asked for
     /// already: those whose keys were still to be asked for when the
     /// requests were taken out are not among them.
@@ -216,7 +252,7 @@ impl TakenOut {
     }
 
     /// The request the retry is at, if any is left.
-    fn current(&self) -> Option<AnyMessageLikeEvent> {
+    fn current(&self) -> Option<WaitingRequest> {
         self.left.front().map(|(event, _)| event.clone())
     }
 
@@ -290,32 +326,27 @@ impl VerificationMachine {
         })
     }
 
-    /// Changed for Dirac: set an in-room request aside until the keys of
-    /// the device that sent it arrive, unless a cancel or done from the user
+    /// Changed for Dirac: set a request aside until the keys of the device that sent it arrive, unless a cancel or done from the user
     /// who asked ended it, also while it was looked at: one a retry took out
     /// is set aside again only if it is still going.
-    fn await_keys(&self, event: &AnyMessageLikeEvent) {
+    fn await_keys(&self, event: &WaitingRequest) {
         self.awaiting_keys.write().set_aside(event);
     }
 
     /// Changed for Dirac: drop a request set aside for keys that a cancel or
-    /// done of its flow, in its room, from the user who asked ended: taken in
-    /// once the keys arrive, it would ask for a verification that is over.
+    /// done of its flow, in its room or sent to our device as it was, from
+    /// the user who asked ended: taken in once the keys arrive, it would ask for a verification that is over.
     /// The user who asked is the one whose room events of a request are
     /// taken once it is in, see `get_request()`. An event in our own name is
     /// left to the caller, who can tell whether one of our devices sent it:
     /// in a room, such an event may be one the homeserver made up.
     fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
-        let FlowId::InRoom(room_id, event_id) = flow_id else { return };
         let mut awaiting = self.awaiting_keys.write();
         awaiting.events.retain(|request| {
-            let ended = request.room_id() == room_id
-                && request.event_id() == event_id
-                && request.sender() == sender;
-            !ended
+            request.sender() != sender || request.flow_id().as_ref() != Some(flow_id)
         });
         // Also one a retry took out meanwhile, see `ended_while_away()`.
-        awaiting.note_ended(room_id, event_id, Some(sender));
+        awaiting.note_ended(flow_id, Some(sender));
     }
 
     /// Changed for Dirac: drop a request set aside for keys, or being taken
@@ -324,16 +355,14 @@ impl VerificationMachine {
     /// verification another device took care of. The caller holds the lock
     /// of the requests set aside.
     fn forget_answered_elsewhere(awaiting: &mut AwaitingKeys, flow_id: &FlowId) {
-        let FlowId::InRoom(room_id, event_id) = flow_id else { return };
-        awaiting
-            .events
-            .retain(|request| request.room_id() != room_id || request.event_id() != event_id);
+        let FlowId::InRoom(..) = flow_id else { return };
+        awaiting.events.retain(|request| request.flow_id().as_ref() != Some(flow_id));
         // Whoever asked, also a request being taken in or not seen yet.
-        awaiting.note_ended(room_id, event_id, None);
+        awaiting.note_ended(flow_id, None);
     }
 
     /// Changed for Dirac: whether a cancel or done from the user who asked
-    /// ended an in-room request before it was taken in, see
+    /// ended a request before it was taken in, see
     /// `forget_awaiting()`.
     fn ended_while_away(&self, flow_id: &FlowId, sender: &UserId) -> bool {
         self.awaiting_keys.read().ended(flow_id, sender)
@@ -396,12 +425,11 @@ impl VerificationMachine {
             .collect();
         let left = events
             .into_iter()
-            .map(|event| {
-                let flow_id =
-                    FlowId::InRoom(event.room_id().to_owned(), event.event_id().to_owned());
+            .filter_map(|event| {
+                let flow_id = event.flow_id()?;
                 let in_flight =
                     InFlight::under(&self.awaiting_keys, &mut awaiting, &flow_id, event.sender());
-                (event, in_flight)
+                Some((event, in_flight))
             })
             .collect();
         TakenOut { awaiting_keys: self.awaiting_keys.clone(), left, asked }
@@ -893,19 +921,17 @@ impl VerificationMachine {
                     self.store.get_device(event.sender(), r.from_device()).await?
                 else {
                     // Changed for Dirac: a request in a room we just joined
-                    // can come before we have the sender's keys. It is set
-                    // aside until they arrive, instead of being lost.
-                    if let AnyEvent::Room(room_event) = &event {
-                        info!(
-                            "Got an in-room verification request from a device we don't know \
-                             yet, waiting for its keys"
-                        );
-                        self.await_keys(room_event);
-                    } else {
-                        warn!(
-                            "Could not retrieve the device data for the incoming verification \
-                             request, ignoring it"
-                        );
+                    // can come before we have the sender's keys, and so can
+                    // one a device of ours that just logged in sends to this
+                    // one, always so when it did both while this device was
+                    // not syncing. It is set aside until they arrive, instead
+                    // of being lost.
+                    info!(
+                        "Got a verification request from a device we don't know yet, waiting \
+                         for its keys"
+                    );
+                    if let Some(request) = WaitingRequest::of(&event) {
+                        self.await_keys(&request);
                     }
                     return Ok(());
                 };
@@ -1150,7 +1176,7 @@ mod tests {
             CryptoStoreWrapper, MemoryStore,
             types::{Changes, DeviceChanges},
         },
-        types::requests::OutgoingVerificationRequest,
+        types::{events::ToDeviceEvents, requests::OutgoingVerificationRequest},
         verification::{
             FlowId, VerificationStore,
             cache::VerificationCache,
@@ -2619,6 +2645,82 @@ mod tests {
         assert!(machine.get_request(carol.user_id(), "$carol").is_some());
     }
 
+    /// Changed for Dirac: a request a device of our own sends to this one, with
+    /// the given transaction ID.
+    fn request_to_our_device(from: &Account, transaction_id: &str) -> ToDeviceEvents {
+        serde_json::from_value(serde_json::json!({
+            "type": "m.key.verification.request",
+            "sender": from.user_id(),
+            "content": {
+                "from_device": from.device_id(),
+                "transaction_id": transaction_id,
+                "methods": ["m.sas.v1"],
+                "timestamp": MilliSecondsSinceUnixEpoch::now(),
+            },
+        }))
+        .unwrap()
+    }
+
+    /// Changed for Dirac: a device of our own that just logged in asks before
+    /// we have its keys, as it always has when this device was not syncing
+    /// meanwhile. The request waits for them instead of being dropped.
+    #[async_test]
+    async fn test_a_request_to_our_device_waits_for_the_keys_of_its_device() {
+        let (machine, _) = verification_machine().await;
+        let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+
+        machine.receive_any_event(&request_to_our_device(&new_login, "flow")).await.unwrap();
+        assert!(machine.get_request(alice_id(), "flow").is_none());
+        assert_eq!(
+            machine.take_senders_awaiting_keys().into_iter().collect::<Vec<_>>(),
+            vec![alice_id().to_owned()]
+        );
+
+        know_device(&machine, &new_login).await;
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        let request = machine.get_request(alice_id(), "flow").unwrap();
+        assert!(!request.is_cancelled());
+        assert!(!request.we_started());
+    }
+
+    /// Changed for Dirac: the device that asked gave up, or went on with
+    /// another device of ours, before its keys came: the request is not
+    /// taken in. One asked again after is.
+    #[async_test]
+    async fn test_a_request_to_our_device_ended_while_it_waits_for_keys_is_dropped() {
+        for code in ["m.user", "m.accepted", "m.timeout"] {
+            let (machine, _) = verification_machine().await;
+            let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+            machine.receive_any_event(&request_to_our_device(&new_login, "first")).await.unwrap();
+            let cancel: ToDeviceEvents = serde_json::from_value(serde_json::json!({
+                "type": "m.key.verification.cancel",
+                "sender": alice_id(),
+                "content": { "transaction_id": "first", "code": code, "reason": "" },
+            }))
+            .unwrap();
+            machine.receive_any_event(&cancel).await.unwrap();
+            machine.receive_any_event(&request_to_our_device(&new_login, "second")).await.unwrap();
+
+            know_device(&machine, &new_login).await;
+            machine.retry_requests_awaiting_keys().await.unwrap();
+            assert!(machine.get_request(alice_id(), "first").is_none(), "{code}");
+            let second = machine.get_request(alice_id(), "second").unwrap();
+            assert!(!second.is_cancelled(), "{code}");
+        }
+    }
+
+    /// Changed for Dirac: the keys of the given device arrive.
+    async fn know_device(machine: &VerificationMachine, account: &Account) {
+        let changes = Changes {
+            devices: DeviceChanges {
+                new: vec![DeviceData::from_account(account)],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+    }
+
     /// Changed for Dirac: a cancel or done from the user who asked that comes
     /// while a request waits for the keys of its device ends it: it is not
     /// taken in once they arrive. One in our own name, or from anyone else,
@@ -2911,8 +3013,8 @@ mod tests {
 
         let awaiting = machine.awaiting_keys.read();
         let left: Vec<_> =
-            awaiting.events.iter().map(|event| event.event_id().to_owned()).collect();
-        assert_eq!(left, vec![event_id!("$first").to_owned(), event_id!("$second").to_owned()]);
+            awaiting.events.iter().filter_map(|event| event.flow_id()).map(|id| id.as_str().to_owned()).collect();
+        assert_eq!(left, vec!["$first".to_owned(), "$second".to_owned()]);
         assert!(awaiting.in_flight.is_empty(), "the protections end once put back");
     }
 
@@ -2940,8 +3042,8 @@ mod tests {
         );
         let awaiting = machine.awaiting_keys.read();
         let left: Vec<_> =
-            awaiting.events.iter().map(|event| event.event_id().to_owned()).collect();
-        assert_eq!(left, vec![event_id!("$dave").to_owned(), event_id!("$carol").to_owned()]);
+            awaiting.events.iter().filter_map(|event| event.flow_id()).map(|id| id.as_str().to_owned()).collect();
+        assert_eq!(left, vec!["$dave".to_owned(), "$carol".to_owned()]);
     }
 
     /// Changed for Dirac: a retry that runs before the keys of a sender

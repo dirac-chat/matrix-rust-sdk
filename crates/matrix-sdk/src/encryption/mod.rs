@@ -88,6 +88,7 @@ use ruma::{
     assign,
     events::{
         AnyMessageLikeEvent, AnySyncMessageLikeEvent, MessageLikeEvent, SyncMessageLikeEvent,
+        key::verification::request::ToDeviceKeyVerificationRequestEvent,
         room::{
             MediaSource, ThumbnailInfo,
             member::{MembershipChange, OriginalSyncRoomMemberEvent},
@@ -2213,6 +2214,24 @@ impl Encryption {
             false,
         )
         .await
+    }
+
+    /// Changed for Dirac: take in a verification request that was sent to this
+    /// device, once more, see
+    /// [`matrix_sdk_base::crypto::OlmMachine::receive_to_device_verification_request()`].
+    /// The homeserver sends it once, so an application that keeps it until
+    /// the user answered hands it over again after a restart, and then finds
+    /// the request with [`Encryption::get_verification_request`], or, once
+    /// the keys of the device that sent it came, with
+    /// [`Encryption::incoming_verification_requests`].
+    pub async fn receive_to_device_verification_request(
+        &self,
+        event: ToDeviceKeyVerificationRequestEvent,
+    ) -> Result<()> {
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return Ok(()) };
+        olm.receive_to_device_verification_request(event).await?;
+        Ok(())
     }
 
     /// Changed for Dirac: hands a verification event that the sync did not
