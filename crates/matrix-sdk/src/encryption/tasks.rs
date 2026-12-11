@@ -288,6 +288,8 @@ impl BackupDownloadTask {
         let mut next_start = Instant::now();
         let mut prefer_recent = true;
         let mut rescan = Rescan::default();
+        // The lookups in a row that got no answer.
+        let mut unanswered = 0;
 
         while !closed.is_cancelled() {
             if disabled.next().now_or_never().flatten().is_some() {
@@ -367,12 +369,15 @@ impl BackupDownloadTask {
             };
             // Failures belong to the backup they were met in: a new version,
             // or a new key for it, may well hold what the old one did not.
-            failures.set_generation(generation);
+            if failures.set_generation(generation) {
+                rescan.missed = 0;
+            }
             let Some(kind) = queue.uncovered(&key, index) else {
                 failures.remove(&key);
                 continue;
             };
             if failures.backoff.contains(&(key.clone(), kind)) {
+                rescan.request_for_missed(Instant::now());
                 queue.remove_kind(&key, kind);
                 continue;
             }
@@ -416,7 +421,9 @@ impl BackupDownloadTask {
             lookups.record(key.clone(), outcome);
 
             let cooldown = result.as_ref().err().and_then(lookup_cooldown);
+            unanswered = if cooldown.is_some() { unanswered + 1 } else { 0 };
             if let Some(delay) = cooldown {
+                let delay = delay.max(unanswered_cooldown(unanswered));
                 let Some(until) = Instant::now().checked_add(delay) else {
                     closed.cancel();
                     break;
@@ -444,12 +451,20 @@ impl BackupDownloadTask {
                 }
                 _ => false,
             };
-            // A lookup gives the historical rows one attempt. Anything still
-            // waiting after it is retried only for the recent rows' index.
-            if (cooldown.is_some() || late || outcome == BackupLookupState::NotFound)
-                && queue.retry(&key)
-            {
+            // Changed for Dirac: a lookup the homeserver did not answer says
+            // nothing of the key: it is asked for again, for the historical
+            // rows as well. They stayed unreadable until something else
+            // brought the key when one slow answer ended their only attempt.
+            if cooldown.is_some() && queue.ask_again(&key) {
                 continue;
+            }
+            // An answer gives the historical rows one attempt. Anything still
+            // waiting after it is retried only for the recent rows' index.
+            if (late || outcome == BackupLookupState::NotFound) && queue.retry(&key) {
+                continue;
+            }
+            if late || outcome == BackupLookupState::NotFound {
+                rescan.request_for_missed(Instant::now());
             }
             failures.insert(key.clone(), kind);
             queue.remove_kind(&key, kind);
@@ -483,18 +498,31 @@ async fn backup_generation(
 /// Demand turned away while the queue was full is found again by trying the
 /// cached undecryptable rows once there is room: each one that still fails
 /// asks for its key again. At most one such pass every half minute.
+///
+/// Changed for Dirac: the same pass, after longer and longer, for the keys the
+/// backup did not hold: another device may upload them later, and nothing
+/// else would ask for a row that is not new. Each key keeps its own backoff.
 #[derive(Default)]
 struct Rescan {
     at: Option<Instant>,
     last: Option<Instant>,
+    /// The passes for missed keys so far.
+    missed: u32,
 }
 
 impl Rescan {
     const INTERVAL: Duration = Duration::from_secs(30);
 
     fn request(&mut self, now: Instant) {
+        let at = self.last.map_or(now, |last| (last + Self::INTERVAL).max(now));
+        self.at = Some(self.at.map_or(at, |earlier| earlier.min(at)));
+    }
+
+    /// A pass after one and a half minutes, then 3, 6, 12 and every 24.
+    fn request_for_missed(&mut self, now: Instant) {
         if self.at.is_none() {
-            self.at = Some(self.last.map_or(now, |last| (last + Self::INTERVAL).max(now)));
+            self.at = Some(now + Duration::from_secs(90) * 2u32.pow(self.missed.min(4)));
+            self.missed += 1;
         }
     }
 
@@ -525,6 +553,14 @@ fn request_rescan(client: &Client) {
 /// The pause of all automatic lookups after a failure that gave no delay of
 /// its own.
 const FAILURE_COOLDOWN: Duration = Duration::from_secs(2);
+
+/// Changed for Dirac: the least pause of all automatic lookups after this
+/// many of them in a row went unanswered: it grows, so that a homeserver
+/// that is down, or a device without a network, is asked less and less.
+fn unanswered_cooldown(unanswered: u32) -> Duration {
+    const LONGEST: Duration = Duration::from_secs(30);
+    (FAILURE_COOLDOWN * 2u32.pow(unanswered.saturating_sub(2).min(4))).min(LONGEST)
+}
 
 /// A slow or unreachable server should see this delay for all automatic
 /// lookups, including work queued while the failing request was in flight.
@@ -561,6 +597,8 @@ struct PendingLookup {
     recent: Option<u32>,
     ready: Instant,
     retries: usize,
+    /// Lookups the homeserver did not answer.
+    unanswered: usize,
 }
 
 impl PendingLookup {
@@ -618,7 +656,8 @@ impl LookupQueue {
             Entry::Vacant(entry) if has_space => {
                 // Leave ordinary to-device shares a chance to arrive first.
                 let ready = now + Duration::from_millis(100);
-                let mut lookup = PendingLookup { history: None, recent: None, ready, retries: 0 };
+                let mut lookup =
+                    PendingLookup { history: None, recent: None, ready, retries: 0, unanswered: 0 };
                 lookup.add(coverage);
                 entry.insert(lookup);
             }
@@ -687,6 +726,25 @@ impl LookupQueue {
         kind
     }
 
+    /// Changed for Dirac: schedules the next lookup after one the homeserver
+    /// did not answer, with all of its demand: after 2, 4, 8 and 15 seconds,
+    /// then every minute, up to an hour of them.
+    fn ask_again(&self, key: &RoomKeyInfo) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        let entry = pending.get_mut(key).unwrap();
+        let delay = match entry.unanswered {
+            0 => 2,
+            1 => 4,
+            2 => 8,
+            3 => 15,
+            4..64 => 60,
+            _ => return false,
+        };
+        entry.unanswered += 1;
+        entry.ready = Instant::now() + Duration::from_secs(delay);
+        true
+    }
+
     /// Schedule the next lookup of recent demand: after 2, 4 and 8 seconds,
     /// then every 15 seconds, twenty lookups in all, about four minutes when
     /// nothing holds the queue back.
@@ -728,12 +786,15 @@ impl LookupFailures {
         }
     }
 
-    fn set_generation(&mut self, generation: BackupGeneration) {
-        if self.generation.as_ref() != Some(&generation) {
-            let forgotten: Vec<_> = self.entries.drain(..).collect();
-            self.backoff.remove(forgotten.iter());
-            self.generation = Some(generation);
+    /// Whether the backup is another one than before.
+    fn set_generation(&mut self, generation: BackupGeneration) -> bool {
+        if self.generation.as_ref() == Some(&generation) {
+            return false;
         }
+        let forgotten: Vec<_> = self.entries.drain(..).collect();
+        self.backoff.remove(forgotten.iter());
+        self.generation = Some(generation);
+        true
     }
 
     fn insert(&mut self, key: RoomKeyInfo, kind: LookupKind) {
@@ -1094,6 +1155,25 @@ mod test {
 
         rescan.request(now + Duration::from_secs(1));
         assert!(!rescan.due(now + Duration::from_secs(29)));
+        assert!(rescan.due(now + Rescan::INTERVAL));
+    }
+
+    // Changed for Dirac: rows whose key the backup did not hold are tried
+    // again by themselves, after longer and longer, and do not hold back a
+    // pass that is due sooner.
+    #[test]
+    fn keys_the_backup_did_not_hold_are_asked_for_again_later() {
+        let mut rescan = Rescan::default();
+        let mut now = Instant::now();
+        for seconds in [90, 180, 360, 720, 1440, 1440] {
+            rescan.request_for_missed(now);
+            assert!(!rescan.due(now + Duration::from_secs(seconds - 1)));
+            now += Duration::from_secs(seconds);
+            assert!(rescan.due(now));
+            rescan.started(now);
+        }
+        rescan.request_for_missed(now);
+        rescan.request(now);
         assert!(rescan.due(now + Rescan::INTERVAL));
     }
 

@@ -115,6 +115,10 @@ const RESTORE_BATCH: usize = 200;
 /// still the one it checked.
 const RESTORE_CHECK_EVERY: usize = 25;
 
+/// Changed for Dirac: how many times [`Backups::restore_current()`] reads a
+/// backup that keeps growing while it is read.
+const RESTORE_PASSES: usize = 10;
+
 /// Changed for Dirac: how long [`Backups::restore_current()`] waits before it
 /// asks again whether the version it restores is still the one it checked,
 /// after the homeserver could not be reached or asked it to wait: the first
@@ -126,6 +130,18 @@ const RECHECK_WAITS: [Duration; 4] = [
     Duration::from_secs(4),
 ];
 const RECHECK_LONGEST: Duration = Duration::from_secs(30);
+
+/// Changed for Dirac: how long [`Backups::restore_current()`] waits for the
+/// whole backup, which comes in one answer: an allowance for the homeserver
+/// to gather it, and for each room key the time a slow link takes for it
+/// (about a kilobyte, at 32 kB a second). The default of every request, 30
+/// seconds to the last byte, is too short for a long used account: the
+/// restore was cut off and started over, again and again.
+fn whole_backup_timeout(room_keys: usize) -> Duration {
+    const GATHERING: Duration = Duration::from_secs(120);
+    const ROOM_KEYS_PER_SECOND: u64 = 32;
+    GATHERING + Duration::from_secs(room_keys as u64 / ROOM_KEYS_PER_SECOND)
+}
 
 /// Changed for Dirac: the custom value of the crypto store that records,
 /// while a restore of a backup is under way, which of its room keys were
@@ -983,11 +999,56 @@ impl Backups {
     ///
     /// `progress` is told how many of the backup's room keys were handled,
     /// and how many it holds, as the import goes on.
+    ///
+    /// A backup that grew while it was restored, as when another device was
+    /// still uploading, is read again for what is new in it, up to
+    /// [`RESTORE_PASSES`] times in all: the restore is over once this device
+    /// has gone through as many room keys as the homeserver says it holds.
     pub async fn restore_current(
         &self,
         policy: RestorePolicy,
         progress: impl Fn(usize, usize),
     ) -> Result<BackupRestore, RestoreError> {
+        let (mut restore, mut grew) = self.restore_pass(policy, &progress).await?;
+        for pass in 2..=RESTORE_PASSES {
+            if !grew {
+                break;
+            }
+            info!(version = restore.version, pass, "The key backup grew while it was restored");
+            let before = restore.total;
+            // The way through what was read before is not told again.
+            let further = |done: usize, total: usize| {
+                if done > before {
+                    progress(done, total);
+                }
+            };
+            let (again, grew_again) = self.restore_pass(policy, further).await?;
+            let imported = if again.version == restore.version { restore.imported } else { 0 };
+            restore = BackupRestore { imported: imported + again.imported, ..again };
+            restore.skipped =
+                restore.total.saturating_sub(restore.imported).saturating_sub(restore.failed);
+            // An answer with nothing more than the last: the homeserver counts
+            // what it does not list, and would again.
+            grew = grew_again && restore.total > before;
+        }
+        // Over; the next restore reads everything.
+        if let Some(olm_machine) = self.client.olm_machine().await.as_ref()
+            && let Err(error) = olm_machine.store().remove_custom_value(RESTORE_PROGRESS).await
+        {
+            warn!(?error, "Could not drop the record of the restore's progress");
+        }
+        Ok(restore)
+    }
+
+    /// Changed for Dirac: one reading of the backup for
+    /// [`Backups::restore_current()`], and whether the backup held more at
+    /// its end than was read. What it stored stays recorded, for the next
+    /// pass to go over only what is new.
+    async fn restore_pass(
+        &self,
+        policy: RestorePolicy,
+        progress: impl Fn(usize, usize),
+    ) -> Result<(BackupRestore, bool), RestoreError> {
         let current = self.get_current_version().await?.ok_or(RestoreError::NoBackup)?;
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -1019,12 +1080,15 @@ impl Backups {
         let checked = current.algorithm.deserialize_as::<serde_json::Value>().ok();
         let version = current.version;
 
-        let request = download::whole_backup::Request { version: version.clone() };
-        let body = self.client.send(request).await.map_err(Error::from)?.body;
-        self.ensure_unchanged(&version, checked.as_ref(), policy, olm_machine).await?;
-
         // How many room keys the homeserver says the version holds.
         let listed = usize::try_from(u64::from(current.count)).unwrap_or(usize::MAX);
+
+        let request = download::whole_backup::Request { version: version.clone() };
+        let config = self.client.request_config().timeout(whole_backup_timeout(listed));
+        let body =
+            self.client.send(request).with_request_config(config).await.map_err(Error::from)?.body;
+        self.ensure_unchanged(&version, checked.as_ref(), policy, olm_machine).await?;
+
         let mut total = listed;
         let mut restore = BackupRestore { version, total, ..Default::default() };
         let mut done = 0;
@@ -1257,12 +1321,16 @@ impl Backups {
         // checked at the start and at every check since. A homeserver that
         // cannot say now whether it changed does not undo that: the restore is
         // over. One that says it changed or lost trust stops it, as before.
+        let mut holds = None;
         let listed = match self
             .check_unchanged(&restore.version, checked.as_ref(), policy, olm_machine)
             .await
         {
             // Room keys added meanwhile are not missing from the answer.
-            Ok(now) => listed.min(now),
+            Ok(now) => {
+                holds = Some(now);
+                listed.min(now)
+            }
             Err(CheckFailure::Unanswered(error)) => {
                 // Whether this device still trusts the backup needs no
                 // answer: the signer may have lost its trust since the last
@@ -1302,11 +1370,7 @@ impl Backups {
         }
         restore.total = done;
         progress(done, done);
-        // Changed for Dirac: over; the next restore reads everything.
-        if let Err(error) = olm_machine.store().remove_custom_value(RESTORE_PROGRESS).await {
-            warn!(?error, "Could not drop the record of the restore's progress");
-        }
-        Ok(restore)
+        Ok((restore, holds.is_some_and(|holds| holds > done)))
     }
 
     /// Changed for Dirac: fails with [`RestoreError::Changed`] unless the

@@ -1642,6 +1642,41 @@ async fn test_automatic_backup_lookups_share_rate_limit_and_retry_transient_erro
     Ok(())
 }
 
+/// Changed for Dirac: an older row whose lookup the homeserver did not answer
+/// is looked up again by itself, without another decryption, until there is
+/// an answer; that one is not asked for again.
+#[async_test]
+async fn test_automatic_backup_lookups_ask_again_for_history_without_an_answer() -> TestResult {
+    let (client, server, room) = automatic_backup_client().await?;
+    let event = fixture_backup_event(room.room_id(), 1, false).await?;
+    let session = backup_event_session(&event);
+    Mock::given(method("GET"))
+        .and(path_regex(format!("^{SCOPED_BACKUP_ENDPOINT}")))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(2)
+        .expect(2)
+        .mount(&server)
+        .await;
+    mount_scoped_backup_misses(&server).await;
+
+    room.decrypt_event(&event, None).await?;
+    timeout(
+        async {
+            while client.encryption().backups().room_key_lookup_state(room.room_id(), &session)
+                != Some(matrix_sdk::encryption::backups::BackupLookupState::NotFound)
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        },
+        Duration::from_secs(12),
+    )
+    .await
+    .expect("the homeserver's answer");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(scoped_backup_requests(&server).await, 3);
+    Ok(())
+}
+
 /// Changed for Dirac: sleeping retries must leave room for every admitted
 /// recent session, including one in excess of the old sixteen-slot limit.
 #[async_test]
@@ -3547,6 +3582,93 @@ async fn test_restore_of_an_answer_with_fewer_keys_than_the_backup_holds_is_not_
         let restored = restore(client).await.unwrap();
         assert_eq!(restored.total, 3, "with {at_first} and then {at_checks} listed");
     }
+}
+
+/// Changed for Dirac: a backup that another device was still filling while it
+/// was restored is read again, so that the restore is over only once every
+/// room key it holds then is here; the progress does not start over.
+#[async_test]
+async fn test_restore_of_a_backup_that_grew_meanwhile_takes_what_is_new() {
+    let first = room_id!("!a-first:morpheus.localhost");
+    let second = room_id!("!b-second:morpheus.localhost");
+    let (client, server) = client_holding_the_backup_key().await;
+    let whole = [
+        (first, backup_sessions(&client, first, 3).await),
+        (second, backup_sessions(&client, second, 2).await),
+    ];
+    {
+        let version_6 = |count: u64| {
+            ResponseTemplate::new(200).set_body_json(json!({
+                "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+                "auth_data": auth_data_6(),
+                "count": count,
+                "etag": "1",
+                "version": "6"
+            }))
+        };
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/version$"))
+            .respond_with(version_6(3))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"room_keys/version(/6)?$"))
+            .respond_with(version_6(5))
+            .with_priority(2)
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&whole[..1]))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&whole))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let seen = std::sync::Mutex::new(Vec::new());
+    let restored = client
+        .encryption()
+        .backups()
+        .restore_current(RestorePolicy::MatchingKey, |done, _| seen.lock().unwrap().push(done))
+        .await
+        .unwrap();
+    assert_eq!(
+        restored,
+        BackupRestore { version: "6".to_owned(), total: 5, imported: 5, skipped: 0, failed: 0 }
+    );
+    let seen = seen.into_inner().unwrap();
+    assert!(seen.is_sorted(), "the progress only goes on: {seen:?}");
+    assert_eq!(seen.last(), Some(&5));
+    server.verify().await;
+}
+
+/// Changed for Dirac: the homeserver may take longer than the limit of other
+/// requests to send the whole backup, which grows with the account.
+#[async_test]
+async fn test_restore_waits_for_a_homeserver_slow_to_send_the_backup() {
+    let room_id = room_id!("!DovneieKSTkdHKpIXy:morpheus.localhost");
+    let (client, server) = client_holding_the_backup_key().await;
+    let sessions = backup_sessions(&client, room_id, 2).await;
+    mock_version_6_holding(&server, 2, 2).await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"room_keys/keys$"))
+        .respond_with(backup_answer(&[(room_id, sessions)]).set_delay(Duration::from_secs(32)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let restored =
+        client.encryption().backups().restore_current(RestorePolicy::MatchingKey, |_, _| {}).await;
+    assert_eq!(restored.unwrap().total, 2);
+    server.verify().await;
 }
 
 /// Changed for Dirac: a version that changes while its keys are stored stops
