@@ -28,7 +28,11 @@ use std::{
     collections::{BTreeMap, btree_map::Entry},
     fmt::Debug,
     future::Future,
-    sync::{Arc, RwLock as StdRwLock},
+    pin::pin,
+    sync::{
+        Arc, RwLock as StdRwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -48,7 +52,9 @@ use ruma::{
 };
 use tokio::{
     select,
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock, broadcast::Sender},
+    sync::{
+        Mutex as AsyncMutex, OwnedMutexGuard, RwLock as AsyncRwLock, broadcast::Sender, oneshot,
+    },
 };
 use tracing::{Instrument, Span, debug, error, info, instrument, trace, warn};
 
@@ -648,6 +654,7 @@ impl SlidingSync {
         request_config: RequestConfig,
         mut position_guard: OwnedMutexGuard<SlidingSyncPositionMarkers>,
         _ongoing: bool,
+        handling: Handling,
     ) -> Result<UpdateSummary> {
         debug!("Sending request");
 
@@ -736,6 +743,10 @@ impl SlidingSync {
         // future that cannot be cancelled by anything.
         let this = self.clone();
 
+        // Changed for Dirac: from here on, what the response brought is told of
+        // also when the sync loop is asked to move on meanwhile.
+        handling.started.store(true, Ordering::SeqCst);
+
         // Spawn a new future to ensure that the code inside this future cannot
         // be cancelled if this method is cancelled.
         let future = async move {
@@ -755,6 +766,9 @@ impl SlidingSync {
             // Release the position guard lock. It means that other responses
             // can be generated and then handled later.
             drop(position_guard);
+
+            // Changed for Dirac: whoever waits for no more than the handling.
+            let _ = handling.done.send(updates.clone());
 
             // Handling the response can queue new E2EE requests (e.g. SAS
             // verification replies). Send them now, as `Client::sync_once`
@@ -817,16 +831,17 @@ impl SlidingSync {
     #[doc(hidden)]
     #[instrument(skip_all, fields(conn_id = self.inner.id, pos, timeout))]
     pub async fn sync_once(&self) -> Result<UpdateSummary> {
-        self.sync_iteration(false).await
+        self.sync_iteration(false, Handling::new().0).await
     }
 
-    async fn sync_iteration(&self, ongoing: bool) -> Result<UpdateSummary> {
+    async fn sync_iteration(&self, ongoing: bool, handling: Handling) -> Result<UpdateSummary> {
         let (request, request_config, position_guard) = self.generate_sync_request().await?;
         let ongoing = ongoing && request.pos.is_some();
 
         // Send the request.
-        let summaries =
-            self.send_sync_request(request, request_config, position_guard, ongoing).await?;
+        let summaries = self
+            .send_sync_request(request, request_config, position_guard, ongoing, handling)
+            .await?;
 
         // Notify a new sync was received.
         self.inner.client.inner.sync_beat.notify(usize::MAX);
@@ -892,38 +907,81 @@ impl SlidingSync {
             loop {
                 debug!("Sync stream is running");
 
-                select! {
-                    biased;
+                // Changed for Dirac: a request that is to be sent again is
+                // cancelled only while it waits for its response. The handling
+                // of a response goes on by itself (see
+                // [`Self::send_sync_request`]): dropping its result would keep
+                // from the caller that a response was applied, and
+                // `RoomListService` would still take the next one for the first
+                // of its run.
+                let (handling, mut handled) = Handling::new();
+                let started = handling.started.clone();
+                // Whether the loop is to move on, and whether `handled` can
+                // still tell of the response.
+                let mut move_on = false;
+                let mut may_tell = true;
 
-                    internal_message = internal_channel_receiver.recv() => {
-                        use SlidingSyncInternalMessage::*;
+                let update_summary = {
+                    let mut iteration = pin!(self.sync_iteration(ongoing, handling));
 
-                        debug!(?internal_message, "Sync stream has received an internal message");
+                    loop {
+                        select! {
+                            biased;
 
-                        match internal_message {
-                            Err(_) | Ok(SyncLoopStop) => {
-                                break;
+                            internal_message = internal_channel_receiver.recv() => {
+                                use SlidingSyncInternalMessage::*;
+
+                                debug!(?internal_message, "Sync stream has received an internal message");
+
+                                match internal_message {
+                                    Err(_) | Ok(SyncLoopStop) => break None,
+                                    Ok(SyncLoopSkipOverCurrentIteration) => move_on = true,
+                                }
                             }
 
-                            Ok(SyncLoopSkipOverCurrentIteration) => {
-                                ongoing = false;
-                                continue;
+                            // Changed for Dirac: the presence the requests carry
+                            // changed; the request under way is sent again with it.
+                            () = self.inner.client.inner.sync_presence_changed.notified() => {
+                                debug!("Sync stream: the sync presence changed, sending again");
+                                move_on = true;
                             }
+
+                            // Only the handling is waited for, not what is sent
+                            // after it.
+                            updates = &mut handled, if move_on && may_tell => {
+                                match updates {
+                                    Ok(updates) => {
+                                        self.inner.client.inner.sync_beat.notify(usize::MAX);
+                                        break Some(Some(Ok(updates)));
+                                    }
+                                    // It failed: the iteration says how.
+                                    Err(_) => may_tell = false,
+                                }
+                            }
+
+                            update_summary = &mut iteration => break Some(Some(update_summary)),
+                        }
+
+                        if move_on && !started.load(Ordering::SeqCst) {
+                            break Some(None);
                         }
                     }
+                };
 
-                    // Changed for Dirac: the presence the requests carry
-                    // changed; the request under way is sent again with it.
-                    () = self.inner.client.inner.sync_presence_changed.notified() => {
-                        debug!("Sync stream: the sync presence changed, sending again");
+                match update_summary {
+                    // Asked to stop.
+                    None => break,
+
+                    // Nothing was received: send the request again.
+                    Some(None) => {
                         ongoing = false;
                         continue;
                     }
 
-                    update_summary = self.sync_iteration(ongoing) => {
+                    Some(Some(update_summary)) => {
                         match update_summary {
                             Ok(updates) => {
-                                ongoing = true;
+                                ongoing = !move_on;
                                 yield Ok(updates);
                             }
 
@@ -1028,6 +1086,23 @@ impl SlidingSync {
         }
 
         stored
+    }
+}
+
+/// Changed for Dirac: what an iteration of the sync loop tells of the handling
+/// of its response while the iteration itself still goes on.
+struct Handling {
+    /// Set once a response has been received: it is handled whatever happens to
+    /// the iteration.
+    started: Arc<AtomicBool>,
+    /// Sent once the response has been handled. Dropped when that failed.
+    done: oneshot::Sender<UpdateSummary>,
+}
+
+impl Handling {
+    fn new() -> (Self, oneshot::Receiver<UpdateSummary>) {
+        let (done, handled) = oneshot::channel();
+        (Self { started: Arc::new(AtomicBool::new(false)), done }, handled)
     }
 }
 
@@ -1457,6 +1532,95 @@ mod tests {
         assert!(sync_requests[1].url.query().unwrap_or_default().contains("set_presence=offline"));
 
         sliding_sync.stop_sync().unwrap();
+
+        Ok(())
+    }
+
+    // Changed for Dirac: what a response brought is told of also when the
+    // request was to be sent again while that response was being handled.
+    #[async_test]
+    async fn test_a_response_being_handled_is_told_of_when_the_loop_is_to_move_on() -> Result<()> {
+        for by_presence in [true, false] {
+            let server = MockServer::start().await;
+            let client = logged_in_client(Some(server.uri())).await;
+
+            // The first response comes at once, the next are held as a long
+            // poll would be.
+            let first = Arc::new(Mutex::new(true));
+            let _mock_guard = Mock::given(SlidingSyncMatcher)
+                .respond_with(move |_: &Request| {
+                    if std::mem::take(&mut *first.lock().unwrap()) {
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "pos": "1",
+                            "lists": {},
+                            "rooms": { "!r0:bar.org": { "initial": true, "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": "$event",
+                                "sender": "@alice:bar.org",
+                                "origin_server_ts": 1,
+                                "content": { "msgtype": "m.text", "body": "hello" },
+                            }] } },
+                        }))
+                    } else {
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({ "pos": "2", "lists": {}, "rooms": {} }))
+                            .set_delay(Duration::from_secs(30))
+                    }
+                })
+                .mount_as_scoped(&server)
+                .await;
+
+            // The handling of the first response waits here.
+            let handling = Arc::new(tokio::sync::Notify::new());
+            let go_on = Arc::new(tokio::sync::Notify::new());
+            client.add_event_handler({
+                let (handling, go_on) = (handling.clone(), go_on.clone());
+                move |_: ruma::events::room::message::SyncRoomMessageEvent| {
+                    let (handling, go_on) = (handling.clone(), go_on.clone());
+                    async move {
+                        handling.notify_one();
+                        go_on.notified().await;
+                    }
+                }
+            });
+
+            let sliding_sync = client
+                .sliding_sync("test")?
+                .add_list(
+                    SlidingSyncList::builder("list")
+                        .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
+                )
+                .build()
+                .await?;
+
+            let stream = sliding_sync.sync();
+            let mut stream = pin!(stream);
+
+            let moving = sliding_sync.clone();
+            spawn(async move {
+                handling.notified().await;
+                if by_presence {
+                    client.set_presence(PresenceState::Offline, None, false).await.unwrap();
+                } else {
+                    moving
+                        .inner
+                        .internal_channel_send(
+                            SlidingSyncInternalMessage::SyncLoopSkipOverCurrentIteration,
+                        )
+                        .unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                go_on.notify_one();
+            });
+
+            let told = tokio::time::timeout(Duration::from_secs(10), stream.next())
+                .await
+                .expect("the response that was handled is told of");
+            let summary = assert_matches!(told, Some(Ok(summary)) => summary);
+            assert!(summary.rooms.contains(&owned_room_id!("!r0:bar.org")));
+
+            sliding_sync.stop_sync().unwrap();
+        }
 
         Ok(())
     }

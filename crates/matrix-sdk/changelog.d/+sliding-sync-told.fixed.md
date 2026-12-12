@@ -1,0 +1,1 @@
+`SlidingSync::sync()` yields the summary of a response that was being handled when the loop was asked to send its request again (new room subscriptions, a changed presence). Before, the response was applied but never told of, and `RoomListService` took the next one for the first of its run.
