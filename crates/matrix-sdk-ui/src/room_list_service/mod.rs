@@ -539,6 +539,17 @@ impl RoomListService {
         )
     }
 
+    /// Changed for Dirac: add room subscriptions for `room_ids`, next to the
+    /// ones there are. Also for rooms this client does not know, which a
+    /// homeserver left out of the lists: it then sends them.
+    pub fn add_room_subscriptions(&self, room_ids: &[&RoomId]) {
+        self.sliding_sync.add_room_subscriptions(
+            room_ids,
+            Some(room_subscription_settings()),
+            self.must_cancel_in_flight_request(),
+        )
+    }
+
     /// Remove the room subscriptions of `room_ids`.
     ///
     /// The latest events of these rooms are still listened to.
