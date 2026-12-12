@@ -23,6 +23,11 @@ use crate::{Error, HttpError};
 pub(super) const ANSWER_MARGIN: Duration =
     Duration::from_secs(if cfg!(target_family = "wasm") { 20 } else { 10 });
 
+/// The longest poll while someone waits for what the sync brings, and what an
+/// answer may take beyond it.
+pub(super) const ATTENDED_POLL: Duration = Duration::from_secs(10);
+pub(super) const ATTENDED_MARGIN: Duration = Duration::from_secs(5);
+
 /// The same for an answer asked for at once. Short, so that a connection
 /// that works again is found soon; once none came it grows by half, and
 /// every third time by more, for a homeserver that became slow.
@@ -220,6 +225,13 @@ impl Health {
         self.0.lock().unwrap().sent.is_some_and(|sent| sent.poll.is_zero())
     }
 
+    /// Whether the request under way asks the homeserver to wait for longer
+    /// than it should while someone waits for its answer. One without a
+    /// position does not count: its answer is long in the making.
+    pub(super) fn waits_too_long(&self) -> bool {
+        self.0.lock().unwrap().sent.is_some_and(|sent| !sent.first && sent.poll > ATTENDED_POLL)
+    }
+
     /// How long the next request may ask the homeserver to wait, when it
     /// would be `poll`.
     pub(super) fn poll(&self, poll: Duration) -> Duration {
@@ -391,8 +403,8 @@ mod tests {
     use ruma::time::Instant;
 
     use super::{
-        ANSWER_MARGIN, AfterFailure, Health, KNOWN_MARGIN_MAX, PROOF_MARGIN, SHORTEST_POLL, Sent,
-        SyncFailure, SyncPhase,
+        ANSWER_MARGIN, ATTENDED_MARGIN, ATTENDED_POLL, AfterFailure, Health, KNOWN_MARGIN_MAX,
+        PROOF_MARGIN, SHORTEST_POLL, Sent, SyncFailure, SyncPhase,
     };
 
     const POLL: Duration = Duration::from_secs(30);
@@ -489,6 +501,25 @@ mod tests {
         }
         let most = KNOWN_MARGIN_MAX.as_secs();
         assert_eq!(waits, [8, 12, 18, 12, 12, most]);
+    }
+
+    #[test]
+    fn only_a_long_poll_is_too_long_for_someone_who_waits() {
+        let health = Health::new();
+        assert!(!health.waits_too_long(), "nothing is under way");
+        health.sent(POLL, ANSWER_MARGIN, true);
+        assert!(!health.waits_too_long(), "the first answer takes its time");
+        health.answered();
+        health.sent(ATTENDED_POLL, ATTENDED_MARGIN, false);
+        assert!(!health.waits_too_long());
+        health.answered();
+        assert_eq!(
+            health.sent(ATTENDED_POLL, ATTENDED_MARGIN, false),
+            ATTENDED_POLL + ATTENDED_MARGIN
+        );
+        health.answered();
+        health.sent(POLL, ANSWER_MARGIN, false);
+        assert!(health.waits_too_long());
     }
 
     #[test]

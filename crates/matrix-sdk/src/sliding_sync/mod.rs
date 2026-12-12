@@ -79,7 +79,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, ATTENDED_MARGIN, ATTENDED_POLL, AfterFailure, Health, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result, client::SyncRenewed, config::RequestConfig, error::RetryKind,
@@ -695,9 +695,12 @@ impl SlidingSync {
             PollTimeout::Default => Some(self.inner.poll_timeout),
         };
         // Changed for Dirac: a loop that must know whether the homeserver
-        // answers does not ask it to wait.
+        // answers does not ask it to wait, and one whose answers someone
+        // waits for not for long.
+        let attended = self.inner.client.sync_attended();
         let timeout = if driver.is_loop() {
-            timeout.map(|poll| self.inner.health.poll(poll))
+            let longest = if attended { ATTENDED_POLL } else { Duration::MAX };
+            timeout.map(|poll| self.inner.health.poll(poll.min(longest)))
         } else {
             timeout
         };
@@ -738,7 +741,13 @@ impl SlidingSync {
                 // The answer may take the homeserver long to put together.
                 whole.saturating_sub(poll)
             } else {
-                let margin = if poll.is_zero() { PROOF_MARGIN } else { ANSWER_MARGIN };
+                let margin = if poll.is_zero() {
+                    PROOF_MARGIN
+                } else if attended {
+                    ATTENDED_MARGIN
+                } else {
+                    ANSWER_MARGIN
+                };
                 margin.min(self.inner.network_timeout)
             };
             let wait = self.inner.health.sent(poll, margin, first);
@@ -1245,30 +1254,37 @@ impl SlidingSync {
     /// Changed for Dirac: resolves when the request under way must be sent
     /// again over a new connection. After another request's silence, not when
     /// the one under way already asks for an answer at once: cutting it short
-    /// again and again would keep a slow homeserver from ever answering.
+    /// again and again would keep a slow homeserver from ever answering. Once
+    /// someone waits for the answer, only when it is a long poll.
     async fn left_connection(
         &self,
         renewed: &mut watch::Receiver<SyncRenewed>,
         connections: &mut watch::Receiver<u64>,
     ) {
         // What came before this is in the request, which is sent after it.
-        let asked = renewed.borrow_and_update().asked;
+        let mut before = *renewed.borrow_and_update();
         connections.mark_unchanged();
         let health = &self.inner.health;
         loop {
-            let changed = select! {
+            let (changed, new_connections) = select! {
                 biased;
-                changed = renewed.changed() => changed,
+                changed = renewed.changed() => (changed, false),
                 // Renewed for another request, a push's for one.
-                changed = connections.changed() => changed,
+                changed = connections.changed() => (changed, true),
             };
             if changed.is_err() {
                 // The client is gone, and this loop with it.
                 std::future::pending::<()>().await;
             }
-            if renewed.borrow_and_update().asked != asked || !health.proving() {
+            let now = *renewed.borrow_and_update();
+            let silent = new_connections || now.silent != before.silent;
+            if now.asked != before.asked
+                || silent && !health.proving()
+                || now.attended != before.attended && health.waits_too_long()
+            {
                 return;
             }
+            before = now;
         }
     }
 
@@ -3809,6 +3825,54 @@ mod tests {
         assert!(sliding_sync.health().answered.is_some());
         drop(sync);
         assert_eq!(sliding_sync.health().phase, super::SyncPhase::Stopped);
+        Ok(())
+    }
+
+    // Changed for Dirac: while someone waits for what the sync brings, its
+    // polls are short, and a long one under way is not waited for.
+    #[async_test]
+    async fn test_a_sync_someone_waits_for_polls_for_a_short_time() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let answer = || ResponseTemplate::new(200).set_body_json(json!({ "pos": "0" }));
+        let polls = async || -> Vec<String> {
+            let requests = server.received_requests().await.unwrap();
+            let timeout = |request: &wiremock::Request| {
+                let (_, timeout) = request.url.query_pairs().find(|(key, _)| key == "timeout")?;
+                Some(timeout.into_owned())
+            };
+            requests.iter().filter_map(timeout).collect()
+        };
+        let sliding_sync = client.sliding_sync("test")?.build().await?;
+
+        // Two answers, then a long poll nothing comes of.
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(answer())
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        let silent = Mock::given(SlidingSyncMatcher)
+            .respond_with(answer().set_delay(Duration::from_secs(60)))
+            .mount_as_scoped(&server)
+            .await;
+        let mut sync = Box::pin(sliding_sync.sync());
+        for _ in 0..2 {
+            assert_matches!(sync.next().await, Some(Ok(_)));
+        }
+        let waiting = tokio::time::timeout(Duration::from_secs(1), sync.next()).await;
+        assert!(waiting.is_err(), "nothing comes");
+        assert_eq!(polls().await.last().unwrap(), "30000");
+        drop(silent);
+
+        Mock::given(SlidingSyncMatcher).respond_with(answer()).mount(&server).await;
+        client.set_sync_attended(true);
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(5), sync.next()).await;
+            assert_matches!(answer, Ok(Some(Ok(_))), "the long poll is left");
+        }
+        let polls = polls().await;
+        let before = polls.len() - 2;
+        assert_eq!(polls[before..], ["0", "10000"]);
         Ok(())
     }
 

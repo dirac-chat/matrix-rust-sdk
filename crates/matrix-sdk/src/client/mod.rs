@@ -425,6 +425,8 @@ pub(crate) struct SyncRenewed {
     pub(crate) asked: u64,
     /// Because a sync request got no answer.
     pub(crate) silent: u64,
+    /// How many times someone came back to wait for what the syncs bring.
+    pub(crate) attended: u64,
 }
 
 pub(crate) struct ClientInner {
@@ -466,6 +468,10 @@ pub(crate) struct ClientInner {
     /// Changed for Dirac: the times the sync requests under way were to be
     /// sent again over new connections ([`Client::renew_sync`]).
     pub(crate) sync_renewed: watch::Sender<SyncRenewed>,
+
+    /// Changed for Dirac: whether someone waits for what the syncs bring
+    /// ([`Client::set_sync_attended`]).
+    pub(crate) sync_attended: std::sync::atomic::AtomicBool,
 
     /// The underlying HTTP client.
     pub(crate) http_client: HttpClient,
@@ -673,6 +679,7 @@ impl ClientInner {
             sync_presence,
             sync_presence_changed,
             sync_renewed: watch::Sender::new(SyncRenewed::default()),
+            sync_attended: Default::default(),
             http_client,
             base_client,
             caches,
@@ -4761,6 +4768,29 @@ impl Client {
     pub(crate) fn renew_sync_after_silence(&self) {
         self.inner.http_client.renew_connections();
         self.inner.sync_renewed.send_modify(|renewed| renewed.silent += 1);
+    }
+
+    /// Changed for Dirac: whether someone uses the app and waits for what the
+    /// syncs bring. While so, the loops ask the homeserver to wait for a
+    /// shorter time: an answer that got lost on the way looks like a
+    /// homeserver with nothing to say until that time is over. It costs a few
+    /// more small requests a minute, so not while nobody looks. Once someone
+    /// is there again, a longer request under way is sent anew, to be
+    /// answered at once.
+    ///
+    /// Nothing changes in a browser, which shares its few connections out by
+    /// the length of the polls.
+    pub fn set_sync_attended(&self, attended: bool) {
+        let before = self.inner.sync_attended.swap(attended, std::sync::atomic::Ordering::SeqCst);
+        if attended && !before && cfg!(not(target_family = "wasm")) {
+            self.inner.sync_renewed.send_modify(|renewed| renewed.attended += 1);
+        }
+    }
+
+    /// Changed for Dirac: whether the loops poll for a shorter time.
+    pub(crate) fn sync_attended(&self) -> bool {
+        cfg!(not(target_family = "wasm"))
+            && self.inner.sync_attended.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Changed for Dirac: resolves the next time the syncs are asked to leave
