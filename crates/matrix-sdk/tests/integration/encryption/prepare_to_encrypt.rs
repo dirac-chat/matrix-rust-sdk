@@ -27,6 +27,26 @@ use wiremock::{
 /// The devices each room key share went to, one set per request.
 type Shares = Arc<Mutex<Vec<BTreeSet<(OwnedUserId, OwnedDeviceId)>>>>;
 
+/// How long an answer is held back that something has to happen before:
+/// more than that takes on a busy machine.
+const HELD_BACK: Duration = Duration::from_secs(5);
+
+/// Waits until the server was `asked`.
+async fn until(asked: impl Fn() -> bool) {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !asked() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the request should reach the server");
+}
+
+/// Waits until the first room key share reached the server.
+async fn first_share(shares: &Shares) {
+    until(|| !shares.lock().unwrap().is_empty()).await;
+}
+
 /// Answers every to-device message carrying a room key, and records which
 /// devices it was for. Answered with `status` while `failing` holds a
 /// count above zero, which each answer lowers.
@@ -349,10 +369,11 @@ async fn test_a_message_sent_during_a_preparation_checks_for_itself() {
                 .collect();
             recorded.lock().unwrap().push(devices);
             // The preparation's share takes its time.
-            let delay = if std::mem::take(&mut *first.lock().unwrap()) { 1000 } else { 0 };
+            let first = std::mem::take(&mut *first.lock().unwrap());
+            let delay = if first { HELD_BACK } else { Duration::ZERO };
             ResponseTemplate::new(200)
                 .set_body_json(json!({}))
-                .set_delay(Duration::from_millis(delay))
+                .set_delay(delay)
         })
         .mount(server.server())
         .await;
@@ -362,7 +383,7 @@ async fn test_a_message_sent_during_a_preparation_checks_for_itself() {
         let room = room.clone();
         tokio::spawn(async move { room.prepare_to_encrypt().await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_share(&shares).await;
     assert_eq!(shares.lock().unwrap().len(), 1, "the preparation's share is under way");
     let _second = server
         .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
@@ -664,11 +685,14 @@ async fn test_a_member_list_older_than_a_leave_does_not_bring_the_member_back() 
         { "type": "m.room.member", "room_id": room_id, "state_key": bob_id, "sender": bob_id,
           "event_id": "$b", "origin_server_ts": 1, "content": { "membership": "join" } },
     ]});
+    let asked = Arc::new(Mutex::new(false));
+    let noted = asked.clone();
     Mock::given(method("GET"))
         .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(chunk).set_delay(Duration::from_millis(500)),
-        )
+        .respond_with(move |_: &Request| {
+            *noted.lock().unwrap() = true;
+            ResponseTemplate::new(200).set_body_json(&chunk).set_delay(HELD_BACK)
+        })
         .up_to_n_times(1)
         .with_priority(1)
         .mount(server.server())
@@ -678,7 +702,7 @@ async fn test_a_member_list_older_than_a_leave_does_not_bring_the_member_back() 
         let room = room.clone();
         tokio::spawn(async move { room.sync_members().await })
     };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    until(|| *asked.lock().unwrap()).await;
 
     // ...and his leave comes by sync before its answer.
     let f = EventFactory::new().room(room_id);
@@ -848,14 +872,14 @@ async fn test_a_device_deleted_during_the_share_does_not_get_the_message() {
     let _phone = server
         .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
         .await;
-    let shares = record_shares_slowly(&server, Duration::from_millis(500)).await;
+    let shares = record_shares_slowly(&server, HELD_BACK).await;
     let messages = record_messages(&server).await;
 
     let send = {
         let room = room.clone();
         tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("the plan")).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_share(&shares).await;
     assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE"), (bob_id, "BOBPHONE")])]);
     server.delete_device_keys(bob_id, device_id!("BOBPHONE"));
     server.mock_sync().ok_and_run(&alice, |builder| {
@@ -893,14 +917,14 @@ async fn test_a_visibility_tightened_during_the_share_keeps_the_message_from_an_
         .await;
     let _roster =
         serve_members(&server, &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "invite")]).await;
-    let shares = record_shares_slowly(&server, Duration::from_millis(500)).await;
+    let shares = record_shares_slowly(&server, HELD_BACK).await;
     let messages = record_messages(&server).await;
 
     let send = {
         let room = room.clone();
         tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("members only")).await })
     };
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    first_share(&shares).await;
     assert!(
         shares.lock().unwrap()[0].contains(&(carl_id.clone(), carl_device.clone())),
         "the first key goes to the invitee"
