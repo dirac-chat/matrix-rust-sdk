@@ -75,6 +75,17 @@ impl Signatures {
         self.0.get(signer)
     }
 
+    /// Changed for Dirac: add each signature of `other` whose signer and key
+    /// have none here. One that is here stays, also when it differs.
+    pub(crate) fn add_missing_from(&mut self, other: &Signatures) {
+        for (signer, signatures) in &other.0 {
+            let ours = self.0.entry(signer.clone()).or_default();
+            for (key_id, signature) in signatures {
+                ours.entry(key_id.clone()).or_insert_with(|| signature.clone());
+            }
+        }
+    }
+
     /// Remove all the signatures we currently hold.
     pub fn clear(&mut self) {
         self.0.clear()

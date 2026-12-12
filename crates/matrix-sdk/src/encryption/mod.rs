@@ -234,7 +234,7 @@ pub(crate) struct EncryptionData {
     /// its first read to the state it publishes, so that a look that began
     /// earlier, as before a backup was deleted, cannot publish after one
     /// that began later.
-    pub(crate) recovery_state_update: tokio::sync::Mutex<()>,
+    pub(crate) recovery_state_update: Mutex<()>,
 
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).

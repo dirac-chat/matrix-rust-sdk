@@ -957,12 +957,24 @@ impl DeviceData {
 
     /// Update a device with a new device keys struct.
     ///
+    /// Changed for Dirac: a signature we hold of this very record that the new
+    /// one lacks is kept. Signatures are never taken back in Matrix, so a
+    /// record served without one says nothing against it, and a verified device
+    /// never turns unverified because an answer was incomplete. One that is
+    /// there and differs is taken over, right or wrong, and a record with other
+    /// signed content keeps none.
+    ///
     /// Returns `true` if any changes were made to the data.
     pub(crate) fn update_device(
         &mut self,
         device_keys: &DeviceKeys,
     ) -> Result<bool, SignatureError> {
         device_keys.check_self_signature()?;
+
+        let mut device_keys = device_keys.clone();
+        if self.device_keys.same_signed_content(&device_keys) {
+            device_keys.signatures.add_missing_from(&self.device_keys.signatures);
+        }
 
         if self.user_id() != device_keys.user_id || self.device_id() != device_keys.device_id {
             Err(SignatureError::UserIdMismatch)
@@ -971,7 +983,7 @@ impl DeviceData {
                 self.ed25519_key().map(Box::new),
                 device_keys.ed25519_key().map(Box::new),
             ))
-        } else if self.device_keys.as_ref() != device_keys {
+        } else if *self.device_keys != device_keys {
             trace!(
                 user_id = ?self.user_id(),
                 device_id = ?self.device_id(),
@@ -979,7 +991,7 @@ impl DeviceData {
                 "Updated a device",
             );
 
-            self.device_keys = device_keys.clone().into();
+            self.device_keys = device_keys.into();
 
             Ok(true)
         } else {
@@ -1133,12 +1145,15 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use ruma::{MilliSecondsSinceUnixEpoch, user_id};
+    use ruma::{
+        DeviceKeyAlgorithm, DeviceKeyId, MilliSecondsSinceUnixEpoch,
+        canonical_json::to_canonical_value, device_id, user_id,
+    };
     use serde_json::json;
-    use vodozemac::{Curve25519PublicKey, Ed25519PublicKey};
+    use vodozemac::{Curve25519PublicKey, Ed25519PublicKey, Ed25519Signature};
 
     use super::testing::{device_keys, get_device};
-    use crate::{DeviceData, identities::LocalTrust};
+    use crate::{Account, DeviceData, identities::LocalTrust};
 
     #[test]
     fn create_a_device() {
@@ -1185,6 +1200,54 @@ pub(crate) mod tests {
         // A second call to `update_device` with the same data should return
         // `false`.
         assert!(!device.update_device(&device_keys).unwrap());
+    }
+
+    /// Changed for Dirac: a record served without a signature we hold keeps
+    /// it; a wrong one, and other signed content, do not.
+    #[test]
+    fn test_an_answer_without_a_signature_keeps_the_one_we_hold() {
+        let owner = user_id!("@example:localhost");
+        let account = Account::with_device_id(owner, device_id!("BNYQQWUMXO"));
+        let signer = DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, device_id!("SSK"));
+        let (right, wrong) =
+            (Ed25519Signature::from_slice(&[1; 64]), Ed25519Signature::from_slice(&[2; 64]));
+        let (right, wrong) = (right.unwrap(), wrong.unwrap());
+
+        let unsigned = account.device_keys();
+        let mut signed = unsigned.clone();
+        signed.signatures.add_signature(owner.to_owned(), signer.clone(), right);
+        let held = |device: &DeviceData| {
+            device.as_device_keys().signatures.get_signature(owner, &signer)
+        };
+
+        let mut device = DeviceData::try_from(&unsigned).unwrap();
+        assert!(device.update_device(&signed).unwrap());
+        assert_eq!(held(&device), Some(right));
+
+        // Served without it: nothing changed.
+        assert!(!device.update_device(&unsigned).unwrap());
+        assert_eq!(held(&device), Some(right));
+
+        // Served with another one under the same key: that one counts.
+        let mut forged = unsigned.clone();
+        forged.signatures.add_signature(owner.to_owned(), signer.clone(), wrong);
+        assert!(device.update_device(&forged).unwrap());
+        assert_eq!(held(&device), Some(wrong));
+        assert!(device.update_device(&signed).unwrap());
+        assert_eq!(held(&device), Some(right));
+
+        // What the device signs changed: the signature was not for that.
+        let mut changed = unsigned;
+        changed.algorithms.pop();
+        changed.signatures.clear();
+        let own = account.sign_json(to_canonical_value(&changed).unwrap()).unwrap();
+        changed.signatures.add_signature(
+            owner.to_owned(),
+            DeviceKeyId::from_parts(DeviceKeyAlgorithm::Ed25519, account.device_id()),
+            own,
+        );
+        assert!(device.update_device(&changed).unwrap());
+        assert_eq!(held(&device), None);
     }
 
     #[test]

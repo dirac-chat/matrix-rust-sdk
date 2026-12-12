@@ -112,6 +112,19 @@ impl DeviceKeys {
         Raw::from_json(to_raw_value(&self).expect("Couldn't serialize device keys"))
     }
 
+    /// Changed for Dirac: whether the two records are the same in all that
+    /// their signatures cover: everything but the signatures themselves and
+    /// what servers add unsigned. A signature of one is then one of the other.
+    pub(crate) fn same_signed_content(&self, other: &DeviceKeys) -> bool {
+        let Self { user_id, device_id, algorithms, keys, dehydrated, other: rest, .. } = self;
+        *user_id == other.user_id
+            && *device_id == other.device_id
+            && *algorithms == other.algorithms
+            && *keys == other.keys
+            && *dehydrated == other.dehydrated
+            && *rest == other.other
+    }
+
     /// Get the key of the given key algorithm belonging to this device.
     pub fn get_key(&self, algorithm: DeviceKeyAlgorithm) -> Option<&DeviceKey> {
         self.keys.get(&DeviceKeyId::from_parts(algorithm, &self.device_id))
