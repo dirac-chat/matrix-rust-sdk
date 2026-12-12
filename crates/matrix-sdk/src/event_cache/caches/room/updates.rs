@@ -20,7 +20,8 @@ use matrix_sdk_base::{
     linked_chunk::{self, OwnedLinkedChunkId},
 };
 use ruma::{
-    OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, events::receipt::ReceiptEventContent,
+    OwnedEventId, OwnedMxcUri, OwnedRoomId, OwnedUserId, RoomId,
+    events::receipt::ReceiptEventContent,
 };
 use tokio::sync::broadcast::{Receiver, Sender};
 
@@ -82,6 +83,21 @@ pub struct RoomEventCacheGenericUpdate {
     pub room_id: OwnedRoomId,
 }
 
+/// Changed for Dirac: events a sync left out (a `limited` timeline), which
+/// came in as the gap it left was filled.
+///
+/// See [`EventCache::subscribe_to_filled_gaps`][0].
+///
+/// [0]: super::super::super::EventCache::subscribe_to_filled_gaps
+#[derive(Clone, Debug)]
+pub struct RoomEventCacheGapFilled {
+    /// The room the events are of.
+    pub room_id: OwnedRoomId,
+
+    /// The events the cache did not have, oldest first.
+    pub events: Vec<Event>,
+}
+
 /// An update being triggered when events change in the persisted event cache
 /// for any room.
 #[derive(Clone, Debug)]
@@ -129,6 +145,9 @@ impl RoomEventCacheLinkedChunkUpdate {
 pub struct LinkedChunkUpdateSender {
     sender: Sender<RoomEventCacheLinkedChunkUpdate>,
 
+    /// Changed for Dirac: see [`RoomEventCacheGapFilled`].
+    filled_gaps: Sender<RoomEventCacheGapFilled>,
+
     #[cfg(feature = "experimental-search")]
     search_index_sender: tokio::sync::mpsc::UnboundedSender<(OwnedRoomId, Vec<Event>)>,
 }
@@ -142,6 +161,7 @@ impl LinkedChunkUpdateSender {
     ) -> Self {
         Self {
             sender: Sender::new(128),
+            filled_gaps: Sender::new(128),
             #[cfg(feature = "experimental-search")]
             search_index_sender,
         }
@@ -163,6 +183,24 @@ impl LinkedChunkUpdateSender {
         if !events.is_empty() {
             let _ = self.search_index_sender.send((room_id, events));
         }
+    }
+
+    /// Changed for Dirac: tell of the events that filled a gap a sync left.
+    pub fn send_filled_gap(&self, room_id: &RoomId, events: impl FnOnce() -> Vec<Event>) {
+        if self.filled_gaps.receiver_count() == 0 {
+            return;
+        }
+        let events = events();
+        if !events.is_empty() {
+            let _ = self
+                .filled_gaps
+                .send(RoomEventCacheGapFilled { room_id: room_id.to_owned(), events });
+        }
+    }
+
+    /// Changed for Dirac: subscribe to the events that fill gaps.
+    pub fn subscribe_to_filled_gaps(&self) -> Receiver<RoomEventCacheGapFilled> {
+        self.filled_gaps.subscribe()
     }
 
     /// Subscribe to the updates.

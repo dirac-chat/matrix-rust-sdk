@@ -10,8 +10,8 @@ use matrix_sdk::{
     MemoryStore as MemoryStateStore, ThreadingSupport, assert_let_timeout,
     cross_process_lock::CrossProcessLockConfig,
     event_cache::{
-        EventFocusThreadMode, GapFill, InnerGap, RoomEventCacheUpdate, ThreadEventCacheUpdate,
-        TimelineVectorDiffs,
+        EventFocusThreadMode, GapFill, InnerGap, RoomEventCacheGapFilled, RoomEventCacheUpdate,
+        ThreadEventCacheUpdate, TimelineVectorDiffs,
     },
     store::StoreConfig,
     test_utils::mocks::{
@@ -725,4 +725,81 @@ async fn test_a_timeline_from_a_loaded_event_closes_the_gaps_after_it() {
     assert!(diffs.iter().all(|diff| !matches!(diff, VectorDiff::Clear)), "{diffs:?}");
     assert_eq!(room_event_cache.inner_gaps().await.unwrap(), []);
     assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3", "$4"]);
+}
+
+/// The events of the next filled gap told of.
+async fn next_filled(stream: &mut broadcast::Receiver<RoomEventCacheGapFilled>) -> Vec<String> {
+    assert_let_timeout!(Ok(filled) = stream.recv());
+    ids(&filled.events)
+}
+
+#[async_test]
+async fn test_the_events_a_sync_left_out_are_told_of_and_older_history_is_not() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let event_cache = client.event_cache().unwrap();
+    let mut filled = event_cache.subscribe_to_filled_gaps();
+
+    // One room is held, the other is not and unloads its older events.
+    for (room_id, held) in
+        [(room_id!("!held:example.org"), true), (room_id!("!other:example.org"), false)]
+    {
+        let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                    .set_timeline_prev_batch(format!("front {held}"))
+                    .set_timeline_limited(),
+            )
+            .await;
+        let (cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let hold = if held { Some(cache.hold().await.unwrap()) } else { None };
+
+        // The room's history, from before the first event known.
+        server
+            .mock_room_messages()
+            .match_from(&format!("front {held}"))
+            .ok(RoomMessagesResponseTemplate::default()
+                .end_token(format!("older {held}"))
+                .events(vec![f.text_msg("0").event_id(event_id!("$0"))]))
+            .mock_once()
+            .mount()
+            .await;
+        cache.pagination().run_backwards_once(20).await.unwrap();
+
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("4").event_id(event_id!("$4")))
+                    .set_timeline_prev_batch(format!("gap {held}"))
+                    .set_timeline_limited(),
+            )
+            .await;
+        server
+            .mock_room_messages()
+            .match_from(&format!("gap {held}"))
+            .ok(RoomMessagesResponseTemplate::default().end_token(format!("end {held}")).events(
+                vec![
+                    f.text_msg("3").event_id(event_id!("$3")),
+                    f.text_msg("2").event_id(event_id!("$2")),
+                    f.text_msg("1").event_id(event_id!("$1")),
+                ],
+            ))
+            .mock_once()
+            .mount()
+            .await;
+        if held {
+            cache.pagination().fill_gap_before(event_id!("$4"), 20).await.unwrap();
+        } else {
+            cache.pagination().run_backwards_once(20).await.unwrap();
+        }
+
+        // The first told of: not `$0`, nor `$1` that came again.
+        assert_eq!(next_filled(&mut filled).await, ["$2", "$3"], "held: {held}");
+        assert!(filled.is_empty());
+        drop(hold);
+    }
 }

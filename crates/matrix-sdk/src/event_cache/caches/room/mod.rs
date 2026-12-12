@@ -37,8 +37,8 @@ use self::pagination::RoomPagination;
 pub use self::{
     state::RoomEventCacheState,
     updates::{
-        LinkedChunkUpdateSender, RoomEventCacheGenericUpdate, RoomEventCacheLinkedChunkUpdate,
-        RoomEventCacheUpdate, RoomEventCacheUpdateSender,
+        LinkedChunkUpdateSender, RoomEventCacheGapFilled, RoomEventCacheGenericUpdate,
+        RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
     },
 };
 use super::event_linked_chunk::InnerGap;

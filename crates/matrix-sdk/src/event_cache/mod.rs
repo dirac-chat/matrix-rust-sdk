@@ -90,7 +90,8 @@ pub use self::{
         pagination::{BackPaginationOutcome, PaginationStatus},
         pinned_events::PinnedEventsCache,
         room::{
-            RoomEventCache, RoomEventCacheGenericUpdate, RoomEventCacheUpdate,
+            RoomEventCache, RoomEventCacheGapFilled, RoomEventCacheGenericUpdate,
+            RoomEventCacheUpdate,
             pagination::{GapFill, RoomPagination},
         },
         subscriber::{EventCacheHold, Subscriber},
@@ -698,6 +699,17 @@ impl EventCache {
     /// receiver of this channel will not trigger any side-effect.
     pub fn subscribe_to_room_generic_updates(&self) -> Receiver<RoomEventCacheGenericUpdate> {
         self.inner.generic_update_sender.subscribe()
+    }
+
+    /// Changed for Dirac: subscribe to the events that syncs left out
+    /// (`limited` timelines) and that came in later, as the gaps were filled.
+    ///
+    /// Event handlers hear only what a sync brings, so never these. A gap
+    /// counts once the cache has events from before it: the events before the
+    /// oldest one known are the room's history, not something a sync left out,
+    /// and are not told of.
+    pub fn subscribe_to_filled_gaps(&self) -> Receiver<RoomEventCacheGapFilled> {
+        self.inner.linked_chunk_update_sender.subscribe_to_filled_gaps()
     }
 
     /// Returns the shared [`BackPaginationQueue`], if enabled at construction

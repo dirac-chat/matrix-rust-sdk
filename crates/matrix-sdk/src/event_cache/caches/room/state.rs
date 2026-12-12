@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{iter::empty, sync::Arc};
+use std::{collections::HashSet, iter::empty, sync::Arc};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -644,7 +644,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             .filter(|(_, event)| of(event))
             .filter_map(|(position, event)| Some((event.event_id()?.to_owned(), position)))
             .collect();
-        let loaded: std::collections::HashSet<_> =
+        let loaded: HashSet<_> =
             self.state.room_linked_chunk.chunks().map(|chunk| chunk.identifier()).collect();
         let mut in_store = Vec::new();
         for chunk in self.store.load_all_chunks(LinkedChunkId::Room(&self.state.room_id)).await? {
@@ -705,6 +705,36 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             .expect("failed to remove an event");
 
         self.propagate_changes().await
+    }
+
+    /// Changed for Dirac: tell of the events of a page that filled (part of) a
+    /// gap, if a sync left them out: the cache has events from before them.
+    /// `known` are those of the page the cache had already. To be called once
+    /// the page is in the linked chunk and its diffs are taken.
+    ///
+    /// See [`super::super::super::EventCache::subscribe_to_filled_gaps`].
+    pub(super) fn tell_of_filled_gap(&self, page: &[Event], known: &HashSet<OwnedEventId>) {
+        let Some(oldest) = page.first().and_then(|event| event.event_id()) else {
+            return;
+        };
+        let has_older = || {
+            let linked_chunk = &self.state.room_linked_chunk;
+            linked_chunk
+                .events()
+                .find(|(_, event)| event.event_id() == Some(oldest))
+                .and_then(|(position, _)| linked_chunk.event_order(position))
+                .is_some_and(|order| order > 0)
+        };
+        // A page that brought some again reached back to them.
+        if known.is_empty() && !has_older() {
+            return;
+        }
+        self.state.linked_chunk_update_sender.send_filled_gap(&self.state.room_id, || {
+            page.iter()
+                .filter(|event| event.event_id().is_some_and(|id| !known.contains(id)))
+                .cloned()
+                .collect()
+        });
     }
 
     pub(super) async fn propagate_changes(&mut self) -> Result<(), EventCacheError> {

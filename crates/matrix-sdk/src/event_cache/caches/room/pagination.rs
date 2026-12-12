@@ -19,6 +19,7 @@
 //! [`RoomEventCache`]: super::super::super::RoomEventCache
 
 use std::{
+    collections::HashSet,
     fmt,
     iter::empty,
     pin::Pin,
@@ -30,10 +31,10 @@ use eyeball::{SharedObservable, Subscriber};
 use futures_core::{Stream, ready};
 use matrix_sdk_base::{
     event_cache::{Event, Gap},
-    linked_chunk::{ChunkContent, LinkedChunkId, Update},
+    linked_chunk::{ChunkContent, LinkedChunkId, Position, Update},
 };
 use pin_project_lite::pin_project;
-use ruma::api::Direction;
+use ruma::{OwnedEventId, api::Direction};
 use tracing::{error, trace};
 
 pub use super::super::pagination::PaginationStatus;
@@ -100,6 +101,13 @@ impl Stream for PaginationStatusSubscriber {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         Poll::Ready(ready!(self.project().subscriber.as_mut().poll_next(cx)).map(Self::map))
     }
+}
+
+/// Changed for Dirac: the identifiers of events a page brought again.
+fn event_ids<'a>(
+    duplicates: impl IntoIterator<Item = &'a (OwnedEventId, Position)>,
+) -> HashSet<OwnedEventId> {
+    duplicates.into_iter().map(|(event_id, _)| event_id.clone()).collect()
 }
 
 /// Changed for Dirac: what [`RoomPagination::fill_gap_before`] did.
@@ -245,6 +253,7 @@ impl RoomPagination {
         // media store, as in any back-pagination.
         forget_media_in(&cache.weak_room, media_of_redacted).await;
         debug_assert!(in_memory_duplicated_event_ids.is_empty());
+        let known = event_ids(&in_store_duplicated_event_ids);
         state.remove_events(Vec::new(), in_store_duplicated_event_ids).await?;
 
         let topo_ordered_events = events.iter().rev().cloned().collect::<Vec<_>>();
@@ -258,6 +267,7 @@ impl RoomPagination {
         state.post_process_upserted_events(topo_ordered_events.iter(), None).await?;
 
         let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+        state.tell_of_filled_gap(&topo_ordered_events, &known);
         if !timeline_event_diffs.is_empty() {
             cache.update_sender.send(
                 RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
@@ -534,6 +544,8 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
         // timeline ordering of [D, E, F, A, B, C], which is incorrect. So we do
         // have to remove all the events, in case this happens (see also #4746).
 
+        let known =
+            event_ids(in_memory_duplicated_event_ids.iter().chain(&in_store_duplicated_event_ids));
         if !all_duplicates {
             // Let's forget all the previous events.
             state
@@ -582,6 +594,10 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             .await?;
 
         let timeline_event_diffs = state.room_linked_chunk_mut().updates_as_vector_diffs();
+        // Changed for Dirac: what a sync left out is told of.
+        if prev_gap_id.is_some() {
+            state.tell_of_filled_gap(&topo_ordered_events, &known);
+        }
 
         if !timeline_event_diffs.is_empty() {
             self.update_sender.send(
