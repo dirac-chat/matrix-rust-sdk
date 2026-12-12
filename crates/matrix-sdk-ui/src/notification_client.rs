@@ -193,6 +193,16 @@ pub struct NotificationClient {
     /// Whether events the user's push rules don't notify for are filtered
     /// out. See [`Self::with_push_rules_filter`].
     push_rules_filter: bool,
+
+    /// The connection of the sliding sync retrieving the notified events. See
+    /// [`Self::with_connection_id`].
+    // Changed for Dirac.
+    connection_id: String,
+
+    /// Whether a missing room key is waited for. See
+    /// [`Self::without_encryption_sync`].
+    // Changed for Dirac.
+    encryption_sync: bool,
 }
 
 impl NotificationClient {
@@ -231,7 +241,30 @@ impl NotificationClient {
             process_setup,
             timeouts: NotificationClientTimeouts::default(),
             push_rules_filter: true,
+            connection_id: Self::CONNECTION_ID.to_owned(),
+            encryption_sync: true,
         })
+    }
+
+    /// Sets the connection ID (at most 16 characters) of the sliding sync
+    /// retrieving the notified events, `notifications` by default.
+    ///
+    /// The requests of one notification client go one at a time, as a
+    /// homeserver takes one connection's requests one after another. Two
+    /// clients, each with a connection of its own, never wait for each other.
+    // Changed for Dirac.
+    pub fn with_connection_id(mut self, connection_id: impl Into<String>) -> Self {
+        self.connection_id = connection_id.into();
+        self
+    }
+
+    /// Returns an event whose room key is missing undecrypted at once, instead
+    /// of syncing for the key: for a caller that only asks about the event,
+    /// and must not take the encryption sync's turn from one that needs it.
+    // Changed for Dirac.
+    pub fn without_encryption_sync(mut self) -> Self {
+        self.encryption_sync = false;
+        self
     }
 
     /// Sets whether events the user's push rules don't notify for are
@@ -348,7 +381,7 @@ impl NotificationClient {
         let event: AnySyncTimelineEvent =
             raw_event.deserialize().map_err(|_| Error::InvalidRumaEvent)?;
 
-        if !is_event_encrypted(event.event_type()) {
+        if !is_event_encrypted(event.event_type()) || !self.encryption_sync {
             return Ok(None);
         }
 
@@ -804,7 +837,7 @@ impl NotificationClient {
 
         let sync = self
             .client
-            .sliding_sync(Self::CONNECTION_ID)?
+            .sliding_sync(self.connection_id.clone())?
             .poll_timeout(self.timeouts.sync_poll_timeout)
             .network_timeout(self.timeouts.sync_network_timeout)
             .with_account_data_extension(
