@@ -31,7 +31,7 @@ use async_stream::stream;
 use eyeball::{SharedObservable, Subscriber};
 use eyeball_im::{Vector, VectorDiff};
 use futures_core::Stream;
-use futures_util::{StreamExt, future::OptionFuture, join};
+use futures_util::{StreamExt, future::OptionFuture, join, stream::FuturesUnordered};
 use http::StatusCode;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::crypto::{
@@ -49,7 +49,9 @@ use matrix_sdk_base::{
     sync::{Notification, RoomUpdates},
     task_monitor::TaskMonitor,
 };
-use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, sleep::sleep, ttl::TtlValue};
+use matrix_sdk_common::{
+    cross_process_lock::CrossProcessLockConfig, sleep::sleep, timeout::timeout, ttl::TtlValue,
+};
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::{InitialStateEvent, room::encryption::RoomEncryptionEventContent};
 use ruma::{
@@ -177,6 +179,11 @@ use crate::search_index::SearchIndex;
 /// How long the cached homeserver message retention configuration is
 /// considered fresh: 6 hours.
 const RETENTION_CONFIGURATION_TTL: Duration = Duration::from_hours(6);
+
+/// How long each silence lasts after which [`Client::send_until_answered`]
+/// sends its request once more.
+const SILENT_REQUEST_WAITS: [Duration; 3] =
+    [Duration::from_secs(3), Duration::from_secs(5), Duration::from_secs(10)];
 
 #[cfg(not(target_family = "wasm"))]
 type NotificationHandlerFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -2859,6 +2866,48 @@ impl Client {
             send_progress: Default::default(),
             replay: true,
             guard: None,
+        }
+    }
+
+    /// Changed for Dirac: sends a request that may arrive more than once (a
+    /// receipt), and sends it again after a few seconds without an answer: a
+    /// request or an answer lost on a poor connection would otherwise be
+    /// noticed only once the request times out. What was sent before is still
+    /// waited for, so that a slow homeserver is not given up, and the first
+    /// answer counts.
+    pub async fn send_until_answered<Request>(
+        &self,
+        request: Request,
+        config: Option<RequestConfig>,
+    ) -> HttpResult<Request::IncomingResponse>
+    where
+        Request: OutgoingRequest + Clone + Debug + SendOutsideWasm + SyncOutsideWasm + 'static,
+        Request::Authentication: SupportedAuthScheme,
+        Request::PathBuilder: SupportedPathBuilder,
+        for<'a> <Request::PathBuilder as PathBuilder>::Input<'a>: SendOutsideWasm + SyncOutsideWasm,
+        Request::IncomingResponse: SendOutsideWasm + SyncOutsideWasm,
+        HttpError: From<FromHttpResponseError<Request::EndpointError>>,
+    {
+        let send = || self.send(request.clone()).with_request_config(config).into_future();
+        let mut sent = FuturesUnordered::from_iter([send()]);
+        let mut silences = SILENT_REQUEST_WAITS.into_iter();
+        loop {
+            let answer = match silences.next() {
+                Some(silence) => match timeout(sent.next(), silence).await {
+                    Ok(answer) => answer,
+                    Err(_) => {
+                        sent.push(send());
+                        continue;
+                    }
+                },
+                None => sent.next().await,
+            };
+            match answer {
+                // This one never reached the homeserver; another still may.
+                Some(Err(error)) if error.as_client_api_error().is_none() && !sent.is_empty() => {}
+                Some(answer) => return answer,
+                None => unreachable!("a request is always under way"),
+            }
         }
     }
 

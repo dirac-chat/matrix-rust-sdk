@@ -3180,7 +3180,8 @@ impl Room {
                 );
                 request.thread = thread;
 
-                self.client.send(request).await?;
+                // Changed for Dirac: sent again while no answer comes.
+                self.client.send_until_answered(request, None).await?;
 
                 if is_unthreaded {
                     self.set_unread_flag(false).await?;
@@ -3213,7 +3214,8 @@ impl Room {
             private_read_receipt,
         });
 
-        self.client.send(request).await?;
+        // Changed for Dirac: sent again while no answer comes.
+        self.client.send_until_answered(request, None).await?;
 
         self.set_unread_flag(false).await?;
 

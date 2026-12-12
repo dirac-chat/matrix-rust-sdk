@@ -44,6 +44,7 @@ use serde_json::json;
 use strass::assert_let;
 use stream_assert::assert_pending;
 use tokio::time::sleep;
+use wiremock::ResponseTemplate;
 
 #[async_test]
 async fn test_invite_user_by_id() {
@@ -555,6 +556,59 @@ async fn test_send_multiple_receipts() {
 
     let receipts = Receipts::new().fully_read_marker(owned_event_id!("$xxxxxx:example.org"));
     room.send_multiple_receipts(receipts).await.unwrap();
+}
+
+#[async_test]
+async fn test_a_receipt_that_gets_no_answer_is_sent_again() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room = server.sync_default_joined_room(&client).await;
+
+    // The first request of each kind is never answered, the next one is.
+    let silence = || ResponseTemplate::new(200).set_delay(Duration::from_secs(60));
+    server
+        .mock_send_receipt(ReceiptType::Read)
+        .respond_with(silence())
+        .up_to_n_times(1)
+        .mount()
+        .await;
+    server.mock_send_receipt(ReceiptType::Read).ok().mock_once().mount().await;
+    server.mock_send_read_markers().respond_with(silence()).up_to_n_times(1).mount().await;
+    server.mock_send_read_markers().ok().mock_once().mount().await;
+
+    let event_id = owned_event_id!("$xxxxxx:example.org");
+    let single =
+        room.send_single_receipt(ReceiptType::Read, ReceiptThread::Main, event_id.clone());
+    let multiple = room.send_multiple_receipts(Receipts::new().fully_read_marker(event_id));
+    let (single, multiple) =
+        timeout(async { tokio::join!(single, multiple) }, Duration::from_secs(10))
+            .await
+            .expect("the receipts are sent again long before the request times out");
+    single.unwrap();
+    multiple.unwrap();
+}
+
+#[async_test]
+async fn test_a_receipt_answered_slowly_is_not_given_up() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room = server.sync_default_joined_room(&client).await;
+
+    // Every answer takes longer than the first silence: the first one counts.
+    server
+        .mock_send_read_markers()
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(5)),
+        )
+        .expect(2)
+        .mount()
+        .await;
+
+    let receipts = Receipts::new().fully_read_marker(owned_event_id!("$xxxxxx:example.org"));
+    timeout(room.send_multiple_receipts(receipts), Duration::from_millis(7_500))
+        .await
+        .expect("the answer to the first request counts")
+        .unwrap();
 }
 
 #[async_test]
