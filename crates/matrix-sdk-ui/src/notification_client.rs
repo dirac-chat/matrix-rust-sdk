@@ -479,6 +479,26 @@ impl NotificationClient {
     /// so brings them itself. Ends early when the sync fails.
     // Changed for Dirac.
     pub async fn sync_encryption_until(&self, done: impl Fn() -> bool) -> Result<bool, Error> {
+        self.sync_encryption(self.timeouts.encryption_sync_poll_timeout, done).await
+    }
+
+    /// Take in what the homeserver holds for this device right now, room keys
+    /// above all, with one request that does not wait for more: for events
+    /// that could not be decrypted earlier.
+    ///
+    /// Returns `false` without syncing when the sync service is running, and
+    /// so receives the keys itself.
+    pub async fn receive_room_keys(&self) -> Result<bool, Error> {
+        self.sync_encryption(Duration::ZERO, || true).await
+    }
+
+    /// The encryption sync of [`Self::sync_encryption_until`], each of whose
+    /// requests waits for `poll_timeout` at most.
+    async fn sync_encryption(
+        &self,
+        poll_timeout: Duration,
+        done: impl Fn() -> bool,
+    ) -> Result<bool, Error> {
         // Serialized with the syncs that decrypt an event.
         let _guard = self.encryption_sync_mutex.lock().await;
 
@@ -497,10 +517,7 @@ impl NotificationClient {
 
         let encryption_sync = match EncryptionSyncService::new(
             sync_client,
-            Some((
-                self.timeouts.encryption_sync_poll_timeout,
-                self.timeouts.encryption_sync_network_timeout,
-            )),
+            Some((poll_timeout, self.timeouts.encryption_sync_network_timeout)),
         )
         .await
         {

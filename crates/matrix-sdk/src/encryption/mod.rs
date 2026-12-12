@@ -3640,6 +3640,15 @@ impl Encryption {
         Some(olm.store().room_keys_received_stream())
     }
 
+    /// Whether the store holds a room key of the given session of the room,
+    /// whatever message it starts at.
+    pub async fn has_room_key(&self, room_id: &RoomId, session_id: &str) -> Result<bool> {
+        let olm = self.client.olm_machine().await;
+        let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+
+        Ok(olm.store().get_inbound_group_session(room_id, session_id).await?.is_some())
+    }
+
     /// Receive notifications of historic room key bundles as a [`Stream`].
     ///
     /// Historic room key bundles are defined in

@@ -29,7 +29,7 @@ use ruma::{
 use serde_json::json;
 use strass::assert_let;
 use wiremock::{
-    Mock, Request, ResponseTemplate,
+    Match as _, Mock, Request, ResponseTemplate,
     matchers::{header, method, path},
 };
 
@@ -1487,4 +1487,36 @@ async fn test_notification_client_sliding_sync_matches_the_room_too() {
         !matches!(result.remove(event_id), Some(Ok(NotificationStatus::Event(_)))),
         "an event of another room was taken for the one asked for"
     );
+}
+
+#[async_test]
+async fn test_receiving_the_room_keys_asks_once_without_waiting() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(|request: &Request| {
+            let body: PartialSlidingSyncRequest = request.body_json().unwrap();
+            ResponseTemplate::new(200).set_body_json(json!({ "txn_id": body.txn_id, "pos": "1" }))
+        })
+        .expect(1)
+        .mount(server.server())
+        .await;
+
+    let sync_service = Arc::new(SyncService::builder(client.clone()).build().await.unwrap());
+    let process_setup =
+        NotificationProcessSetup::SingleProcess { sync_service: sync_service.clone() };
+    let notification_client = NotificationClient::new(client, process_setup).await.unwrap();
+
+    assert!(notification_client.receive_room_keys().await.unwrap());
+
+    let requests = server.server().received_requests().await.unwrap();
+    let request = requests.iter().find(|request| SlidingSyncMatcher.matches(request)).unwrap();
+    let body: serde_json::Value = request.body_json().unwrap();
+    assert_eq!(body["conn_id"], "encryption");
+    assert!(request.url.query_pairs().any(|(name, value)| name == "timeout" && value == "0"));
+
+    // While an encryption sync runs, it receives the keys.
+    let _permit = sync_service.try_get_encryption_sync_permit().unwrap();
+    assert!(!notification_client.receive_room_keys().await.unwrap());
 }
