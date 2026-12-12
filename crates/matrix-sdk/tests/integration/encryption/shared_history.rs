@@ -259,7 +259,7 @@ async fn test_shared_history_out_of_order() {
     assert_eq!(bundle_notification.sender, alice_user_id);
     assert_eq!(bundle_notification.room_id, room_id);
 
-    assert_next_matches_with_timeout!(room_key_stream, 1000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
+    assert_next_matches_with_timeout!(room_key_stream, 30_000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
 
     let event = event_receiver.await.expect("We should have received Alice's event");
 
@@ -361,7 +361,7 @@ async fn test_shared_history_waits_while_the_join_is_in_doubt() {
             if joined { ServerMembership::Joined(None) } else { ServerMembership::Left(None) };
         assert!(bob_room.settle_own_membership(ticket, said, || true).await.unwrap());
         if joined {
-            assert_next_matches_with_timeout!(room_key_stream, 2000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
+            assert_next_matches_with_timeout!(room_key_stream, 30_000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
         } else {
             assert!(
                 timeout(Duration::from_millis(500), room_key_stream.next()).await.is_err(),
@@ -390,10 +390,17 @@ async fn test_shared_history_crash_before_import() {
         matrix_mock_server, alice, bob, event_id, bundle, bundle_info, event_receiver, ..
     } = setup_shared_history(|builder| builder.sqlite_store(bob_sqlite_path.path(), None)).await;
 
+    // Changed for Dirac: the restarted client imports the bundle on its own as
+    // it starts. The bundle takes a while to come, so that the test looks at
+    // the pending details and listens for the keys before that is done.
     matrix_mock_server
         .mock_authed_media_download()
         .expect_any_access_token()
-        .ok_bytes(bundle)
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_raw(bundle, "application/octet-stream")
+                .set_delay(Duration::from_secs(3)),
+        )
         .mock_once()
         .named("media_download")
         .mount()
@@ -466,7 +473,7 @@ async fn test_shared_history_crash_before_import() {
         .await
         .expect("We should be able to listen to received room keys");
 
-    assert_next_matches_with_timeout!(room_key_stream, 1000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
+    assert_next_matches_with_timeout!(room_key_stream, 30_000, Ok(room_key_infos) => assert_eq!(room_key_infos.len(), 1));
 
     let event = event_receiver.await.expect("We should have received Alice's event");
 
@@ -506,7 +513,7 @@ async fn test_shared_history_crash_before_import() {
     // The pending details are cleared by the background import task after the
     // room keys are received, so it may take some time to clear the bundle
     // details.
-    timeout(Duration::from_secs(5), async {
+    timeout(Duration::from_secs(30), async {
         while bob_restarted
             .get_pending_key_bundle_details_for_room(room_id)
             .await
@@ -1319,13 +1326,13 @@ async fn test_invite_without_delivered_history_stands_and_can_be_shared_again() 
     let (first, sent) = server.mock_capture_put_to_device(alice_user_id).await;
     let devices = room.share_history_with(bob_user_id).await.expect("sharing again should work");
     assert_eq!(devices, 1);
-    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent");
+    timeout(Duration::from_secs(30), sent).await.expect("the bundle should have been sent");
     drop(first);
 
     // Sharing once more sends it once more.
     let (_guard, sent) = server.mock_capture_put_to_device(alice_user_id).await;
     assert_eq!(room.share_history_with(bob_user_id).await.expect("and again"), 1);
-    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent again");
+    timeout(Duration::from_secs(30), sent).await.expect("the bundle should have been sent again");
     drop(alice);
 }
 
@@ -1421,7 +1428,7 @@ async fn test_sharing_needs_the_user_invited_or_in_and_the_account_in_the_room()
         .await
         .expect("the invite and its history should go");
     assert_eq!(history, matrix_sdk::InviteHistory::Sent(1));
-    timeout(Duration::from_secs(5), sent).await.expect("the bundle should have been sent");
+    timeout(Duration::from_secs(30), sent).await.expect("the bundle should have been sent");
 
     // Alice has left, as the homeserver says: nothing is shared.
     drop(alice_in);

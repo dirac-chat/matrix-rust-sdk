@@ -375,6 +375,20 @@ impl MatrixMockServer {
         switch
     }
 
+    /// Changed for Dirac: forget every signature of a device's keys but its
+    /// own, as a homeserver that loses what was uploaded.
+    pub fn lose_device_signatures(&self, user_id: &UserId, device_id: &DeviceId) {
+        let mut keys = self.keys.lock().unwrap();
+        let device = keys.device.get_mut(user_id).unwrap().get_mut(device_id.as_str()).unwrap();
+        let mut record: serde_json::Value = device.deserialize_as_unchecked().unwrap();
+        let own = format!("ed25519:{device_id}");
+        record["signatures"][user_id.as_str()]
+            .as_object_mut()
+            .unwrap()
+            .retain(|key_id, _| *key_id == own);
+        *device = Raw::new(&record).unwrap().cast_unchecked();
+    }
+
     /// Changed for Dirac: forget the keys of one device, as a homeserver does
     /// when the device is deleted. Other clients learn of it on their next
     /// sync that says the user's devices changed.

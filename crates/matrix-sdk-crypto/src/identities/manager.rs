@@ -286,6 +286,62 @@ impl IdentityManager {
         own_queries.drain(..excess);
     }
 
+    /// Changed for Dirac: notes this device's signature as owed when the
+    /// homeserver lost it: the answer serves our identity and this device's
+    /// very record without the signature of our self-signing key, while an
+    /// earlier answer had it (the store keeps it, see
+    /// `DeviceData::update_device()`). The account's other devices show this
+    /// one as unverified until it is uploaded again, which
+    /// `OlmMachine::owed_reset_signatures()` makes the request for.
+    ///
+    /// Only for an identity that is verified and whose self-signing key is
+    /// installed here. A signature that is there and wrong is not a lost one.
+    async fn note_lost_own_signature(&self, response: &KeysQueryResponse) -> StoreResult<()> {
+        let user_id = self.user_id();
+        let device_id = self.store.static_account().device_id();
+        if !response.master_keys.contains_key(user_id) {
+            return Ok(());
+        }
+        let Some(served) = response
+            .device_keys
+            .get(user_id)
+            .and_then(|devices| devices.get(device_id))
+            .and_then(|keys| keys.deserialize_as::<DeviceKeys>().ok())
+        else {
+            return Ok(());
+        };
+        let Some(identity) = self.store.get_identity(user_id).await?.and_then(|i| i.own()) else {
+            return Ok(());
+        };
+        let Some((key_id, _)) = identity.self_signing_key().keys().iter().next() else {
+            return Ok(());
+        };
+        let is_there = served
+            .signatures
+            .get(user_id)
+            .is_some_and(|signatures| signatures.contains_key(key_id));
+        if is_there || !identity.is_verified() {
+            return Ok(());
+        }
+        let Some(stored) = self.store.crypto_store().get_device(user_id, device_id).await? else {
+            return Ok(());
+        };
+        if !stored.as_device_keys().same_signed_content(&served)
+            || !identity.is_device_signed(&stored)
+        {
+            return Ok(());
+        }
+        let installed = kept::Parts::of(&*self.store.private_identity().lock().await).await;
+        let served = kept::Parts::served(&identity);
+        if let Some(master_key) = served.master()
+            && installed.signs_devices_of(&served)
+            && kept::owe_lost_signature(&self.store, master_key).await?
+        {
+            info!("The homeserver lost this device's signature, sending it again");
+        }
+        Ok(())
+    }
+
     /// Changed for Dirac: whether the answer to the given request was asked
     /// for before a reset or setup attempt of our own identity began, or
     /// before or while an upload of its keys awaited its answer, see
@@ -381,6 +437,9 @@ impl IdentityManager {
         };
 
         self.store.save_changes(changes).await?;
+        if !stale {
+            self.note_lost_own_signature(response).await?;
+        }
         // Changed for Dirac: the order moves on with what was saved only.
         self.query_order.lock().unwrap().commit(commit);
         drop(writes);

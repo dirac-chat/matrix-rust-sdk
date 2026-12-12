@@ -2241,3 +2241,70 @@ async fn test_another_reset_retires_a_set_aside_identity() {
     assert_eq!(in_use(&client).await, None);
     assert_eq!(status(&client, &our_key).await, retired);
 }
+
+/// The homeserver loses the signature of this device that it served before:
+/// the device, which holds the keys of its identity, sends it again by
+/// itself, and the account's other devices see it as verified again. A
+/// homeserver that takes the signature and does not serve it is not sent it
+/// again and again. A device that was never signed, or does not hold the
+/// keys, sends nothing.
+#[async_test]
+async fn test_a_signature_the_homeserver_lost_is_sent_again() {
+    const SIGNATURES: &str = "/keys/signatures/upload";
+    let user_id = ruma::user_id!("@alice:example.org");
+    let device_id = ruma::device_id!("ALICEDEVICE");
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, master_key) = alice_with_identity(&server, dir.path()).await;
+    let other = server
+        .client_builder_for_crypto_end_to_end(user_id, ruma::device_id!("OTHERDEVICE"))
+        .build()
+        .await;
+    server.mock_sync().ok_and_run(&other, |_| {}).await;
+    let signed_for_the_other = async || {
+        ask(&other).await;
+        let device = other.encryption().get_device(user_id, device_id).await.unwrap().unwrap();
+        device.is_cross_signed_by_owner()
+    };
+    let served_signatures = async || {
+        let served = served_keys(&server).await;
+        served["device_keys"][user_id.as_str()][device_id.as_str()]["signatures"][user_id.as_str()]
+            .as_object()
+            .unwrap()
+            .len()
+    };
+    let before = requests_to(&server, SIGNATURES).await;
+    assert!(signed_for_the_other().await);
+    assert_eq!(served_signatures().await, 2);
+
+    // Lost, and back once the device hears of it.
+    server.lose_device_signatures(user_id, device_id);
+    assert_eq!(served_signatures().await, 1);
+    ask(&client).await;
+    assert_eq!(served_signatures().await, 2, "the signature should be sent again");
+    assert_eq!(requests_to(&server, SIGNATURES).await, before + 1);
+    assert!(signed_for_the_other().await);
+    assert!(holds_its_identity(&client).await);
+    assert_eq!(own_master_key(&client).await, master_key);
+
+    // Lost again at once: not until an hour passed, also after a restart.
+    server.lose_device_signatures(user_id, device_id);
+    ask(&client).await;
+    drop(client);
+    let client = alice_on_disk(&server, dir.path()).await;
+    ask(&client).await;
+    assert_eq!(requests_to(&server, SIGNATURES).await, before + 1);
+    let olm = client.olm_machine_for_testing().await;
+    olm.as_ref().unwrap().advance_archive_clock(Duration::from_secs(61 * 60));
+    drop(olm);
+    ask(&client).await;
+    assert_eq!(requests_to(&server, SIGNATURES).await, before + 2);
+    assert_eq!(served_signatures().await, 2);
+
+    // The other device holds no keys and was never signed.
+    assert!(
+        !other.encryption().get_own_device().await.unwrap().unwrap().is_cross_signed_by_owner()
+    );
+    assert_eq!(requests_to(&server, SIGNATURES).await, before + 2);
+}

@@ -678,6 +678,10 @@ async fn test_is_secret_storage_enabled() {
             .mount_as_scoped(&server)
             .await;
 
+        // Changed for Dirac: the client asks for the key on its own as it
+        // starts; the mocks below expect the one request of their call.
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+
         let enabled = client
             .encryption()
             .secret_storage()

@@ -127,6 +127,11 @@ pub(crate) const SIGNATURES_OWED: &str = "dirac.reset_signatures_owed";
 /// it went out, an active identity after it was last in use.
 pub const MAX_AGE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
+/// How long after this device's signature was sent again, because the
+/// homeserver had lost it, it is not sent for that reason once more: a
+/// homeserver that takes it and never serves it is not asked in a loop.
+const LOST_SIGNATURE_AGAIN: Duration = Duration::from_secs(60 * 60);
+
 /// Where an archived identity came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -258,6 +263,10 @@ struct Archive {
     /// The number of the latest entry of `pending`.
     #[serde(default)]
     pending_id: u64,
+    /// When this device's signature was last noted as lost by the
+    /// homeserver, see [`owe_lost_signature()`].
+    #[serde(default)]
+    lost_signature: Option<u64>,
 }
 
 /// Signatures waiting to go out, see [`Archive::pending`].
@@ -333,6 +342,15 @@ impl Parts {
     /// The master key, unpadded base64.
     pub(crate) fn master(&self) -> Option<&str> {
         self.master.as_deref()
+    }
+
+    /// Whether these private keys sign devices for the `served` identity:
+    /// its master key is ours, and so is its self-signing key.
+    pub(crate) fn signs_devices_of(&self, served: &Parts) -> bool {
+        self.master.is_some()
+            && self.master == served.master
+            && self.self_signing.is_some()
+            && self.self_signing == served.self_signing
     }
 
     /// Whether `key`, unpadded base64, is one of these private keys, and the
@@ -1198,6 +1216,29 @@ pub(crate) async fn owe_signatures(
         save(&wrapper, &archive).await?;
     }
     Ok(())
+}
+
+/// Like [`owe_signatures()`], for a signature the homeserver had and lost:
+/// not again within [`LOST_SIGNATURE_AGAIN`]. Says whether it was noted.
+pub(crate) async fn owe_lost_signature(
+    store: &Store,
+    master_key: &str,
+) -> Result<bool, CryptoStoreError> {
+    let wrapper = store.crypto_store();
+    let _lock = wrapper.lock_kept_identities().await;
+    let mut archive = load(&wrapper).await?;
+    let now = now(&wrapper);
+    // A time ahead of now is of a clock that was set back since.
+    let lately = archive
+        .lost_signature
+        .is_some_and(|last| last <= now && now - last < LOST_SIGNATURE_AGAIN.as_millis() as u64);
+    if lately || archive.owed.iter().any(|owed| owed == master_key) {
+        return Ok(false);
+    }
+    archive.lost_signature = Some(now);
+    archive.owed.push(master_key.to_owned());
+    save(&wrapper, &archive).await?;
+    Ok(true)
 }
 
 /// The master keys of the identities whose signature of this device is
