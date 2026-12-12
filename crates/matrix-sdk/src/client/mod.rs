@@ -2301,11 +2301,24 @@ impl Client {
     }
 
     /// Prepare to join a room by ID, by getting the current details about it
-    fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
+    async fn prepare_join_room_by_id(&self, room_id: &RoomId) -> Option<PreJoinRoomInfo> {
         // Changed for Dirac: a room this client is in already accepts no
         // invite by being joined again.
         let joined = self.get_room(room_id).is_some_and(|room| room.state() == RoomState::Joined);
-        Some(PreJoinRoomInfo { room_id: room_id.to_owned(), joined })
+        let direct_invite = self.invited_to_direct_chat(room_id).await;
+        Some(PreJoinRoomInfo { room_id: room_id.to_owned(), joined, direct_invite })
+    }
+
+    /// Changed for Dirac: whether the room is an invite to a direct chat.
+    async fn invited_to_direct_chat(&self, room_id: &RoomId) -> bool {
+        let Some(room) = self.get_room(room_id) else {
+            return false;
+        };
+        room.state() == RoomState::Invited
+            && room.is_direct().await.unwrap_or_else(|e| {
+                warn!(%room_id, "is_direct() failed: {e}");
+                false
+            })
     }
 
     /// Finish joining a room.
@@ -2337,15 +2350,10 @@ impl Client {
             }
             same
         });
-        let mark_as_dm = if let Some(room) = self.get_room(room_id) {
-            room.state() == RoomState::Invited
-                && room.is_direct().await.unwrap_or_else(|e| {
-                    warn!(%room_id, "is_direct() failed: {e}");
-                    false
-                })
-        } else {
-            false
-        };
+        // Changed for Dirac: a sync may bring the joined room before the
+        // join's answer is handled, and the invite is gone then.
+        let mark_as_dm = pre_join_room_info.as_ref().is_some_and(|info| info.direct_invite)
+            || self.invited_to_direct_chat(room_id).await;
 
         // Changed for Dirac: who sent the invite this join accepted, and when,
         // is one fact with one source, the homeserver after the join (the
@@ -2411,7 +2419,7 @@ impl Client {
         // See who invited us to this room, if anyone. Note we have to do this
         // before making the `/join` request, otherwise we could race against
         // the sync.
-        let pre_join_info = self.prepare_join_room_by_id(room_id);
+        let pre_join_info = self.prepare_join_room_by_id(room_id).await;
 
         // A sync result that changes the membership while the join is on its
         // way may be newer than the join.
@@ -2441,7 +2449,7 @@ impl Client {
             Ok(room_id) => room_id,
             Err(room_alias) => &self.resolve_room_alias(room_alias).await?.room_id,
         };
-        let pre_join_info = self.prepare_join_room_by_id(room_id);
+        let pre_join_info = self.prepare_join_room_by_id(room_id).await;
         let ticket = self.own_membership_ticket();
         let request = assign!(join_room_by_id_or_alias::v3::Request::new(alias.to_owned()), {
             via: server_names.to_owned(),
@@ -5305,6 +5313,8 @@ struct PreJoinRoomInfo {
     /// Changed for Dirac: whether this client was in the room already.
     #[cfg_attr(not(feature = "e2e-encryption"), allow(dead_code))]
     pub joined: bool,
+    /// Changed for Dirac: whether the room was an invite to a direct chat.
+    pub direct_invite: bool,
 }
 
 /// The account's own membership of `room_id` in the rooms of a `/sync`

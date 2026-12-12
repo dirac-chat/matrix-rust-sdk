@@ -168,6 +168,63 @@ async fn test_join_room_by_id() {
 }
 
 #[async_test]
+async fn test_join_direct_chat_synced_before_the_answer() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let user_id = client.user_id().unwrap().to_owned();
+    let room_id = TestRoom::Default;
+    let f = EventFactory::new().room(room_id);
+
+    let invite = json!({
+        "type": "m.room.member",
+        "sender": User::Bob.as_str(),
+        "state_key": user_id,
+        "content": { "membership": "invite", "is_direct": true },
+    });
+    let room = server
+        .sync_room(
+            &client,
+            InvitedRoomBuilder::default()
+                .add_state_event(Raw::from_json_string(invite.to_string()).unwrap()),
+        )
+        .await;
+    assert!(room.is_direct().await.unwrap());
+
+    server
+        .mock_room_join(room_id)
+        .with_delay(Duration::from_millis(500))
+        .ok()
+        .mock_once()
+        .mount()
+        .await;
+    let members = vec![f.member(&user_id).into_raw(), f.member(User::Bob).into_raw()];
+    server.mock_get_members().ok(members).mount().await;
+    server
+        .mock_get_global_account_data(&user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f.direct().into_content())
+        .mount()
+        .await;
+    server
+        .mock_set_global_account_data(&user_id, &GlobalAccountDataEventType::Direct)
+        .expect_account_data(f.direct().add_user(User::Bob, room_id).into_content())
+        .ok()
+        .expect(1)
+        .named("set_direct")
+        .mount()
+        .await;
+
+    let join = spawn({
+        let client = client.clone();
+        async move { client.join_room_by_id(room_id.into()).await }
+    });
+    // The sync tells of the join first.
+    sleep(Duration::from_millis(100)).await;
+    server.sync_room(&client, JoinedRoomBuilder::default()).await;
+    assert_eq!(room.state(), RoomState::Joined);
+    join.await.unwrap().unwrap();
+}
+
+#[async_test]
 async fn test_join_room_by_id_or_alias() {
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
