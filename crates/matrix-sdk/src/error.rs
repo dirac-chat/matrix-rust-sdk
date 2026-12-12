@@ -280,7 +280,7 @@ impl RetryKind {
     ///
     /// This method should be used for errors where the server explicitly tells
     /// us how long we must wait before we retry the request again.
-    fn from_retry_after(retry_after: Option<&RetryAfter>) -> Self {
+    pub(crate) fn from_retry_after(retry_after: Option<&RetryAfter>) -> Self {
         let retry_after = retry_after.and_then(|retry_after| match retry_after {
             RetryAfter::Delay(d) => Some(*d),
             // `duration_since` fails if the date is already in the past, in which case we
@@ -299,7 +299,7 @@ impl RetryKind {
     /// down.
     ///
     /// Non-error status codes will return a [None] value.
-    fn from_status_code(status_code: StatusCode) -> Option<Self> {
+    pub(crate) fn from_status_code(status_code: StatusCode) -> Option<Self> {
         // The list of status code below should be considered retryable, since
         // they reference an issue that should fix itself with time. Any
         // other status codes besides 520 (unknown server error emitted by

@@ -24,6 +24,7 @@ use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, broadcast, watch};
 
 pub mod matrix;
 pub mod oauth;
+mod renewal;
 
 use self::{
     matrix::MatrixAuth,
@@ -83,7 +84,7 @@ pub type StoreRefreshedTokens =
 pub type StoreRefreshedTokens =
     dyn Fn(SessionTokens) -> BoxFuture<'static, Result<(), SessionCallbackError>>;
 
-/// Keeps a Matrix token renewal alive until the new pair has been stored,
+/// Keeps a token renewal alive until the new pair has been stored,
 /// even if the request that started it is cancelled. Close it before
 /// another process or worker is allowed to start with the stored session.
 #[derive(Clone, Debug)]
@@ -130,6 +131,7 @@ impl RefreshGate {
     }
 
     /// Whether the gate is being closed (`close`), as it changes.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn closing(&self) -> watch::Receiver<bool> {
         self.2.subscribe()
     }

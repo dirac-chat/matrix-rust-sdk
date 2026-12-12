@@ -213,7 +213,7 @@ use ruma::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::{debug, error, instrument, trace, warn};
 use url::Url;
 
@@ -242,13 +242,15 @@ pub use self::{
     error::{DeviceCodeLoginError, OAuthError},
 };
 use self::{
-    http_client::OAuthHttpClient,
+    http_client::{OAuthHttpClient, RenewalHttpClient},
     registration::{ClientMetadata, ClientRegistrationResponse, register_client},
 };
-use super::{AuthData, SessionTokens};
+#[cfg(not(target_family = "wasm"))]
+use super::renewal;
+use super::{AuthData, SessionTokens, renewal::Replacing};
 use crate::{
-    Client, RefreshTokenError, Result,
-    client::{SessionChange, caches::CachedValue},
+    Client, HttpError, RefreshTokenError, Result,
+    client::{RefreshAnswer, SessionChange, caches::CachedValue},
     executor::spawn,
     utils::UrlOrQuery,
 };
@@ -292,6 +294,12 @@ impl fmt::Debug for OAuthAuthData {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OAuthAuthData").finish_non_exhaustive()
     }
+}
+
+/// Changed for Dirac: a renewal that failed without a word from the server on
+/// the session, like a request that never got through.
+fn renewal_failed(reason: String) -> RefreshTokenError {
+    RefreshTokenError::MatrixAuth(Arc::new(HttpError::Transport(reason)))
 }
 
 /// A high-level authentication API to interact with an OAuth 2.0 authorization
@@ -1268,12 +1276,12 @@ impl OAuth {
     }
 
     async fn refresh_access_token_inner(
-        self,
+        &self,
         refresh_token: String,
         token_endpoint: Url,
         client_id: ClientId,
         #[cfg(feature = "e2e-encryption")] cross_process_lock: Option<CrossProcessRefreshLockGuard>,
-    ) -> Result<(), OAuthError> {
+    ) -> Result<(), RefreshTokenError> {
         trace!(
             "Token refresh: attempting to refresh with refresh_token {}",
             hash_str(&refresh_token)
@@ -1285,9 +1293,9 @@ impl OAuth {
         let response = OAuthClient::new(client_id)
             .set_token_uri(token_uri)
             .exchange_refresh_token(&token)
-            .request_async(self.http_client())
+            .request_async(&RenewalHttpClient::new(self))
             .await
-            .map_err(OAuthError::RefreshToken)?;
+            .map_err(|error| RefreshTokenError::OAuth(Arc::new(OAuthError::RefreshToken(error))))?;
 
         let new_access_token = response.access_token().secret().clone();
         let new_refresh_token = response.refresh_token().map(RefreshToken::secret).cloned();
@@ -1306,6 +1314,19 @@ impl OAuth {
         #[cfg(feature = "e2e-encryption")]
         let tokens_clone = tokens.clone();
 
+        // Changed for Dirac: the new pair is stored before anything uses it,
+        // and not used if it cannot be stored. An authorization server takes
+        // the spent refresh token again only until the pair it gave for it is
+        // used (Matrix Authentication Service, Continuwuity): had the app
+        // stopped between that use and its own write of the new pair, its
+        // next start would hold a refresh token nothing takes any more.
+        if let Some(store) = self.client.auth_ctx().store_refreshed_tokens.get()
+            && let Err(err) = store(tokens.clone()).await
+        {
+            error!("Token refresh: the refreshed tokens could not be stored: {err}");
+            return Err(renewal_failed(format!("the refreshed tokens could not be stored: {err}")));
+        }
+
         self.client.auth_ctx().set_session_tokens(tokens);
 
         // Call the save_session_callback if set, while the optional lock is
@@ -1321,7 +1342,9 @@ impl OAuth {
 
         #[cfg(feature = "e2e-encryption")]
         if let Some(mut lock) = cross_process_lock {
-            lock.save_in_memory_and_db(&tokens_clone).await?;
+            lock.save_in_memory_and_db(&tokens_clone)
+                .await
+                .map_err(|err| RefreshTokenError::OAuth(Arc::new(err.into())))?;
         }
 
         tracing::debug!("broadcast session changed");
@@ -1341,8 +1364,100 @@ impl OAuth {
     /// will wait for the result of the first call.
     ///
     /// [`ClientBuilder::handle_refresh_tokens()`]: crate::ClientBuilder::handle_refresh_tokens()
-    #[instrument(skip_all)]
     pub async fn refresh_access_token(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false, None).await
+    }
+
+    /// Changed for Dirac: refreshes the access token `refused`, which was
+    /// refused outside this client's requests, unless another refresh has
+    /// replaced it by the time this one holds the refresh lock. See
+    /// [`MatrixAuth::refresh_access_token_replacing()`].
+    ///
+    /// [`MatrixAuth::refresh_access_token_replacing()`]: crate::authentication::matrix::MatrixAuth::refresh_access_token_replacing
+    pub async fn refresh_access_token_replacing(
+        &self,
+        refused: &str,
+    ) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false, Some(Replacing::Token(refused))).await
+    }
+
+    /// Changed for Dirac: refreshes the access token a request found refused
+    /// (marked expired), unless another refresh has replaced it by the time
+    /// this one holds the refresh lock.
+    pub(crate) async fn refresh_expired_access_token(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(false, Some(Replacing::Expired)).await
+    }
+
+    /// Changed for Dirac: makes one deliberate retry after a refused refresh.
+    /// Ordinary requests share a definitive rejection instead of each
+    /// exchanging the old token, once the client has a
+    /// [`RefreshGate`](crate::authentication::RefreshGate).
+    pub async fn retry_rejected_refresh(&self) -> Result<(), RefreshTokenError> {
+        self.refresh_access_token_guarded(true, None).await
+    }
+
+    /// Changed for Dirac: as for a session of the native Matrix API, see
+    /// `MatrixAuth::refresh_access_token_guarded()`.
+    #[instrument(skip_all)]
+    async fn refresh_access_token_guarded(
+        &self,
+        retry: bool,
+        replacing: Option<Replacing<'_>>,
+    ) -> Result<(), RefreshTokenError> {
+        let auth = self.client.auth_ctx();
+
+        let Ok(mut guard) = auth.refresh_token_lock.clone().try_lock_owned() else {
+            debug!("another refresh is happening, waiting for result.");
+            // There's already a request to refresh happening in the same
+            // process. Wait for it to finish.
+            let res = auth.refresh_token_lock.lock().await.clone();
+            debug!("other refresh is a {}", if res.is_ok() { "success" } else { "failure " });
+            return res;
+        };
+
+        // Looked at under the lock: a refresh that ended since the caller's
+        // look at the token replaced it already.
+        let replaced = match replacing {
+            Some(Replacing::Token(refused)) => {
+                self.client.access_token().as_deref() != Some(refused)
+            }
+            Some(Replacing::Expired) => auth.has_valid_access_token(),
+            None => false,
+        };
+        if replaced {
+            return Ok(());
+        }
+
+        let Some(gate) = auth.refresh_gate.get() else {
+            return self.refresh_access_token_locked(guard).await;
+        };
+        if !retry
+            && let Err(error @ RefreshTokenError::OAuth(_)) = &*guard
+            && error.session_rejection().is_some()
+        {
+            return Err(error.clone());
+        }
+        let open = gate.0.clone().read_owned().await;
+        if *open {
+            let error = renewal_failed("token renewal is closed".to_owned());
+            *guard = Err(error.clone());
+            return Err(error);
+        }
+        let this = self.clone();
+        let renewing = gate.renewing();
+        spawn(async move {
+            let _open = open;
+            let _renewing = renewing;
+            this.refresh_access_token_locked(guard).await
+        })
+        .await
+        .map_err(|error| renewal_failed(format!("token renewal stopped: {error}")))?
+    }
+
+    async fn refresh_access_token_locked(
+        &self,
+        mut refresh_status_guard: OwnedMutexGuard<Result<(), RefreshTokenError>>,
+    ) -> Result<(), RefreshTokenError> {
         macro_rules! fail {
             ($lock:expr, $err:expr) => {
                 let error = $err;
@@ -1350,19 +1465,6 @@ impl OAuth {
                 return Err(error);
             };
         }
-
-        let client = &self.client;
-
-        let refresh_status_lock = client.auth_ctx().refresh_token_lock.clone().try_lock_owned();
-
-        let Ok(mut refresh_status_guard) = refresh_status_lock else {
-            debug!("another refresh is happening, waiting for result.");
-            // There's already a request to refresh happening in the same
-            // process. Wait for it to finish.
-            let res = client.auth_ctx().refresh_token_lock.lock().await.clone();
-            debug!("other refresh is a {}", if res.is_ok() { "success" } else { "failure " });
-            return res;
-        };
 
         debug!("no other refresh happening in background, starting.");
 
@@ -1375,7 +1477,19 @@ impl OAuth {
         // the stall, so such a rotation is caught below as a hash mismatch
         // instead of being exchanged while stale, which the server rejects with
         // `invalid_grant` and signs the user out.
-        let server_metadata = match self.server_metadata().await {
+        //
+        // Changed for Dirac: given up on when the refresh gate closes, as
+        // nothing is spent yet.
+        #[cfg(not(target_family = "wasm"))]
+        let Some(server_metadata) =
+            renewal::unless_closing(&self.client, self.server_metadata()).await
+        else {
+            fail!(refresh_status_guard, renewal_failed("token renewal is closed".to_owned()));
+        };
+        #[cfg(target_family = "wasm")]
+        let server_metadata = self.server_metadata().await;
+
+        let server_metadata = match server_metadata {
             Ok(metadata) => metadata,
             Err(err) => {
                 warn!("couldn't get authorization server metadata: {err:?}");
@@ -1461,8 +1575,11 @@ impl OAuth {
                 }
 
                 Err(err) => {
-                    let err = RefreshTokenError::OAuth(Arc::new(err));
                     warn!("error refreshing an OAuth 2.0 token: {err}");
+                    if err.session_rejection().is_some() {
+                        *this.client.auth_ctx().observed_refresh_rejection.lock().unwrap() =
+                            Some((err.clone(), RefreshAnswer::invalid_grant()));
+                    }
                     fail!(refresh_status_guard, err);
                 }
             }

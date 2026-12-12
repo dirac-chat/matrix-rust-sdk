@@ -14,11 +14,18 @@
 
 //! HTTP client and helpers for making OAuth 2.0 requests.
 
+use std::time::Duration;
+
 use matrix_sdk_base::BoxFuture;
 use oauth2::{
     AsyncHttpClient, ErrorResponse, HttpClientError, HttpRequest, HttpResponse, RequestTokenError,
 };
 use oauth2_reqwest::ReqwestClient;
+#[cfg(not(target_family = "wasm"))]
+use ruma::api::error::RetryAfter;
+
+use super::OAuth;
+use crate::{authentication::renewal, error::RetryKind};
 
 /// An HTTP client for making OAuth 2.0 requests.
 #[derive(Debug, Clone)]
@@ -36,6 +43,27 @@ pub(super) struct OAuthHttpClient {
     pub(super) insecure_rewrite_https_to_http: bool,
 }
 
+impl OAuthHttpClient {
+    /// The request as it is sent: with HTTP for HTTPS in tests that ask for it.
+    fn rewritten(&self, request: HttpRequest) -> HttpRequest {
+        #[cfg(test)]
+        if self.insecure_rewrite_https_to_http
+            && request.uri().scheme().is_some_and(|scheme| *scheme == http::uri::Scheme::HTTPS)
+        {
+            let mut request = request;
+
+            let mut uri_parts = request.uri().clone().into_parts();
+            uri_parts.scheme = Some(http::uri::Scheme::HTTP);
+            *request.uri_mut() = http::uri::Uri::from_parts(uri_parts)
+                .expect("reconstructing URI from parts should work");
+
+            return request;
+        }
+
+        request
+    }
+}
+
 impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
     type Error = HttpClientError<reqwest::Error>;
 
@@ -43,26 +71,124 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
 
     fn call(&'c self, request: HttpRequest) -> Self::Future {
         Box::pin(async move {
-            #[cfg(test)]
-            let request = if self.insecure_rewrite_https_to_http
-                && request.uri().scheme().is_some_and(|scheme| *scheme == http::uri::Scheme::HTTPS)
-            {
-                let mut request = request;
-
-                let mut uri_parts = request.uri().clone().into_parts();
-                uri_parts.scheme = Some(http::uri::Scheme::HTTP);
-                *request.uri_mut() = http::uri::Uri::from_parts(uri_parts)
-                    .expect("reconstructing URI from parts should work");
-
-                request
-            } else {
-                request
-            };
-
+            let request = self.rewritten(request);
             let client = if request.body().is_empty() { &self.inner } else { &self.bodies };
             let response = client.call(request).await?;
 
             Ok(response)
+        })
+    }
+}
+
+/// Changed for Dirac: the HTTP client a renewal of the access token goes over.
+///
+/// It waits long for the answer, and sends the renewal again after a failure
+/// for a while, as a renewal with the homeserver does (see
+/// [`crate::authentication::renewal`]). A refusal for a while (a 429, a 5xx)
+/// is a failure of the request here, whatever the body says: only an answer
+/// of the authorization server's own ends a session.
+pub(super) struct RenewalHttpClient<'a> {
+    oauth: &'a OAuth,
+}
+
+impl<'a> RenewalHttpClient<'a> {
+    pub(super) fn new(oauth: &'a OAuth) -> Self {
+        Self { oauth }
+    }
+
+    async fn send(
+        &self,
+        request: HttpRequest,
+        timeout: Option<Duration>,
+    ) -> Result<HttpResponse, SendError> {
+        // The client in use now: a lost connection may have had it replaced
+        // since the last send.
+        let client = self.oauth.client.inner.http_client.raw_for_bodies();
+        let response = execute(&client, request, timeout).await.map_err(SendError::Client)?;
+        match RetryKind::from_status_code(response.status()) {
+            Some(RetryKind::Transient { .. }) => Err(SendError::Refused(Box::new(response))),
+            _ => Ok(response),
+        }
+    }
+}
+
+/// Why one send of a renewal got no answer to it.
+#[derive(Debug, thiserror::Error)]
+enum SendError {
+    #[error("{0}")]
+    Client(HttpClientError<reqwest::Error>),
+    #[error("the server answered {}", .0.status())]
+    Refused(Box<HttpResponse>),
+}
+
+impl SendError {
+    #[cfg(not(target_family = "wasm"))]
+    fn retry_kind(&self) -> RetryKind {
+        match self {
+            Self::Client(HttpClientError::Reqwest(_)) => RetryKind::NetworkFailure,
+            Self::Client(_) => RetryKind::Permanent,
+            Self::Refused(response) => RetryKind::from_retry_after(
+                response
+                    .headers()
+                    .get(http::header::RETRY_AFTER)
+                    .and_then(|value| RetryAfter::try_from(value).ok())
+                    .as_ref(),
+            ),
+        }
+    }
+}
+
+impl From<SendError> for HttpClientError<reqwest::Error> {
+    fn from(error: SendError) -> Self {
+        match error {
+            SendError::Client(error) => error,
+            SendError::Refused(_) => Self::Other(error.to_string()),
+        }
+    }
+}
+
+/// Sends the request over `client`, with a timeout of its own.
+async fn execute(
+    client: &reqwest::Client,
+    request: HttpRequest,
+    timeout: Option<Duration>,
+) -> Result<HttpResponse, HttpClientError<reqwest::Error>> {
+    let mut request = reqwest::Request::try_from(request).map_err(Box::new)?;
+    *request.timeout_mut() = timeout;
+    let response = client.execute(request).await.map_err(Box::new)?;
+
+    let mut answer = http::Response::builder().status(response.status());
+    for (name, value) in response.headers() {
+        answer = answer.header(name, value);
+    }
+    Ok(answer.body(response.bytes().await.map_err(Box::new)?.to_vec())?)
+}
+
+impl<'c> AsyncHttpClient<'c> for RenewalHttpClient<'_> {
+    type Error = HttpClientError<reqwest::Error>;
+
+    type Future = BoxFuture<'c, Result<HttpResponse, Self::Error>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            let request = self.oauth.http_client.rewritten(request);
+            let config = renewal::patient(self.oauth.client.request_config());
+
+            // In the browser a request is sent once, and so is this one.
+            #[cfg(target_family = "wasm")]
+            let answer = self.send(request, config.timeout).await;
+
+            #[cfg(not(target_family = "wasm"))]
+            let answer = renewal::send_until_closed(
+                &self.oauth.client,
+                &config,
+                || self.send(request.clone(), config.timeout),
+                SendError::retry_kind,
+                || SendError::Client(HttpClientError::Other("token renewal is closed".to_owned())),
+            )
+            .await;
+
+            Ok(answer?)
         })
     }
 }

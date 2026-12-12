@@ -229,8 +229,16 @@ pub struct RefreshRejection {
 pub struct RefreshAnswer {
     /// The refresh response's HTTP status.
     pub status: Option<u16>,
-    /// A recognized Matrix error code. Other values are discarded.
+    /// A recognized error code. Other values are discarded.
     pub errcode: Option<RefreshErrcode>,
+}
+
+impl RefreshAnswer {
+    /// An OAuth 2.0 server's refusal of a refresh token. Its HTTP status is
+    /// not kept by the `oauth2` crate.
+    pub(crate) fn invalid_grant() -> Self {
+        Self { status: None, errcode: Some(RefreshErrcode::InvalidGrant) }
+    }
 }
 
 impl From<&HttpError> for RefreshAnswer {
@@ -246,13 +254,15 @@ impl From<&HttpError> for RefreshAnswer {
     }
 }
 
-/// Matrix errors recognized in a successful end-of-session check.
+/// Errors recognized in a successful end-of-session check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshErrcode {
     /// The token was unknown (`M_UNKNOWN_TOKEN`).
     UnknownToken,
     /// The refresh was forbidden (`M_FORBIDDEN`).
     Forbidden,
+    /// An OAuth 2.0 server refused the refresh token (`invalid_grant`).
+    InvalidGrant,
 }
 
 /// Represents changes that can occur to a `Client`s `Session`.
@@ -2168,7 +2178,37 @@ impl Client {
     pub(crate) async fn refresh_expired_access_token(&self) -> Result<(), RefreshTokenError> {
         match self.auth_api() {
             Some(AuthApi::Matrix(api)) => Box::pin(api.refresh_expired_access_token()).await,
-            _ => self.refresh_access_token().await,
+            Some(AuthApi::OAuth(api)) => Box::pin(api.refresh_expired_access_token()).await,
+            None => Err(RefreshTokenError::RefreshTokenRequired),
+        }
+    }
+
+    /// Changed for Dirac: refreshes the access token `refused`, which was
+    /// refused outside this client's requests, unless another refresh has
+    /// replaced it meanwhile (see
+    /// [`crate::authentication::matrix::MatrixAuth::refresh_access_token_replacing`]).
+    pub async fn refresh_access_token_replacing(
+        &self,
+        refused: &str,
+    ) -> Result<(), RefreshTokenError> {
+        match self.auth_api() {
+            Some(AuthApi::Matrix(api)) => {
+                Box::pin(api.refresh_access_token_replacing(refused)).await
+            }
+            Some(AuthApi::OAuth(api)) => {
+                Box::pin(api.refresh_access_token_replacing(refused)).await
+            }
+            None => Err(RefreshTokenError::RefreshTokenRequired),
+        }
+    }
+
+    /// Changed for Dirac: makes one deliberate retry after a refused refresh,
+    /// whichever API the session is of.
+    pub async fn retry_rejected_refresh(&self) -> Result<(), RefreshTokenError> {
+        match self.auth_api() {
+            Some(AuthApi::Matrix(api)) => Box::pin(api.retry_rejected_refresh()).await,
+            Some(AuthApi::OAuth(api)) => Box::pin(api.retry_rejected_refresh()).await,
+            None => Err(RefreshTokenError::RefreshTokenRequired),
         }
     }
 
@@ -4675,7 +4715,7 @@ impl Client {
             .map_err(|_| Error::MultipleSessionCallbacks)
     }
 
-    /// Keeps Matrix token renewals alive until the new pair has been stored.
+    /// Keeps token renewals alive until the new pair has been stored.
     /// The caller closes the gate before handing the session to another worker.
     pub fn set_refresh_gate(&self, gate: crate::authentication::RefreshGate) -> Result<()> {
         self.inner.auth_ctx.refresh_gate.set(gate).map_err(|_| Error::MultipleSessionCallbacks)

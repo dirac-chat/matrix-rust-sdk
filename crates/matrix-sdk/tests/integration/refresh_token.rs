@@ -10,7 +10,7 @@ use std::{
 use assert_matches::assert_matches;
 use futures_util::future::join_all;
 use matrix_sdk::{
-    HttpError, RefreshTokenError, SessionChange,
+    Client, HttpError, RefreshTokenError, SessionChange,
     authentication::{matrix::MatrixSession, oauth::OAuthError},
     config::RequestConfig,
     executor::spawn,
@@ -448,12 +448,7 @@ async fn test_refresh_token_refused_for_good_is_not_asked_again() {
         .named("`POST /refresh`")
         .mount()
         .await;
-    server
-        .mock_who_am_i()
-        .error_unknown_token(false)
-        .named("`GET /whoami` refused")
-        .mount()
-        .await;
+    server.mock_who_am_i().error_unknown_token(false).named("`GET /whoami` refused").mount().await;
 
     for _ in 0..8 {
         let res = client.whoami().await;
@@ -1500,4 +1495,181 @@ async fn test_refresh_token_not_handled_supported_versions_not_cached() {
 
     // The supported versions were not cached.
     assert_matches!(client.supported_versions_cached().await, Ok(None));
+}
+
+/// Changed for Dirac: a client with an OAuth 2.0 session, its token refused,
+/// and a refresh gate.
+async fn refreshing_oauth_client(
+    server: &MatrixMockServer,
+) -> (Client, matrix_sdk::authentication::RefreshGate) {
+    server.oauth().mock_server_metadata().ok().named("server_metadata").mount().await;
+    server
+        .mock_who_am_i()
+        .expect_access_token(TestAuthToken::AccessPrev)
+        .error_unknown_token(true)
+        .mount()
+        .await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| builder.handle_refresh_tokens())
+        .build()
+        .await;
+    let gate = matrix_sdk::authentication::RefreshGate::default();
+    client.set_refresh_gate(gate.clone()).unwrap();
+    client
+        .oauth()
+        .restore_session(
+            mock_session(mock_prev_session_tokens_with_refresh()),
+            RoomLoadSettings::default(),
+        )
+        .await
+        .unwrap();
+    (client, gate)
+}
+
+/// Changed for Dirac: the refreshed pair of an OAuth 2.0 session is stored
+/// while the old one is still in use, under way in the gate's eyes.
+#[async_test]
+async fn test_oauth_refreshed_tokens_are_stored_before_they_are_used() {
+    let server = MatrixMockServer::new().await;
+    let (client, gate) = refreshing_oauth_client(&server).await;
+    server.mock_who_am_i().ok().expect(1).named("whoami_ok").mount().await;
+    server.oauth().mock_token().ok().expect(1).named("token").mount().await;
+
+    let stored = Arc::new(Mutex::new(Vec::new()));
+    let (seen, renewals, current) = (stored.clone(), gate.renewals(), client.clone());
+    client
+        .set_refreshed_tokens_store(Box::new(move |tokens| {
+            seen.lock().unwrap().push((tokens, current.session_tokens(), *renewals.borrow()));
+            Box::pin(async { Ok(()) })
+        }))
+        .unwrap();
+
+    client.whoami().await.unwrap();
+
+    assert_eq!(
+        *stored.lock().unwrap(),
+        [(mock_session_tokens_with_refresh(), Some(mock_prev_session_tokens_with_refresh()), true)]
+    );
+    assert_eq!(client.session_tokens(), Some(mock_session_tokens_with_refresh()));
+    assert!(!*gate.renewals().borrow());
+}
+
+/// Changed for Dirac: a pair that cannot be stored is not used, and the
+/// session goes on with the one it has.
+#[async_test]
+async fn test_oauth_refreshed_tokens_that_cannot_be_stored_are_not_used() {
+    let server = MatrixMockServer::new().await;
+    let (client, _gate) = refreshing_oauth_client(&server).await;
+    server.oauth().mock_token().ok().expect(2).named("token").mount().await;
+    client
+        .set_refreshed_tokens_store(Box::new(|_| Box::pin(async { Err("disk full".into()) })))
+        .unwrap();
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    client.oauth().refresh_access_token().await.unwrap_err();
+    assert_eq!(client.session_tokens(), Some(mock_prev_session_tokens_with_refresh()));
+    assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
+
+    // The next refresh asks again, with the same refresh token.
+    client.oauth().refresh_access_token().await.unwrap_err();
+}
+
+/// Changed for Dirac: an OAuth 2.0 server that refuses for a while ends no
+/// session, not even with a body that says so, and is asked again.
+#[async_test]
+async fn test_oauth_refresh_refused_for_a_while_is_sent_again() {
+    let server = MatrixMockServer::new().await;
+    server.oauth().mock_server_metadata().ok().named("server_metadata").mount().await;
+    let client = server
+        .client_builder()
+        .unlogged()
+        .on_builder(|builder| {
+            builder
+                .handle_refresh_tokens()
+                .request_config(matrix_sdk::config::RequestConfig::new().retry_limit(3))
+        })
+        .build()
+        .await;
+    client.set_refresh_gate(Default::default()).unwrap();
+    let oauth = client.oauth();
+    oauth
+        .restore_session(
+            mock_session(mock_prev_session_tokens_with_refresh()),
+            RoomLoadSettings::default(),
+        )
+        .await
+        .unwrap();
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    let refusal = |status| {
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(
+                ResponseTemplate::new(status).set_body_json(json!({ "error": "invalid_grant" })),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+    };
+    refusal(502).mount(server.server()).await;
+    refusal(429).mount(server.server()).await;
+    server.oauth().mock_token().ok().expect(1).named("token").mount().await;
+
+    oauth.refresh_access_token().await.unwrap();
+    assert_eq!(client.session_tokens(), Some(mock_session_tokens_with_refresh()));
+    assert_eq!(session_changes.try_recv(), Ok(SessionChange::TokensRefreshed));
+}
+
+/// Changed for Dirac: once the OAuth 2.0 server refused a refresh token for
+/// good, the requests that follow share that answer, and only a deliberate
+/// retry asks again.
+#[async_test]
+async fn test_oauth_refresh_token_refused_for_good_is_not_asked_again() {
+    let server = MatrixMockServer::new().await;
+    let (client, _gate) = refreshing_oauth_client(&server).await;
+    server.oauth().mock_token().invalid_grant().expect(2).named("token").mount().await;
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    for _ in 0..8 {
+        let res = client.whoami().await;
+        assert_let!(Err(HttpError::RefreshToken(RefreshTokenError::OAuth(_))) = res);
+    }
+    assert_let!(Ok(SessionChange::UnknownToken(_)) = session_changes.try_recv());
+    assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(
+        client.published_refresh_rejection().unwrap().answer.unwrap().errcode,
+        Some(matrix_sdk::RefreshErrcode::InvalidGrant)
+    );
+
+    client.retry_rejected_refresh().await.unwrap_err();
+}
+
+/// Changed for Dirac: a refusal found outside the client's requests refreshes
+/// nothing once another refresh has replaced the refused token.
+#[async_test]
+async fn test_oauth_refresh_of_a_replaced_token_sends_nothing() {
+    let server = MatrixMockServer::new().await;
+    let (client, _gate) = refreshing_oauth_client(&server).await;
+    server.oauth().mock_token().ok().expect(1).named("token").mount().await;
+    let refused = client.access_token().unwrap();
+
+    client.refresh_access_token_replacing(&refused).await.unwrap();
+    client.refresh_access_token_replacing(&refused).await.unwrap();
+    assert_eq!(client.session_tokens(), Some(mock_session_tokens_with_refresh()));
+}
+
+/// Changed for Dirac: after the gate closed no renewal is sent, and the
+/// session is not over for it.
+#[async_test]
+async fn test_oauth_refresh_sends_nothing_once_the_gate_is_closed() {
+    let server = MatrixMockServer::new().await;
+    let (client, gate) = refreshing_oauth_client(&server).await;
+    server.oauth().mock_token().ok().expect(0).named("token").mount().await;
+    let mut session_changes = client.subscribe_to_session_changes();
+
+    gate.close().await;
+    client.whoami().await.unwrap_err();
+    assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(client.session_tokens(), Some(mock_prev_session_tokens_with_refresh()));
 }
