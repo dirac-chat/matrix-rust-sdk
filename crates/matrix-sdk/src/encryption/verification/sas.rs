@@ -80,11 +80,23 @@ impl SasVerification {
 
     /// Confirm that the short auth strings match on both sides.
     pub async fn confirm(&self) -> Result<()> {
-        let (requests, signature) = self.inner.confirm().await?;
+        // Changed for Dirac: our done waits for our MAC to be sent, the other
+        // side cannot take them in the other order.
+        let (requests, signature) = self.inner.confirm_holding_done().await?;
 
+        let mut sent = Ok(());
         for request in requests {
-            self.client.send_verification_request(request).await?;
+            sent = self.client.send_verification_request(request).await;
+            if sent.is_err() {
+                break;
+            }
         }
+        // Also after a failure: the MAC may have reached the other side all
+        // the same.
+        if let Some(done) = self.inner.release_done() {
+            self.client.send_verification_request(done).await?;
+        }
+        sent?;
 
         // Changed for Dirac: the verification kept its signatures in the
         // store as it finished; they go out from there, see

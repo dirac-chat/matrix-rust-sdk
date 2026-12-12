@@ -1065,6 +1065,16 @@ impl VerificationMachine {
 
                 if s.reached_done() {
                     Box::pin(self.mark_sas_as_done(&s, content.map(|(c, _)| c))).await?;
+
+                    // Changed for Dirac: the other side's done came before
+                    // this MAC, and ends the request now that the comparison
+                    // is done; it does not come again.
+                    if s.is_done()
+                        && let Some(request) = self.get_request(event.sender(), flow_id.as_str())
+                        && request.flow_id() == &flow_id
+                    {
+                        request.receive_done(event.sender());
+                    }
                 } else {
                     // Even if we are not done (yet), there might be content to
                     // send out, e.g. in the case where we are done with our
@@ -1080,6 +1090,7 @@ impl VerificationMachine {
                     );
                 }
             }
+            #[cfg_attr(not(feature = "qrcode"), allow(unused_variables))]
             AnyVerificationContent::Done(c) => {
                 // Changed for Dirac: also one still waiting for keys.
                 self.forget_awaiting(&flow_id, event.sender());
@@ -1127,7 +1138,7 @@ impl VerificationMachine {
                     && let Some(request) = self.get_request(event.sender(), flow_id.as_str())
                     && request.flow_id() == &flow_id
                 {
-                    request.receive_done(event.sender(), c);
+                    request.receive_done(event.sender());
                 }
             }
         }
@@ -1538,6 +1549,69 @@ mod tests {
         assert!(!request.is_done());
         assert!(!alice_sas.is_done());
         assert_matches!(alice_sas.state(), SasState::KeysExchanged { .. });
+    }
+
+    /// Changed for Dirac: Bob's done overtook his MAC. Nothing is verified by
+    /// the done alone, and the MAC then ends the comparison, for the done does
+    /// not come again.
+    #[async_test]
+    async fn test_a_done_before_the_mac_ends_the_comparison_with_the_mac() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+
+        for request in alice_sas.confirm().await.unwrap().0 {
+            let content = OutgoingContent::try_from(request).unwrap();
+            bob_sas.receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into());
+        }
+        let mut from_bob = bob_sas.confirm().await.unwrap().0;
+        assert_eq!(from_bob.len(), 2, "Bob's MAC and done");
+        let receive = async |request: OutgoingVerificationRequest| {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        };
+
+        receive(from_bob.pop().unwrap()).await;
+        assert!(!alice_sas.is_done() && !request.is_done());
+        assert_matches!(alice_sas.state(), SasState::Confirmed);
+        assert!(alice_sas.verified_devices().is_none(), "a done verifies nothing");
+        assert!(sent_by(&machine).is_empty());
+
+        receive(from_bob.pop().unwrap()).await;
+        assert!(alice_sas.is_done() && request.is_done());
+        assert!(alice_sas.verified_devices().unwrap().contains(alice_sas.other_device()));
+        let sent = sent_by(&machine);
+        assert_eq!(sent.iter().filter(|c| DoneContent::try_from(*c).is_ok()).count(), 1);
+    }
+
+    /// Changed for Dirac: Bob's MAC comes while Alice's is on its way. Her
+    /// done is due then, and waits until her MAC was sent: Bob's side takes
+    /// them in that order only.
+    #[async_test]
+    async fn test_our_done_waits_for_our_mac_to_be_sent() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+
+        let mac = alice_sas.confirm_holding_done().await.unwrap().0;
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        assert!(sent_by(&machine).is_empty(), "her MAC is still on its way");
+
+        for request in mac {
+            let content = OutgoingContent::try_from(request).unwrap();
+            let (done, _) = bob_sas
+                .receive_any_event(alice_id(), &MacContent::try_from(&content).unwrap().into())
+                .unwrap();
+            let event = wrap_any_to_device_content(bob_id(), done);
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        assert!(alice_sas.is_done() && request.is_done());
+
+        let done = OutgoingContent::try_from(alice_sas.release_done().unwrap()).unwrap();
+        bob_sas.receive_any_event(alice_id(), &DoneContent::try_from(&done).unwrap().into());
+        assert!(bob_sas.reached_done());
+        assert!(alice_sas.release_done().is_none(), "said once");
     }
 
     /// Changed for Dirac: a done in a room, for an event whose ID is the

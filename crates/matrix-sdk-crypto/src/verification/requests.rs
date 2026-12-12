@@ -179,9 +179,7 @@ use super::qrcode::{QrVerification, QrVerificationState, ScanError};
 use super::{
     CancelInfo, Cancelled, FlowId, IdentitiesBeingVerified, Verification, VerificationStore,
     cache::VerificationCache,
-    event_enums::{
-        CancelContent, DoneContent, OutgoingContent, ReadyContent, RequestContent, StartContent,
-    },
+    event_enums::{CancelContent, OutgoingContent, ReadyContent, RequestContent, StartContent},
 };
 use crate::{
     CryptoStoreError, DeviceData, Sas,
@@ -1417,7 +1415,7 @@ impl VerificationRequest {
         }
     }
 
-    pub(crate) fn receive_done(&self, sender: &UserId, content: &DoneContent<'_>) {
+    pub(crate) fn receive_done(&self, sender: &UserId) {
         if sender == self.other_user() {
             trace!(
                 other_user = ?self.other_user(),
@@ -1426,7 +1424,7 @@ impl VerificationRequest {
             );
 
             let mut guard = self.inner.write();
-            if let Some(updated) = guard.receive_done(content) {
+            if let Some(updated) = guard.receive_done() {
                 ObservableWriteGuard::set(&mut guard, updated);
             }
         }
@@ -1659,10 +1657,10 @@ impl InnerRequest {
         Some((InnerRequest::Ready(state), content))
     }
 
-    fn receive_done(&self, content: &DoneContent<'_>) -> Option<InnerRequest> {
+    fn receive_done(&self) -> Option<InnerRequest> {
         let state = InnerRequest::Done(match self {
-            InnerRequest::Transitioned(s) => s.clone().into_done(content),
-            InnerRequest::Passive(s) => s.clone().into_done(content),
+            InnerRequest::Transitioned(s) => s.clone().into_done(),
+            InnerRequest::Passive(s) => s.clone().into_done(),
             InnerRequest::Done(_)
             | InnerRequest::Ready(_)
             | InnerRequest::Created(_)
@@ -1746,7 +1744,7 @@ struct RequestState<S: Clone> {
 }
 
 impl<S: Clone> RequestState<S> {
-    fn into_done(self, _: &DoneContent<'_>) -> RequestState<Done> {
+    fn into_done(self) -> RequestState<Done> {
         RequestState::<Done> {
             verification_cache: self.verification_cache,
             store: self.store,

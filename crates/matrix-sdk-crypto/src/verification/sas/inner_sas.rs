@@ -392,9 +392,18 @@ impl InnerSas {
                 // TODO remove the else branch when we remove the ability to
                 // start from a `m.key.verification.start` event.
                 {
+                    // Changed for Dirac: a done that came before this MAC
+                    // ends the flow now, it will not come again.
+                    let other_side_done = s.state.other_side_done;
                     match if s.started_from_request {
-                        s.into_waiting_for_done(sender, c)
-                            .map(|s| (Some((s.done_content(), None)), InnerSas::WaitingForDone(s)))
+                        s.into_waiting_for_done(sender, c).map(|s| {
+                            let done = Some((s.done_content(), None));
+                            if other_side_done {
+                                (done, InnerSas::Done(s.into_done_said_before()))
+                            } else {
+                                (done, InnerSas::WaitingForDone(s))
+                            }
+                        })
                     } else {
                         s.into_done(sender, c).map(|s| (None, InnerSas::Done(s)))
                     } {
@@ -415,6 +424,10 @@ impl InnerSas {
                         (InnerSas::Cancelled(s), Some((content, None)))
                     }
                 },
+                // Changed for Dirac: see `other_side_done()`.
+                InnerSas::Confirmed(s) if s.started_from_request => {
+                    (InnerSas::Confirmed(s.other_side_done(sender, c)), None)
+                }
                 _ => (self, None),
             },
             AnyVerificationContent::Request(_)

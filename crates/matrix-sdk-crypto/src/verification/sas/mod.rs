@@ -50,6 +50,19 @@ use crate::{
     types::requests::{OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest},
 };
 
+/// Changed for Dirac: our done, while our MAC is on its way, see
+/// [`Sas::confirm_holding_done()`].
+#[derive(Debug, Default)]
+enum HeldDone {
+    /// The done goes out as soon as there is one.
+    #[default]
+    Free,
+    /// Our MAC is on its way, and no done was due yet.
+    Holding,
+    /// The done waits for our MAC to be sent.
+    Held(OutgoingContent),
+}
+
 /// Short authentication string object.
 #[derive(Clone, Debug)]
 pub struct Sas {
@@ -68,6 +81,9 @@ pub struct Sas {
     /// Changed for Dirac: the cancel this side sent, see
     /// [`Sas::cancel_again()`].
     sent_cancel: Arc<StdMutex<Option<OutgoingVerificationRequest>>>,
+    /// Changed for Dirac: see [`Sas::confirm_holding_done()`]. Only locked
+    /// under the lock of `inner`.
+    held_done: Arc<StdMutex<HeldDone>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -356,6 +372,7 @@ impl Sas {
                 request_handle,
                 commit: SharedObservable::new(Commit::Open),
                 sent_cancel: Default::default(),
+                held_done: Default::default(),
             },
             content,
         )
@@ -439,6 +456,7 @@ impl Sas {
             request_handle,
             commit: SharedObservable::new(Commit::Open),
             sent_cancel: Default::default(),
+            held_done: Default::default(),
         })
     }
 
@@ -514,11 +532,55 @@ impl Sas {
         &self,
     ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
     {
+        self.confirm_with(false).await
+    }
+
+    /// Changed for Dirac: as [`Sas::confirm()`], for a caller that calls
+    /// [`Sas::release_done()`] once the requests returned were sent, or failed.
+    ///
+    /// The other side's MAC can come while ours is on its way, and our done
+    /// is due then. Sent at once it can overtake our MAC, and the other side,
+    /// which expects the MAC first, drops it and waits for a done for ever.
+    /// Until the release our done is held.
+    pub async fn confirm_holding_done(
+        &self,
+    ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
+    {
+        self.confirm_with(true).await
+    }
+
+    /// Changed for Dirac: our MAC is no longer on its way, see
+    /// [`Sas::confirm_holding_done()`]. Returns our done if it was due
+    /// meanwhile, to be sent now.
+    pub fn release_done(&self) -> Option<OutgoingVerificationRequest> {
+        let guard = self.inner.read();
+        let held = std::mem::take(&mut *self.held_done.lock());
+        let content = as_variant!(held, HeldDone::Held)?;
+        if guard.is_cancelled() {
+            return None;
+        }
+        Some(match content {
+            OutgoingContent::ToDevice(c) => self.content_to_request(&c).into(),
+            OutgoingContent::Room(room_id, content) => {
+                RoomMessageRequest { room_id, txn_id: TransactionId::new(), content }.into()
+            }
+        })
+    }
+
+    async fn confirm_with(
+        &self,
+        hold_done: bool,
+    ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
+    {
         let (contents, done) = {
             let mut guard = self.inner.write();
 
             let sas: InnerSas = (*guard).clone();
             let (sas, contents) = sas.confirm();
+
+            if hold_done && !contents.is_empty() && matches!(sas, InnerSas::Confirmed(_)) {
+                *self.held_done.lock() = HeldDone::Holding;
+            }
 
             ObservableWriteGuard::set(&mut guard, sas);
             (contents, guard.is_done())
@@ -948,6 +1010,21 @@ impl Sas {
                 }
                 (sas, content) => sas.receive_any_event(sender, content),
             };
+
+            // Changed for Dirac: see [`Sas::confirm_holding_done()`]. What a
+            // MAC that matched gives to send is our done.
+            let mut held_done = self.held_done.lock();
+            let content = match content {
+                Some((done, _))
+                    if matches!(*held_done, HeldDone::Holding)
+                        && matches!(sas, InnerSas::WaitingForDone(_) | InnerSas::Done(_)) =>
+                {
+                    *held_done = HeldDone::Held(done);
+                    None
+                }
+                content => content,
+            };
+            drop(held_done);
 
             ObservableWriteGuard::set(&mut guard, sas);
 

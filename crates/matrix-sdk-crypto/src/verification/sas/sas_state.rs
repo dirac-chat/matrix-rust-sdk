@@ -442,6 +442,9 @@ pub struct KeysExchanged {
 #[derive(Clone, Debug)]
 pub struct Confirmed {
     sas: Arc<Mutex<EstablishedSas>>,
+    /// Changed for Dirac: whether the other side said that it is done before
+    /// its MAC came, see `other_side_done()`.
+    pub other_side_done: bool,
     pub accepted_protocols: AcceptedProtocols,
 }
 
@@ -1217,6 +1220,7 @@ impl SasState<KeysExchanged> {
             ids: self.ids,
             state: Arc::new(Confirmed {
                 sas: self.state.sas.clone(),
+                other_side_done: false,
                 accepted_protocols: self.state.accepted_protocols.clone(),
             }),
         }
@@ -1264,6 +1268,23 @@ impl SasState<Confirmed> {
                 accepted_protocols: self.state.accepted_protocols.clone(),
             }),
         })
+    }
+
+    /// Changed for Dirac: the other side said that it is done before its MAC
+    /// came. A client that confirms while our MAC arrives can send the two in
+    /// that order, and says it only once. It is kept, and nothing more: what
+    /// the other side verifies is only known, and checked, once its MAC comes.
+    ///
+    /// Any other done is ignored, as it always was in this state.
+    pub fn other_side_done(mut self, sender: &UserId, content: &DoneContent<'_>) -> Self {
+        if self.check_event(sender, content.flow_id()).is_ok() {
+            self.state = Arc::new(Confirmed {
+                sas: self.state.sas.clone(),
+                other_side_done: true,
+                accepted_protocols: self.state.accepted_protocols.clone(),
+            });
+        }
+        self
     }
 
     /// Receive a m.key.verification.mac event, changing the state into a
@@ -1411,6 +1432,27 @@ impl SasState<MacReceived> {
 }
 
 impl SasState<WaitingForDone> {
+    /// Changed for Dirac: ends the flow with the done the other side sent
+    /// before its MAC, see `other_side_done()`.
+    pub fn into_done_said_before(self) -> SasState<Done> {
+        SasState {
+            inner: self.inner,
+            our_public_key: self.our_public_key,
+            creation_time: self.creation_time,
+            last_event_time: self.last_event_time,
+            verification_flow_id: self.verification_flow_id,
+            started_from_request: self.started_from_request,
+            ids: self.ids,
+
+            state: Arc::new(Done {
+                sas: self.state.sas.clone(),
+                verified_devices: self.state.verified_devices.clone(),
+                verified_master_keys: self.state.verified_master_keys.clone(),
+                accepted_protocols: self.state.accepted_protocols.clone(),
+            }),
+        }
+    }
+
     /// Get the content for the mac event.
     ///
     /// The content needs to be automatically sent to the other side if it
