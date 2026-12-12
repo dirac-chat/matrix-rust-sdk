@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,16 +16,14 @@
 use std::{borrow::Cow, time::Duration};
 
 use http::StatusCode;
-use matrix_sdk_base::{
-    crypto::types::qr_login::{LimitedString, LimitedUrl, RendezvousId},
-    sleep,
-};
+use matrix_sdk_base::crypto::types::qr_login::{LimitedString, LimitedUrl, RendezvousId};
 use ruma::{
     TransactionId,
     api::{
         EndpointError as _, SupportedVersions,
         client::rendezvous::{
-            create_rendezvous_session, get_rendezvous_session, update_rendezvous_session,
+            create_rendezvous_session, delete_rendezvous_session, get_rendezvous_session,
+            update_rendezvous_session,
         },
         error::{FromHttpResponseError, IntoHttpError},
     },
@@ -32,16 +31,12 @@ use ruma::{
 use tracing::{debug, instrument, trace};
 use url::Url;
 
+use super::{Lull, Pace, Refusals};
 use crate::{
     Client, HttpError, RumaApiError,
     authentication::oauth::qrcode::{MessageDecodeError, SecureChannelError},
     http_client::HttpClient,
 };
-
-#[cfg(test)]
-const POLL_TIMEOUT: Duration = Duration::from_millis(10);
-#[cfg(not(test))]
-const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The result of the [`RendezvousChannel::create_inbound()`] method.
 pub(super) struct InboundChannelCreationResult {
@@ -67,12 +62,16 @@ struct RendezvousMessage {
 }
 
 pub(crate) struct Channel {
-    client: HttpClient,
+    pub(super) client: HttpClient,
     pub(super) base_url: LimitedUrl,
     /// The ID of the rendezvous session we're using to exchange messages
     /// through the channel.
     pub(super) rendezvous_id: RendezvousId,
     pub(super) sequence_token: SequenceToken,
+    /// Changed for Dirac: how long the session lasts, if this device created
+    /// it.
+    pub(super) lifetime: Option<Duration>,
+    pace: Pace,
 }
 
 fn response_to_error(status: StatusCode, data: String) -> HttpError {
@@ -108,7 +107,15 @@ impl Channel {
             LimitedUrl::new(client.homeserver()).map_err(MessageDecodeError::TooLongBaseUrl)?;
         let request = create_rendezvous_session::msc4388::Request::new("".to_owned());
 
-        let response = client.send(request).await?;
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        let response = loop {
+            match client.send(request.clone()).await {
+                Err(error) if refusals.waited_out(&error).await => {}
+                response => break response?,
+            }
+        };
+        let lifetime = Some(response.expires_in);
 
         let rendezvous_id =
             RendezvousId::new(response.id).map_err(MessageDecodeError::TooLongRendezvousId)?;
@@ -119,7 +126,14 @@ impl Channel {
         // token, so we use the HTTP client directly for them.
         let client = client.inner.http_client.clone();
 
-        Ok(Self { client, base_url, rendezvous_id, sequence_token })
+        Ok(Self {
+            client,
+            base_url,
+            rendezvous_id,
+            sequence_token,
+            lifetime,
+            pace: Pace::default(),
+        })
     }
 
     /// Create a new inbound [`RendezvousChannel`].
@@ -133,8 +147,15 @@ impl Channel {
     ) -> Result<InboundChannelCreationResult, SecureChannelError> {
         // Receive the initial message, which should be empty. But we need the
         // sequence token to fully establish the rendezvous channel.
-        let response =
-            Self::receive_message_impl(&client, base_url.as_url(), rendezvous_id).await?;
+        //
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        let response = loop {
+            match Self::receive_message_impl(&client, base_url.as_url(), rendezvous_id).await {
+                Err(error) if refusals.waited_out(&error).await => {}
+                response => break response?,
+            }
+        };
         let sequence_token = SequenceToken::new(response.sequence_token)
             .map_err(MessageDecodeError::TooLongSequenceToken)?;
 
@@ -146,6 +167,8 @@ impl Channel {
             base_url: base_url.to_owned(),
             rendezvous_id: rendezvous_id.to_owned(),
             sequence_token,
+            lifetime: None,
+            pace: Pace::default(),
         };
 
         Ok(InboundChannelCreationResult { channel, initial_message: initial_message.data })
@@ -168,20 +191,29 @@ impl Channel {
             message,
         );
 
-        let response = self
-            .client
-            .send(
-                request,
-                None,
-                self.base_url.to_string(),
-                None,
-                Cow::Owned(SupportedVersions {
-                    versions: Default::default(),
-                    features: Default::default(),
-                }),
-                Default::default(),
-            )
-            .await?;
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        let response = loop {
+            let sent = self
+                .client
+                .send(
+                    request.clone(),
+                    None,
+                    self.base_url.to_string(),
+                    None,
+                    Cow::Owned(SupportedVersions {
+                        versions: Default::default(),
+                        features: Default::default(),
+                    }),
+                    Default::default(),
+                    None,
+                )
+                .await;
+            match sent {
+                Err(error) if refusals.waited_out(&error).await => {}
+                sent => break sent?,
+            }
+        };
 
         debug!("Response for the rendezvous sending request {response:?}");
 
@@ -195,6 +227,37 @@ impl Channel {
         Ok(())
     }
 
+    /// Changed for Dirac: end the rendezvous session with the given ID.
+    pub(super) async fn close(
+        client: &HttpClient,
+        base_url: &LimitedUrl,
+        rendezvous_id: &RendezvousId,
+    ) -> Result<(), HttpError> {
+        let request =
+            delete_rendezvous_session::msc4388::Request::new(rendezvous_id.as_str().to_owned());
+        let refusals = Refusals::new();
+        loop {
+            let closed = client
+                .send(
+                    request.clone(),
+                    Some(client.request_config.disable_retry()),
+                    base_url.to_string(),
+                    None,
+                    Cow::Owned(SupportedVersions {
+                        versions: Default::default(),
+                        features: Default::default(),
+                    }),
+                    Default::default(),
+                    None,
+                )
+                .await;
+            match closed {
+                Err(error) if refusals.waited_out(&error).await => {}
+                closed => return closed.map(|_| ()),
+            }
+        }
+    }
+
     /// Attempt to receive a message from the [`RendezvousChannel`] from the
     /// other device.
     ///
@@ -204,8 +267,20 @@ impl Channel {
     /// This method will wait in a loop for the channel to give us a new
     /// message.
     pub(super) async fn receive(&mut self) -> Result<String, SecureChannelError> {
+        // Changed for Dirac: see `Lull`.
+        let mut lull = Lull::default();
         loop {
-            let message = self.receive_single_message().await?;
+            let message = match self.receive_single_message().await {
+                Ok(message) => message,
+                Err(SecureChannelError::RendezvousChannel(error)) if lull.goes_on(&error) => {
+                    debug!("The rendezvous session did not answer, asking again: {error}");
+                    self.pace.note(&error);
+                    self.pace.wait().await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            lull = Lull::default();
 
             trace!(
                 status_code = %message.status_code,
@@ -217,7 +292,7 @@ impl Channel {
             if message.status_code == StatusCode::OK {
                 return Ok(message.data);
             } else if message.status_code == StatusCode::NOT_MODIFIED {
-                sleep::sleep(POLL_TIMEOUT).await;
+                self.pace.wait().await;
                 continue;
             } else {
                 let error = response_to_error(message.status_code, message.data);
@@ -237,7 +312,9 @@ impl Channel {
         client
             .send(
                 request,
-                None,
+                // Changed for Dirac: `receive()` asks again itself, at its
+                // own pace.
+                Some(client.request_config.disable_retry()),
                 base_url.to_string(),
                 None,
                 Cow::Owned(SupportedVersions {
@@ -245,6 +322,7 @@ impl Channel {
                     features: Default::default(),
                 }),
                 Default::default(),
+                None,
             )
             .await
     }
@@ -595,7 +673,8 @@ mod test {
                           "errcode": "M_NOT_FOUND",
                           "error": "No resource was found for this request.",
                         })))
-                        .expect(1),
+                        // Changed for Dirac: asked again for a while.
+                        .expect(2..),
                 )
                 .await;
 
@@ -604,5 +683,63 @@ mod test {
                 .await
                 .expect_err("We should return an error if we receive a gateway timeout");
         }
+    }
+
+    /// A homeserver that limits how often it is asked loses no message, and is
+    /// asked less often from then on.
+    #[async_test]
+    async fn test_requests_refused_for_their_number_are_sent_again() {
+        let server = MockServer::start().await;
+        let rendezvous_id = RendezvousId::new("abcdEFG12345".to_owned()).unwrap();
+        let rendezvous_path = mock_rendezvous_create(&server, &rendezvous_id)
+            .await
+            .expect("We should be able to create a rendezvous");
+        let client = MockClientBuilder::new(Some(&server.uri())).unlogged().build().await;
+        let mut alice = Channel::create_outbound(&client)
+            .await
+            .expect("We should be able to create an outbound rendezvous channel");
+        assert_eq!(alice.lifetime, Some(Duration::from_secs(10)));
+
+        let limited = || {
+            ResponseTemplate::new(429).set_body_json(json!({
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "Rate limit exceeded.",
+            }))
+        };
+        for verb in ["GET", "PUT", "DELETE"] {
+            Mock::given(method(verb))
+                .respond_with(limited())
+                .up_to_n_times(2)
+                .expect(2)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sequence_token": "2",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(rendezvous_path))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sequence_token": "3",
+                "data": "Hello world",
+                "expires_in_ms": 10_000,
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        alice.send("Hello".to_owned()).await.unwrap();
+        assert_eq!(alice.receive().await.unwrap(), "Hello world");
+        assert_eq!(alice.pace.0, Pace::SELDOM);
+        Channel::close(&alice.client, &alice.base_url, &alice.rendezvous_id).await.unwrap();
     }
 }

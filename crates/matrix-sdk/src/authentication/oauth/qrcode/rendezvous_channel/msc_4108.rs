@@ -13,13 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
-
 use http::{
     HeaderMap, HeaderName, Method, StatusCode,
     header::{CONTENT_TYPE, ETAG, EXPIRES, IF_MATCH, IF_NONE_MATCH, LAST_MODIFIED},
 };
-use matrix_sdk_base::sleep;
 use ruma::api::{
     EndpointError,
     error::{FromHttpResponseError, HeaderDeserializationError, IntoHttpError},
@@ -27,13 +24,10 @@ use ruma::api::{
 use tracing::{debug, instrument, trace};
 use url::Url;
 
+use super::{Lull, Pace, Refusals};
 use crate::{HttpError, RumaApiError, http_client::HttpClient};
 
 const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain";
-#[cfg(test)]
-const POLL_TIMEOUT: Duration = Duration::from_millis(10);
-#[cfg(not(test))]
-const POLL_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Etag = String;
 
@@ -96,9 +90,10 @@ pub(super) struct RendezvousMessage {
 }
 
 pub struct Channel {
-    client: HttpClient,
+    pub(super) client: HttpClient,
     rendezvous_url: Url,
     etag: Etag,
+    pace: Pace,
 }
 
 impl Channel {
@@ -134,7 +129,7 @@ impl Channel {
         let rendezvous_url = response.url;
         let etag = response.etag;
 
-        Ok(Self { client, rendezvous_url, etag })
+        Ok(Self { client, rendezvous_url, etag, pace: Pace::default() })
     }
 
     /// Create a new inbound [`RendezvousChannel`].
@@ -147,7 +142,15 @@ impl Channel {
     ) -> Result<InboundChannelCreationResult, HttpError> {
         // Receive the initial message, which should be empty. But we need the
         // ETAG to fully establish the rendezvous channel.
-        let response = Self::receive_message_impl(&client.raw(), None, rendezvous_url).await?;
+        //
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        let response = loop {
+            match Self::receive_message_impl(&client.raw(), None, rendezvous_url).await {
+                Err(error) if refusals.waited_out(&error).await => {}
+                response => break response?,
+            }
+        };
 
         let etag = response.etag.clone();
 
@@ -157,7 +160,8 @@ impl Channel {
             content_type: response.content_type.unwrap_or_else(|| "text/plain".to_owned()),
         };
 
-        let channel = Self { client, rendezvous_url: rendezvous_url.clone(), etag };
+        let channel =
+            Self { client, rendezvous_url: rendezvous_url.clone(), etag, pace: Pace::default() };
 
         Ok(InboundChannelCreationResult { channel, initial_message: initial_message.body })
     }
@@ -174,6 +178,17 @@ impl Channel {
     /// The message must be of the `text/plain` content type.
     #[instrument(skip_all)]
     pub(super) async fn send(&mut self, message: Vec<u8>) -> Result<(), HttpError> {
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        loop {
+            match self.send_once(message.clone()).await {
+                Err(error) if refusals.waited_out(&error).await => {}
+                sent => return sent,
+            }
+        }
+    }
+
+    async fn send_once(&mut self, message: Vec<u8>) -> Result<(), HttpError> {
         let etag = self.etag.clone();
 
         let request = self
@@ -206,6 +221,23 @@ impl Channel {
         }
     }
 
+    /// Changed for Dirac: end the rendezvous session at `rendezvous_url`.
+    pub(super) async fn close(client: &HttpClient, rendezvous_url: &Url) -> Result<(), HttpError> {
+        let refusals = Refusals::new();
+        loop {
+            let response =
+                client.raw().request(Method::DELETE, rendezvous_url.to_owned()).send().await?;
+            let status = response.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let error = response_to_error(status, &response.bytes().await?);
+            if !refusals.waited_out(&error).await {
+                return Err(error);
+            }
+        }
+    }
+
     /// Attempt to receive a message from the [`RendezvousChannel`] from the
     /// other device.
     ///
@@ -215,8 +247,20 @@ impl Channel {
     /// This method will wait in a loop for the channel to give us a new
     /// message.
     pub(super) async fn receive(&mut self) -> Result<Vec<u8>, HttpError> {
+        // Changed for Dirac: see `Lull`.
+        let mut lull = Lull::default();
         loop {
-            let message = self.receive_single_message().await?;
+            let message = match self.receive_single_message().await {
+                Ok(message) => message,
+                Err(error) if lull.goes_on(&error) => {
+                    debug!("The rendezvous session did not answer, asking again: {error}");
+                    self.pace.note(&error);
+                    self.pace.wait().await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            lull = Lull::default();
 
             trace!(
                 status_code = %message.status_code,
@@ -229,7 +273,7 @@ impl Channel {
             {
                 return Ok(message.body);
             } else if message.status_code == StatusCode::NOT_MODIFIED {
-                sleep::sleep(POLL_TIMEOUT).await;
+                self.pace.wait().await;
                 continue;
             } else {
                 let error = response_to_error(message.status_code, &message.body);
@@ -257,7 +301,7 @@ impl Channel {
 
         let status_code = response.status();
 
-        if status_code.is_client_error() {
+        if status_code.is_client_error() || status_code.is_server_error() {
             return Err(response_to_error(status_code, &response.bytes().await?));
         }
 
@@ -563,7 +607,8 @@ mod test {
                                   "error": "No resource was found for this request.",
                                 })),
                         )
-                        .expect(1),
+                        // Changed for Dirac: asked again for a while.
+                        .expect(2..),
                 )
                 .await;
 

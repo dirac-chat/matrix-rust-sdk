@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -52,7 +53,9 @@ mod secure_channel;
 
 pub use self::{
     grant::{GrantLoginProgress, GrantLoginWithGeneratedQrCode, GrantLoginWithScannedQrCode},
-    login::{LoginProgress, LoginWithGeneratedQrCode, LoginWithQrCode},
+    login::{
+        LoginProgress, LoginWithGeneratedQrCode, LoginWithQrCode, PendingSecrets, QrCodeSession,
+    },
     messages::{
         AuthorizationGrant, LoginFailureReason, LoginProtocolData, LoginProtocolType,
         QrAuthMessage, UnknownLoginProtocol,
@@ -129,6 +132,15 @@ pub enum QRCodeLoginError {
     /// reset the server URL.
     #[error(transparent)]
     ServerReset(crate::Error),
+
+    /// Changed for Dirac: cancelled on this device.
+    #[error("The login was cancelled")]
+    Cancelled,
+
+    /// Changed for Dirac: the caller's check of the homeserver refused it, see
+    /// [`LoginWithQrCode::into_session()`].
+    #[error("The homeserver was refused: {0}")]
+    ServerRefused(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<SecureChannelError> for QRCodeLoginError {
@@ -140,6 +152,7 @@ impl From<SecureChannelError> for QRCodeLoginError {
                 }
                 Self::SecureChannel(e)
             }
+            SecureChannelError::Cancelled => Self::Cancelled,
             e => Self::SecureChannel(e),
         }
     }
@@ -201,6 +214,15 @@ pub enum QRCodeGrantLoginError {
         /// The reason, as signaled by the other device, for the login failure.
         reason: LoginFailureReason,
     },
+
+    /// Changed for Dirac: the new device was not given access, its user
+    /// declined it.
+    #[error("The login was declined")]
+    Declined,
+
+    /// Changed for Dirac: cancelled on this device.
+    #[error("The login was cancelled")]
+    Cancelled,
 }
 
 impl From<SecureChannelError> for QRCodeGrantLoginError {
@@ -213,6 +235,7 @@ impl From<SecureChannelError> for QRCodeGrantLoginError {
                 Self::SecureChannel(e)
             }
             SecureChannelError::InvalidCheckCode => Self::InvalidCheckCode,
+            SecureChannelError::Cancelled => Self::Cancelled,
             e => Self::SecureChannel(e),
         }
     }
@@ -329,6 +352,10 @@ pub enum SecureChannelError {
     /// The QR code couldn't have been created.
     #[error(transparent)]
     QrCodeCreationError(#[from] QrCodeCreationError),
+
+    /// Changed for Dirac: cancelled on this device.
+    #[error("Cancelled")]
+    Cancelled,
 }
 
 /// Metadata to be used with [`LoginProgress::EstablishingSecureChannel`] or

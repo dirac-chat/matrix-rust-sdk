@@ -6,7 +6,6 @@ use futures_util::{FutureExt, StreamExt};
 use matrix_sdk::{
     Client, Error, MemoryStore, SlidingSyncList, StateChanges, StateStore, ThreadingSupport,
     assert_let_timeout,
-    authentication::oauth::{OAuthError, error::OAuthTokenRevocationError},
     config::{RequestConfig, StoreConfig},
     event_cache::RoomEventCacheUpdate,
     live_locations_observer::BeaconInfoUpdate,
@@ -56,6 +55,10 @@ use tempfile::tempdir;
 #[cfg(feature = "sqlite")]
 use tokio::time::timeout;
 use tokio_stream::wrappers::BroadcastStream;
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{body_string_contains, method, path},
+};
 
 #[async_test]
 async fn test_sync() {
@@ -1774,13 +1777,21 @@ async fn test_logout() {
         .await;
 
     let oauth_client = server.client_builder().logged_in_with_oauth().build().await;
-    let res = oauth_client.logout().await;
-
-    // This returns an error because it requires a HTTPS server URI, or to be
-    // able to call `OAuth::insecure_rewrite_https_to_http()`, but at least we
-    // are testing the OAuth branch inside `Client::logout()`.
-    assert_let!(Err(Error::OAuth(oauth_error)) = res);
-    assert_matches!(*oauth_error, OAuthError::Logout(OAuthTokenRevocationError::Url(_)));
+    // Changed for Dirac: both tokens, as an access token that has run out ends
+    // nothing, and over HTTP, as the homeserver is.
+    let revocations = [("refresh_token", 1), ("access_token", 2)].map(|(hint, priority)| {
+        Mock::given(method("POST"))
+            .and(path("/oauth2/revoke"))
+            .and(body_string_contains(format!("token_type_hint={hint}")))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .with_priority(priority)
+            .named(hint)
+    });
+    for revocation in revocations {
+        revocation.mount(server.server()).await;
+    }
+    oauth_client.logout().await.unwrap();
 }
 
 #[async_test]

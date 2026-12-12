@@ -573,7 +573,7 @@ mod tests {
             .named("server_metadata")
             .mount()
             .await;
-        oauth_server.mock_revocation().ok().expect(1).named("revocation").mount().await;
+        oauth_server.mock_revocation().ok().expect(2).named("revocation").mount().await;
 
         let tmp_dir = tempfile::tempdir()?;
         let client = server

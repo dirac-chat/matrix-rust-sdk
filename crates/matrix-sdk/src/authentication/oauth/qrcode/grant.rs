@@ -13,7 +13,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use eyeball::SharedObservable;
 use futures_core::Stream;
@@ -31,6 +34,7 @@ use ruma::{
     },
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 use url::Url;
 #[cfg(doc)]
@@ -38,7 +42,7 @@ use vodozemac::ecies::CheckCode;
 
 use super::{
     LoginProtocolData, LoginProtocolType, QrAuthMessage,
-    secure_channel::{EstablishedSecureChannel, SecureChannel},
+    secure_channel::{EstablishedSecureChannel, SecureChannel, unless_cancelled},
 };
 use crate::{
     Client,
@@ -114,6 +118,8 @@ async fn available_login_protocols(
     }
 }
 
+/// Changed for Dirac: tells the other device why nothing more comes from this
+/// one, unless it knows or said so itself.
 async fn finish_login_grant<Q>(
     client: &Client,
     channel: &mut EstablishedSecureChannel,
@@ -121,6 +127,28 @@ async fn finish_login_grant<Q>(
     secrets_bundle: &SecretsBundle,
     state: &SharedObservable<GrantLoginProgress<Q>>,
 ) -> Result<(), QRCodeGrantLoginError> {
+    let granted =
+        finish_login_grant_inner(client, channel, device_creation_timeout, secrets_bundle, state)
+            .await;
+    match &granted {
+        Err(QRCodeGrantLoginError::Cancelled) => channel.tell_cancelled().await,
+        Err(QRCodeGrantLoginError::SecureChannel(_) | QRCodeGrantLoginError::Unknown(_)) => {
+            channel.session().close().await;
+        }
+        _ => {}
+    }
+    granted
+}
+
+async fn finish_login_grant_inner<Q>(
+    client: &Client,
+    channel: &mut EstablishedSecureChannel,
+    device_creation_timeout: Duration,
+    secrets_bundle: &SecretsBundle,
+    state: &SharedObservable<GrantLoginProgress<Q>>,
+) -> Result<(), QRCodeGrantLoginError> {
+    let cancel = channel.cancel().clone();
+
     // The new device registers with the authorization server and sends it a
     // device authorization authorization request.
     //
@@ -235,7 +263,9 @@ async fn finish_login_grant<Q>(
 
     // We wait for this device to confirm that the authorization using the
     // verification URI has succeeded.
-    match receiver.await {
+    let continuation =
+        unless_cancelled(&cancel, async { Ok::<_, SecureChannelError>(receiver.await) }).await?;
+    match continuation {
         Ok(ContinuationMessage::Confirm) => {}
         Ok(ContinuationMessage::Cancel) | Err(_) => {
             channel
@@ -261,6 +291,7 @@ async fn finish_login_grant<Q>(
     // m.login.failure message
     match channel.receive_json().await? {
         QrAuthMessage::LoginSuccess => (),
+        QrAuthMessage::LoginDeclined => return Err(QRCodeGrantLoginError::Declined),
         QrAuthMessage::LoginFailure { reason, .. } => {
             return Err(QRCodeGrantLoginError::LoginFailure { reason });
         }
@@ -279,6 +310,9 @@ async fn finish_login_grant<Q>(
     let deadline = Instant::now() + device_creation_timeout;
 
     loop {
+        if cancel.is_cancelled() {
+            return Err(QRCodeGrantLoginError::Cancelled);
+        }
         if matches!(client.device_exists(device_id.clone().into()).await, Ok(true)) {
             break;
         } else {
@@ -351,6 +385,7 @@ pub struct GrantLoginWithScannedQrCode {
     qr_code_data: QrCodeData,
     device_creation_timeout: Duration,
     state: SharedObservable<GrantLoginProgress<QrProgress>>,
+    cancel: CancellationToken,
 }
 
 impl GrantLoginWithScannedQrCode {
@@ -364,6 +399,7 @@ impl GrantLoginWithScannedQrCode {
             qr_code_data: qr_code_data.clone(),
             device_creation_timeout,
             state: Default::default(),
+            cancel: CancellationToken::new(),
         }
     }
 }
@@ -378,6 +414,14 @@ impl GrantLoginWithScannedQrCode {
         &self,
     ) -> impl Stream<Item = GrantLoginProgress<QrProgress>> + use<> {
         self.state.subscribe()
+    }
+
+    /// Changed for Dirac: ends the grant once `cancel` is cancelled, with
+    /// [`QRCodeGrantLoginError::Cancelled`], and tells the other device.
+    /// Dropping the future tells it nothing.
+    pub fn cancelled_by(&mut self, cancel: CancellationToken) -> &mut Self {
+        self.cancel = cancel;
+        self
     }
 }
 
@@ -406,10 +450,11 @@ impl IntoFuture for GrantLoginWithScannedQrCode {
             // -- MSC4108 Secure channel setup steps 3-5
             let secrets_bundle = export_secrets_bundle(&self.client).await?;
 
-            let mut channel = EstablishedSecureChannel::from_qr_code(
+            let mut channel = EstablishedSecureChannel::from_qr_code_unless(
                 self.client.inner.http_client.raw(),
                 &self.qr_code_data,
                 QrCodeIntent::Reciprocate,
+                &self.cancel,
             )
             .await?;
 
@@ -472,6 +517,8 @@ pub struct GrantLoginWithGeneratedQrCode {
     device_creation_timeout: Duration,
     state: SharedObservable<GrantLoginProgress<GeneratedQrProgress>>,
     msc_4388_support: bool,
+    cancel: CancellationToken,
+    code_lifetime: Arc<OnceLock<Duration>>,
 }
 
 impl GrantLoginWithGeneratedQrCode {
@@ -484,6 +531,8 @@ impl GrantLoginWithGeneratedQrCode {
             device_creation_timeout,
             state: Default::default(),
             msc_4388_support: false,
+            cancel: CancellationToken::new(),
+            code_lifetime: Default::default(),
         }
     }
 }
@@ -509,6 +558,21 @@ impl GrantLoginWithGeneratedQrCode {
         self.msc_4388_support = true;
         self
     }
+
+    /// Changed for Dirac: how long the code of this grant lasts, once
+    /// [`GeneratedQrProgress::QrReady`] gave it, if the homeserver said so: the
+    /// grant must be finished by then.
+    pub fn code_lifetime(&self) -> Arc<OnceLock<Duration>> {
+        self.code_lifetime.clone()
+    }
+
+    /// Changed for Dirac: ends the grant once `cancel` is cancelled, with
+    /// [`QRCodeGrantLoginError::Cancelled`], and tells the other device.
+    /// Dropping the future tells it nothing.
+    pub fn cancelled_by(&mut self, cancel: CancellationToken) -> &mut Self {
+        self.cancel = cancel;
+        self
+    }
 }
 
 impl IntoFuture for GrantLoginWithGeneratedQrCode {
@@ -528,12 +592,20 @@ impl IntoFuture for GrantLoginWithGeneratedQrCode {
             //
             // -- MSC4108 Secure channel setup steps 1 & 2
             let secrets_bundle = export_secrets_bundle(&self.client).await?;
-            let channel = SecureChannel::reciprocate(&self.client, self.msc_4388_support).await?;
+            let channel = unless_cancelled(
+                &self.cancel,
+                SecureChannel::reciprocate(&self.client, self.msc_4388_support),
+            )
+            .await?
+            .cancelled_by(&self.cancel);
 
             // Extract the QR code data and emit an update so that the caller
             // can present the QR code for scanning by the new device.
             //
             // -- MSC4108 Secure channel setup step 3
+            if let Some(lifetime) = channel.lifetime() {
+                let _ = self.code_lifetime.set(lifetime);
+            }
             self.state.set(GrantLoginProgress::EstablishingSecureChannel(
                 GeneratedQrProgress::QrReady(channel.qr_code_data().clone()),
             ));
@@ -555,13 +627,26 @@ impl IntoFuture for GrantLoginWithGeneratedQrCode {
             self.state.set(GrantLoginProgress::EstablishingSecureChannel(
                 GeneratedQrProgress::QrScanned(CheckCodeSender::new(tx)),
             ));
-            let check_code = rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
+            //
+            // Changed for Dirac: the rendezvous session ends with a wrong
+            // code, so that the other device does not wait for what never
+            // comes.
+            let session = channel.session();
+            let confirmed = unless_cancelled(&self.cancel, async {
+                let check_code =
+                    rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
+                channel.confirm(check_code)
+            })
+            .await;
+            if confirmed.is_err() {
+                session.close().await;
+            }
 
             // Use the checkcode to verify that the channel is actually
             // secure.
             //
             // -- MSC4108 Secure channel setup step 7
-            let mut channel = channel.confirm(check_code)?;
+            let mut channel = confirmed?;
 
             // Inform the other device about the available login protocols and
             // the homeserver to use. The MSC requires this message to always be

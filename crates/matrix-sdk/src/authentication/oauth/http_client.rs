@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 Kévin Commaille
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -241,10 +242,8 @@ pub(super) fn check_http_response_json_content_type<T: ErrorResponse + 'static>(
 mod tests {
     use std::assert_matches;
 
-    use oauth2::{RequestTokenError, basic::BasicErrorResponse};
-
     use matrix_sdk_test::async_test;
-    use oauth2::AsyncHttpClient;
+    use oauth2::{AsyncHttpClient, RequestTokenError, basic::BasicErrorResponse};
     use oauth2_reqwest::ReqwestClient;
     use wiremock::{
         Mock, MockServer, ResponseTemplate,

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -554,6 +555,7 @@ impl From<qrcode::QRCodeLoginError> for HumanQrLoginError {
                     HumanQrLoginError::ConnectionInsecure
                 }
                 SecureChannelError::InvalidIntent => HumanQrLoginError::OtherDeviceNotSignedIn,
+                SecureChannelError::Cancelled => HumanQrLoginError::Cancelled,
             },
 
             QRCodeLoginError::UnexpectedMessage { .. }
@@ -562,7 +564,10 @@ impl From<qrcode::QRCodeLoginError> for HumanQrLoginError {
             | QRCodeLoginError::SessionTokens(_)
             | QRCodeLoginError::UserIdDiscovery(_)
             | QRCodeLoginError::SecretImport(_)
-            | QRCodeLoginError::ServerReset(_) => HumanQrLoginError::Unknown,
+            | QRCodeLoginError::ServerReset(_)
+            | QRCodeLoginError::ServerRefused(_) => HumanQrLoginError::Unknown,
+
+            QRCodeLoginError::Cancelled => HumanQrLoginError::Cancelled,
 
             QRCodeLoginError::NotFound => HumanQrLoginError::NotFound,
         }
@@ -650,7 +655,9 @@ impl From<qrcode::QRCodeGrantLoginError> for HumanQrGrantLoginError {
                 | SecureChannelError::InvalidCheckCode
                 | SecureChannelError::CannotReceiveCheckCode => Self::ConnectionInsecure,
                 SecureChannelError::InvalidIntent => Self::OtherDeviceAlreadySignedIn,
+                SecureChannelError::Cancelled => Self::Cancelled,
             },
+            QRCodeGrantLoginError::Declined | QRCodeGrantLoginError::Cancelled => Self::Cancelled,
             QRCodeGrantLoginError::UnexpectedMessage { .. } => Self::Unknown(value.to_string()),
             QRCodeGrantLoginError::Unknown(string) => Self::Unknown(string),
             QRCodeGrantLoginError::LoginFailure { reason, .. } => match reason {

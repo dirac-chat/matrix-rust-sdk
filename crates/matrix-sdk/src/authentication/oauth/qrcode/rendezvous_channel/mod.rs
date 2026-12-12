@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,14 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
+use http::StatusCode;
 #[cfg(feature = "unstable-msc4388")]
 use matrix_sdk_base::crypto::types::qr_login::{LimitedUrl, RendezvousId};
-use tracing::instrument;
+use matrix_sdk_base::sleep::sleep;
+use ruma::time::Instant;
+use tracing::{debug, instrument};
 use url::Url;
 
 use crate::{
     Client, HttpError,
     authentication::oauth::qrcode::{MessageDecodeError, SecureChannelError},
+    error::RetryKind,
     http_client::HttpClient,
 };
 
@@ -37,6 +44,140 @@ pub(super) struct InboundChannelCreationResult {
     /// This is currently unused, but left in for completeness sake.
     #[allow(dead_code)]
     pub initial_message: Vec<u8>,
+}
+
+/// Changed for Dirac: how long the rendezvous session may stay out of reach
+/// before the channel is given up.
+///
+/// The device that approves the new one opens a browser for it: a phone may
+/// stop the app's connections meanwhile, and they come back with the app.
+#[cfg(not(test))]
+const LULL_LIMIT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const LULL_LIMIT: Duration = Duration::from_millis(200);
+
+/// Changed for Dirac: since when the rendezvous session is out of reach.
+#[derive(Default)]
+struct Lull(Option<Instant>);
+
+impl Lull {
+    /// Whether to ask again after `error`.
+    fn goes_on(&mut self, error: &HttpError) -> bool {
+        !matches!(error.retry_kind(), RetryKind::Permanent)
+            && self.0.get_or_insert_with(Instant::now).elapsed() < LULL_LIMIT
+    }
+}
+
+/// How long to wait between two looks for a message.
+#[cfg(test)]
+const POLL_TIMEOUT: Duration = Duration::from_millis(10);
+#[cfg(not(test))]
+const POLL_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Changed for Dirac: how long to wait between two looks for a message.
+///
+/// A homeserver may limit how often one address asks it without an access
+/// token, across all such requests: Continuwuity does, to one request in two
+/// seconds, and a look every second would leave none for anything else. So a
+/// channel looks seldom once the homeserver refused a look for that: at once,
+/// since the other device may be the one that cannot get a message through.
+struct Pace(Duration);
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self(POLL_TIMEOUT)
+    }
+}
+
+impl Pace {
+    /// Two devices behind one address that look as seldom stay within the
+    /// limit above.
+    const SELDOM: Duration = POLL_TIMEOUT.saturating_mul(5);
+
+    fn note(&mut self, error: &HttpError) {
+        if refused_for_now(error) {
+            self.0 = Self::SELDOM;
+        }
+    }
+
+    async fn wait(&self) {
+        sleep(self.0).await;
+    }
+}
+
+/// Changed for Dirac: whether the homeserver refused a request only because
+/// there were too many.
+fn refused_for_now(error: &HttpError) -> bool {
+    error
+        .as_client_api_error()
+        .is_some_and(|error| error.status_code == StatusCode::TOO_MANY_REQUESTS)
+}
+
+/// Changed for Dirac: sends a request again that the homeserver refused only
+/// because there were too many: the other device waits for what it says.
+struct Refusals(Instant);
+
+impl Refusals {
+    /// How long a request is sent again.
+    const PATIENCE: Duration = Duration::from_secs(20);
+    /// How long to wait if the homeserver does not say: no multiple of
+    /// `POLL_TIMEOUT`, so that it does not always come just after another
+    /// device's look.
+    const WAIT: Duration = POLL_TIMEOUT.saturating_mul(13).checked_div(10).unwrap();
+
+    fn new() -> Self {
+        Self(Instant::now())
+    }
+
+    /// Whether to send the request again that ended in `error`, after the
+    /// time it takes.
+    async fn waited_out(&self, error: &HttpError) -> bool {
+        if !refused_for_now(error) {
+            return false;
+        }
+        let wait = match error.retry_kind() {
+            RetryKind::Transient { retry_after: Some(wait) } => wait,
+            _ => Self::WAIT,
+        };
+        if self.0.elapsed().saturating_add(wait) > Self::PATIENCE {
+            return false;
+        }
+        sleep(wait).await;
+        true
+    }
+}
+
+/// Changed for Dirac: a rendezvous session, to end it by.
+pub(super) enum RendezvousSession {
+    Msc4108 {
+        client: HttpClient,
+        rendezvous_url: Url,
+    },
+    #[cfg(feature = "unstable-msc4388")]
+    Msc4388 {
+        client: HttpClient,
+        base_url: LimitedUrl,
+        rendezvous_id: RendezvousId,
+    },
+}
+
+impl RendezvousSession {
+    /// Ends the session, so that the other device learns at its next look that
+    /// nothing more comes. It runs out by itself if this fails.
+    pub(super) async fn close(&self) {
+        let closed = match self {
+            Self::Msc4108 { client, rendezvous_url } => {
+                msc_4108::Channel::close(client, rendezvous_url).await
+            }
+            #[cfg(feature = "unstable-msc4388")]
+            Self::Msc4388 { client, base_url, rendezvous_id } => {
+                msc_4388::Channel::close(client, base_url, rendezvous_id).await
+            }
+        };
+        if let Err(error) = closed {
+            debug!("The rendezvous session could not be ended: {error}");
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,10 +216,15 @@ impl RendezvousChannel {
             return Ok(Self::Msc4388(msc_4388::Channel::create_outbound(client).await?));
         }
 
-        let http_client = client.inner.http_client.clone();
-        Ok(Self::Msc4108(
-            msc_4108::Channel::create_outbound(http_client, &client.homeserver()).await?,
-        ))
+        // Changed for Dirac: see `Refusals`.
+        let refusals = Refusals::new();
+        loop {
+            let http_client = client.inner.http_client.clone();
+            match msc_4108::Channel::create_outbound(http_client, &client.homeserver()).await {
+                Err(error) if refusals.waited_out(&error).await => {}
+                channel => return Ok(Self::Msc4108(channel?)),
+            }
+        }
     }
 
     /// Create a new inbound [`RendezvousChannel`].
@@ -126,6 +272,32 @@ impl RendezvousChannel {
                 rendezvous_id: channel.rendezvous_id(),
                 base_url: &channel.base_url,
             },
+        }
+    }
+
+    /// Changed for Dirac: the session of this channel, to end it by.
+    pub(super) fn session(&self) -> RendezvousSession {
+        match self {
+            RendezvousChannel::Msc4108(channel) => RendezvousSession::Msc4108 {
+                client: channel.client.clone(),
+                rendezvous_url: channel.rendezvous_url().clone(),
+            },
+            #[cfg(feature = "unstable-msc4388")]
+            RendezvousChannel::Msc4388(channel) => RendezvousSession::Msc4388 {
+                client: channel.client.clone(),
+                base_url: channel.base_url.clone(),
+                rendezvous_id: channel.rendezvous_id().clone(),
+            },
+        }
+    }
+
+    /// Changed for Dirac: how long the rendezvous session this device created
+    /// lasts, if the homeserver said so in a way this client reads.
+    pub(super) fn lifetime(&self) -> Option<Duration> {
+        match self {
+            RendezvousChannel::Msc4108(_) => None,
+            #[cfg(feature = "unstable-msc4388")]
+            RendezvousChannel::Msc4388(channel) => channel.lifetime,
         }
     }
 

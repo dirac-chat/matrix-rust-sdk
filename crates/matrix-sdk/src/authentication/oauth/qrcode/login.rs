@@ -13,35 +13,43 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::future::IntoFuture;
+use std::{
+    future::IntoFuture,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use eyeball::SharedObservable;
 use futures_core::Stream;
+use futures_util::future::{Either, select};
 use matrix_sdk_base::{
     SessionMeta, boxed_into_future,
-    crypto::types::qr_login::{QrCodeData, QrCodeIntent},
+    crypto::types::{
+        SecretsBundle,
+        qr_login::{QrCodeData, QrCodeIntent},
+    },
     store::RoomLoadSettings,
 };
 use oauth2::{DeviceCodeErrorResponseType, StandardDeviceAuthorizationResponse};
 use ruma::{
-    OwnedDeviceId,
+    DeviceId, OwnedDeviceId,
     api::client::discovery::get_authorization_server_metadata::v1::AuthorizationServerMetadata,
 };
-use tracing::trace;
+use tokio_util::sync::CancellationToken;
+use tracing::{trace, warn};
 use url::Url;
-use vodozemac::Curve25519PublicKey;
 #[cfg(doc)]
 use vodozemac::ecies::CheckCode;
 
 use super::{
     DeviceAuthorizationOAuthError, QRCodeLoginError, SecureChannelError,
     messages::{LoginFailureReason, QrAuthMessage},
-    secure_channel::{EstablishedSecureChannel, SecureChannel},
+    secure_channel::{EstablishedSecureChannel, SecureChannel, unless_cancelled},
 };
 use crate::{
     Client,
     authentication::oauth::{
-        ClientRegistrationData, OAuth, OAuthError,
+        ClientRegistrationData, OAuth, OAuthError, OAuthSession, UserSession,
         qrcode::{
             CheckCodeSender, GeneratedQrProgress, LoginProtocolType, QrProgress,
             messages::LoginProtocolsMessage, secure_channel::ChannelVariant,
@@ -121,134 +129,31 @@ async fn receive_login_protocols(
     Ok(homeserver)
 }
 
+/// Changed for Dirac: refuses the homeserver to log in to, see
+/// [`LoginWithQrCode::into_session()`].
+type ServerError = Box<dyn std::error::Error + Send + Sync>;
+
 async fn finish_login<Q>(
     client: &Client,
     mut channel: EstablishedSecureChannel,
     registration_data: Option<&ClientRegistrationData>,
     state: SharedObservable<LoginProgress<Q>>,
 ) -> Result<(), QRCodeLoginError> {
-    let oauth = client.oauth();
-
-    // Register the client with the OAuth 2.0 authorization server.
-    trace!("Registering the client with the OAuth 2.0 authorization server.");
-    let server_metadata = register_client(&oauth, registration_data).await?;
-
     // We want to use the Curve25519 public key for the device ID, so let's
     // generate a new vodozemac `Account` now.
     let account = vodozemac::olm::Account::new();
-    let public_key = account.identity_keys().curve25519;
-    let device_id = public_key;
+    let device_id = OwnedDeviceId::from(account.identity_keys().curve25519.to_base64());
 
-    // Let's tell the OAuth 2.0 authorization server that we want to log in
-    // using the device authorization grant described in
-    // [RFC8628](https://datatracker.ietf.org/doc/html/rfc8628).
-    trace!("Requesting device authorization.");
-    let auth_grant_response =
-        request_device_authorization(&oauth, &server_metadata, device_id).await?;
-
-    // Now we need to inform the other device of the login protocols we picked
-    // and the URL they should use to log us in.
-    trace!("Letting the existing device know about the device authorization grant.");
-    let message = QrAuthMessage::authorization_grant_login_protocol(
-        (&auth_grant_response).into(),
-        device_id,
-        channel.channel_variant(),
-    );
-    channel.send_json(&message).await?;
-
-    // Let's see if the other device agreed to our proposed protocols.
-    match channel.receive_json().await? {
-        QrAuthMessage::LoginProtocolAccepted => (),
-        QrAuthMessage::LoginFailure { reason, homeserver } => {
-            return Err(QRCodeLoginError::LoginFailure { reason, homeserver });
-        }
-        message => {
-            send_unexpected_message_error(&mut channel).await?;
-
-            return Err(QRCodeLoginError::UnexpectedMessage {
-                expected: "m.login.protocol_accepted",
-                received: Box::new(message),
-            });
-        }
-    }
-
-    // The OAuth 2.0 authorization server may or may not show this user code to
-    // double check that we're talking to the right server. Let us display this,
-    // so the other device can double check this as well.
-    let user_code = auth_grant_response.user_code();
-    state.set(LoginProgress::WaitingForToken { user_code: user_code.secret().to_owned() });
-
-    // Let's now wait for the access token to be provided to use by the OAuth
-    // 2.0 authorization server.
-    trace!("Waiting for the OAuth 2.0 authorization server to give us the access token.");
-    if let Err(e) = wait_for_tokens(&oauth, &server_metadata, &auth_grant_response).await {
-        // If we received an error, and it's one of the ones we should report to
-        // the other side, do so now.
-        if let Some(e) = e.as_request_token_error() {
-            match e {
-                DeviceCodeErrorResponseType::AccessDenied => {
-                    channel.send_json(QrAuthMessage::LoginDeclined).await?;
-                }
-                DeviceCodeErrorResponseType::ExpiredToken => {
-                    channel
-                        .send_json(QrAuthMessage::LoginFailure {
-                            reason: LoginFailureReason::AuthorizationExpired,
-                            homeserver: None,
-                        })
-                        .await?;
-                }
-                _ => (),
-            }
-        }
-
-        return Err(e.into());
-    }
-
-    // We only received an access token from the OAuth 2.0 authorization server,
-    // we have no clue who we are, so we need to figure out our user ID now.
-    // TODO: This snippet is almost the same as the
-    // OAuth::finish_login_method(), why is that method even a public method and
-    // not called as part of the set session tokens method.
-    trace!("Discovering our own user id.");
-    let whoami_response = client.whoami().await.map_err(QRCodeLoginError::UserIdDiscovery)?;
+    let meta = obtain_session(client, &mut channel, registration_data, &device_id, &state).await?;
     client
-        .activate(
-            SessionMeta {
-                user_id: whoami_response.user_id,
-                device_id: OwnedDeviceId::from(device_id.to_base64()),
-            },
-            RoomLoadSettings::default(),
-            Some(account),
-        )
+        .activate(meta, RoomLoadSettings::default(), Some(account))
         .await
         .map_err(QRCodeLoginError::SessionTokens)?;
 
     client.oauth().enable_cross_process_lock().await?;
 
     state.set(LoginProgress::SyncingSecrets);
-
-    // Tell the existing device that we're logged in.
-    trace!("Telling the existing device that we successfully logged in.");
-    let message = QrAuthMessage::LoginSuccess;
-    channel.send_json(&message).await?;
-
-    // Let's wait for the secrets bundle to be sent to us, otherwise we won't be
-    // a fully E2EE enabled device.
-    trace!("Waiting for the secrets bundle.");
-    let bundle = match channel.receive_json().await? {
-        QrAuthMessage::LoginSecrets(bundle) => bundle,
-        QrAuthMessage::LoginFailure { reason, homeserver } => {
-            return Err(QRCodeLoginError::LoginFailure { reason, homeserver });
-        }
-        message => {
-            send_unexpected_message_error(&mut channel).await?;
-
-            return Err(QRCodeLoginError::UnexpectedMessage {
-                expected: "m.login.secrets",
-                received: Box::new(message),
-            });
-        }
-    };
+    let bundle = receive_secrets(&mut channel).await?;
 
     // Import the secrets bundle, this will allow us to sign the device keys
     // with the master key when we upload them.
@@ -278,6 +183,299 @@ async fn finish_login<Q>(
     Ok(())
 }
 
+/// Changed for Dirac: tells the other device why nothing more comes from this
+/// one, unless it knows or said so itself.
+async fn leave(channel: &mut EstablishedSecureChannel, error: &QRCodeLoginError) {
+    match error {
+        QRCodeLoginError::Cancelled => channel.tell_cancelled().await,
+        QRCodeLoginError::LoginFailure { .. } | QRCodeLoginError::UnexpectedMessage { .. } => {}
+        QRCodeLoginError::OAuth(error)
+            if matches!(
+                error.as_request_token_error(),
+                Some(
+                    DeviceCodeErrorResponseType::AccessDenied
+                        | DeviceCodeErrorResponseType::ExpiredToken
+                )
+            ) => {}
+        _ => channel.session().close().await,
+    }
+}
+
+/// Changed for Dirac: ends the session whose tokens `client` got, if it got
+/// any: nobody will use it.
+async fn revoke(client: &Client) {
+    if client.session_tokens().is_some()
+        && let Err(error) = client.oauth().logout().await
+    {
+        warn!("The session of a login that failed could not be ended: {error}");
+    }
+}
+
+/// Changed for Dirac: the part of the login up to the session, which another
+/// client may take up. `client` has its tokens and the ID of the OAuth 2.0
+/// client after this, but no session.
+///
+/// A login that fails here leaves no session on the homeserver, and the other
+/// device hears of it.
+async fn obtain_session<Q>(
+    client: &Client,
+    channel: &mut EstablishedSecureChannel,
+    registration_data: Option<&ClientRegistrationData>,
+    device_id: &DeviceId,
+    state: &SharedObservable<LoginProgress<Q>>,
+) -> Result<SessionMeta, QRCodeLoginError> {
+    let obtained = obtain_session_inner(client, channel, registration_data, device_id, state).await;
+    if let Err(error) = &obtained {
+        leave(channel, error).await;
+        revoke(client).await;
+    }
+    obtained
+}
+
+async fn obtain_session_inner<Q>(
+    client: &Client,
+    channel: &mut EstablishedSecureChannel,
+    registration_data: Option<&ClientRegistrationData>,
+    device_id: &DeviceId,
+    state: &SharedObservable<LoginProgress<Q>>,
+) -> Result<SessionMeta, QRCodeLoginError> {
+    let oauth = client.oauth();
+    let cancel = channel.cancel().clone();
+
+    // Register the client with the OAuth 2.0 authorization server.
+    trace!("Registering the client with the OAuth 2.0 authorization server.");
+    let server_metadata = unless_cancelled(&cancel, async {
+        Ok::<_, QRCodeLoginError>(register_client(&oauth, registration_data).await?)
+    })
+    .await?;
+
+    // Let's tell the OAuth 2.0 authorization server that we want to log in
+    // using the device authorization grant described in
+    // [RFC8628](https://datatracker.ietf.org/doc/html/rfc8628).
+    trace!("Requesting device authorization.");
+    let auth_grant_response = unless_cancelled(&cancel, async {
+        Ok::<_, QRCodeLoginError>(
+            request_device_authorization(&oauth, &server_metadata, device_id).await?,
+        )
+    })
+    .await?;
+
+    // Now we need to inform the other device of the login protocols we picked
+    // and the URL they should use to log us in.
+    trace!("Letting the existing device know about the device authorization grant.");
+    let message = QrAuthMessage::authorization_grant_login_protocol(
+        (&auth_grant_response).into(),
+        device_id,
+        channel.channel_variant(),
+    );
+    channel.send_json(&message).await?;
+
+    // Let's see if the other device agreed to our proposed protocols.
+    match channel.receive_json().await? {
+        QrAuthMessage::LoginProtocolAccepted => (),
+        QrAuthMessage::LoginFailure { reason, homeserver } => {
+            return Err(QRCodeLoginError::LoginFailure { reason, homeserver });
+        }
+        message => {
+            send_unexpected_message_error(channel).await?;
+
+            return Err(QRCodeLoginError::UnexpectedMessage {
+                expected: "m.login.protocol_accepted",
+                received: Box::new(message),
+            });
+        }
+    }
+
+    // The OAuth 2.0 authorization server may or may not show this user code to
+    // double check that we're talking to the right server. Let us display this,
+    // so the other device can double check this as well.
+    let user_code = auth_grant_response.user_code();
+    state.set(LoginProgress::WaitingForToken { user_code: user_code.secret().to_owned() });
+
+    // Let's now wait for the access token to be provided to use by the OAuth
+    // 2.0 authorization server.
+    trace!("Waiting for the OAuth 2.0 authorization server to give us the access token.");
+    // Changed for Dirac: while listening to the other device, which says when
+    // its user cancelled there. Nobody would approve this login any more.
+    let waited = {
+        let tokens =
+            std::pin::pin!(wait_for_tokens(&oauth, &server_metadata, &auth_grant_response));
+        let message = std::pin::pin!(channel.receive_json());
+        match select(tokens, message).await {
+            Either::Left((waited, _)) => Ok(waited),
+            Either::Right((message, _)) => Err(message),
+        }
+    };
+    let waited = match waited {
+        Ok(waited) => waited,
+        Err(message) => match message? {
+            QrAuthMessage::LoginFailure { reason, homeserver } => {
+                return Err(QRCodeLoginError::LoginFailure { reason, homeserver });
+            }
+            message => {
+                send_unexpected_message_error(channel).await?;
+
+                return Err(QRCodeLoginError::UnexpectedMessage {
+                    expected: "nothing until the login is approved",
+                    received: Box::new(message),
+                });
+            }
+        },
+    };
+    if let Err(e) = waited {
+        // If we received an error, and it's one of the ones we should report to
+        // the other side, do so now.
+        if let Some(e) = e.as_request_token_error() {
+            match e {
+                DeviceCodeErrorResponseType::AccessDenied => {
+                    channel.send_json(QrAuthMessage::LoginDeclined).await?;
+                }
+                DeviceCodeErrorResponseType::ExpiredToken => {
+                    channel
+                        .send_json(QrAuthMessage::LoginFailure {
+                            reason: LoginFailureReason::AuthorizationExpired,
+                            homeserver: None,
+                        })
+                        .await?;
+                }
+                _ => (),
+            }
+        }
+
+        return Err(e.into());
+    }
+
+    // We only received an access token from the OAuth 2.0 authorization server,
+    // we have no clue who we are, so we need to figure out our user ID now.
+    // TODO: This snippet is almost the same as the
+    // OAuth::finish_login_method(), why is that method even a public method and
+    // not called as part of the set session tokens method.
+    trace!("Discovering our own user id.");
+    let whoami_response = unless_cancelled(&cancel, async {
+        client.whoami().await.map_err(QRCodeLoginError::UserIdDiscovery)
+    })
+    .await?;
+
+    Ok(SessionMeta { user_id: whoami_response.user_id, device_id: device_id.to_owned() })
+}
+
+/// Tell the other device that we have a session, and wait for the secrets it
+/// then sends.
+async fn receive_secrets(
+    channel: &mut EstablishedSecureChannel,
+) -> Result<SecretsBundle, QRCodeLoginError> {
+    let received = receive_secrets_inner(channel).await;
+    if let Err(error) = &received {
+        leave(channel, error).await;
+    }
+    received
+}
+
+async fn receive_secrets_inner(
+    channel: &mut EstablishedSecureChannel,
+) -> Result<SecretsBundle, QRCodeLoginError> {
+    // Tell the existing device that we're logged in.
+    trace!("Telling the existing device that we successfully logged in.");
+    let message = QrAuthMessage::LoginSuccess;
+    channel.send_json(&message).await?;
+
+    // Let's wait for the secrets bundle to be sent to us, otherwise we won't be
+    // a fully E2EE enabled device.
+    trace!("Waiting for the secrets bundle.");
+    match channel.receive_json().await? {
+        QrAuthMessage::LoginSecrets(bundle) => Ok(bundle),
+        QrAuthMessage::LoginFailure { reason, homeserver } => {
+            Err(QRCodeLoginError::LoginFailure { reason, homeserver })
+        }
+        message => {
+            send_unexpected_message_error(channel).await?;
+
+            Err(QRCodeLoginError::UnexpectedMessage {
+                expected: "m.login.secrets",
+                received: Box::new(message),
+            })
+        }
+    }
+}
+
+/// Changed for Dirac: a session obtained with a QR code that no client has
+/// taken up yet. The other device waits for word of it, see
+/// [`PendingSecrets`].
+#[derive(Debug)]
+pub struct QrCodeSession {
+    /// The session. Its pair of tokens is unused but for the request that told
+    /// whose it is: store it before anything else uses it.
+    pub session: OAuthSession,
+    /// The homeserver of the session.
+    pub homeserver: Url,
+    /// What the other device has yet to send.
+    pub secrets: PendingSecrets,
+}
+
+/// Changed for Dirac: the other device, waiting to hear whether this one is
+/// logged in, and then to send the end-to-end encryption secrets of the
+/// account.
+pub struct PendingSecrets {
+    channel: EstablishedSecureChannel,
+}
+
+impl std::fmt::Debug for PendingSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSecrets").finish_non_exhaustive()
+    }
+}
+
+impl PendingSecrets {
+    /// Tells the other device that this one is logged in, and waits for the
+    /// secrets. Hand them to
+    /// [`Encryption::import_secrets_bundle()`](crate::encryption::Encryption::import_secrets_bundle).
+    pub async fn receive(mut self) -> Result<SecretsBundle, QRCodeLoginError> {
+        receive_secrets(&mut self.channel).await
+    }
+
+    /// Tells the other device that this one will not be logged in. The session
+    /// itself is the caller's to end.
+    pub async fn abandon(mut self) {
+        self.channel.tell_cancelled().await;
+    }
+}
+
+/// Changed for Dirac: the login up to the session, for a client of the
+/// caller's.
+async fn into_session<Q, C, F>(
+    client: Client,
+    mut channel: EstablishedSecureChannel,
+    registration_data: Option<&ClientRegistrationData>,
+    state: &SharedObservable<LoginProgress<Q>>,
+    check: C,
+) -> Result<QrCodeSession, QRCodeLoginError>
+where
+    C: FnOnce(Client) -> F,
+    F: Future<Output = Result<(), ServerError>>,
+{
+    let cancel = channel.cancel().clone();
+    let checked = unless_cancelled(&cancel, async {
+        check(client.clone()).await.map_err(QRCodeLoginError::ServerRefused)
+    });
+    if let Err(error) = checked.await {
+        leave(&mut channel, &error).await;
+        return Err(error);
+    }
+    let device_id = DeviceId::new();
+    let meta = obtain_session(&client, &mut channel, registration_data, &device_id, state).await?;
+    state.set(LoginProgress::SyncingSecrets);
+    let (Some(client_id), Some(tokens)) =
+        (client.oauth().client_id().cloned(), client.session_tokens())
+    else {
+        unreachable!("a login that got its tokens has them, and a client ID");
+    };
+    Ok(QrCodeSession {
+        session: OAuthSession { client_id, user: UserSession { meta, tokens } },
+        homeserver: client.homeserver(),
+        secrets: PendingSecrets { channel },
+    })
+}
+
 /// Register the client with the OAuth 2.0 authorization server.
 ///
 /// Returns the authorization server metadata.
@@ -294,9 +492,9 @@ async fn register_client(
 async fn request_device_authorization(
     oauth: &OAuth,
     server_metadata: &AuthorizationServerMetadata,
-    device_id: Curve25519PublicKey,
+    device_id: &DeviceId,
 ) -> Result<StandardDeviceAuthorizationResponse, DeviceAuthorizationOAuthError> {
-    let (scopes, _) = OAuth::login_scopes(Some(device_id.to_base64().into()), None);
+    let (scopes, _) = OAuth::login_scopes(Some(device_id.to_owned()), None);
     let response = oauth.request_device_authorization(server_metadata, scopes).await?;
     Ok(response)
 }
@@ -308,6 +506,25 @@ async fn wait_for_tokens(
 ) -> Result<(), DeviceAuthorizationOAuthError> {
     oauth.exchange_device_code(server_metadata, auth_response).await?;
     Ok(())
+}
+
+/// Change the login homeserver if it is different from the server hosting the
+/// rendezvous session.
+async fn switch_homeserver(
+    client: &Client,
+    cancel: &CancellationToken,
+    homeserver: Url,
+) -> Result<(), QRCodeLoginError> {
+    if client.homeserver() == homeserver {
+        return Ok(());
+    }
+    unless_cancelled(cancel, async {
+        client
+            .switch_homeserver_and_re_resolve_well_known(homeserver)
+            .await
+            .map_err(QRCodeLoginError::ServerReset)
+    })
+    .await
 }
 
 /// Type telling us about the progress of the QR code login.
@@ -342,6 +559,7 @@ pub struct LoginWithQrCode {
     registration_data: Option<ClientRegistrationData>,
     qr_code_data: QrCodeData,
     state: SharedObservable<LoginProgress<QrProgress>>,
+    cancel: CancellationToken,
 }
 
 impl LoginWithQrCode {
@@ -353,6 +571,31 @@ impl LoginWithQrCode {
     pub fn subscribe_to_progress(&self) -> impl Stream<Item = LoginProgress<QrProgress>> + use<> {
         self.state.subscribe()
     }
+
+    /// Changed for Dirac: ends the login once `cancel` is cancelled, with
+    /// [`QRCodeLoginError::Cancelled`], and tells the other device. Dropping
+    /// the future tells it nothing.
+    pub fn cancelled_by(&mut self, cancel: CancellationToken) -> &mut Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Changed for Dirac: logs in up to the session, which this returns instead
+    /// of giving it to the client. The client is of no use after this.
+    ///
+    /// `check` gets the client once it is known which homeserver the login is
+    /// at, and refuses that with an error before anything is done there.
+    ///
+    /// A login that fails leaves no session on the homeserver.
+    pub async fn into_session<C, F>(self, check: C) -> Result<QrCodeSession, QRCodeLoginError>
+    where
+        C: FnOnce(Client) -> F,
+        F: Future<Output = Result<(), ServerError>>,
+    {
+        let channel = self.reach_homeserver().await?;
+        into_session(self.client, channel, self.registration_data.as_ref(), &self.state, check)
+            .await
+    }
 }
 
 impl IntoFuture for LoginWithQrCode {
@@ -361,60 +604,7 @@ impl IntoFuture for LoginWithQrCode {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            // Before we get here, the other device has created a new rendezvous
-            // session and presented a QR code which this device has scanned.
-            //
-            // -- MSC4108 Secure channel setup steps 1-3
-
-            // First things first, establish the secure channel. Since we're the
-            // one that scanned the QR code, we're certain that the
-            // secure channel is secure, under the assumption that
-            // we didn't scan the wrong QR code.
-            //
-            // -- MSC4108 Secure channel setup steps 3-5
-            trace!("Trying to establish the secure channel");
-
-            #[cfg_attr(not(feature = "unstable-msc4388"), allow(unused_mut))]
-            let mut channel = self.establish_secure_channel().await?;
-
-            trace!("Established the secure channel.");
-
-            // The other side isn't yet sure that it's talking to the right
-            // device, show a check code so they can confirm.
-            //
-            // -- MSC4108 Secure channel setup step 6
-            let check_code = channel.check_code().to_owned();
-            self.state.set(LoginProgress::EstablishingSecureChannel(QrProgress { check_code }));
-
-            // The user now enters the checkcode on the other device which
-            // verifies it and will only facilitate the login if the code
-            // matches.
-            //
-            // -- MSC4108 Secure channel setup step 7
-
-            match channel.channel_variant() {
-                // With MSC4108, the existing device doesn't send the
-                // m.login.protocols message, the QR code already told us which
-                // homeserver to use.
-                ChannelVariant::Msc4108 => {}
-                // With MSC4388, the existing device always sends the
-                // m.login.protocols message first. The base URL from the QR
-                // code only identifies the rendezvous server, the base URL in
-                // this message is the authoritative homeserver for the login.
-                #[cfg(feature = "unstable-msc4388")]
-                ChannelVariant::Msc4388 => {
-                    let base_url = receive_login_protocols(&mut channel).await?;
-
-                    // Change the login homeserver if it is different from the
-                    // server hosting the rendezvous session.
-                    if self.client.homeserver() != base_url {
-                        self.client
-                            .switch_homeserver_and_re_resolve_well_known(base_url)
-                            .await
-                            .map_err(QRCodeLoginError::ServerReset)?;
-                    }
-                }
-            }
+            let channel = self.reach_homeserver().await?;
 
             // Now attempt to finish the login.
             //
@@ -435,7 +625,73 @@ impl LoginWithQrCode {
             registration_data: registration_data.cloned(),
             qr_code_data: qr_code_data.clone(),
             state: Default::default(),
+            cancel: CancellationToken::new(),
         }
+    }
+
+    /// Establish the secure channel, and make the client one of the homeserver
+    /// to log in to.
+    async fn reach_homeserver(&self) -> Result<EstablishedSecureChannel, QRCodeLoginError> {
+        // Before we get here, the other device has created a new rendezvous
+        // session and presented a QR code which this device has scanned.
+        //
+        // -- MSC4108 Secure channel setup steps 1-3
+
+        // First things first, establish the secure channel. Since we're the
+        // one that scanned the QR code, we're certain that the
+        // secure channel is secure, under the assumption that
+        // we didn't scan the wrong QR code.
+        //
+        // -- MSC4108 Secure channel setup steps 3-5
+        trace!("Trying to establish the secure channel");
+
+        #[cfg_attr(not(feature = "unstable-msc4388"), allow(unused_mut))]
+        let mut channel = self.establish_secure_channel().await?;
+
+        trace!("Established the secure channel.");
+
+        // The other side isn't yet sure that it's talking to the right
+        // device, show a check code so they can confirm.
+        //
+        // -- MSC4108 Secure channel setup step 6
+        let check_code = channel.check_code().to_owned();
+        self.state.set(LoginProgress::EstablishingSecureChannel(QrProgress { check_code }));
+
+        // The user now enters the checkcode on the other device which
+        // verifies it and will only facilitate the login if the code
+        // matches.
+        //
+        // -- MSC4108 Secure channel setup step 7
+
+        match channel.channel_variant() {
+            // With MSC4108, the existing device doesn't send the
+            // m.login.protocols message, the QR code already told us which
+            // homeserver to use.
+            ChannelVariant::Msc4108 => {}
+            // With MSC4388, the existing device always sends the
+            // m.login.protocols message first. The base URL from the QR
+            // code only identifies the rendezvous server, the base URL in
+            // this message is the authoritative homeserver for the login.
+            #[cfg(feature = "unstable-msc4388")]
+            ChannelVariant::Msc4388 => {
+                let reached = self.learn_homeserver(&mut channel).await;
+                if let Err(error) = reached {
+                    leave(&mut channel, &error).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        Ok(channel)
+    }
+
+    #[cfg(feature = "unstable-msc4388")]
+    async fn learn_homeserver(
+        &self,
+        channel: &mut EstablishedSecureChannel,
+    ) -> Result<(), QRCodeLoginError> {
+        let base_url = receive_login_protocols(channel).await?;
+        switch_homeserver(&self.client, &self.cancel, base_url).await
     }
 
     async fn establish_secure_channel(
@@ -443,10 +699,11 @@ impl LoginWithQrCode {
     ) -> Result<EstablishedSecureChannel, SecureChannelError> {
         let http_client = self.client.inner.http_client.raw();
 
-        let channel = EstablishedSecureChannel::from_qr_code(
+        let channel = EstablishedSecureChannel::from_qr_code_unless(
             http_client,
             &self.qr_code_data,
             QrCodeIntent::Login,
+            &self.cancel,
         )
         .await?;
 
@@ -462,6 +719,8 @@ pub struct LoginWithGeneratedQrCode {
     registration_data: Option<ClientRegistrationData>,
     state: SharedObservable<LoginProgress<GeneratedQrProgress>>,
     msc_4388_support: bool,
+    cancel: CancellationToken,
+    code_lifetime: Arc<OnceLock<Duration>>,
 }
 
 impl LoginWithGeneratedQrCode {
@@ -483,6 +742,38 @@ impl LoginWithGeneratedQrCode {
         self.msc_4388_support = true;
         self
     }
+
+    /// Changed for Dirac: how long the code of this login lasts, once
+    /// [`GeneratedQrProgress::QrReady`] gave it, if the homeserver said so: the
+    /// login must be finished by then.
+    pub fn code_lifetime(&self) -> Arc<OnceLock<Duration>> {
+        self.code_lifetime.clone()
+    }
+
+    /// Changed for Dirac: ends the login once `cancel` is cancelled, with
+    /// [`QRCodeLoginError::Cancelled`], and tells the other device. Dropping
+    /// the future tells it nothing.
+    pub fn cancelled_by(&mut self, cancel: CancellationToken) -> &mut Self {
+        self.cancel = cancel;
+        self
+    }
+
+    /// Changed for Dirac: logs in up to the session, which this returns instead
+    /// of giving it to the client. The client is of no use after this.
+    ///
+    /// `check` gets the client once it is known which homeserver the login is
+    /// at, and refuses that with an error before anything is done there.
+    ///
+    /// A login that fails leaves no session on the homeserver.
+    pub async fn into_session<C, F>(self, check: C) -> Result<QrCodeSession, QRCodeLoginError>
+    where
+        C: FnOnce(Client) -> F,
+        F: Future<Output = Result<(), ServerError>>,
+    {
+        let channel = self.reach_homeserver().await?;
+        into_session(self.client, channel, self.registration_data.as_ref(), &self.state, check)
+            .await
+    }
 }
 
 impl IntoFuture for LoginWithGeneratedQrCode {
@@ -491,30 +782,7 @@ impl IntoFuture for LoginWithGeneratedQrCode {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            // Establish and verify the secure channel.
-            //
-            // -- MSC4108 Secure channel setup all steps
-            trace!("Trying to establish the secure channel");
-
-            let mut channel = self.establish_secure_channel().await?;
-
-            trace!("Established the secure channel.");
-
-            // Wait for the other device to send us the m.login.protocols
-            // message so that we can discover the homeserver to use for logging
-            // in.
-            //
-            // -- MSC4108 OAuth 2.0 login steps 1 & 2
-            let homeserver = receive_login_protocols(&mut channel).await?;
-
-            // Change the login homeserver if it is different from the server
-            // hosting the secure channel.
-            if self.client.homeserver() != homeserver {
-                self.client
-                    .switch_homeserver_and_re_resolve_well_known(homeserver)
-                    .await
-                    .map_err(QRCodeLoginError::ServerReset)?;
-            }
+            let channel = self.reach_homeserver().await?;
 
             // Proceed with logging in.
             //
@@ -531,7 +799,38 @@ impl LoginWithGeneratedQrCode {
             registration_data: registration_data.cloned(),
             state: Default::default(),
             msc_4388_support: false,
+            cancel: CancellationToken::new(),
+            code_lifetime: Default::default(),
         }
+    }
+
+    /// Establish the secure channel, and make the client one of the homeserver
+    /// to log in to.
+    async fn reach_homeserver(&self) -> Result<EstablishedSecureChannel, QRCodeLoginError> {
+        // Establish and verify the secure channel.
+        //
+        // -- MSC4108 Secure channel setup all steps
+        trace!("Trying to establish the secure channel");
+
+        let mut channel = self.establish_secure_channel().await?;
+
+        trace!("Established the secure channel.");
+
+        // Wait for the other device to send us the m.login.protocols
+        // message so that we can discover the homeserver to use for logging
+        // in.
+        //
+        // -- MSC4108 OAuth 2.0 login steps 1 & 2
+        let reached = match receive_login_protocols(&mut channel).await {
+            Ok(homeserver) => switch_homeserver(&self.client, &self.cancel, homeserver).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = reached {
+            leave(&mut channel, &error).await;
+            return Err(error);
+        }
+
+        Ok(channel)
     }
 
     async fn establish_secure_channel(
@@ -541,7 +840,12 @@ impl LoginWithGeneratedQrCode {
         // login with.
         //
         // -- MSC4108 Secure channel setup steps 1 & 2
-        let secure_channel = SecureChannel::login(&self.client, self.msc_4388_support).await?;
+        let secure_channel = unless_cancelled(
+            &self.cancel,
+            SecureChannel::login(&self.client, self.msc_4388_support),
+        )
+        .await?
+        .cancelled_by(&self.cancel);
 
         // Extract the QR code data and emit a progress update so that the
         // caller can present the QR code for scanning by the other device.
@@ -549,6 +853,9 @@ impl LoginWithGeneratedQrCode {
         // -- MSC4108 Secure channel setup step 3
         let qr_code_data = secure_channel.qr_code_data().clone();
         trace!("Generated QR code.");
+        if let Some(lifetime) = secure_channel.lifetime() {
+            let _ = self.code_lifetime.set(lifetime);
+        }
         self.state.set(LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrReady(
             qr_code_data,
         )));
@@ -575,9 +882,20 @@ impl LoginWithGeneratedQrCode {
         // channel is actually secure.
         //
         // -- MSC4108 Secure channel setup step 7
-        let check_code = rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
-        trace!("Received check code.");
-        channel.confirm(check_code)
+        //
+        // Changed for Dirac: the rendezvous session ends with a wrong code, so
+        // that the other device does not wait for what never comes.
+        let session = channel.session();
+        let confirmed = unless_cancelled(&self.cancel, async {
+            let check_code = rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
+            trace!("Received check code.");
+            channel.confirm(check_code)
+        })
+        .await;
+        if confirmed.is_err() {
+            session.close().await;
+        }
+        confirmed
     }
 }
 
@@ -2272,5 +2590,239 @@ mod test {
             error,
             QRCodeLoginError::OAuth(DeviceAuthorizationOAuthError::NoDeviceAuthorizationEndpoint)
         );
+    }
+
+    /// Changed for Dirac: a server to log in to with a QR code, and the two
+    /// ends of the channel: this device's, about to become a session, and the
+    /// other device's.
+    async fn other_device(
+        server: &MatrixMockServer,
+        rendezvous_server: &MockedRendezvousServer,
+        cancel: &CancellationToken,
+        check: Result<(), &'static str>,
+    ) -> (
+        matrix_sdk_common::executor::JoinHandle<Result<QrCodeSession, QRCodeLoginError>>,
+        EstablishedSecureChannel,
+        Client,
+    ) {
+        let oauth_server = server.oauth();
+        oauth_server.mock_server_metadata().ok().mount().await;
+        oauth_server.mock_registration().ok().expect(u64::from(check.is_ok())).mount().await;
+        oauth_server.mock_device_authorization().ok().mount().await;
+        server.mock_versions().ok().mount().await;
+        server.mock_who_am_i().ok().mount().await;
+        server.mock_upload_keys().ok().expect(0).named("upload_keys").mount().await;
+
+        let alice_client = rendezvous_server.unlogged_client().await;
+        let alice = SecureChannel::reciprocate(&alice_client, false).await.unwrap();
+        let qr_code = alice.qr_code_data().clone();
+
+        let bob = Client::builder()
+            .homeserver_url(server.uri())
+            .request_config(RequestConfig::new().disable_retry())
+            .build()
+            .await
+            .unwrap();
+        let registration_data = mock_client_metadata().into();
+        let mut login = bob.oauth().login_with_qr_code(Some(&registration_data)).scan(&qr_code);
+        login.cancelled_by(cancel.clone());
+        let login = spawn(login.into_session(move |_| async move { check.map_err(Into::into) }));
+        let alice = alice.connect().await.unwrap();
+        let code = alice.secure_channel_check_code();
+        (login, alice.confirm(code).unwrap(), bob)
+    }
+
+    async fn proceed_to_approval(alice: &mut EstablishedSecureChannel) {
+        assert_let!(
+            QrAuthMessage::LoginProtocol { device_id, .. } = alice.receive_json().await.unwrap()
+        );
+        assert_eq!(device_id.len(), DeviceId::new().as_str().len(), "a device ID like any other");
+        alice.send_json(QrAuthMessage::LoginProtocolAccepted).await.unwrap();
+    }
+
+    /// Changed for Dirac: the session comes before the other device is told of
+    /// it, and the client takes nothing up.
+    #[async_test]
+    async fn test_qr_session_comes_before_the_secrets() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                .await;
+        server.oauth().mock_token().ok().expect(1).mount().await;
+        let (login, mut alice, bob) =
+            other_device(&server, &rendezvous_server, &Default::default(), Ok(())).await;
+        proceed_to_approval(&mut alice).await;
+
+        let QrCodeSession { session, homeserver, secrets } = login.await.unwrap().unwrap();
+        assert_eq!(homeserver, bob.homeserver());
+        assert_eq!(session.client_id.as_str(), "test_client_id");
+        assert!(session.user.tokens.refresh_token.is_some());
+        assert!(bob.session_meta().is_none(), "the login's client has no session");
+
+        let secrets = spawn(secrets.receive());
+        assert_let!(QrAuthMessage::LoginSuccess = alice.receive_json().await.unwrap());
+        alice.send_json(QrAuthMessage::LoginSecrets(secrets_bundle())).await.unwrap();
+        let received = secrets.await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::to_value(received).unwrap(),
+            serde_json::to_value(secrets_bundle()).unwrap()
+        );
+    }
+
+    /// Changed for Dirac: a homeserver the caller refuses sees no request of
+    /// the login.
+    #[async_test]
+    async fn test_qr_session_at_a_refused_homeserver() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                .await;
+        let closed = mock_close(&server).await;
+        let (login, _alice, _bob) =
+            other_device(&server, &rendezvous_server, &Default::default(), Err("not this one"))
+                .await;
+        assert_matches!(login.await.unwrap(), Err(QRCodeLoginError::ServerRefused(_)));
+        drop(closed);
+    }
+
+    /// Changed for Dirac: the other device hears that this one's user
+    /// cancelled, while this one waits for the approval.
+    #[async_test]
+    async fn test_qr_session_cancelled_here() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                .await;
+        server.oauth().mock_token().authorization_pending().mount().await;
+        let cancel = CancellationToken::new();
+        let (login, mut alice, _bob) =
+            other_device(&server, &rendezvous_server, &cancel, Ok(())).await;
+        proceed_to_approval(&mut alice).await;
+
+        cancel.cancel();
+        assert_matches!(login.await.unwrap(), Err(QRCodeLoginError::Cancelled));
+        assert_let!(
+            QrAuthMessage::LoginFailure { reason, .. } = alice.receive_json().await.unwrap()
+        );
+        assert_eq!(reason, LoginFailureReason::UserCancelled);
+    }
+
+    /// Changed for Dirac: this device hears that the other one's user
+    /// cancelled, while this one waits for the approval.
+    #[async_test]
+    async fn test_qr_session_cancelled_there() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                .await;
+        server.oauth().mock_token().authorization_pending().mount().await;
+        let (login, mut alice, _bob) =
+            other_device(&server, &rendezvous_server, &Default::default(), Ok(())).await;
+        proceed_to_approval(&mut alice).await;
+        // The rendezvous session holds one message: the next one must not take
+        // the place of one that was not read.
+        while !server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .any(|request| request.url.path() == "/oauth2/token")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        alice.tell_cancelled().await;
+        assert_matches!(
+            login.await.unwrap(),
+            Err(QRCodeLoginError::LoginFailure { reason: LoginFailureReason::UserCancelled, .. })
+        );
+    }
+
+    /// Changed for Dirac: a login that fails once it has tokens ends their
+    /// session.
+    #[async_test]
+    async fn test_qr_session_that_fails_is_ended_on_the_server() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                .await;
+        server.oauth().mock_token().ok().expect(1).mount().await;
+        server.oauth().mock_revocation().ok().expect(2).named("revocation").mount().await;
+        let closed = mock_close(&server).await;
+        server.mock_who_am_i().error500().with_priority(1).mount().await;
+        let (login, mut alice, _bob) =
+            other_device(&server, &rendezvous_server, &Default::default(), Ok(())).await;
+        proceed_to_approval(&mut alice).await;
+        assert_matches!(login.await.unwrap(), Err(QRCodeLoginError::UserIdDiscovery(_)));
+        drop(closed);
+    }
+
+    /// Changed for Dirac: expects the rendezvous session to be ended.
+    async fn mock_close(server: &MatrixMockServer) -> wiremock::MockGuard {
+        server
+            .server()
+            .register_as_scoped(
+                wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                    .and(wiremock::matchers::path("/abcdEFG12345"))
+                    .respond_with(wiremock::ResponseTemplate::new(204))
+                    .expect(1)
+                    .named("the session is ended"),
+            )
+            .await
+    }
+
+    /// Changed for Dirac: a wrong check code ends the rendezvous session, and
+    /// so does a code that is given up before anyone scanned it.
+    #[async_test]
+    async fn test_generated_qr_code_ends_its_rendezvous_session() {
+        for scanned in [false, true] {
+            let server = MatrixMockServer::new().await;
+            let rendezvous_server =
+                MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
+                    .await;
+            let closed = mock_close(&server).await;
+            let bob = rendezvous_server.unlogged_client().await;
+            let cancel = CancellationToken::new();
+            let mut login = bob.oauth().login_with_qr_code(None).generate();
+            login.cancelled_by(cancel.clone());
+            let mut progress = login.subscribe_to_progress();
+            let login = spawn(login.into_session(|_| async { Ok(()) }));
+            let qr_code = loop {
+                if let LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrReady(
+                    code,
+                )) = progress.next().await.unwrap()
+                {
+                    break code;
+                }
+            };
+            if !scanned {
+                cancel.cancel();
+                assert_matches!(login.await.unwrap(), Err(QRCodeLoginError::Cancelled));
+                drop(closed);
+                continue;
+            }
+            let alice = EstablishedSecureChannel::from_qr_code(
+                reqwest::Client::new(),
+                &qr_code,
+                QrCodeIntent::Reciprocate,
+            )
+            .await
+            .unwrap();
+            let sender = loop {
+                if let LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrScanned(
+                    sender,
+                )) = progress.next().await.unwrap()
+                {
+                    break sender;
+                }
+            };
+            sender.send((alice.check_code() + 1) % 100).await.unwrap();
+            assert_matches!(
+                login.await.unwrap(),
+                Err(QRCodeLoginError::SecureChannel(SecureChannelError::InvalidCheckCode))
+            );
+            drop(closed);
+        }
     }
 }

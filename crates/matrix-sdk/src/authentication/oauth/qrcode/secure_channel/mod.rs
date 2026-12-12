@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024, 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,11 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::time::Duration;
+
 use crypto_channel::*;
 use matrix_sdk_base::crypto::types::qr_login::{
     Msc4108IntentData, QrCodeData, QrCodeIntent, QrCodeIntentData,
 };
 use serde::{Serialize, de::DeserializeOwned};
+use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace};
 use vodozemac::ecies::{Ecies, EstablishedEcies, InboundCreationResult, OutboundCreationResult};
 #[cfg(feature = "unstable-msc4388")]
@@ -26,8 +30,10 @@ use vodozemac::hpke::{
 };
 
 use super::{
-    SecureChannelError as Error,
-    rendezvous_channel::{InboundChannelCreationResult, RendezvousChannel, RendezvousInfo},
+    LoginFailureReason, QrAuthMessage, SecureChannelError as Error,
+    rendezvous_channel::{
+        InboundChannelCreationResult, RendezvousChannel, RendezvousInfo, RendezvousSession,
+    },
 };
 use crate::{
     Client,
@@ -49,10 +55,24 @@ pub(super) enum ChannelVariant {
     Msc4388,
 }
 
+/// Changed for Dirac: what `future` gives, or [`Error::Cancelled`] as soon as
+/// `cancel` is.
+pub(super) async fn unless_cancelled<T, E: From<Error>>(
+    cancel: &CancellationToken,
+    future: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    match cancel.run_until_cancelled(future).await {
+        Some(result) => result,
+        None => Err(Error::Cancelled.into()),
+    }
+}
+
 pub(super) struct SecureChannel {
     channel: RendezvousChannel,
     qr_code_data: QrCodeData,
     crypto_channel: CryptoChannel,
+    /// Changed for Dirac: ends every wait for the other device.
+    cancel: CancellationToken,
 }
 
 impl SecureChannel {
@@ -84,7 +104,8 @@ impl SecureChannel {
                     crypto_channel.public_key(),
                     // TODO: Avoid the double conversion here?
                     rendezvous_id.as_str().to_owned(),
-                    // Use the channel's base URL, so the QR code and the AAD agree.
+                    // Use the channel's base URL, so the QR code and the AAD
+                    // agree.
                     base_url.as_url().clone(),
                     QrCodeIntent::Login,
                 )?;
@@ -93,7 +114,7 @@ impl SecureChannel {
             }
         };
 
-        Ok(Self { channel, qr_code_data, crypto_channel })
+        Ok(Self { channel, qr_code_data, crypto_channel, cancel: CancellationToken::new() })
     }
 
     /// Create a new secure channel to reciprocate an existing login with.
@@ -121,7 +142,8 @@ impl SecureChannel {
                     channel.crypto_channel.public_key(),
                     // TODO: Avoid the double conversion here?
                     rendezvous_id.as_str().to_owned(),
-                    // Use the channel's base URL, so the QR code and the AAD agree.
+                    // Use the channel's base URL, so the QR code and the AAD
+                    // agree.
                     base_url.as_url().clone(),
                     QrCodeIntent::Reciprocate,
                 )?;
@@ -135,12 +157,35 @@ impl SecureChannel {
         &self.qr_code_data
     }
 
+    /// Changed for Dirac: see [`RendezvousChannel::lifetime()`].
+    pub(super) fn lifetime(&self) -> Option<Duration> {
+        self.channel.lifetime()
+    }
+
+    /// Changed for Dirac: ends every wait for the other device once `cancel` is
+    /// cancelled.
+    pub(super) fn cancelled_by(mut self, cancel: &CancellationToken) -> Self {
+        self.cancel = cancel.clone();
+        self
+    }
+
+    /// Changed for Dirac: ends the rendezvous session if this fails, so that a
+    /// code nobody waits behind any more is not scanned in vain.
+    pub(super) async fn connect(self) -> Result<AlmostEstablishedSecureChannel, Error> {
+        let session = self.channel.session();
+        let result = self.connect_inner().await;
+        if result.is_err() {
+            session.close().await;
+        }
+        result
+    }
+
     #[instrument(skip(self))]
-    pub(super) async fn connect(mut self) -> Result<AlmostEstablishedSecureChannel, Error> {
+    async fn connect_inner(mut self) -> Result<AlmostEstablishedSecureChannel, Error> {
         trace!("Trying to connect the secure channel.");
 
         let aad = self.channel.additional_authenticated_data().unwrap_or_default();
-        let message = self.channel.receive().await?;
+        let message = unless_cancelled(&self.cancel, self.channel.receive()).await?;
         let result = self.crypto_channel.establish_inbound_channel(&message, &aad)?;
 
         let message = std::str::from_utf8(result.plaintext()).map_err(MessageDecodeError::from)?;
@@ -152,8 +197,11 @@ impl SecureChannel {
                 CryptoChannelCreationResult::Ecies(InboundCreationResult { ecies, .. }) => {
                     let crypto_channel = EstablishedCryptoChannel::Ecies(ecies);
 
-                    let mut secure_channel =
-                        EstablishedSecureChannel { channel: self.channel, crypto_channel };
+                    let mut secure_channel = EstablishedSecureChannel {
+                        channel: self.channel,
+                        crypto_channel,
+                        cancel: self.cancel,
+                    };
 
                     trace!("Sending the LOGIN OK message");
 
@@ -170,7 +218,11 @@ impl SecureChannel {
 
                     let crypto_channel = EstablishedCryptoChannel::Hpke(channel);
 
-                    EstablishedSecureChannel { channel: self.channel, crypto_channel }
+                    EstablishedSecureChannel {
+                        channel: self.channel,
+                        crypto_channel,
+                        cancel: self.cancel,
+                    }
                 }
             };
 
@@ -191,6 +243,17 @@ pub(super) struct AlmostEstablishedSecureChannel {
 }
 
 impl AlmostEstablishedSecureChannel {
+    /// Changed for Dirac: the session of this channel, to end it by.
+    pub(super) fn session(&self) -> RendezvousSession {
+        self.secure_channel.session()
+    }
+
+    /// Changed for Dirac: for tests, the code [`Self::confirm`] takes.
+    #[cfg(all(test, not(target_family = "wasm")))]
+    pub(super) fn secure_channel_check_code(&self) -> u8 {
+        self.secure_channel.check_code()
+    }
+
     /// Confirm that the secure channel is indeed secure.
     ///
     /// The check code needs to be received out of band from the other side of
@@ -207,15 +270,54 @@ impl AlmostEstablishedSecureChannel {
 pub(super) struct EstablishedSecureChannel {
     channel: RendezvousChannel,
     crypto_channel: EstablishedCryptoChannel,
+    /// Changed for Dirac: ends every wait for the other device.
+    cancel: CancellationToken,
 }
 
 impl EstablishedSecureChannel {
     /// Establish a secure channel from a scanned QR code.
-    #[instrument(skip(client))]
+    #[cfg(test)]
     pub(super) async fn from_qr_code(
         client: reqwest::Client,
         qr_code_data: &QrCodeData,
         expected_mode: QrCodeIntent,
+    ) -> Result<Self, Error> {
+        let cancel = CancellationToken::new();
+        Self::from_qr_code_unless(client, qr_code_data, expected_mode, &cancel).await
+    }
+
+    /// Changed for Dirac: as above, until `cancel` is cancelled, which then
+    /// also ends every later wait for the other device. Ends the rendezvous
+    /// session if this fails.
+    pub(super) async fn from_qr_code_unless(
+        client: reqwest::Client,
+        qr_code_data: &QrCodeData,
+        expected_mode: QrCodeIntent,
+        cancel: &CancellationToken,
+    ) -> Result<Self, Error> {
+        let mut session = None;
+        let established = unless_cancelled(
+            cancel,
+            Self::from_qr_code_inner(client, qr_code_data, expected_mode, &mut session),
+        )
+        .await;
+        match established {
+            Ok(channel) => Ok(Self { cancel: cancel.clone(), ..channel }),
+            Err(error) => {
+                if let Some(session) = session {
+                    session.close().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[instrument(skip(client, session))]
+    async fn from_qr_code_inner(
+        client: reqwest::Client,
+        qr_code_data: &QrCodeData,
+        expected_mode: QrCodeIntent,
+        session: &mut Option<RendezvousSession>,
     ) -> Result<Self, Error> {
         enum ChannelType {
             Ecies(EstablishedEcies),
@@ -258,6 +360,8 @@ impl EstablishedSecureChannel {
                     return Err(Error::UnsupportedQrCodeType);
                 }
             };
+
+            *session = Some(channel.session());
 
             // Let's establish an outbound ECIES channel, the other side won't
             // know that it's talking to us, the device that scanned the QR
@@ -312,7 +416,8 @@ impl EstablishedSecureChannel {
                     // use the convenient helpers which transparently decrypt on
                     // receival.
                     let crypto_channel = EstablishedCryptoChannel::Ecies(ecies);
-                    let mut channel = Self { channel, crypto_channel };
+                    let mut channel =
+                        Self { channel, crypto_channel, cancel: CancellationToken::new() };
 
                     let response = channel.receive().await?;
                     (response, channel)
@@ -335,7 +440,8 @@ impl EstablishedSecureChannel {
                     // We can create our EstablishedSecureChannel struct now and
                     // use the convenient helpers which
                     // transparently decrypt on receival.
-                    let channel = Self { channel, crypto_channel };
+                    let channel =
+                        Self { channel, crypto_channel, cancel: CancellationToken::new() };
 
                     (response, channel)
                 }
@@ -348,6 +454,28 @@ impl EstablishedSecureChannel {
             } else {
                 Err(Error::SecureChannelMessage { expected: LOGIN_OK_MESSAGE, received: response })
             }
+        }
+    }
+
+    /// Changed for Dirac: the session of this channel, to end it by.
+    pub(super) fn session(&self) -> RendezvousSession {
+        self.channel.session()
+    }
+
+    /// Changed for Dirac: what ends every wait for the other device.
+    pub(super) fn cancel(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Changed for Dirac: tells the other device that this one's user
+    /// cancelled, or ends the rendezvous session if that does not get through.
+    pub(super) async fn tell_cancelled(&mut self) {
+        let message = QrAuthMessage::LoginFailure {
+            reason: LoginFailureReason::UserCancelled,
+            homeserver: None,
+        };
+        if self.send_json(message).await.is_err() {
+            self.session().close().await;
         }
     }
 
@@ -394,7 +522,7 @@ impl EstablishedSecureChannel {
     async fn receive(&mut self) -> Result<String, Error> {
         let aad = self.channel.additional_authenticated_data().unwrap_or_default();
 
-        let message = self.channel.receive().await?;
+        let message = unless_cancelled(&self.cancel, self.channel.receive()).await?;
         let decrypted = self.crypto_channel.open(&message, &aad)?;
 
         Ok(decrypted)

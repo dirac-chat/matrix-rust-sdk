@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -17,10 +18,12 @@ use matrix_sdk_common::deserialized_responses::PrivOwnedStr;
 use oauth2::{
     EndUserVerificationUrl, StandardDeviceAuthorizationResponse, VerificationUriComplete,
 };
-use ruma::serde::{JsonObject, StringEnum};
+use ruma::{
+    DeviceId,
+    serde::{JsonObject, StringEnum},
+};
 use serde::{Deserialize, Serialize};
 use url::Url;
-use vodozemac::Curve25519PublicKey;
 
 #[cfg(doc)]
 use super::QRCodeLoginError::SecureChannel;
@@ -122,11 +125,11 @@ impl QrAuthMessage {
     /// layout of the given channel variant.
     pub(super) fn authorization_grant_login_protocol(
         device_authorization_grant: AuthorizationGrant,
-        device_id: Curve25519PublicKey,
+        device_id: &DeviceId,
         channel_variant: ChannelVariant,
     ) -> QrAuthMessage {
         QrAuthMessage::LoginProtocol {
-            device_id: device_id.to_base64(),
+            device_id: device_id.to_string(),
             protocol: LoginProtocolData::device_authorization_grant(
                 device_authorization_grant,
                 channel_variant,

@@ -189,8 +189,9 @@ use as_variant::as_variant;
 #[cfg(feature = "e2e-encryption")]
 use error::CrossProcessRefreshLockError;
 use error::{
-    DeviceAuthorizationOAuthError, OAuthAuthorizationCodeError, OAuthClientRegistrationError,
-    OAuthDiscoveryError, OAuthTokenRevocationError, RedirectUriQueryParseError,
+    BasicRevocationErrorResponse, DeviceAuthorizationOAuthError, OAuthAuthorizationCodeError,
+    OAuthClientRegistrationError, OAuthDiscoveryError, OAuthTokenRevocationError,
+    RedirectUriQueryParseError, RevocationErrorResponseType,
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::crypto::types::qr_login::QrCodeData;
@@ -198,9 +199,9 @@ use matrix_sdk_base::{SessionMeta, store::RoomLoadSettings, ttl::TtlValue};
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
 use oauth2::{
-    AccessToken, PkceCodeVerifier, RedirectUrl, RefreshToken, RevocationUrl, Scope,
-    StandardErrorResponse, StandardRevocableToken, TokenResponse, TokenUrl,
-    basic::BasicClient as OAuthClient,
+    AsyncHttpClient as _, ConfigurationError, PkceCodeVerifier, RedirectUrl, RefreshToken,
+    RequestTokenError, Scope, StandardErrorResponse, TokenResponse, TokenUrl,
+    basic::{BasicClient as OAuthClient, BasicErrorResponseType},
 };
 pub use oauth2::{ClientId, CsrfToken};
 use oauth2_reqwest::ReqwestClient;
@@ -1588,25 +1589,73 @@ impl OAuth {
         .expect("joining")
     }
 
+    /// Changed for Dirac: revokes one of the session's tokens, and the session
+    /// with it, as [RFC 7009] says.
+    ///
+    /// Not with the `oauth2` crate, which revokes nothing over HTTP, while a
+    /// homeserver reached that way (on this device) has its authorization
+    /// server there too.
+    ///
+    /// [RFC 7009]: https://datatracker.ietf.org/doc/html/rfc7009
+    async fn revoke(
+        &self,
+        client_id: &ClientId,
+        revocation_endpoint: &Url,
+        token: &str,
+        hint: &str,
+    ) -> Result<(), OAuthTokenRevocationError> {
+        let failed = |error| OAuthTokenRevocationError::Revoke(RequestTokenError::Request(error));
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("token", token)
+            .append_pair("token_type_hint", hint)
+            .append_pair("client_id", client_id)
+            .finish();
+        let request = http::Request::post(revocation_endpoint.as_str())
+            .header(http::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.into_bytes())
+            .map_err(|error| failed(error.into()))?;
+        let response = self.http_client().call(request).await.map_err(failed)?;
+        match http_client::check_http_response_status_code::<BasicRevocationErrorResponse>(
+            &response,
+        ) {
+            // A token the server does not know is over, which RFC 7009 calls a
+            // success and not every server does.
+            Err(RequestTokenError::ServerResponse(answer))
+                if matches!(
+                    answer.error(),
+                    RevocationErrorResponseType::Basic(BasicErrorResponseType::InvalidGrant)
+                ) =>
+            {
+                Ok(())
+            }
+            answer => answer.map_err(OAuthTokenRevocationError::Revoke),
+        }
+    }
+
     /// Log out from the currently authenticated session.
     pub async fn logout(&self) -> Result<(), OAuthError> {
         let client_id = self.client_id().ok_or(OAuthError::NotAuthenticated)?.clone();
 
         let server_metadata = self.server_metadata().await?;
-        let revocation_url = RevocationUrl::from_url(server_metadata.revocation_endpoint);
-
         let tokens = self.client.session_tokens().ok_or(OAuthError::NotAuthenticated)?;
 
-        // Revoke the access token, it should revoke both tokens.
-        OAuthClient::new(client_id)
-            .set_revocation_url(revocation_url)
-            .revoke_token(StandardRevocableToken::AccessToken(AccessToken::new(
-                tokens.access_token,
-            )))
-            .map_err(OAuthTokenRevocationError::Url)?
-            .request_async(self.http_client())
-            .await
-            .map_err(OAuthTokenRevocationError::Revoke)?;
+        let endpoint = server_metadata.revocation_endpoint;
+        if endpoint.scheme() != "https" && !self.ctx().insecure_discover {
+            return Err(OAuthTokenRevocationError::Url(ConfigurationError::InsecureUrl(
+                "revocation",
+            ))
+            .into());
+        }
+
+        // Changed for Dirac: the refresh token first, with which the session
+        // ends for sure. An access token that has run out ends nothing, and
+        // Matrix Authentication Service answers its revocation as done. The
+        // access token after it, for a server that has the refresh token as
+        // spent.
+        if let Some(refresh_token) = &tokens.refresh_token {
+            self.revoke(&client_id, &endpoint, refresh_token, "refresh_token").await?;
+        }
+        self.revoke(&client_id, &endpoint, &tokens.access_token, "access_token").await?;
 
         #[cfg(feature = "e2e-encryption")]
         if let Some(manager) = self.ctx().cross_process_token_refresh_manager.get() {
