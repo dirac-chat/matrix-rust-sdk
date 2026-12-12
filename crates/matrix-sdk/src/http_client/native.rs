@@ -58,6 +58,7 @@ impl HttpClient {
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
         guard: Option<super::DispatchGuard>,
+        sends: &super::Sends,
     ) -> HttpResult<R>
     where
         R: IncomingResponse,
@@ -202,6 +203,7 @@ impl HttpClient {
         let retry_count = AtomicU64::new(1);
 
         let send_request = || {
+            sends.waiting.store(false, Ordering::SeqCst);
             let send_progress = send_progress.clone();
             let guard = guard.clone();
             async {
@@ -252,9 +254,14 @@ impl HttpClient {
                 if patience.is_some() && super::refused_for_a_while(err) {
                     self.note_patient_send(true);
                 }
+                // Changed for Dirac: see `HttpClient::end_requests`.
+                if self.requests_end() && !sends.is_refresh {
+                    return None;
+                }
                 adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)
             })
             .notify(|error, duration| {
+                sends.waiting.store(true, Ordering::SeqCst);
                 warn!("Error {error:?} received, will retry in {duration:?}");
             })
             .await;

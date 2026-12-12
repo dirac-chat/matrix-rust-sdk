@@ -20,7 +20,7 @@ use std::{
     num::NonZeroUsize,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -129,6 +129,9 @@ pub struct HttpClient {
     next_request_id: Arc<AtomicU64>,
     /// Changed for Dirac: see [`Self::refusals`].
     refusals: SharedObservable<Option<Refusals>>,
+    /// Changed for Dirac: until when requests under way may still be
+    /// answered, once they are to end ([`Self::end_requests`]).
+    ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
 }
 
 /// Changed for Dirac: makes the clients anew, with no connection open yet: the
@@ -168,6 +171,14 @@ struct Connections {
     /// can be sent again are ([`sent_again_when_renewed`]).
     #[cfg(not(target_family = "wasm"))]
     renewals: tokio::sync::watch::Sender<u64>,
+}
+
+/// Changed for Dirac: what [`HttpClient::end_requests`] goes by for a request.
+pub(crate) struct Sends {
+    /// Whether it waits to be sent, rather than for its answer.
+    pub(crate) waiting: AtomicBool,
+    /// Whether it refreshes the session's tokens.
+    pub(crate) is_refresh: bool,
 }
 
 /// Changed for Dirac: whether a request under way when the connections are
@@ -238,6 +249,54 @@ impl HttpClient {
             ),
             next_request_id: AtomicU64::new(0).into(),
             refusals: SharedObservable::new(None),
+            ending: Default::default(),
+        }
+    }
+
+    /// Changed for Dirac: ends the requests under way, for a client about to
+    /// be dropped whose stores another takes over: nothing is sent again from
+    /// now on, a request that waits to be sent again ends at once, and one
+    /// the homeserver has ends with its answer, or without it once
+    /// `patience` has passed. One that ends without an answer fails as when
+    /// the connection was lost ([`HttpError::Transport`]), so that what is
+    /// queued stays queued. The refresh of the session's tokens is left
+    /// alone: its answer is needed. Goes for every clone of the client, until
+    /// [`Self::resume_requests`].
+    pub fn end_requests(&self, patience: Duration) {
+        self.ending.send_replace(Some(ruma::time::Instant::now() + patience));
+    }
+
+    /// Changed for Dirac: takes back [`Self::end_requests`].
+    pub fn resume_requests(&self) {
+        self.ending.send_replace(None);
+    }
+
+    /// Changed for Dirac: whether requests are to end
+    /// ([`Self::end_requests`]).
+    pub(crate) fn requests_end(&self) -> bool {
+        self.ending.borrow().is_some()
+    }
+
+    /// Changed for Dirac: waits until a request is to end without an answer
+    /// ([`Self::end_requests`]); `waiting` says whether it waits to be sent
+    /// at the moment.
+    async fn cut_off(&self, waiting: &AtomicBool) {
+        let mut ending = self.ending.subscribe();
+        loop {
+            let until = *ending.borrow_and_update();
+            let Some(until) = until else {
+                // Never fails: `self` has the sender.
+                let _ = ending.changed().await;
+                continue;
+            };
+            if waiting.load(Ordering::SeqCst) {
+                return;
+            }
+            let left = until.saturating_duration_since(ruma::time::Instant::now());
+            tokio::select! {
+                () = matrix_sdk_common::sleep::sleep(left) => return,
+                Ok(()) = ending.changed() => {}
+            }
         }
     }
 
@@ -479,13 +538,28 @@ impl HttpClient {
 
         record_request_uri_and_size(&request);
 
-        // will be automatically dropped at the end of this function
-        let _handle = self.concurrent_request_semaphore.acquire().await;
+        // Changed for Dirac: see `Self::end_requests`.
+        let is_refresh = request.uri().path().ends_with("/refresh");
+        let sends = Sends { waiting: AtomicBool::new(true), is_refresh };
+        let sending = async {
+            // will be automatically dropped at the end of this block
+            let _handle = self.concurrent_request_semaphore.acquire().await;
+            self.send_request::<R>(request, config, send_progress, guard, &sends).await
+        };
 
         // There's a bunch of state in send_request, factor out a pinned
         // inner future to reduce the size of futures that await this
         // function.
-        match Box::pin(self.send_request::<R>(request, config, send_progress, guard)).await {
+        let answered = Box::pin(async {
+            tokio::select! {
+                biased;
+                answered = sending => answered,
+                () = self.cut_off(&sends.waiting), if !is_refresh => {
+                    Err(HttpError::Transport("the client is being put away".to_owned()))
+                }
+            }
+        });
+        match answered.await {
             Ok(response) => {
                 log_got_response();
                 Ok(response)
@@ -1173,6 +1247,84 @@ mod tests {
             refusals.first >= started && refusals.first <= started + Duration::from_millis(500)
         );
         assert!(refusals.lasted() > Duration::ZERO, "refused more than once");
+    }
+
+    /// Asks `path` of a server that answers it with `answer`, and says what
+    /// came of it and how long it took; `ending` acts on the client once the
+    /// server has had the request.
+    async fn ended(
+        at: &str,
+        answer: ResponseTemplate,
+        ending: impl FnOnce(&super::HttpClient),
+    ) -> (Result<Vec<u8>, crate::HttpError>, Duration) {
+        let server = wiremock::MockServer::start().await;
+        Mock::given(path(at)).respond_with(answer).mount(&server).await;
+        // No retry limit: sent again for minutes.
+        let client = super::HttpClient::new(named("ended"), RequestConfig::default());
+        let request = http::Request::put(format!("{}{at}", server.uri()))
+            .body(bytes::Bytes::from_static(b"{}"))
+            .unwrap();
+        let asking = spawn({
+            let client = client.clone();
+            async move { client.send_raw(request, None).await }
+        });
+        while server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let started = std::time::Instant::now();
+        ending(&client);
+        let answered = tokio::time::timeout(Duration::from_secs(10), asking)
+            .await
+            .expect("the request goes on")
+            .unwrap();
+        (answered, started.elapsed())
+    }
+
+    #[async_test]
+    async fn test_ending_the_requests_ends_one_that_waits_to_be_sent_again() {
+        let minute = Duration::from_secs(60);
+        let refusals = [
+            ResponseTemplate::new(503),
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "45")
+                .set_body_json(serde_json::json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "" })),
+        ];
+        for refusal in refusals {
+            let (answered, took) = ended("/send/1", refusal, |client| {
+                // Past the first refusal, in the wait that follows it.
+                std::thread::sleep(Duration::from_millis(100));
+                client.end_requests(minute);
+            })
+            .await;
+            answered.expect_err("refused each time");
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        }
+    }
+
+    #[async_test]
+    async fn test_ending_the_requests_waits_for_an_answer_within_its_patience() {
+        let slow = || ResponseTemplate::new(200).set_delay(Duration::from_secs(2));
+        let (answered, _) =
+            ended("/send/1", slow(), |client| client.end_requests(Duration::from_secs(8))).await;
+        answered.expect("answered within the patience");
+
+        let patience = Duration::from_millis(300);
+        let (answered, took) =
+            ended("/send/1", slow(), |client| client.end_requests(patience)).await;
+        assert!(matches!(answered, Err(crate::HttpError::Transport(_))), "{answered:?}");
+        assert!(took >= patience && took < Duration::from_secs(2), "{took:?}");
+
+        // Not once that is taken back.
+        let (answered, _) = ended("/send/1", slow(), |client| {
+            client.end_requests(patience);
+            client.resume_requests();
+        })
+        .await;
+        answered.expect("the request goes on");
+        // Nor the refresh of the session's tokens.
+        let (answered, _) =
+            ended("/v3/refresh", slow(), |client| client.end_requests(patience)).await;
+        answered.expect("the refresh goes on");
     }
 
     #[test]

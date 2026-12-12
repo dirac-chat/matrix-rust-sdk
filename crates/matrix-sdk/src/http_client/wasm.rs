@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::{sync::atomic::Ordering, time::Duration};
 
 use bytes::Bytes;
 use bytesize::ByteSize;
@@ -41,11 +41,13 @@ impl HttpClient {
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
         guard: Option<super::DispatchGuard>,
+        sends: &super::Sends,
     ) -> Result<R, HttpError>
     where
         R: IncomingResponse,
         HttpError: From<FromHttpResponseError<R::EndpointError>>,
     {
+        sends.waiting.store(false, Ordering::SeqCst);
         let Some(patience) = config.refusal_patience else {
             return self.send_once(request, config, send_progress, guard).await;
         };
@@ -69,11 +71,13 @@ impl HttpClient {
                 }
                 _ => None,
             };
-            let Some(wait) = wait else {
+            let Some(wait) = wait.filter(|_| sends.is_refresh || !self.requests_end()) else {
                 return Err(error);
             };
             tracing::warn!("Error {error:?} received, will retry in {wait:?}");
+            sends.waiting.store(true, Ordering::SeqCst);
             matrix_sdk_common::sleep::sleep(wait).await;
+            sends.waiting.store(false, Ordering::SeqCst);
             backoff = (backoff * 2).min(super::PATIENT_WAIT_MAX);
         }
     }
