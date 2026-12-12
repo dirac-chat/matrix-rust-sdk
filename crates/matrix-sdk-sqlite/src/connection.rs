@@ -87,6 +87,16 @@ deadpool::managed_reexports!(
 /// Type representing a connection to SQLite from the [`Pool`].
 pub type Connection = Object;
 
+/// Changed for Dirac: how long a connection waits for a lock another one
+/// holds, unless a write sets a shorter time of its own.
+///
+/// The last connection of a store that closes locks the whole database while
+/// it moves the WAL into it, which takes as long as the disk takes to sync.
+/// Opening the store again meanwhile has to wait for it, and fails with
+/// "database is locked" when it gives up: 5 seconds, `rusqlite`'s default, are
+/// too few for a busy disk.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// [`Manager`][managed::Manager] for creating and recycling SQLite
 /// [`Connection`]s.
 #[derive(Debug)]
@@ -114,6 +124,7 @@ impl managed::Manager for Manager {
 
         SyncWrapper::new(RUNTIME, move || {
             let conn = rusqlite::Connection::open(path)?;
+            conn.busy_timeout(BUSY_TIMEOUT)?;
             if let Some(key) = database_key {
                 key.apply(&conn)?;
             }
@@ -336,7 +347,7 @@ pub(crate) async fn reopen_connections(
 
 #[cfg(all(test, feature = "state-store"))]
 mod tests {
-    use std::thread;
+    use std::{thread, time::Duration};
 
     use matrix_sdk_base::StateStore as _;
     use tempfile::tempdir;
@@ -361,5 +372,26 @@ mod tests {
 
         // The runtime is still alive, but this thread isn't running within it.
         thread::spawn(move || drop(store)).join().expect("dropping the store must not panic");
+    }
+
+    /// Opening a store waits for the connection that still closes it, also on
+    /// a disk that takes longer than `rusqlite`'s 5 seconds to sync.
+    #[tokio::test]
+    async fn test_opening_waits_for_a_store_that_is_still_closing() {
+        let tmpdir = tempdir().unwrap();
+        drop(SqliteStateStore::open(tmpdir.path(), None).await.unwrap());
+
+        // The lock the last connection holds while it closes the database.
+        let closing =
+            rusqlite::Connection::open(tmpdir.path().join("matrix-sdk-state.sqlite3")).unwrap();
+        closing.busy_timeout(Duration::from_secs(30)).unwrap();
+        closing.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+        let closed = thread::spawn(move || {
+            thread::sleep(Duration::from_secs(7));
+            drop(closing);
+        });
+
+        SqliteStateStore::open(tmpdir.path(), None).await.expect("opening should wait");
+        closed.join().unwrap();
     }
 }

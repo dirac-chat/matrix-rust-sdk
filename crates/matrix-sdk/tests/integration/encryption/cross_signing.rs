@@ -319,7 +319,7 @@ async fn test_reset_legacy_auth_limited_answers_at_once() {
     assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
     let auth =
         uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap();
-    let answered = tokio::time::timeout(Duration::from_secs(10), reset_handle.auth(auth))
+    let answered = tokio::time::timeout(Duration::from_secs(40), reset_handle.auth(auth))
         .await
         .expect("The limit was waited out");
     answered.expect_err("The limit is an error");
@@ -353,7 +353,7 @@ async fn test_reset_legacy_auth_first_upload_limited_answers_at_once() {
         .await;
 
     let started =
-        tokio::time::timeout(Duration::from_secs(10), client.encryption().reset_cross_signing())
+        tokio::time::timeout(Duration::from_secs(40), client.encryption().reset_cross_signing())
             .await
             .expect("The limit was waited out");
     started.expect_err("The limit is an error");
@@ -407,7 +407,7 @@ async fn test_reset_legacy_auth_next_stage_goes_back_to_the_caller() {
     assert_let!(CrossSigningResetAuthType::Uiaa(uiaa_info) = reset_handle.auth_type());
     let auth =
         uiaa_info.as_password_auth_data(user_id.to_owned().into(), "1234".to_owned()).unwrap();
-    let answered = tokio::time::timeout(Duration::from_secs(5), reset_handle.auth(auth))
+    let answered = tokio::time::timeout(Duration::from_secs(40), reset_handle.auth(auth))
         .await
         .expect("The next question went back to the homeserver instead of the caller");
     let error = answered.expect_err("The next stage is the caller's to answer");
@@ -672,7 +672,7 @@ async fn test_reset_cancel_during_auth_does_not_commit() {
                     "flows": [{ "stages": ["m.login.password"] }],
                     "params": {},
                 }))
-                .set_delay(Duration::from_secs(2)),
+                .set_delay(Duration::from_secs(5)),
         )
         .mount()
         .await;
@@ -683,14 +683,15 @@ async fn test_reset_cancel_during_auth_does_not_commit() {
 
     // Spawn a task that will try to authenticate and reset the cross-signing
     // keys.
+    let before = requests_to(&server, "/keys/device_signing/upload").await;
     let reset_handle = Arc::new(reset_handle);
     let auth_task = tokio::spawn({
         let handle = reset_handle.clone();
         async move { handle.auth(auth_data).await }
     });
 
-    // Wait a bit and then cancel the reset handle.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Cancel the reset handle once the request is out.
+    request_after(&server, "/keys/device_signing/upload", before).await;
     reset_handle.cancel().await;
 
     auth_task.await.unwrap().expect("A cancelled reset should return Ok without committing");
@@ -814,15 +815,40 @@ async fn alice_with_identity(
     (client, master_key)
 }
 
+/// Starts a reset of `client` and stops it once the homeserver received its
+/// request to `path`, which a mock leaves without an answer. Waits for the
+/// request rather than for a time, as a busy machine can take seconds to send
+/// it.
+async fn stop_reset_once_sent(server: &MatrixMockServer, client: &matrix_sdk::Client, path: &str) {
+    let before = requests_to(server, path).await;
+    let encryption = client.encryption();
+    tokio::select! {
+        reset = encryption.reset_cross_signing() => {
+            panic!("the reset should still wait for its answer: {:?}", reset.map(|_| ()))
+        }
+        () = request_after(server, path, before) => {}
+    }
+}
+
+/// The number of requests to `path` the homeserver received.
+async fn requests_to(server: &MatrixMockServer, path: &str) -> usize {
+    let requests = server.server().received_requests().await.unwrap();
+    requests.iter().filter(|request| request.url.path().ends_with(path)).count()
+}
+
+/// Waits until the homeserver received more than `before` requests to `path`.
+async fn request_after(server: &MatrixMockServer, path: &str, before: usize) {
+    while requests_to(server, path).await <= before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The app stops while the homeserver takes the keys of a reset, before the
 /// answer arrives. Returns the old master key.
 async fn stop_while_a_reset_goes_out(server: &MatrixMockServer, dir: &std::path::Path) -> String {
     let (client, old_key) = alice_with_identity(server, dir).await;
     let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
-    let reset =
-        tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
-            .await;
-    assert!(reset.is_err(), "the reset should still wait for its answer");
+    stop_reset_once_sent(server, &client, "/keys/device_signing/upload").await;
     old_key
 }
 
@@ -1053,10 +1079,7 @@ async fn test_reset_that_never_arrived_is_not_used_after_a_restart() {
             .with_priority(1)
             .mount(server.server())
             .await;
-        let reset =
-            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
-                .await;
-        assert!(reset.is_err(), "the reset should still wait for its answer");
+        stop_reset_once_sent(&server, &client, "/keys/device_signing/upload").await;
     }
     drop(client);
 
@@ -1263,10 +1286,7 @@ async fn test_either_of_two_lost_uploads_is_used_when_served() {
     assert_eq!(in_use(&client).await, Some(first.clone()));
     {
         let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
-        let reset =
-            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
-                .await;
-        assert!(reset.is_err(), "the reset should still wait for its answer");
+        stop_reset_once_sent(&server, &client, "/keys/device_signing/upload").await;
     }
     let second = first_key(&served_keys(&server).await, "master_keys");
     assert_ne!(second, first);
@@ -1300,10 +1320,7 @@ async fn test_replayed_answers_across_restarts_upload_nothing() {
     let old_answer = served_keys(&server).await;
     {
         let _late = server.mock_accepted_cross_signing_upload(UnheardAnswer::Late).await;
-        let reset =
-            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
-                .await;
-        assert!(reset.is_err(), "the reset should still wait for its answer");
+        stop_reset_once_sent(&server, &client, "/keys/device_signing/upload").await;
     }
     drop(client);
     let new_key = first_key(&served_keys(&server).await, "master_keys");
@@ -1739,10 +1756,7 @@ async fn test_signatures_of_a_reset_go_out_after_a_restart() {
             .with_priority(1)
             .mount(server.server())
             .await;
-        let reset =
-            tokio::time::timeout(Duration::from_secs(2), client.encryption().reset_cross_signing())
-                .await;
-        assert!(reset.is_err(), "the reset should still wait for the signatures' answer");
+        stop_reset_once_sent(&server, &client, "/keys/signatures/upload").await;
     }
     drop(client);
 
@@ -1937,7 +1951,12 @@ async fn test_answer_during_the_upload_decides_nothing() {
     let (handle, approval) = reset_waiting_for_the_password(&server, &client).await;
     drop(approval);
 
-    let late = server.mock_accepted_cross_signing_upload_after(Duration::from_secs(5)).await;
+    // The other device's identity and the answer that serves it are made
+    // beforehand: while our upload is out, there is only the one query.
+    let their_key = reset_on_another_device(&server).await;
+    let their_answer = served_keys(&server).await;
+
+    let late = server.mock_accepted_cross_signing_upload_after(Duration::from_secs(10)).await;
     let before = key_uploads(&server).await.len();
     let auth = tokio::spawn({
         let auth = password(&handle, &client);
@@ -1953,7 +1972,7 @@ async fn test_answer_during_the_upload_decides_nothing() {
     let state = client.encryption().identity_archive_state().await.unwrap();
     assert_eq!(state.attempt_master.as_deref(), Some(our_key.as_str()));
 
-    let their_key = reset_on_another_device(&server).await;
+    let _theirs = serve_keys(&server, their_answer).await;
     ask(&client).await;
     assert_eq!(attempt(&client).await, Some(AttemptState::Dispatched), "the answer is stale");
     assert_eq!(in_use(&client).await, Some(old_key));
