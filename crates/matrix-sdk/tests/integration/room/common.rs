@@ -676,9 +676,23 @@ async fn test_is_direct() {
         .mount()
         .await;
 
+    // Another device marked another room since the last sync: the homeserver
+    // knows, the store does not, and the mark stays.
+    server
+        .mock_get_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f.direct().add_user(User::Carol, TestRoom::V12).into_content())
+        .mock_once()
+        .named("get_direct")
+        .mount()
+        .await;
     server
         .mock_set_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
-        .expect_account_data(f.direct().add_user(User::Bob, TestRoom::Default).into_content())
+        .expect_account_data(
+            f.direct()
+                .add_user(User::Carol, TestRoom::V12)
+                .add_user(User::Bob, TestRoom::Default)
+                .into_content(),
+        )
         .ok()
         .mock_once()
         .named("set_direct")
@@ -702,10 +716,21 @@ async fn test_is_direct() {
     assert!(direct_targets.contains(User::Bob.as_str()));
     assert!(room.is_direct().await.unwrap());
 
-    // Unset the room as direct.
+    // Unset the room as direct. The other room keeps its mark.
+    server
+        .mock_get_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f
+            .direct()
+            .add_user(User::Carol, TestRoom::V12)
+            .add_user(User::Bob, TestRoom::Default)
+            .into_content())
+        .mock_once()
+        .named("get_direct")
+        .mount()
+        .await;
     server
         .mock_set_global_account_data(own_user_id, &GlobalAccountDataEventType::Direct)
-        .expect_account_data(f.direct().into_content())
+        .expect_account_data(f.direct().add_user(User::Carol, TestRoom::V12).into_content())
         .ok()
         .expect(1)
         .named("unset_direct")

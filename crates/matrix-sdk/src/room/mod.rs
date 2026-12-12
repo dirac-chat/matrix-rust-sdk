@@ -2692,10 +2692,16 @@ impl Room {
     pub async fn set_is_direct(&self, is_direct: bool) -> Result<()> {
         let user_id = self.client.user_id().ok_or(Error::AuthenticationRequired)?;
 
+        // As in `Account::mark_as_dm()`: the marks are read from the homeserver,
+        // one update at a time. Those in the store miss what another device, or
+        // our own last update, changed since the last sync, and sending them
+        // would undo that.
+        let _guard = self.client.locks().mark_as_dm_lock.lock().await;
+
         let mut content = self
             .client
             .account()
-            .account_data::<DirectEventContent>()
+            .fetch_account_data_static::<DirectEventContent>()
             .await?
             .map(|c| c.deserialize())
             .transpose()?

@@ -1,0 +1,1 @@
+`Room::set_is_direct()` reads the `m.direct` account data from the homeserver and updates it one call at a time, as `Account::mark_as_dm()` does, so that it no longer undoes a mark the last sync did not bring yet.

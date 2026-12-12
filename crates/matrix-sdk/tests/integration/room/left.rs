@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use matrix_sdk::{linked_chunk::LinkedChunkId, test_utils::mocks::MatrixMockServer};
 use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
 use matrix_sdk_test::{LeftRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
@@ -174,6 +175,14 @@ async fn test_forget_direct_room() {
     assert_eq!(*invited_user_dms, [room_id]);
 
     server.mock_room_forget().ok().named("forget").expect(1).mount().await;
+
+    server
+        .mock_get_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
+        .ok(f.direct().add_user(invited_user_id, room_id).into_content())
+        .named("get_mdirect")
+        .expect(1)
+        .mount()
+        .await;
 
     server
         .mock_set_global_account_data(user_id, &GlobalAccountDataEventType::Direct)
