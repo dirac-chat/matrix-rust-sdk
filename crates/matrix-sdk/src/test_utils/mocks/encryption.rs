@@ -163,6 +163,12 @@ impl MatrixMockServer {
         let alice_span = tracing::info_span!("alice", user_id=%alice_user_id);
         let bob_span = tracing::info_span!("bob", user_id=%bob_user_id);
 
+        // Changed for Dirac: each signs its device in the background. Keys asked
+        // for before that show a device its owner did not sign, which gets no
+        // room history.
+        alice.encryption().wait_for_e2ee_initialization_tasks().await;
+        bob.encryption().wait_for_e2ee_initialization_tasks().await;
+
         // Have Alice track Bob, so she queries his keys later.
         alice.update_tracked_users_for_testing([bob_user_id]).instrument(alice_span.clone()).await;
 
