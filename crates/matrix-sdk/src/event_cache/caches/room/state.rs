@@ -909,7 +909,21 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             && self.state.enabled_thread_support
             && !held_nothing
         {
-            thread_gaps::record(&self.state.weak_room, token).await?;
+            // An own event may have been loaded from the send queue, ahead of
+            // events still unknown: it does not say where the gap starts.
+            let events = &self.state.room_linked_chunk;
+            let held = events
+                .revents()
+                .map(|(_, event)| event)
+                .find(|event| event.sender().is_some_and(|sender| sender != self.state.own_user_id))
+                .or_else(|| events.events().next().map(|(_, event)| event))
+                .and_then(|event| {
+                    Some(thread_gaps::Held {
+                        event_id: event.event_id()?.to_owned(),
+                        ts: event.timestamp()?,
+                    })
+                });
+            thread_gaps::record(&self.state.weak_room, token, held).await?;
         }
         let new_gap = prev_batch_token.clone();
 

@@ -26,6 +26,11 @@ use ruma::{
     serde::Raw,
     user_id,
 };
+use serde_json::json;
+use wiremock::{
+    Mock, ResponseTemplate,
+    matchers::{method, path_regex, query_param},
+};
 
 struct Scene {
     server: MatrixMockServer,
@@ -502,4 +507,119 @@ async fn test_a_reply_the_homeserver_counted_already_counts_once() {
     assert_eq!(summary(&client).await, known(10, "$10"));
     scene.sync(&client, None, vec![scene.reply("$11")]).await;
     assert_eq!(summary(&client).await, known(11, "$11"));
+}
+
+/// The deletions between two points of the room, as the homeserver gives them
+/// when only those are asked for.
+async fn mock_deletions(
+    scene: &Scene,
+    from: &str,
+    to: Option<&str>,
+    deleted: &[&str],
+    end: Option<&str>,
+) {
+    let chunk: Vec<_> = deleted
+        .iter()
+        .map(|target| {
+            scene
+                .f
+                .redaction(&id(target))
+                .event_id(&id(&format!("{target}-redaction")))
+                .into_raw_timeline()
+        })
+        .collect();
+    let mut mock = Mock::given(method("GET"))
+        .and(path_regex(r"/messages$"))
+        .and(query_param("from", from))
+        .and(query_param("dir", "b"))
+        .and(query_param("filter", r#"{"types":["m.room.redaction"]}"#));
+    if let Some(to) = to {
+        mock = mock.and(query_param("to", to));
+    }
+    mock.respond_with(
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "start": from, "end": end, "chunk": chunk })),
+    )
+    .expect(1)
+    .mount(scene.server.server())
+    .await;
+}
+
+async fn mock_context(scene: &Scene, held: &str, end: &str) {
+    Mock::given(method("GET"))
+        .and(path_regex(format!(r"/context/{}$", held.replace('$', "(%24|\\$)"))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "start": "before", "end": end, "events_before": [], "events_after": [],
+            "event": scene.f.text_msg("held").event_id(&id(held)).into_raw_timeline(),
+            "state": [],
+        })))
+        .mount(scene.server.server())
+        .await;
+}
+
+async fn is_deleted(client: &Client, event_id: &str) -> bool {
+    let (thread, _drop_handles) =
+        client.event_cache().unwrap().thread(room_id(), root()).await.unwrap();
+    let (events, _updates) = thread.subscribe().await.unwrap();
+    let event = events
+        .iter()
+        .find(|event| event.event_id() == Some(&id(event_id)))
+        .expect("a deleted reply keeps its place");
+    event.raw().json().get().contains("redacted_because")
+}
+
+#[async_test]
+async fn test_what_a_sync_skipped_the_deletion_of_is_deleted() {
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    scene.sync(&client, None, vec![scene.reply("$1"), scene.reply("$2"), scene.reply("$3")]).await;
+    // Nothing was skipped: nothing is asked.
+    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+
+    // Two gaps before anyone asks: what both hold is read, from the newest
+    // gap back to what was held before the oldest.
+    scene.sync(&client, Some("gap1"), vec![scene.message("$m")]).await;
+    scene.sync(&client, Some("gap2"), vec![scene.message("$n")]).await;
+    // An error leaves it to be asked again, also by the app started again.
+    event_cache.read_skipped_deletions(room_id()).await.unwrap_err();
+    assert!(!is_deleted(&client, "$1").await);
+    drop(client);
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+
+    mock_context(&scene, "$3", "held").await;
+    mock_deletions(&scene, "gap2", Some("held"), &["$2"], Some("more")).await;
+    mock_deletions(&scene, "more", Some("held"), &["$1", "$unknown"], None).await;
+    assert!(event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(is_deleted(&client, "$1").await);
+    assert!(is_deleted(&client, "$2").await);
+    assert!(!is_deleted(&client, "$3").await);
+
+    // Once.
+    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+}
+
+#[async_test]
+async fn test_deletions_are_read_up_to_a_held_event_the_homeserver_does_not_give() {
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    // Far later than the older deletions below.
+    let held = scene.f.text_msg("held").event_id(event_id!("$held")).server_ts(1_000_000_000);
+    scene.sync(&client, None, vec![scene.reply("$1"), held.into_raw_sync()]).await;
+    scene.sync(&client, Some("gap"), vec![scene.message("$m")]).await;
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"/context/"))
+        .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+            "errcode": "M_NOT_FOUND", "error": "Not found",
+        })))
+        .mount(scene.server.server())
+        .await;
+    // Deletions from long before the gap: no further page is asked for.
+    mock_deletions(&scene, "gap", None, &["$1"], Some("older")).await;
+    assert!(event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(is_deleted(&client, "$1").await);
+    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
 }

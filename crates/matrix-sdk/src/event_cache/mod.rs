@@ -59,6 +59,8 @@ use tokio::sync::{
 };
 use tracing::{debug, info, instrument, trace};
 
+#[cfg(feature = "e2e-encryption")]
+use crate::room::MessagesOptions;
 use crate::{
     Client,
     client::{ClientInner, WeakClient},
@@ -66,6 +68,8 @@ use crate::{
     paginators::PaginatorError,
     room::{ListThreadsOptions, WeakRoom},
 };
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::serde_helpers::extract_redaction_target;
 
 pub(crate) mod back_pagination_queue;
 mod bundles;
@@ -648,6 +652,13 @@ impl EventCache {
         self.thread_info(room_id, thread_id).await
     }
 
+    /// Changed for Dirac: which gap a sync left last in the room, by its token:
+    /// another one says that a sync skipped part of the room since.
+    pub async fn last_gap(&self, room_id: &RoomId) -> Result<Option<String>> {
+        let weak_room = WeakRoom::new(self.inner.client.clone(), room_id.to_owned());
+        Ok(thread_gaps::load(&weak_room).await?.token)
+    }
+
     /// Changed for Dirac: asks the homeserver how many replies the threads of
     /// a room have, and the latest of each, if a sync skipped a part of the
     /// room since they were last asked for: replies may be among what it
@@ -721,8 +732,87 @@ impl EventCache {
             }
         }
 
+        let (room_cache, _drop_handles) = self.room(room_id).await?;
+        let _state = room_cache.state().write().await?;
         thread_gaps::record_counted(&weak_room, &token).await?;
         Ok(true)
+    }
+
+    /// Changed for Dirac: if a sync skipped a part of the room, reads what was
+    /// deleted there from the homeserver, and applies it to the events held
+    /// before ([`Self::apply_known_redactions`]). Nothing else tells of it
+    /// until the room's own gap is filled whole: a thread's relations do not
+    /// hold deletions, and a deleted reply would stay readable.
+    ///
+    /// Returns whether it read any. After an error it reads them again.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn read_skipped_deletions(&self, room_id: &RoomId) -> Result<bool> {
+        const PAGE: u32 = 100;
+        const MAX_PAGES: usize = 100;
+        /// How far the clocks of two homeservers may be apart, in ms.
+        const CLOCKS: u64 = 60 * 60 * 1000;
+
+        let client = self.inner.client()?;
+        let Some(room) = client.get_room(room_id) else { return Ok(false) };
+        let weak_room = WeakRoom::new(self.inner.client.clone(), room_id.to_owned());
+        let pagination_error = |error| EventCacheError::PaginationError(Arc::new(error));
+        let mut read = false;
+        loop {
+            let gap = thread_gaps::load(&weak_room).await?;
+            let (Some(token), Some(held)) = (gap.token, gap.deletions_after) else {
+                return Ok(read);
+            };
+
+            // Where the events held before end. A homeserver that does not say
+            // it has the time of the events tell.
+            let until =
+                match room.event_with_context(&held.event_id, false, 0u32.into(), None).await {
+                    Ok(context) => context.next_batch_token,
+                    Err(error) if error.as_client_api_error().is_some() => {
+                        debug!(event_id = %held.event_id, %error, "no context of a held event");
+                        None
+                    }
+                    Err(error) => return Err(pagination_error(error)),
+                };
+            let mut from = Some(token.clone());
+            for _ in 0..MAX_PAGES {
+                let Some(asked) = from.take() else { break };
+                let mut options = MessagesOptions::backward();
+                options.from = Some(asked.clone());
+                options.to = until.clone();
+                options.limit = PAGE.into();
+                options.filter.types = Some(vec!["m.room.redaction".to_owned()]);
+                let page = room.messages(options).await.map_err(pagination_error)?;
+
+                let rules = room.redaction_rules();
+                let deleted: Vec<_> = page
+                    .chunk
+                    .iter()
+                    .filter_map(|event| extract_redaction_target(event.raw(), &rules))
+                    .collect();
+                self.apply_known_redactions(room_id, &deleted).await?;
+                read = true;
+
+                let before_held = !page.chunk.is_empty()
+                    && page.chunk.iter().all(|event| {
+                        event.timestamp().is_some_and(|ts| {
+                            u64::from(ts.get()) + CLOCKS < u64::from(held.ts.get())
+                        })
+                    });
+                if page.end.as_ref() == Some(&asked) {
+                    break;
+                }
+                if !before_held {
+                    from = page.end;
+                }
+            }
+
+            let (room_cache, _drop_handles) = self.room(room_id).await?;
+            let _state = room_cache.state().write().await?;
+            if thread_gaps::record_deletions_read(&weak_room, &token).await? {
+                return Ok(read);
+            }
+        }
     }
 
     /// Takes in a thread's root as the homeserver gave it just now. Returns
