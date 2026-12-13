@@ -45,6 +45,7 @@ mod deleted_media;
 // Changed for Dirac: rooms and threads held while shown.
 mod held;
 mod read_receipts;
+mod thread_gaps;
 mod threads;
 
 macro_rules! assert_event_id {

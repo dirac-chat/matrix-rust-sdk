@@ -41,9 +41,11 @@ use std::{
 
 use matrix_sdk_base::{
     cross_process_lock::{CrossProcessLockError, MappedCrossProcessLockState},
+    deserialized_responses::ThreadSummary,
     event_cache::{
+        Event,
         store::{EventCacheStoreError, EventCacheStoreLock},
-        thread::ThreadInfo,
+        thread::{CountedReplies, ThreadInfo},
     },
     linked_chunk::lazy_loader::LazyLoaderError,
     sync::RoomUpdates,
@@ -55,13 +57,14 @@ use tokio::sync::{
     broadcast::{Receiver, Sender, channel},
     mpsc,
 };
-use tracing::{info, instrument, trace};
+use tracing::{debug, info, instrument, trace};
 
 use crate::{
     Client,
     client::{ClientInner, WeakClient},
     event_cache::caches::room::LinkedChunkUpdateSender,
     paginators::PaginatorError,
+    room::{ListThreadsOptions, WeakRoom},
 };
 
 pub(crate) mod back_pagination_queue;
@@ -76,6 +79,7 @@ mod redecryptor;
 mod search_backfill;
 mod states;
 mod tasks;
+mod thread_gaps;
 
 #[cfg(feature = "e2e-encryption")]
 pub use redecryptor::{DecryptionRetryRequest, RedecryptorReport};
@@ -197,6 +201,10 @@ pub enum EventCacheError {
     /// Dirac: the redaction targets of decrypted events could not be kept.
     #[error("the redaction targets could not be kept: {0}")]
     RedactionTargets(Arc<matrix_sdk_base::StoreError>),
+
+    /// Dirac: the record of a room's last gap could not be read or kept.
+    #[error("the record of the room's last gap could not be read or kept: {0}")]
+    RoomGaps(Arc<matrix_sdk_base::StoreError>),
 }
 
 /// A result using the [`EventCacheError`].
@@ -603,32 +611,148 @@ impl EventCache {
     }
 
     /// Changed for Dirac: keeps the summary a thread's root was given with
-    /// (bundled by the homeserver) as what is known of the thread, unless
-    /// something is known of it already, so that the thread's summary does
-    /// not depend on which copy of the root is loaded.
+    /// (bundled by the homeserver) as what is known of the thread, unless its
+    /// replies were counted already, so that the thread's summary does not
+    /// depend on which copy of the root is loaded.
+    ///
+    /// Returns what is known of the thread then: a thread only heard of by its
+    /// last replies is more than them.
     pub async fn remember_bundled_thread(
         &self,
         room_id: &RoomId,
         thread_id: &EventId,
-        summary: &matrix_sdk_base::deserialized_responses::ThreadSummary,
-    ) -> Result<()> {
-        let Some(client) = self.inner.client.get() else {
-            return Ok(());
-        };
-        let store = match client.event_cache_store().lock().await? {
-            MappedCrossProcessLockState::Clean(store)
-            | MappedCrossProcessLockState::Dirty(store) => store,
-        };
-        if store.load_thread_info(room_id, thread_id, false).await?.is_some() {
-            return Ok(());
+        summary: &ThreadSummary,
+    ) -> Result<Option<ThreadInfo>> {
+        let known = self.thread_info(room_id, thread_id).await?;
+        if known.as_ref().is_some_and(|info| info.counted.is_some()) {
+            return Ok(known);
         }
-        let info = ThreadInfo {
-            number_of_replies: summary.num_replies,
-            latest_event: summary.latest_reply.clone(),
-            ..Default::default()
-        };
-        store.update_thread_info(room_id, thread_id, &info).await?;
-        Ok(())
+        if known.is_none() {
+            let info = ThreadInfo {
+                number_of_replies: summary.num_replies,
+                latest_event: summary.latest_reply.clone(),
+                counted: Some(CountedReplies {
+                    replies: summary.num_replies,
+                    latest: summary.latest_reply.clone(),
+                }),
+                ..Default::default()
+            };
+            let (room, _drop_handles) = self.room(room_id).await?;
+            if room.keep_new_thread_info(thread_id, &info).await? {
+                return Ok(Some(info));
+            }
+            // The thread was loaded meanwhile.
+        }
+        let (thread, _drop_handles) = self.thread(room_id, thread_id).await?;
+        thread.take_bundled_summary(summary).await?;
+        self.thread_info(room_id, thread_id).await
+    }
+
+    /// Changed for Dirac: asks the homeserver how many replies the threads of
+    /// a room have, and the latest of each, if a sync skipped a part of the
+    /// room since they were last asked for: replies may be among what it
+    /// skipped, of threads whose summary is shown and whose events are not
+    /// read. The summaries that changed are told as after a sync.
+    ///
+    /// The threads are those the homeserver lists first, until it lists some
+    /// that did not change, and those whose root is loaded in the room.
+    ///
+    /// Returns whether it asked. After an error it asks again.
+    pub async fn refresh_thread_summaries(&self, room_id: &RoomId) -> Result<bool> {
+        const PAGE: u32 = 50;
+        const MAX_PAGES: usize = 4;
+        const MAX_ROOTS: usize = 20;
+
+        let client = self.inner.client()?;
+        let Some(room) = client.get_room(room_id) else { return Ok(false) };
+        let weak_room = WeakRoom::new(self.inner.client.clone(), room_id.to_owned());
+        let gap = thread_gaps::load(&weak_room).await?;
+        let Some(token) = gap.token else { return Ok(false) };
+        if gap.counted.as_ref() == Some(&token) {
+            return Ok(false);
+        }
+        let pagination_error = |error| EventCacheError::PaginationError(Arc::new(error));
+
+        // The newest first.
+        let mut shown = Vec::new();
+        for event in self.room(room_id).await?.0.events().await?.iter().rev() {
+            if let Some(event_id) = event.event_id()
+                && self
+                    .thread_info(room_id, event_id)
+                    .await?
+                    .is_some_and(|info| info.number_of_replies > 0)
+            {
+                shown.push(event_id.to_owned());
+            }
+        }
+
+        let mut from = None;
+        for _ in 0..MAX_PAGES {
+            let page = room
+                .list_threads(ListThreadsOptions {
+                    from: from.take(),
+                    limit: Some(PAGE.into()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(pagination_error)?;
+            let mut changed = false;
+            for root in &page.chunk {
+                let Some(root_id) = root.event_id() else { continue };
+                shown.retain(|shown| shown != root_id);
+                changed |= self.take_fresh_root(room_id, root_id, root).await?;
+            }
+            from = page.prev_batch_token;
+            if !changed || from.is_none() {
+                break;
+            }
+        }
+
+        for root_id in shown.iter().take(MAX_ROOTS) {
+            match room.event(root_id, None).await {
+                Ok(root) => {
+                    self.take_fresh_root(room_id, root_id, &root).await?;
+                }
+                // The homeserver does not give this one.
+                Err(error) if error.as_client_api_error().is_some() => {
+                    debug!(%root_id, %error, "a thread's root could not be asked for");
+                }
+                Err(error) => return Err(pagination_error(error)),
+            }
+        }
+
+        thread_gaps::record_counted(&weak_room, &token).await?;
+        Ok(true)
+    }
+
+    /// Takes in a thread's root as the homeserver gave it just now. Returns
+    /// whether it told anything new of the thread.
+    async fn take_fresh_root(
+        &self,
+        room_id: &RoomId,
+        root_id: &EventId,
+        root: &Event,
+    ) -> Result<bool> {
+        let Some(told) = root.thread_summary() else { return Ok(false) };
+        match self.thread_info(room_id, root_id).await? {
+            Some(known) => {
+                if known.number_of_replies == told.num_replies
+                    && known.latest_event == told.latest_reply
+                {
+                    return Ok(false);
+                }
+            }
+            // A thread never heard of matters once its root is loaded; one
+            // loaded later brings its summary.
+            None => {
+                if self.room(room_id).await?.0.find_event(root_id).await?.is_none() {
+                    return Ok(false);
+                }
+            }
+        }
+        let (thread, _drop_handles) = self.thread(room_id, root_id).await?;
+        thread.take_fresh_root(root).await?;
+        Ok(true)
     }
 
     /// Changed for Dirac: applies deletions of these events of `room_id`

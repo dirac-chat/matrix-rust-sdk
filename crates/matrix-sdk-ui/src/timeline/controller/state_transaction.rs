@@ -835,9 +835,22 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             // Read the thread summary data from the `ThreadInfo` if it exists
             // in the Event Cache, because they are the most
             // up-to-date.
-            if let Ok(Some(thread_info)) =
-                self.meta.event_cache.thread_info(self.focus.room_id(), event_id).await
-            {
+            //
+            // Changed for Dirac: the summary the event carries is kept as what
+            // is known of the thread, unless its replies were counted already,
+            // so that the copy of the event stored without it (from before its
+            // thread had replies) still shows the thread once loaded again, and
+            // a thread known only by its last replies shows all of them.
+            let bundled = event.thread_summary().filter(|summary| summary.num_replies > 0);
+            let room_id = self.focus.room_id();
+            let event_cache = &self.meta.event_cache;
+            let thread_info = match &bundled {
+                Some(summary) => {
+                    event_cache.remember_bundled_thread(room_id, event_id, summary).await
+                }
+                None => event_cache.thread_info(room_id, event_id).await,
+            };
+            if let Ok(Some(thread_info)) = thread_info {
                 Some(SdkThreadSummary {
                     latest_reply: thread_info.latest_event.clone(),
                     num_replies: thread_info.number_of_replies,
@@ -847,22 +860,8 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             // Theoretically, the Event Cache **MUST HAVE** populated the `ThreadInfo`, but, in case
             // something bad happened, let's fallback to the `ThreadSummary` from the
             // `TimelineEvent`. It can be outdated but it's better than nothing.
-            //
-            // Changed for Dirac: and it is kept as what is known of the thread,
-            // so that the copy of the event stored without it (from before its
-            // thread had replies) still shows the thread once loaded again.
             else {
-                let summary = event.thread_summary();
-                if let Some(summary) = &summary
-                    && summary.num_replies > 0
-                {
-                    let _ = self
-                        .meta
-                        .event_cache
-                        .remember_bundled_thread(self.focus.room_id(), event_id, summary)
-                        .await;
-                }
-                summary
+                event.thread_summary()
             }
         } else {
             None

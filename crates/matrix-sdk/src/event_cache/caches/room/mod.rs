@@ -22,7 +22,7 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
     deserialized_responses::{AmbiguityChange, ThreadSummary},
-    event_cache::Event,
+    event_cache::{Event, thread::ThreadInfo},
     sync::Timeline,
 };
 use ruma::{
@@ -41,14 +41,13 @@ pub use self::{
         RoomEventCacheLinkedChunkUpdate, RoomEventCacheUpdate, RoomEventCacheUpdateSender,
     },
 };
-use super::event_linked_chunk::InnerGap;
 use super::{
     super::{
         EventsOrigin, Result,
         states::{CacheStateLock, StateLockWriteGuard, selectors::RoomStateSelector},
     },
     TimelineVectorDiffs,
-    event_linked_chunk::sort_positions_descending,
+    event_linked_chunk::{InnerGap, sort_positions_descending},
     pagination::SharedPaginationStatus,
     read_receipts::MaybeReceiptEventContent,
     subscriber::{AutoShrinkMessage, EventCacheHold, Subscriber},
@@ -400,6 +399,8 @@ impl RoomEventCache {
     }
 
     /// Handle an update from a joined room.
+    ///
+    /// Changed for Dirac: returns the token of the gap the sync left, if any.
     #[instrument(skip_all, fields(room_id = %self.room_id()))]
     pub(super) async fn handle_joined_room_update(
         &self,
@@ -408,27 +409,45 @@ impl RoomEventCache {
         account_data: Vec<Raw<AnyRoomAccountDataEvent>>,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
-    ) -> Result<()> {
-        self.inner
+    ) -> Result<Option<String>> {
+        let new_gap = self
+            .inner
             .handle_timeline(timeline, read_receipts, ambiguity_changes, avatar_changes)
             .await?;
         self.inner.handle_account_data(account_data);
 
-        Ok(())
+        Ok(new_gap)
     }
 
     /// Handle an update from a left room.
+    ///
+    /// Changed for Dirac: returns the token of the gap the sync left, if any.
     #[instrument(skip_all, fields(room_id = %self.room_id()))]
     pub(super) async fn handle_left_room_update(
         &self,
         timeline: Timeline,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         self.inner
             .handle_timeline(timeline, MaybeReceiptEventContent::none(), ambiguity_changes, None)
-            .await?;
+            .await
+    }
 
-        Ok(())
+    /// Changed for Dirac: stores what is known of a thread nothing is stored
+    /// of, with the caches locked: a thread being loaded stores its own.
+    /// Returns whether it did.
+    pub(in super::super) async fn keep_new_thread_info(
+        &self,
+        thread_id: &EventId,
+        info: &ThreadInfo,
+    ) -> Result<bool> {
+        let state = self.inner.state.write().await?;
+        let room_id = self.room_id();
+        if state.store.load_thread_info(room_id, thread_id, false).await?.is_some() {
+            return Ok(false);
+        }
+        state.store.update_thread_info(room_id, thread_id, info).await?;
+        Ok(true)
     }
 
     pub(in super::super) fn update_thread_summary(
@@ -551,7 +570,7 @@ impl RoomEventCacheInner {
         read_receipts: MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         self.handle_timeline_inner(
             self.state.write().await?,
             timeline,
@@ -575,15 +594,14 @@ impl RoomEventCacheInner {
         if state.room_linked_chunk().events().next().is_some()
             && !state.would_overwrite_redaction(&event).await?
         {
-            return self
-                .handle_timeline_inner(
-                    state,
-                    Timeline { limited: false, prev_batch: None, events: vec![event] },
-                    MaybeReceiptEventContent::none(),
-                    BTreeMap::new(),
-                    None,
-                )
-                .await;
+            self.handle_timeline_inner(
+                state,
+                Timeline { limited: false, prev_batch: None, events: vec![event] },
+                MaybeReceiptEventContent::none(),
+                BTreeMap::new(),
+                None,
+            )
+            .await?;
         }
 
         Ok(())
@@ -596,14 +614,14 @@ impl RoomEventCacheInner {
         read_receipts: MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
         avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         if timeline.events.is_empty()
             && timeline.prev_batch.is_none()
             && read_receipts.is_none()
             && ambiguity_changes.is_empty()
             && avatar_changes.as_ref().is_none_or(|avatars| avatars.is_empty())
         {
-            return Ok(());
+            return Ok(None);
         }
 
         trace!("adding new events");
@@ -612,12 +630,11 @@ impl RoomEventCacheInner {
         // a held room with a gap after its newest event, which no diff tells.
         let only_skipped = timeline.events.is_empty() && state.is_held();
 
-        let (stored_prev_batch_token, timeline_event_diffs) =
-            state.handle_sync(timeline, &read_receipts).await?;
+        let (new_gap, timeline_event_diffs) = state.handle_sync(timeline, &read_receipts).await?;
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
-        if stored_prev_batch_token {
+        if new_gap.is_some() {
             self.pagination_batch_token_notifier.notify_one();
         }
 
@@ -631,7 +648,7 @@ impl RoomEventCacheInner {
         //
         // Changed for Dirac: sent without diffs when only a gap is new, for the
         // holder to fill it.
-        if !timeline_event_diffs.is_empty() || (only_skipped && stored_prev_batch_token) {
+        if !timeline_event_diffs.is_empty() || (only_skipped && new_gap.is_some()) {
             state.update_sender.send(
                 RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
                     diffs: timeline_event_diffs,
@@ -648,7 +665,7 @@ impl RoomEventCacheInner {
             );
         }
 
-        Ok(())
+        Ok(new_gap)
     }
 }
 
@@ -2896,6 +2913,7 @@ mod timed_tests {
                 Default::default(),
             )
             .await
+            .map(|_| ())
     }
 
     #[async_test]

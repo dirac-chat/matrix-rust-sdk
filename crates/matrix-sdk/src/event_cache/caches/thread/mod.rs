@@ -35,7 +35,7 @@ use ruma::{
 use tokio::sync::{Notify, broadcast::Sender, mpsc};
 use tracing::{instrument, trace};
 
-pub(in super::super) use self::state::ThreadEventCacheState;
+pub(in super::super) use self::state::{SummaryChange, ThreadEventCacheState};
 pub(super) use self::updates::ThreadEventCacheUpdateSender;
 pub use self::{pagination::ThreadPagination, updates::ThreadEventCacheUpdate};
 #[cfg(feature = "e2e-encryption")]
@@ -46,8 +46,9 @@ use super::{
         states::{CacheStateLock, StateLock, selectors::ThreadStateSelector},
     },
     EventsOrigin, TimelineVectorDiffs,
+    event_linked_chunk::InnerGap,
     read_receipts::MaybeReceiptEventContent,
-    room::RoomEventCacheGenericUpdate,
+    room::{RoomEventCacheGenericUpdate, RoomEventCacheUpdate, RoomEventCacheUpdateSender},
     subscriber::{AutoShrinkMessage, EventCacheHold, Subscriber},
 };
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
@@ -85,6 +86,25 @@ struct ThreadEventCacheInner {
 
     /// Update sender for this thread.
     update_sender: ThreadEventCacheUpdateSender,
+
+    /// Changed for Dirac: the update sender of the room, whose timeline shows
+    /// the summary of the thread.
+    room_update_sender: RoomEventCacheUpdateSender,
+}
+
+impl ThreadEventCacheInner {
+    /// Changed for Dirac: tells the observers of the thread and of the room of
+    /// its new summary.
+    fn tell_of_summary(&self, summary: ThreadSummary) {
+        self.update_sender.send(ThreadEventCacheUpdate::UpdateSummary(summary.clone()), None);
+        self.room_update_sender.send(
+            RoomEventCacheUpdate::UpdateThreadSummary {
+                thread_root: self.thread_id.clone(),
+                thread_summary: summary,
+            },
+            Some(RoomEventCacheGenericUpdate { room_id: self.room_id.clone() }),
+        );
+    }
 }
 
 impl fmt::Debug for ThreadEventCache {
@@ -106,6 +126,7 @@ impl ThreadEventCache {
         auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
         generic_update_sender: Sender<RoomEventCacheGenericUpdate>,
         linked_chunk_update_sender: LinkedChunkUpdateSender,
+        room_update_sender: RoomEventCacheUpdateSender,
     ) -> Result<Self> {
         let update_sender = ThreadEventCacheUpdateSender::new(generic_update_sender.clone());
 
@@ -147,6 +168,7 @@ impl ThreadEventCache {
                 pagination_batch_token_notifier: Notify::new(),
                 auto_shrink_sender,
                 update_sender,
+                room_update_sender,
             }),
         };
 
@@ -270,6 +292,74 @@ impl ThreadEventCache {
         Ok(())
     }
 
+    /// Changed for Dirac: the gaps after loaded events of the thread, oldest
+    /// first, as of the last update sent: what syncs skipped of the room may
+    /// hold replies of the thread. See `RoomEventCache::inner_gaps`.
+    pub async fn inner_gaps(&self) -> Result<Vec<InnerGap>> {
+        Ok(self.inner.state.read().await?.thread_linked_chunk().inner_gaps())
+    }
+
+    /// Changed for Dirac: a sync skipped a part of the room, the gap `token`.
+    /// Returns whether the thread has it after its events, for
+    /// [`Self::tell_of_gap`].
+    pub(super) async fn take_in_room_gap(&self, token: &str) -> Result<bool> {
+        let mut state = self.inner.state.write().await?;
+        let store = state.store.clone();
+        let has_new_gap = state.state.take_in_room_gap(token, &store).await?;
+        if has_new_gap {
+            self.inner.pagination_batch_token_notifier.notify_one();
+        }
+        Ok(has_new_gap)
+    }
+
+    /// Changed for Dirac: no diff tells of a gap: an update is sent without
+    /// any, for the holder to fill it.
+    pub(super) async fn tell_of_gap(&self) -> Result<()> {
+        let mut state = self.inner.state.write().await?;
+        let diffs = state.thread_linked_chunk_mut().updates_as_vector_diffs();
+        state.update_sender.send(
+            ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                diffs,
+                origin: EventsOrigin::Sync,
+            }),
+            None,
+        );
+        Ok(())
+    }
+
+    /// Changed for Dirac: takes in `root`, the thread's root as the homeserver
+    /// gave it just now, with the count of its replies and the latest of them.
+    pub(in super::super) async fn take_fresh_root(&self, root: &Event) -> Result<()> {
+        let Some(told) = root.thread_summary() else { return Ok(()) };
+        let mut state = self.inner.state.write().await?;
+        // It keeps the latest reply bundled with it, unless it was deleted.
+        state.post_process_upserted_events(std::iter::once(root), None).await?;
+        let diffs = state.thread_linked_chunk_mut().updates_as_vector_diffs();
+        if !diffs.is_empty() {
+            state.update_sender.send(
+                ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+                    diffs,
+                    origin: EventsOrigin::Cache,
+                }),
+                None,
+            );
+        }
+        if let Some(summary) = state.take_count(&told, true).await? {
+            self.inner.tell_of_summary(summary);
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: takes in the summary a copy of the root carries, see
+    /// `EventCache::remember_bundled_thread`.
+    pub(in super::super) async fn take_bundled_summary(&self, told: &ThreadSummary) -> Result<()> {
+        let mut state = self.inner.state.write().await?;
+        if let Some(summary) = state.take_count(told, false).await? {
+            self.inner.tell_of_summary(summary);
+        }
+        Ok(())
+    }
+
     /// Return a [`ThreadPagination`] useful for running back-pagination queries
     /// in this thread.
     pub fn pagination(&self) -> ThreadPagination {
@@ -287,18 +377,24 @@ impl ThreadEventCache {
     }
 
     /// Handle an update from a joined room.
+    ///
+    /// Changed for Dirac: returns the replies new to the thread, as
+    /// [`Self::handle_left_room_update`] does.
     #[instrument(skip_all, fields(room_id = %self.inner.room_id, thread_root = %self.inner.thread_id))]
     pub(super) async fn handle_joined_room_update(
         &self,
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
-    ) -> Result<()> {
+    ) -> Result<Vec<OwnedEventId>> {
         self.handle_timeline(timeline, read_receipts).await
     }
 
     /// Handle an update from a left room.
     #[instrument(skip_all, fields(room_id = %self.inner.room_id, thread_root = %self.inner.thread_id))]
-    pub(super) async fn handle_left_room_update(&self, timeline: Timeline) -> Result<()> {
+    pub(super) async fn handle_left_room_update(
+        &self,
+        timeline: Timeline,
+    ) -> Result<Vec<OwnedEventId>> {
         self.handle_timeline(timeline, MaybeReceiptEventContent::none()).await
     }
 
@@ -308,16 +404,16 @@ impl ThreadEventCache {
         &self,
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
-    ) -> Result<()> {
+    ) -> Result<Vec<OwnedEventId>> {
         if timeline.events.is_empty() && timeline.prev_batch.is_none() && read_receipts.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         trace!("adding new events");
 
         let mut state = self.inner.state.write().await?;
 
-        let (stored_prev_batch_token, timeline_event_diffs) =
+        let (stored_prev_batch_token, timeline_event_diffs, new_replies) =
             state.handle_sync(timeline, &read_receipts).await?;
 
         // Now that all events have been added, we can trigger the
@@ -338,14 +434,17 @@ impl ThreadEventCache {
             );
         }
 
-        Ok(())
+        Ok(new_replies)
     }
 
     /// Update the [`ThreadSummary`] for this thread, and return a copy of it.
-    pub(in super::super) async fn update_thread_summary(&self) -> Result<ThreadSummary> {
+    pub(in super::super) async fn update_thread_summary(
+        &self,
+        change: SummaryChange,
+    ) -> Result<ThreadSummary> {
         let mut state = self.inner.state.write().await?;
 
-        let thread_summary = state.update_thread_summary().await?;
+        let thread_summary = state.update_thread_summary(change).await?;
 
         state
             .update_sender

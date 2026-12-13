@@ -57,6 +57,7 @@ use super::{
                 would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
+            thread_gaps,
         },
         EventLocation,
         event_linked_chunk::EventLinkedChunk,
@@ -812,7 +813,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         mut timeline: Timeline,
         read_receipt_event: &MaybeReceiptEventContent,
-    ) -> Result<(bool, Vec<VectorDiff<Event>>), EventCacheError> {
+    ) -> Result<(Option<String>, Vec<VectorDiff<Event>>), EventCacheError> {
         let mut prev_batch_token = timeline.prev_batch.take();
 
         // Nothing before this sync, neither in memory nor in the store: then
@@ -896,10 +897,21 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             // Post-process the ephemeral events.
             self.post_process_upserted_events(empty(), read_receipt_event.as_ref()).await?;
 
-            return Ok((false, Vec::new()));
+            return Ok((None, Vec::new()));
         }
 
         let has_new_gap = prev_batch_token.is_some();
+
+        // Changed for Dirac: the threads that are not loaded learn of the gap
+        // by this record, kept before the gap is stored. A room that held
+        // nothing has no thread that could miss anything.
+        if let Some(token) = &prev_batch_token
+            && self.state.enabled_thread_support
+            && !held_nothing
+        {
+            thread_gaps::record(&self.state.weak_room, token).await?;
+        }
+        let new_gap = prev_batch_token.clone();
 
         // If we've never waited for an initial previous-batch token, and we've
         // now inserted a gap, no need to wait for a previous-batch token later.
@@ -961,7 +973,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         let timeline_event_diffs = self.room_linked_chunk.updates_as_vector_diffs();
 
-        Ok((has_new_gap, timeline_event_diffs))
+        Ok((new_gap, timeline_event_diffs))
     }
 
     // --------------------------------------------

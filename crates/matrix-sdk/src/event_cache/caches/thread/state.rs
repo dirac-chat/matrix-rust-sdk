@@ -20,7 +20,11 @@ use eyeball_im::VectorDiff;
 use matrix_sdk_base::{
     apply_redaction, check_validity_of_replacement_events,
     deserialized_responses::ThreadSummary,
-    event_cache::{Event, Gap, store::EventCacheStoreLockGuard, thread::ThreadInfo},
+    event_cache::{
+        Event, Gap,
+        store::EventCacheStoreLockGuard,
+        thread::{CountedReplies, ThreadInfo},
+    },
     linked_chunk::{
         ChunkContent, ChunkIdentifierGenerator, LinkedChunkId, OwnedLinkedChunkId, Position,
         Update, lazy_loader,
@@ -48,10 +52,12 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             media::{forget_media_in, forget_media_of_redacted},
             persistence::{
-                find_event, find_event_with_relations, load_linked_chunk_metadata,
-                record_deleted_without_copy, send_updates_to_store, would_overwrite_redaction,
+                cached_event_is_deleted, find_event, find_event_with_relations,
+                load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
+                would_overwrite_redaction,
             },
             states::{ReloadPreprocessing, StateLockReadGuard, StateLockWriteGuard},
+            thread_gaps,
         },
         EventLocation,
         event_linked_chunk::{EventLinkedChunk, sort_positions_descending},
@@ -65,6 +71,16 @@ use super::{
 #[cfg(feature = "e2e-encryption")]
 use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
+
+/// Changed for Dirac: what changed in a thread since its replies were last
+/// counted, see [`StateLockWriteGuard::update_thread_summary`].
+#[derive(Debug, Default)]
+pub struct SummaryChange {
+    /// The replies a sync brought that the thread did not hold, oldest first.
+    pub new_replies: Vec<OwnedEventId>,
+    /// How many of its replies were deleted.
+    pub deleted_replies: u32,
+}
 
 pub struct ThreadEventCacheState {
     /// The room owning this thread.
@@ -144,10 +160,18 @@ impl ThreadEventCacheState {
         //
         // It will register the thread in the list of threads. It does nothing
         // regarding events or linked chunks.
-        let thread_info = store_guard
+        let mut thread_info = store_guard
             .load_thread_info(&room_id, &thread_id, true)
             .await?
             .expect("The default `ThreadInfo` has been created, it cannot be `None`");
+
+        // Changed for Dirac: events stored before the thread kept the gaps of
+        // its room may miss some without a trace: they are read again.
+        if !thread_info.follows_gaps {
+            store_guard.handle_linked_chunk_updates(linked_chunk_id, vec![Update::Clear]).await?;
+            thread_info.follows_gaps = true;
+            store_guard.update_thread_info(&room_id, &thread_id, &thread_info).await?;
+        }
 
         // Load the full linked chunk's metadata, so as to feed the order
         // tracker.
@@ -196,7 +220,7 @@ impl ThreadEventCacheState {
             }
         };
 
-        Ok(ThreadEventCacheState {
+        let mut state = ThreadEventCacheState {
             room_id,
             thread_id,
             weak_room,
@@ -212,7 +236,84 @@ impl ThreadEventCacheState {
             waited_for_initial_prev_token: false,
             subscribers_handle: SubscribersHandle::default(),
             holds_handle: SubscribersHandle::default(),
-        })
+        };
+
+        // Changed for Dirac: what syncs skipped of the room while the thread
+        // was not loaded.
+        if let Some(token) = thread_gaps::load(&state.weak_room).await?.token {
+            state.take_in_room_gap(&token, &store_guard).await?;
+        }
+        state.load_before_last_gap(&store_guard).await;
+        // Nobody observes the thread yet.
+        let _ = state.thread_linked_chunk.updates_as_vector_diffs();
+
+        Ok(state)
+    }
+
+    /// Changed for Dirac: takes in that a sync skipped a part of the room, the
+    /// gap `token`: what it skipped of the thread is missing after the events
+    /// held so far. A thread that holds no event misses nothing: it is read
+    /// from its end.
+    ///
+    /// Returns whether the thread has a new gap.
+    pub async fn take_in_room_gap(
+        &mut self,
+        token: &str,
+        store: &EventCacheStoreLockGuard,
+    ) -> Result<bool> {
+        if self.thread_info.read().await.room_gap.as_deref() == Some(token) {
+            return Ok(false);
+        }
+
+        let has_new_gap = self.thread_linked_chunk.chunks().any(|chunk| {
+            matches!(chunk.content(), ChunkContent::Items(events) if !events.is_empty())
+                || chunk.lazy_previous().is_some()
+        });
+        if has_new_gap {
+            self.thread_linked_chunk.push_gap(Gap { token: token.to_owned() });
+            // Nothing is known between this gap and one before it.
+            self.thread_linked_chunk.remove_gaps_followed_by_a_gap();
+            self.propagate_changes(store).await?;
+        }
+
+        // After the gap is stored: a gap taken in twice costs a request, one
+        // forgotten would cost the replies.
+        let mut thread_info = self.thread_info.write().await;
+        ObservableWriteGuard::update(&mut thread_info, |info| {
+            info.room_gap = Some(token.to_owned());
+        });
+        store.update_thread_info(&self.room_id, &self.thread_id, &thread_info).await?;
+
+        Ok(has_new_gap)
+    }
+
+    /// Changed for Dirac: loads the events before a gap after the newest
+    /// stored event, when none is loaded, so that the thread shows what it
+    /// holds.
+    async fn load_before_last_gap(&mut self, store: &EventCacheStoreLockGuard) {
+        while self.thread_linked_chunk.last_chunk_as_gap().is_some()
+            && self.thread_linked_chunk.events().next().is_none()
+        {
+            let linked_chunk_id = LinkedChunkId::Thread(&self.room_id, &self.thread_id);
+            let first = self.thread_linked_chunk.first_chunk().identifier();
+            match store.load_previous_chunk(linked_chunk_id, first).await {
+                Ok(Some(previous)) => {
+                    if let Err(error) = self.thread_linked_chunk.insert_new_chunk_as_first(previous)
+                    {
+                        error!(%error, "a thread's stored chunk does not fit before its last gap");
+                        return;
+                    }
+                    // It comes from the store.
+                    let _ = self.thread_linked_chunk.store_updates().take();
+                }
+                Ok(None) => return,
+                // A pagination tries again, and tells of the error.
+                Err(error) => {
+                    error!(%error, "could not load the chunk before a thread's last gap");
+                    return;
+                }
+            }
+        }
     }
 
     /// If storage is enabled, unload all the chunks, then reloads only the last
@@ -288,6 +389,8 @@ impl ThreadEventCacheState {
 
             return Ok(());
         }
+
+        self.load_before_last_gap(store).await;
 
         Ok(())
     }
@@ -397,6 +500,9 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 // the start of the timeline, since we don't know about that
                 // anymore.
                 *self.waited_for_initial_prev_token_mut() = false;
+
+                // Changed for Dirac: nor what was counted in it.
+                self.keep_summary(None, 0, None).await?;
             }
 
             ReloadPreprocessing::None => {}
@@ -404,17 +510,29 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
 
         self.state.shrink_to_last_reloaded_chunk(&self.store).await?;
 
-        let thread_summary = self.update_thread_summary().await?;
+        let thread_summary = self.update_thread_summary(SummaryChange::default()).await?;
 
         Ok((self.thread_linked_chunk_mut().updates_as_vector_diffs(), thread_summary))
     }
 
+    /// Takes in the events a sync brought of the thread.
+    ///
+    /// Changed for Dirac: returns the replies new to the thread too, oldest
+    /// first.
     #[must_use = "Propagate `VectorDiff` updates via `TimelineVectorDiffs`"]
     pub async fn handle_sync(
         &mut self,
-        timeline: Timeline,
+        mut timeline: Timeline,
         read_receipts: &MaybeReceiptEventContent,
-    ) -> Result<(bool, Vec<VectorDiff<Event>>)> {
+    ) -> Result<(bool, Vec<VectorDiff<Event>>, Vec<OwnedEventId>)> {
+        // Changed for Dirac: a thread that holds events already has the gap
+        // this sync left, if it left one (see `take_in_room_gap`); without one
+        // it follows on from what it holds. The homeservers send a token with
+        // every answer. One that holds none is read back from here.
+        if self.state.thread_linked_chunk.events().next().is_some() {
+            timeline.prev_batch = None;
+        }
+        let follows_gap = self.state.thread_linked_chunk.last_chunk_as_gap().is_some();
         let prev_batch_token = &timeline.prev_batch;
 
         let DeduplicationOutcome {
@@ -445,8 +563,22 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             // Post-process the ephemeral events.
             self.post_process_upserted_events(empty(), read_receipts.as_ref()).await?;
 
-            return Ok((false, Vec::new()));
+            return Ok((false, Vec::new(), Vec::new()));
         }
+
+        let new_replies = events
+            .iter()
+            .filter(|event| {
+                extract_thread_root(event.raw()).as_ref() == Some(&self.state.thread_id)
+            })
+            .filter_map(|event| event.event_id().map(ToOwned::to_owned))
+            .filter(|event_id| {
+                !in_memory_duplicated_event_ids
+                    .iter()
+                    .chain(&in_store_duplicated_event_ids)
+                    .any(|(known, _)| known == event_id)
+            })
+            .collect();
 
         let has_new_gap = prev_batch_token.is_some();
 
@@ -467,6 +599,11 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
             prev_batch_token.as_ref().map(|prev_token| Gap { token: prev_token.clone() }),
             &events,
         );
+        // Changed for Dirac: as in the room, the later gap reaches what is
+        // missing before the earlier.
+        if has_new_gap {
+            self.state.thread_linked_chunk.remove_gaps_followed_by_a_gap();
+        }
 
         // Update the store.
         self.state.propagate_changes(&self.store).await?;
@@ -477,7 +614,8 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         // Changed for Dirac: a held thread keeps its loaded events, and the
         // gap between them and the new ones; its back-pagination takes the
         // newest gap first.
-        if timeline.limited && has_new_gap && self.state.holds_handle.count() == 0 {
+        if timeline.limited && (has_new_gap || follows_gap) && self.state.holds_handle.count() == 0
+        {
             // If there was a previous batch token for a limited timeline,
             // unload the chunks so it only contains the last one; otherwise,
             // there might be a valid gap in between, and observers may not
@@ -489,7 +627,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
 
         let timeline_event_diffs = self.state.thread_linked_chunk.updates_as_vector_diffs();
 
-        Ok((has_new_gap, timeline_event_diffs))
+        Ok((has_new_gap, timeline_event_diffs, new_replies))
     }
 
     /// Post-process newly inserted or updated events.
@@ -591,19 +729,63 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
         Ok(())
     }
 
+    /// Changed for Dirac: whether every event of the thread is loaded, from its
+    /// root to its newest, with no gap.
+    fn holds_whole_thread(&self) -> bool {
+        let chunk = self.thread_linked_chunk();
+        chunk.first_chunk().is_definitive_head()
+            && chunk.rgap().is_none()
+            && chunk
+                .events()
+                .next()
+                .is_some_and(|(_, first)| first.event_id() == Some(&self.state.thread_id))
+    }
+
     /// Update the [`ThreadSummary`] for this thread, and return a copy of it.
-    pub(super) async fn update_thread_summary(&mut self) -> Result<ThreadSummary> {
+    ///
+    /// Changed for Dirac: the replies the store holds are all of them only
+    /// once the whole thread is loaded. Until then the count known so far (what
+    /// the homeserver counted, see [`Self::take_count`]) stands, and `change`
+    /// is added to it.
+    pub(super) async fn update_thread_summary(
+        &mut self,
+        change: SummaryChange,
+    ) -> Result<ThreadSummary> {
         // Read the latest number of thread replies from the store.
         //
         // Implementation note: since this is based on the `m.relates_to`
         // field, and that field can only be present on room messages, we
         // don't have to worry about filtering out aggregation events (like
         // reactions/edits/etc.). Pretty neat, huh?
-        let num_replies = self
+        let num_held = self
             .store
             .find_event_relations(&self.room_id, &self.thread_id, Some(&[RelationType::Thread]))
             .await?
             .len();
+        let num_held = u32::try_from(num_held).unwrap_or(u32::MAX);
+
+        let whole = self.holds_whole_thread();
+        let known = self.state.thread_info.read().await.clone();
+        let mut counted = known.counted.clone();
+        let num_replies = if whole {
+            num_held
+        } else {
+            if let Some(counted) = &mut counted {
+                counted.replies = counted.replies.saturating_sub(change.deleted_replies);
+            }
+            // The homeserver counted the replies up to the latest it told of:
+            // when that one comes in, only those after it are new to the count.
+            let recounted = counted.as_ref().and_then(|counted| {
+                let at =
+                    change.new_replies.iter().position(|id| Some(id) == counted.latest.as_ref())?;
+                Some((counted.replies, change.new_replies.len() - at - 1))
+            });
+            let (base, new) = recounted.unwrap_or((
+                known.number_of_replies.saturating_sub(change.deleted_replies),
+                change.new_replies.len(),
+            ));
+            base.saturating_add(u32::try_from(new).unwrap_or(u32::MAX)).max(num_held)
+        };
 
         // Find the latest event ID, if and only if we consider there is at
         // least 1 reply.
@@ -663,20 +845,122 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 }
             }
 
+            // Changed for Dirac: what is known to be later than everything
+            // loaded (a gap follows it), or is all that is known, stays.
+            if let Some(latest) = &known.latest_event
+                && (latest_event_id.is_none()
+                    || self.thread_linked_chunk().last_chunk_as_gap().is_some())
+                && self
+                    .find_event(latest)
+                    .await?
+                    .is_none_or(|(_, event)| !cached_event_is_deleted(&event))
+            {
+                latest_event_id = Some(latest.clone());
+            }
+
             latest_event_id
         } else {
             None
         };
 
-        let thread_summary = ThreadSummary::new(latest_event_id, num_replies);
+        if whole {
+            counted =
+                Some(CountedReplies { replies: num_replies, latest: latest_event_id.clone() });
+        }
+        self.keep_summary(latest_event_id, num_replies, counted).await
+    }
 
+    /// Changed for Dirac: the summary after older replies came in, if that
+    /// changed it.
+    pub(super) async fn changed_summary(&mut self) -> Result<Option<ThreadSummary>> {
+        let known = self.state.thread_info.read().await.clone();
+        let summary = self.update_thread_summary(SummaryChange::default()).await?;
+        Ok((summary.num_replies != known.number_of_replies
+            || summary.latest_reply != known.latest_event)
+            .then_some(summary))
+    }
+
+    async fn keep_summary(
+        &mut self,
+        latest_reply: Option<OwnedEventId>,
+        num_replies: u32,
+        counted: Option<CountedReplies>,
+    ) -> Result<ThreadSummary> {
         self.update_thread_info(|thread_info| {
-            thread_info.latest_event = thread_summary.latest_reply.clone();
-            thread_info.number_of_replies = thread_summary.num_replies;
+            thread_info.latest_event = latest_reply.clone();
+            thread_info.number_of_replies = num_replies;
+            thread_info.counted = counted;
         })
         .await?;
 
-        Ok(thread_summary)
+        Ok(ThreadSummary { latest_reply, num_replies })
+    }
+
+    /// Changed for Dirac: takes in what the homeserver counted in the thread.
+    ///
+    /// `fresh` tells that it was counted just now. Otherwise it is from a copy
+    /// of the root that may be older than what is known: it is taken only if
+    /// nothing was counted before.
+    ///
+    /// Returns the summary, if it changed.
+    pub(super) async fn take_count(
+        &mut self,
+        told: &ThreadSummary,
+        fresh: bool,
+    ) -> Result<Option<ThreadSummary>> {
+        let known = self.state.thread_info.read().await.clone();
+        if self.holds_whole_thread() || (!fresh && known.counted.is_some()) {
+            return Ok(None);
+        }
+
+        // The replies loaded after the latest the homeserver counted came in
+        // since.
+        let mut after = 0;
+        let mut holds_latest = false;
+        for (_, event) in self.thread_linked_chunk().revents() {
+            if event.event_id() == told.latest_reply.as_deref() {
+                holds_latest = true;
+                break;
+            }
+            if extract_thread_root(event.raw()).as_ref() == Some(&self.state.thread_id) {
+                after += 1;
+            }
+        }
+
+        let (mut num_replies, latest) = if holds_latest {
+            let latest = if after > 0 { known.latest_event.clone() } else { None };
+            (told.num_replies.saturating_add(after), latest.or_else(|| told.latest_reply.clone()))
+        } else if told.latest_reply.is_some() && self.is_newer(told, &known).await? {
+            (told.num_replies, told.latest_reply.clone())
+        } else {
+            // It tells of a time before the newest reply loaded here.
+            (
+                told.num_replies.max(known.number_of_replies),
+                known.latest_event.clone().or_else(|| told.latest_reply.clone()),
+            )
+        };
+        if !fresh {
+            num_replies = num_replies.max(known.number_of_replies);
+        }
+
+        let counted =
+            CountedReplies { replies: told.num_replies, latest: told.latest_reply.clone() };
+        let changed = num_replies != known.number_of_replies || latest != known.latest_event;
+        let summary = self.keep_summary(latest, num_replies, Some(counted)).await?;
+        Ok(changed.then_some(summary))
+    }
+
+    /// Whether the latest reply `told` is newer than the one known, by the time
+    /// they were sent: no order tells it of a reply that is not loaded.
+    async fn is_newer(&self, told: &ThreadSummary, known: &ThreadInfo) -> Result<bool> {
+        let Some(known) = &known.latest_event else { return Ok(true) };
+        let Some(told) = &told.latest_reply else { return Ok(false) };
+        let Some((_, known)) = self.find_event(known).await? else { return Ok(true) };
+        if cached_event_is_deleted(&known) {
+            return Ok(true);
+        }
+        let Some((_, told)) = self.find_event(told).await? else { return Ok(true) };
+        Ok(told.timestamp_raw() >= known.timestamp_raw())
     }
 
     /// Update the [`ThreadInfo`].

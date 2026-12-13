@@ -13,14 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{fmt, iter::empty, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    iter::empty,
+    sync::Arc,
+};
 
 use eyeball::SharedObservable;
 use matrix_sdk_base::{
     event_cache::{Event, Gap},
     linked_chunk::{ChunkContent, LinkedChunkId, Update},
 };
-use ruma::api::Direction;
+use matrix_sdk_common::executor::spawn;
+use ruma::{EventId, api::Direction};
 use tracing::{error, trace};
 
 use super::{
@@ -34,12 +40,12 @@ use super::{
             BackPaginationOutcome, LoadMoreEventsBackwardsOutcome, PaginatedCache, Pagination,
             SharedPaginationStatus,
         },
-        room::RoomEventCacheGenericUpdate,
+        room::{RoomEventCacheGenericUpdate, pagination::GapFill},
     },
     ThreadEventCacheInner,
     updates::ThreadEventCacheUpdate,
 };
-use crate::room::{IncludeRelations, RelationsOptions};
+use crate::room::{IncludeRelations, Relations, RelationsOptions};
 
 /// Intermediate type because the `ThreadEventCache` state doesn't provide all
 /// the feature for the moment.
@@ -93,6 +99,201 @@ impl ThreadPagination {
     pub async fn run_backwards_once(&self, batch_size: u16) -> Result<BackPaginationOutcome> {
         self.0.run_backwards_once(batch_size).await
     }
+
+    /// Changed for Dirac: fill, with one request to the homeserver, the gap
+    /// nearest before `event_id` among the loaded events, or with no event the
+    /// gap after the newest: see [`ThreadPagination::fill_gap`].
+    pub async fn fill_gap_before(
+        &self,
+        event_id: Option<&EventId>,
+        batch_size: u16,
+    ) -> Result<GapFill> {
+        let token = {
+            let state = self.0.cache.cache.state.read().await?;
+            let chunk = state.thread_linked_chunk();
+            match event_id {
+                None => chunk.last_chunk_as_gap().map(|(_, gap)| gap.token),
+                Some(event_id) => {
+                    let mut token = None;
+                    let mut found = false;
+                    for chunk in chunk.chunks() {
+                        match chunk.content() {
+                            ChunkContent::Gap(gap) => token = Some(gap.token.clone()),
+                            ChunkContent::Items(events) => {
+                                if events.iter().any(|event| event.event_id() == Some(event_id)) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    token.filter(|_| found)
+                }
+            }
+        };
+
+        match token {
+            Some(token) => self.fill_gap(&token, batch_size).await,
+            None => Ok(GapFill::NoGap),
+        }
+    }
+
+    /// Changed for Dirac: fill, with one request to the homeserver, the gap
+    /// with this token: what a sync skipped of the room may hold events of the
+    /// thread.
+    ///
+    /// The thread's relations are asked for backwards from the gap. The events
+    /// come in before those after the gap, and the gap, with the homeserver's
+    /// next token, stays before them, until they reach an event the thread held
+    /// before the gap: then the gap is gone. Loaded events never move.
+    ///
+    /// Dropping the future stops the request; an answer that arrived is always
+    /// taken in whole (the store written, the observers told).
+    pub async fn fill_gap(&self, token: &str, batch_size: u16) -> Result<GapFill> {
+        let cache = &self.0.cache.cache;
+
+        let Some(room) = cache.weak_room.get() else {
+            // The client is shutting down.
+            return Ok(GapFill::NoGap);
+        };
+        let response = room
+            .relations(
+                cache.thread_id.clone(),
+                relations_before(Some(token.to_owned()), batch_size),
+            )
+            .await
+            .map_err(|err| EventCacheError::PaginationError(Arc::new(err)))?;
+
+        let taken_in = spawn(take_in(cache.clone(), token.to_owned(), response));
+        match taken_in.await {
+            Ok(filled) => filled,
+            // The runtime is shutting down.
+            Err(err) if err.is_cancelled() => Ok(GapFill::NoGap),
+            Err(err) => panic!("taking in a thread gap's events panicked: {err}"),
+        }
+    }
+}
+
+/// The events of a thread before `from`, newest first.
+fn relations_before(from: Option<String>, batch_size: u16) -> RelationsOptions {
+    RelationsOptions {
+        from,
+        dir: Direction::Backward,
+        limit: Some(batch_size.into()),
+        include_relations: IncludeRelations::AllRelations,
+        recurse: true,
+    }
+}
+
+/// Changed for Dirac: puts the events the homeserver answered with in the place
+/// of the gap with this token.
+async fn take_in(
+    cache: Arc<ThreadEventCacheInner>,
+    token: String,
+    response: Relations,
+) -> Result<GapFill> {
+    let Some(room) = cache.weak_room.get() else {
+        // The client is shutting down.
+        return Ok(GapFill::NoGap);
+    };
+    let mut state = cache.state.write().await?;
+
+    // The gap may have been filled or dropped meanwhile.
+    let Some(gap_id) = state.thread_linked_chunk().chunk_identifier(|chunk| {
+        matches!(chunk.content(), ChunkContent::Gap(Gap { token: gap_token }) if *gap_token == token)
+    }) else {
+        return Ok(GapFill::NoGap);
+    };
+
+    let DeduplicationOutcome {
+        all_events: mut events,
+        in_memory_duplicated_event_ids,
+        in_store_duplicated_event_ids,
+        non_empty_all_duplicates: _,
+        media_of_redacted,
+    } = filter_duplicate_events(
+        &state.own_user_id,
+        &state.store,
+        LinkedChunkId::Thread(&state.room_id, &state.thread_id),
+        state.thread_linked_chunk(),
+        response.chunk,
+    )
+    .await?;
+    // A deleted copy takes the media of the copy it replaces out of the media
+    // store, as in any back-pagination.
+    forget_deleted(&room, media_of_redacted).await;
+
+    // Where the events held already are: after the gap, right before it (since
+    // the gap before, if any), or further back, loaded or only stored.
+    let mut chunks_after = HashSet::new();
+    let mut chunks_before = HashSet::new();
+    let mut passed_gap = false;
+    for chunk in state.thread_linked_chunk().rchunks() {
+        if chunk.identifier() == gap_id {
+            passed_gap = true;
+        } else if !passed_gap {
+            chunks_after.insert(chunk.identifier());
+        } else if chunk.is_gap() {
+            break;
+        } else {
+            chunks_before.insert(chunk.identifier());
+        }
+    }
+    let held: HashMap<_, _> = in_memory_duplicated_event_ids
+        .into_iter()
+        .chain(in_store_duplicated_event_ids)
+        .map(|(event_id, position)| (event_id, position.chunk_identifier()))
+        .collect();
+    let held_in = |event: &Event| event.event_id().and_then(|event_id| held.get(event_id));
+
+    // Newest first. Events the thread does not hold are missing down to the
+    // first it held before the gap. Further down, one between two events held
+    // right before the gap is missing too: a homeserver can put an event that
+    // arrived late before older ones. What is older than all of those was not
+    // read yet, or is missing in a gap before.
+    let reached = events
+        .iter()
+        .position(|event| held_in(event).is_some_and(|chunk_id| !chunks_after.contains(chunk_id)));
+    if let Some(reached) = reached {
+        let last = events
+            .iter()
+            .rposition(|event| {
+                held_in(event).is_some_and(|chunk_id| chunks_before.contains(chunk_id))
+            })
+            .unwrap_or(reached);
+        events.truncate(last.max(reached));
+    }
+    events.retain(|event| held_in(event).is_none());
+    let closed = reached.is_some() || response.next_batch_token.is_none();
+
+    let topo_ordered_events = events.into_iter().rev().collect::<Vec<_>>();
+    let new_gap = if closed { None } else { response.next_batch_token.map(|token| Gap { token }) };
+    let _ = state.thread_linked_chunk_mut().push_backwards_pagination_events(
+        Some(gap_id),
+        new_gap,
+        &topo_ordered_events,
+    );
+    let store = state.store.clone();
+    state.state.propagate_changes(&store).await?;
+    state.post_process_upserted_events(topo_ordered_events.iter(), None).await?;
+
+    let diffs = state.thread_linked_chunk_mut().updates_as_vector_diffs();
+    // Without diffs too: an observer that shows the gap takes it away.
+    state.update_sender.send(
+        ThreadEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs {
+            diffs,
+            origin: EventsOrigin::Pagination,
+        }),
+        Some(RoomEventCacheGenericUpdate { room_id: cache.room_id.clone() }),
+    );
+
+    let summary = state.changed_summary().await?;
+    drop(state);
+    if let Some(summary) = summary {
+        cache.tell_of_summary(summary);
+    }
+
+    Ok(if closed { GapFill::Closed } else { GapFill::Narrowed })
 }
 
 impl PaginatedCache for ThreadEventCacheWrapper {
@@ -103,10 +304,15 @@ impl PaginatedCache for ThreadEventCacheWrapper {
     async fn load_more_events_backwards(&self) -> Result<LoadMoreEventsBackwardsOutcome> {
         let mut state = self.cache.state.write().await?;
 
-        // If any in-memory chunk is a gap, don't load more events, and let the
-        // caller resolve the gap.
-        if let Some(prev_token) = state.thread_linked_chunk().rgap().map(|gap| gap.token) {
-            trace!(%prev_token, "thread chunk has at least a gap");
+        // If the first in-memory chunk is a gap, don't load more events, and
+        // let the caller resolve the gap.
+        //
+        // Changed for Dirac: the gap before every loaded event, not the newest
+        // one: those between loaded events are filled by
+        // `ThreadPagination::fill_gap_before`, and a back-pagination goes on
+        // from the oldest loaded event.
+        if let Some((_, Gap { token: prev_token })) = state.thread_linked_chunk().front_gap() {
+            trace!(%prev_token, "thread chunk starts with a gap");
 
             return Ok(LoadMoreEventsBackwardsOutcome::Gap {
                 prev_token: Some(prev_token),
@@ -116,9 +322,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
 
         let prev_first_chunk = state.thread_linked_chunk().first_chunk();
 
-        // If we are here, it means all gaps have been resolved (see the `if`
-        // block above). So the first chunk is not a gap, we can load its
-        // previous chunk.
+        // The first chunk is not a gap, we can load its previous chunk.
         let linked_chunk_id = LinkedChunkId::Thread(&state.room_id, &state.thread_id);
         let new_first_chunk = match state
             .store
@@ -271,13 +475,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             return Ok(None);
         };
 
-        let options = RelationsOptions {
-            from: prev_token.clone(),
-            dir: Direction::Backward,
-            limit: Some(batch_size.into()),
-            include_relations: IncludeRelations::AllRelations,
-            recurse: true,
-        };
+        let options = relations_before(prev_token.clone(), batch_size);
 
         let response = room
             .relations(self.cache.thread_id.clone(), options)
@@ -384,7 +582,18 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             events.clear();
             // The gap can be ditched too, as it won't be useful to backpaginate
             // any further.
-            new_token = None;
+            //
+            // Changed for Dirac: unless nothing older is held, and the thread
+            // does not start with its root: there is more before what is known.
+            let chunk = state.thread_linked_chunk();
+            let knows_start = !chunk.first_chunk().is_definitive_head()
+                || chunk
+                    .events()
+                    .next()
+                    .is_some_and(|(_, first)| first.event_id() == Some(&self.cache.thread_id));
+            if knows_start {
+                new_token = None;
+            }
         }
 
         // `/relations` has been called with `dir=b` (backwards), so the events
@@ -432,6 +641,12 @@ impl PaginatedCache for ThreadEventCacheWrapper {
                 }),
                 Some(RoomEventCacheGenericUpdate { room_id: state.room_id.clone() }),
             );
+        }
+
+        // Changed for Dirac: the thread holds more of its replies now, maybe
+        // all.
+        if let Some(summary) = state.changed_summary().await? {
+            self.cache.tell_of_summary(summary);
         }
 
         Ok(Some(BackPaginationOutcome { reached_start, events }))

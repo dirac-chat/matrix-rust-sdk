@@ -26,9 +26,9 @@ use matrix_sdk_base::{
     ThreadingSupport,
     event_cache::Event,
     linked_chunk::Position,
-    sync::{JoinedRoomUpdate, LeftRoomUpdate},
+    sync::{JoinedRoomUpdate, LeftRoomUpdate, Timeline},
 };
-use matrix_sdk_common::serde_helpers::extract_redaction_target;
+use matrix_sdk_common::serde_helpers::{extract_redaction_target, extract_thread_root};
 use ruma::{
     OwnedEventId, RoomId, events::AnySyncTimelineEvent, room_version_rules::RoomVersionRules,
     serde::Raw,
@@ -38,7 +38,10 @@ use tokio::sync::{
 };
 
 use self::{
-    room::RoomEventCacheUpdate, subscriber::AutoShrinkMessage, thread::ThreadEventCacheUpdate,
+    read_receipts::MaybeReceiptEventContent,
+    room::RoomEventCacheUpdate,
+    subscriber::AutoShrinkMessage,
+    thread::{SummaryChange, ThreadEventCacheUpdate},
 };
 use super::{
     EventCacheError, EventsOrigin, Result, back_pagination_queue::BackPaginationQueue, states,
@@ -233,6 +236,7 @@ impl Caches {
                         self.internals.auto_shrink_sender.clone(),
                         room.update_sender().generic_update_sender().clone(),
                         self.internals.linked_chunk_update_sender.clone(),
+                        room.update_sender().clone(),
                     )
                     .await?;
 
@@ -345,6 +349,7 @@ impl Caches {
         } = updates;
 
         self.apply_redactions_to_focused_events(&original_timeline.events).await?;
+        let mut deleted_replies = self.replies_deleted_by(&original_timeline.events).await?;
 
         // Deserialize ephemeral events and group their read receipts, in a
         // single pass.
@@ -355,16 +360,20 @@ impl Caches {
             own_thread_read_receipts,
         } = EphemeralEvents::from_sync(room.own_user_id(), original_ephemeral);
 
+        let threads_with_gap;
+
         // Room.
         {
-            room.handle_joined_room_update(
-                original_timeline.clone(),
-                own_room_read_receipts,
-                account_data,
-                ambiguity_changes,
-                avatar_changes,
-            )
-            .await?;
+            let new_gap = room
+                .handle_joined_room_update(
+                    original_timeline.clone(),
+                    own_room_read_receipts,
+                    account_data,
+                    ambiguity_changes,
+                    avatar_changes,
+                )
+                .await?;
+            threads_with_gap = self.take_in_room_gap(new_gap).await?;
 
             self.forward_sync_redactions_to_thread_echoes(&original_timeline.events).await;
 
@@ -399,6 +408,9 @@ impl Caches {
                 .await?
             };
 
+            self.tell_threads_of_gap(threads_with_gap, &timeline_and_read_receipts_for_threads)
+                .await?;
+
             for (thread_id, (timeline, read_receipts)) in timeline_and_read_receipts_for_threads {
                 // Update the thread summary if and only if there are new
                 // events.
@@ -411,10 +423,17 @@ impl Caches {
                 }
 
                 let thread = self.thread(thread_id).await?;
-                thread.handle_joined_room_update(timeline, read_receipts).await?;
+                let new_replies = thread.handle_joined_room_update(timeline, read_receipts).await?;
 
                 if has_new_timeline_events {
-                    let new_thread_summary = thread.update_thread_summary().await?;
+                    let new_thread_summary = thread
+                        .update_thread_summary(SummaryChange {
+                            new_replies,
+                            deleted_replies: deleted_replies
+                                .remove(thread.thread_id())
+                                .unwrap_or_default(),
+                        })
+                        .await?;
 
                     room.update_thread_summary(thread.thread_id(), new_thread_summary)?;
                 }
@@ -473,9 +492,13 @@ impl Caches {
 
         self.apply_redactions_to_focused_events(&original_timeline.events).await?;
 
+        let threads_with_gap;
+
         // Room.
         {
-            room.handle_left_room_update(original_timeline.clone(), ambiguity_changes).await?;
+            let new_gap =
+                room.handle_left_room_update(original_timeline.clone(), ambiguity_changes).await?;
+            threads_with_gap = self.take_in_room_gap(new_gap).await?;
             self.forward_sync_redactions_to_thread_echoes(&original_timeline.events).await;
         }
 
@@ -502,6 +525,9 @@ impl Caches {
                 .await?
             };
 
+            self.tell_threads_of_gap(threads_with_gap, &timeline_and_read_receipts_for_threads)
+                .await?;
+
             for (thread_id, (timeline, _read_receipts)) in timeline_and_read_receipts_for_threads {
                 let thread = self.thread(thread_id).await?;
                 thread.handle_left_room_update(timeline).await?;
@@ -520,6 +546,75 @@ impl Caches {
         }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: a sync skipped a part of the room, the gap `token`:
+    /// every loaded thread may miss replies there. Those that are not loaded
+    /// take it in when they are, see [`super::thread_gaps`].
+    ///
+    /// Returns those that have it now, to be told of it
+    /// ([`Self::tell_threads_of_gap`]) unless the sync brings them events too.
+    async fn take_in_room_gap(
+        &self,
+        token: Option<String>,
+    ) -> Result<Vec<thread::ThreadEventCache>> {
+        let Some(token) = token else { return Ok(Vec::new()) };
+        let mut with_gap = Vec::new();
+        let mut result = Ok(());
+        for thread in self.threads.read().await.values() {
+            // One that fails keeps none of the others from knowing.
+            match thread.take_in_room_gap(&token).await {
+                Ok(true) => with_gap.push(thread.clone()),
+                Ok(false) => {}
+                Err(error) => result = Err(error),
+            }
+        }
+        result.map(|()| with_gap)
+    }
+
+    async fn tell_threads_of_gap(
+        &self,
+        with_gap: Vec<thread::ThreadEventCache>,
+        updated: &HashMap<OwnedEventId, (Timeline, MaybeReceiptEventContent)>,
+    ) -> Result<()> {
+        for thread in with_gap {
+            if updated.get(thread.thread_id()).is_none_or(|(update, _)| update.events.is_empty()) {
+                thread.tell_of_gap().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: how many replies of each thread the redactions among
+    /// `events` delete, of those the room holds. Asked before the room applies
+    /// them: a deleted reply no longer tells its thread.
+    async fn replies_deleted_by(&self, events: &[Event]) -> Result<HashMap<OwnedEventId, u32>> {
+        let rules = &self.internals.room_version_rules.redaction;
+        let targets: Vec<_> = events
+            .iter()
+            .filter_map(|event| extract_redaction_target(event.raw(), rules))
+            .collect();
+        self.replies_of_threads(&targets).await
+    }
+
+    /// Changed for Dirac: how many of these events are replies of each thread.
+    async fn replies_of_threads(
+        &self,
+        event_ids: &[OwnedEventId],
+    ) -> Result<HashMap<OwnedEventId, u32>> {
+        let mut replies = HashMap::new();
+        if event_ids.is_empty() {
+            return Ok(replies);
+        }
+        let state = self.room.state().read().await?;
+        for event_id in event_ids {
+            if let Some((_, event)) = state.find_event(event_id).await?
+                && let Some(root) = extract_thread_root(event.raw())
+            {
+                *replies.entry(root).or_default() += 1;
+            }
+        }
+        Ok(replies)
     }
 
     async fn apply_redactions_to_focused_events(&self, events: &[Event]) -> Result<()> {
@@ -645,6 +740,7 @@ impl Caches {
             .map(|target| (target.clone(), local_redaction(target, sender)))
             .collect();
         let mut redacted = Vec::new();
+        let mut deleted_replies = self.replies_of_threads(targets).await?;
 
         {
             let mut state = self.room.state().write().await?;
@@ -674,7 +770,12 @@ impl Caches {
             let threads = self.threads.read().await;
             for (thread_id, thread) in threads.iter() {
                 if thread.replace_in_memory_utds(&redacted).await? {
-                    let summary = thread.update_thread_summary().await?;
+                    let summary = thread
+                        .update_thread_summary(SummaryChange {
+                            deleted_replies: deleted_replies.remove(thread_id).unwrap_or_default(),
+                            ..Default::default()
+                        })
+                        .await?;
                     self.room.update_thread_summary(thread_id, summary)?;
                 }
             }
