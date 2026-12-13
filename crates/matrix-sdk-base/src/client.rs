@@ -14,8 +14,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(feature = "e2e-encryption")]
-use std::sync::Arc;
 #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
 use std::sync::Mutex as StdMutex;
 use std::{
@@ -23,12 +21,16 @@ use std::{
     fmt,
     ops::Deref,
 };
+#[cfg(feature = "e2e-encryption")]
+use std::{sync::Arc, time::Duration};
 
 use eyeball::{SharedObservable, Subscriber};
 use eyeball_im::{Vector, VectorDiff};
 use futures_util::Stream;
 #[cfg(all(feature = "e2e-encryption", feature = "unstable-msc4354"))]
 use matrix_sdk_common::executor::AbortOnDrop;
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::sleep::sleep;
 use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, timer};
 #[cfg(feature = "experimental-x509-identity-verification")]
 use matrix_sdk_crypto::x509::{RawX509Signer, RawX509Verifier};
@@ -58,7 +60,7 @@ use ruma::{
 };
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
-use tokio::sync::{RwLock, RwLockReadGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::{Level, debug, info, instrument, warn};
 
 #[cfg(feature = "e2e-encryption")]
@@ -441,6 +443,10 @@ impl BaseClient {
     /// Recreate an `OlmMachine` from scratch.
     ///
     /// In particular, this will clear all its caches.
+    ///
+    /// Changed for Dirac: the old machine is waited for before the new one is
+    /// made, so that the new one knows all the old one wrote, and waiting for
+    /// it holds up nobody, see [`Self::olm_machine_unused()`].
     #[cfg(feature = "e2e-encryption")]
     pub async fn regenerate_olm(
         &self,
@@ -448,6 +454,8 @@ impl BaseClient {
     ) -> Result<()> {
         tracing::debug!("regenerating OlmMachine");
         let session_meta = self.session_meta().ok_or(Error::OlmError(OlmError::MissingSession))?;
+
+        let mut current = self.olm_machine_unused().await;
 
         // Recreate the `OlmMachine` and wipe the in-memory cache in the store
         // because we suspect it has stale data.
@@ -467,7 +475,8 @@ impl BaseClient {
         #[cfg(feature = "unstable-msc4354")]
         let room_keys_stream = olm_machine.store().room_keys_received_stream();
 
-        *self.olm_machine.write().await = Some(olm_machine);
+        *current = Some(olm_machine);
+        drop(current);
 
         // Retry pending encrypted sticky events as this machine receives room
         // keys; the task bound to the previous machine, if any, is dropped.
@@ -483,6 +492,23 @@ impl BaseClient {
         }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: the `OlmMachine` to replace, once nobody uses it.
+    ///
+    /// It is asked for again and again instead of queued for. Work with the
+    /// machine reads it again while it holds it, as a key query does whose
+    /// answer the machine takes, and the lock lets no reader pass a waiting
+    /// writer: the two would wait for each other for good, and everything
+    /// that encrypts or decrypts behind them.
+    #[cfg(feature = "e2e-encryption")]
+    async fn olm_machine_unused(&self) -> RwLockWriteGuard<'_, Option<OlmMachine>> {
+        loop {
+            if let Ok(machine) = self.olm_machine.try_write() {
+                return machine;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Get the current, if any, sync token of the client. This will be None if
@@ -2074,6 +2100,79 @@ mod tests {
     };
     #[cfg(feature = "unstable-msc4426")]
     use crate::{RoomMemberships, store::StateChanges};
+
+    /// Changed for Dirac: a new `OlmMachine` that waits for a reader of the
+    /// old one to finish does not hold up that reader when it reads the
+    /// machine again, as a key query does whose answer the machine takes:
+    /// each waited for the other for good, and with them everything that
+    /// encrypts or decrypts.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_waiting_new_olm_machine_does_not_block_readers() {
+        use std::time::Duration;
+
+        use matrix_sdk_common::{executor::spawn, sleep::sleep, timeout::timeout};
+
+        let client = logged_in_base_client(None).await;
+        let first_read = client.olm_machine().await;
+        let old = first_read.as_ref().unwrap().clone();
+
+        let regenerating = client.clone();
+        let regenerate = spawn(async move { regenerating.regenerate_olm(None).await });
+        sleep(Duration::from_millis(200)).await;
+        assert!(!regenerate.is_finished(), "the new machine did not wait for the first read");
+
+        drop(
+            timeout(client.olm_machine(), Duration::from_secs(5))
+                .await
+                .expect("the second read waits behind the new machine, which waits for the first"),
+        );
+        drop(first_read);
+
+        timeout(regenerate, Duration::from_secs(5))
+            .await
+            .expect("the new machine was never put in place")
+            .unwrap()
+            .unwrap();
+        let new = client.olm_machine().await.clone().unwrap();
+        assert!(!new.same_as(&old), "the machine was not replaced");
+    }
+
+    /// Changed for Dirac: what the old `OlmMachine` writes while the new one
+    /// waits for it is known to the new one, which reads the store only once
+    /// nobody uses the old one any more.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_new_olm_machine_knows_what_the_old_one_wrote_last() {
+        use std::time::Duration;
+
+        use matrix_sdk_common::{executor::spawn, sleep::sleep, timeout::timeout};
+
+        let client = logged_in_base_client(None).await;
+        let old = client.olm_machine().await;
+        let machine = old.as_ref().unwrap();
+        assert!(!machine.cross_signing_status().await.has_master);
+
+        let regenerating = client.clone();
+        let regenerate = spawn(async move { regenerating.regenerate_olm(None).await });
+        sleep(Duration::from_millis(200)).await;
+        assert!(!regenerate.is_finished(), "the new machine did not wait for the old one");
+
+        machine.bootstrap_cross_signing(false).await.unwrap();
+        assert!(machine.cross_signing_status().await.is_complete());
+        drop(old);
+
+        timeout(regenerate, Duration::from_secs(5))
+            .await
+            .expect("the new machine was never put in place")
+            .unwrap()
+            .unwrap();
+        let new = client.olm_machine().await;
+        assert!(
+            new.as_ref().unwrap().cross_signing_status().await.is_complete(),
+            "the new machine misses the keys the old one kept"
+        );
+    }
 
     #[test]
     fn test_requested_required_states() {

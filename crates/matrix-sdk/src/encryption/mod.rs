@@ -2561,12 +2561,17 @@ impl Encryption {
     /// # anyhow::Ok(()) };
     /// ```
     pub async fn request_user_identity(&self, user_id: &UserId) -> Result<Option<UserIdentity>> {
-        let olm = self.client.olm_machine().await;
-        let Some(olm) = olm.as_ref() else { return Ok(None) };
-
-        let (request_id, request) = olm.query_keys_for_users(iter::once(user_id));
+        // Changed for Dirac: the `OlmMachine` is not held across the key
+        // query, whose answer reads it again (see `ensure_initial_key_query`).
+        let (request_id, request) = {
+            let olm = self.client.olm_machine().await;
+            let Some(olm) = olm.as_ref() else { return Ok(None) };
+            olm.query_keys_for_users(iter::once(user_id))
+        };
         self.client.keys_query(&request_id, request.device_keys).await?;
 
+        let olm = self.client.olm_machine().await;
+        let Some(olm) = olm.as_ref() else { return Ok(None) };
         let identity = olm.get_identity(user_id, None).await?;
         Ok(identity.map(|i| UserIdentity::new(self.client.clone(), i)))
     }
@@ -4530,6 +4535,60 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), bootstrap)
             .await
             .expect("the bootstrap waited behind the new machine for good");
+    }
+
+    /// Changed for Dirac: asking for a user's identity does not hold the
+    /// `OlmMachine` across its key query. A new machine asked for while the
+    /// query is out (a new crypto store generation, after a reload) is put
+    /// in place, and the answer, which the machine is read again for, is
+    /// taken instead of waiting behind it for good.
+    #[async_test]
+    async fn test_request_user_identity_does_not_block_a_new_machine() {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "device_keys": {}, "failures": {} }))
+                    .set_delay(std::time::Duration::from_secs(3)),
+            )
+            .mount(&server)
+            .await;
+
+        let asking = client.clone();
+        let request = tokio::spawn(async move {
+            asking.encryption().request_user_identity(user_id!("@other:example.org")).await
+        });
+        let queried = async {
+            let asked = || async {
+                let requests = server.received_requests().await.unwrap_or_default();
+                requests.iter().any(|r| r.url.path().ends_with("keys/query"))
+            };
+            while !asked().await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), queried)
+            .await
+            .expect("the identity was never asked for");
+        assert!(!request.is_finished(), "the key query was answered too early for this test");
+
+        let regenerating = client.clone();
+        let regenerate =
+            tokio::spawn(async move { regenerating.base_client().regenerate_olm(None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), regenerate)
+            .await
+            .expect("the new machine waited for the request, which waits for it")
+            .unwrap()
+            .expect("the OlmMachine could not be regenerated");
+        let identity = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect("the request waited behind the new machine for good")
+            .unwrap()
+            .expect("the identity could not be asked for");
+        assert!(identity.is_none());
     }
 
     #[async_test]
