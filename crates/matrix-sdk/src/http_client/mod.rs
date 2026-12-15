@@ -577,6 +577,17 @@ impl HttpClient {
             debug!("Got response");
         }
         fn log_error(e: &HttpError) {
+            // Changed for Dirac: a user-interactive authentication challenge
+            // is the homeserver's question, not an error, and its session ID
+            // and stage parameters stay out of the log.
+            if let Some(info) = e.as_uiaa_response() {
+                debug!(
+                    completed = ?info.completed,
+                    refused = ?info.auth_error.as_ref().map(|error| &error.kind),
+                    "The homeserver asks for authentication"
+                );
+                return;
+            }
             error!("Error while sending request: {e:?}");
         }
 
