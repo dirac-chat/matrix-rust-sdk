@@ -1032,3 +1032,80 @@ async fn test_an_accept_whose_room_cannot_get_ready_leaves_the_request_requested
     );
     assert_eq!(messages.lock().unwrap().len(), 1, "the acceptance went out once");
 }
+
+/// Changed for Dirac: a member list marked incomplete after the room's
+/// check, while the devices of the members are asked for, is no list to
+/// share a key by: no one-time key is claimed and no key is shared by it,
+/// and the key goes by the list loaded again. Before, the check's snapshot
+/// already said "incomplete" and stayed so, which was taken for "nothing
+/// changed": Carl, who had left, got the key.
+#[async_test]
+async fn test_a_member_list_marked_incomplete_during_the_key_query_shares_nothing_by_it() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+
+    // Carl joins, as a sync stores it, and the list is complete with him.
+    let f = EventFactory::new().room(room_id);
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room_id)
+                    .add_state_event(f.member(carl_id.clone()).sender(&*carl_id)),
+            );
+        })
+        .await;
+    room.mark_members_synced();
+    // The devices are asked for again by the send's check (a sync said
+    // they changed).
+    alice
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .mark_all_tracked_users_as_dirty()
+        .await
+        .unwrap();
+
+    // While his devices are asked for, the list is marked incomplete (an
+    // invite sent, a new subscription), and he has left by then.
+    let _left =
+        serve_members(&server, &[(alice_id, "join"), (bob_id, "join"), (&carl_id, "leave")]).await;
+    let marked = Arc::new(Mutex::new(false));
+    let _query = server
+        .mock_keys_query_calling({
+            let room = room.clone();
+            let marked = marked.clone();
+            move || {
+                let mut marked = marked.lock().unwrap();
+                if !*marked {
+                    *marked = true;
+                    room.mark_members_missing();
+                }
+            }
+        })
+        .await;
+
+    room.send(RoomMessageEventContent::text_plain("who is here"))
+        .await
+        .expect("the message should be sent");
+    assert!(*marked.lock().unwrap(), "Carl's devices were asked for");
+    assert!(
+        !shares
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .any(|share| share.iter().any(|(u, _)| *u == carl_id)),
+        "no key for Carl by the list marked incomplete: {:?}",
+        shares.lock().unwrap()
+    );
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}

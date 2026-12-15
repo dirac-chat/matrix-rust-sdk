@@ -3505,6 +3505,11 @@ impl Room {
         let _guard = self.client.encryption().spin_lock_store(Some(60000)).await?;
 
         {
+            // Changed for Dirac: nobody's one-time keys are claimed by a
+            // member list that is not whole (see `Room::share_room_key`).
+            if !self.are_members_synced() {
+                return Err(Error::RoomKeyRecipientsUnsettled);
+            }
             // Changed for Dirac: Olm sessions only with the devices of the
             // users the key goes to (`BaseClient::room_key_recipients()`), as
             // v1.9.3 claimed them: an invited user who does not get the key
@@ -3560,6 +3565,14 @@ impl Room {
             )
         };
         let mut collected = dispatch_state();
+        // Changed for Dirac: recipients are only collected from a member list
+        // that is whole when they are, and each packet then goes out only
+        // while it still is (above): one marked incomplete after the room's
+        // check, while the devices were asked for, is no list to share by.
+        if !collected.2 {
+            warn!("The member list is incomplete, not sharing the room key");
+            return Err(Error::RoomKeyRecipientsUnsettled);
+        }
 
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
@@ -6518,6 +6531,9 @@ mod tests {
         }
 
         let room = client.get_room(TestRoom::Default.into()).expect("Room should exist");
+        // Changed for Dirac: no key is shared by a member list that is not
+        // whole; this one is.
+        room.mark_members_synced();
 
         // Step 1, preshare the room keys.
         room.preshare_room_key().await.unwrap();

@@ -326,6 +326,25 @@ impl MatrixMockServer {
             .await;
     }
 
+    /// Changed for Dirac: answers key queries as
+    /// [`MatrixMockServer::mock_crypto_endpoints_preset`] does, calling
+    /// `first` as each comes in, for as long as the guard lives.
+    pub async fn mock_keys_query_calling(
+        &self,
+        first: impl Fn() + Send + Sync + 'static,
+    ) -> MockGuard {
+        let answer = mock_keys_query(self.keys.clone());
+        Mock::given(method("POST"))
+            .and(path_regex(r"^/_matrix/client/.*/keys/query"))
+            .respond_with(move |request: &Request| {
+                first();
+                answer(request)
+            })
+            .with_priority(1)
+            .mount_as_scoped(&self.server)
+            .await
+    }
+
     /// Changed for Dirac: accept uploads of cross-signing keys, as
     /// [`MatrixMockServer::mock_crypto_endpoints_preset`] does, but answer
     /// them as `answer` says, as long as the switch lives.
