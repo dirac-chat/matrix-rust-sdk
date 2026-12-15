@@ -1271,7 +1271,7 @@ async fn test_old_member_events_of_a_widened_timeline_do_not_decide_the_key() {
 /// Changed for Dirac: a message in a room whose member list is overtaken by
 /// a gap in the timeline each time it is asked for, without end, goes out
 /// through the send queue: a list asked for after the send's check began is
-/// enough for it, two are asked for, and Bob, who left before it was sent,
+/// enough for it, one is asked for, and Bob, who left before it was sent,
 /// gets no key. Before, the send gave up after its tries, the queue started
 /// over, and the message never went.
 #[async_test]
@@ -1331,7 +1331,64 @@ async fn test_a_message_is_sent_while_gaps_overtake_every_member_list() {
     gaps.abort();
 
     assert!(!room.are_members_synced(), "the gaps went on");
-    assert_eq!(member_requests(&server).await - asked_before, 2, "two lists for the message");
+    assert_eq!(member_requests(&server).await - asked_before, 1, "one list for the message");
+    assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Changed for Dirac: a member list asked for after a message's check began,
+/// which a gap overtook on its way, is enough for the message: it goes out
+/// with no second request, so that a second one that fails cannot stop it.
+/// Before, the second request was made, and its failure failed the message.
+#[async_test]
+async fn test_a_failed_request_after_a_usable_member_list_does_not_stop_a_message() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    shares.lock().unwrap().clear();
+
+    // The first list comes held back; any after it fails.
+    let held = Arc::new(Mutex::new(false));
+    let noted = held.clone();
+    let chunk = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$b", "leave"),
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(move |_: &Request| {
+            *noted.lock().unwrap() = true;
+            ResponseTemplate::new(200).set_body_json(&chunk).set_delay(HELD_BACK)
+        })
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "errcode": "M_FORBIDDEN", "error": "not now",
+        })))
+        .with_priority(2)
+        .mount(server.server())
+        .await;
+
+    let gap = shown_only_in_the_timeline(room_id, &[], true);
+    alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+    let asked_before = member_requests(&server).await;
+    let send = {
+        let room = room.clone();
+        tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("hello")).await })
+    };
+    until(|| *held.lock().unwrap()).await;
+    alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+    send.await.unwrap().expect("the message should be sent");
+
+    assert_eq!(member_requests(&server).await - asked_before, 1);
     assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
     assert_eq!(messages.lock().unwrap().len(), 1);
 }

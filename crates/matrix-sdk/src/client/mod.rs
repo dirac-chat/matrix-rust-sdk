@@ -9042,6 +9042,49 @@ mod own_membership_tests {
         assert_eq!(own.unwrap().event().event_id().map(|id| id.as_str()), Some("$rejoin"));
     }
 
+    /// Changed for Dirac: a preparation that waits because the room's last
+    /// member lists came back behind does so before taking the room's lock,
+    /// which a message needs.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_preparation_waits_for_member_lists_outside_the_rooms_lock() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let hall = owned_room_id!("!hall:localhost");
+        let mut room = http::response::Room::new();
+        room.required_state = vec![
+            raw_state(member("$join", "join", ME)),
+            raw_state(json!({
+                "type": "m.room.encryption", "sender": ME, "state_key": "",
+                "event_id": "$encryption", "origin_server_ts": 1,
+                "content": { "algorithm": "m.megolm.v1.aes-sha2" },
+            })),
+        ];
+        let mut response = http::Response::new("1".to_owned());
+        response.rooms.insert(hall.clone(), room);
+        process(&client, &response).await;
+        let room = client.get_room(&hall).unwrap();
+        assert!(room.encryption_state().is_encrypted());
+        // Four lists in a row came back behind: the next waits two seconds.
+        for _ in 0..4 {
+            room.note_member_request(false);
+        }
+
+        let preparing = tokio::spawn({
+            let room = room.clone();
+            async move { room.prepare_to_encrypt().await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let lock = tokio::time::timeout(
+            Duration::from_millis(500),
+            client.room_encryption_ready_lock(room.room_id()),
+        )
+        .await;
+        assert!(lock.is_ok(), "the preparation waits with the room's lock");
+        drop(lock);
+        preparing.abort();
+    }
+
     const BOB: &str = "@bob:localhost";
 
     fn bobs(event_id: &str, membership: &str) -> Value {
@@ -9082,13 +9125,15 @@ mod own_membership_tests {
     }
 
     /// A sync that shows Bob's new membership only in its timeline, as some
-    /// homeservers do, with the counts that follow from it.
-    fn bob_in_timeline_only(hall: &ruma::RoomId, membership: &str) -> http::Response {
+    /// homeservers do, with the counts that follow from it if `counts`.
+    fn bob_in_timeline_only(hall: &ruma::RoomId, membership: &str, counts: bool) -> http::Response {
         let mut room = http::response::Room::new();
         room.timeline = vec![Raw::new(&bobs("$bob-after", membership)).unwrap().cast_unchecked()];
-        let joined = if membership == "join" { 2 } else { 1 };
-        room.joined_count = Some(ruma::UInt::from(joined as u32));
-        room.invited_count = Some(ruma::UInt::from(0u32));
+        if counts {
+            let joined = if membership == "join" { 2 } else { 1 };
+            room.joined_count = Some(ruma::UInt::from(joined as u32));
+            room.invited_count = Some(ruma::UInt::from(0u32));
+        }
         let mut response = http::Response::new("2".to_owned());
         response.rooms.insert(hall.to_owned(), room);
         response
@@ -9105,10 +9150,14 @@ mod own_membership_tests {
     #[async_test]
     async fn test_a_member_list_asked_before_a_membership_shown_only_in_the_timeline_is_asked_again()
      {
-        // (Bob's membership before, after, the history visibility)
-        for (before, after, visibility) in
-            [("invite", "join", "joined"), ("join", "leave", "shared")]
-        {
+        // (Bob's membership before, after, the history visibility, whether
+        // the sync has the counts that follow)
+        for (before, after, visibility, counts) in [
+            ("invite", "join", "joined", true),
+            ("join", "leave", "shared", true),
+            ("invite", "join", "joined", false),
+            ("join", "leave", "shared", false),
+        ] {
             let server = MatrixMockServer::new().await;
             let client = server.client_builder().build().await;
             let hall = owned_room_id!("!hall:localhost");
@@ -9118,17 +9167,7 @@ mod own_membership_tests {
             let answer = Arc::new(Mutex::new(
                 json!({ "chunk": [own.clone(), bobs("$bob-before", before)] }),
             ));
-            let reached = Arc::new(Notify::new());
-            let (tell, now) = (reached.clone(), answer.clone());
-            Mock::given(method("GET"))
-                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/members$"))
-                .respond_with(move |_: &Request| {
-                    tell.notify_one();
-                    let body = now.lock().unwrap().clone();
-                    ResponseTemplate::new(200).set_body_json(body).set_delay(HELD)
-                })
-                .mount(server.server())
-                .await;
+            let (reached, asked) = serve_members_held(&server, answer.clone()).await;
 
             // Bob's membership changes while the list put together before
             // is on its way, and the sync shows it only in the timeline.
@@ -9139,8 +9178,9 @@ mod own_membership_tests {
             });
             reached.notified().await;
             *answer.lock().unwrap() = json!({ "chunk": [own, bobs("$bob-after", after)] });
-            process(&client, &bob_in_timeline_only(&hall, after)).await;
+            process(&client, &bob_in_timeline_only(&hall, after, counts)).await;
             members.await.unwrap().unwrap();
+            assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2, "asked for again once");
 
             let base_room = client.base_client().get_room(&hall).unwrap();
             let recipients = client.base_client().room_key_recipients(&base_room).await.unwrap();

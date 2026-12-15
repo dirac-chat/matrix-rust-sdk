@@ -1375,6 +1375,18 @@ impl Room {
     }
 
     pub(crate) async fn request_members(&self) -> Result<()> {
+        self.request_members_for(None).await
+    }
+
+    /// Changed for Dirac: [`Room::request_members`], for a check of the room
+    /// that began at `check.0` with `check.1` requests left: a list it can go
+    /// by ends the loading, also one the members were marked missing while
+    /// it was on its way, so that a failed request after it does not stop the
+    /// check.
+    async fn request_members_for(
+        &self,
+        check: Option<(u64, &std::sync::atomic::AtomicU32)>,
+    ) -> Result<()> {
         self.client
             .locks()
             .members_request_deduplicated_handler
@@ -1392,6 +1404,17 @@ impl Room {
                 // event meanwhile is not asked for again here: a later load
                 // decides, see `BaseClient::receive_all_members_since()`.
                 for attempt in 0..3 {
+                    if let Some((_, budget)) = check
+                        && budget
+                            .try_update(
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                                |left| left.checked_sub(1),
+                            )
+                            .is_err()
+                    {
+                        break;
+                    }
                     let ticket = self.client.own_membership_ticket();
                     // Changed for Dirac: member events saved after this are
                     // newer than the list, see
@@ -1425,6 +1448,7 @@ impl Room {
                     .await?;
                     self.note_member_request(taken);
                     if taken
+                        || check.is_some_and(|(since, _)| self.inner.members_usable_since(since))
                         || !(self
                             .client
                             .base_client()
@@ -1442,7 +1466,7 @@ impl Room {
 
     /// Changed for Dirac: waits before a member list request of this room
     /// while its last ones came back behind, see [`MembersRequestWait`].
-    async fn wait_for_member_request(&self) {
+    pub(crate) async fn wait_for_member_request(&self) {
         let wait = self
             .client
             .locks()
@@ -1462,7 +1486,7 @@ impl Room {
 
     /// Changed for Dirac: counts a member list request of this room that
     /// came back behind, or ends the count with one that was taken in.
-    fn note_member_request(&self, taken: bool) {
+    pub(crate) fn note_member_request(&self, taken: bool) {
         let mut waits = self.client.locks().members_request_waits.lock().unwrap();
         if taken {
             waits.remove(self.room_id());
@@ -2094,17 +2118,6 @@ impl Room {
     /// Changed for Dirac: waits first while the room's last lists came back
     /// behind, see [`MembersRequestWait`].
     pub async fn sync_members(&self) -> Result<()> {
-        self.sync_members_waiting(true).await
-    }
-
-    /// Changed for Dirac: [`Room::sync_members`] for a message, which never
-    /// waits for the room's lists that came back behind.
-    #[cfg(feature = "e2e-encryption")]
-    pub(crate) async fn sync_members_for_message(&self) -> Result<()> {
-        self.sync_members_waiting(false).await
-    }
-
-    async fn sync_members_waiting(&self, wait: bool) -> Result<()> {
         if !self.are_events_visible() {
             return Ok(());
         }
@@ -2112,9 +2125,7 @@ impl Room {
         if !self.are_members_synced() {
             // Before the request is shared with others who ask (see
             // `Room::request_members`), so that a message never waits.
-            if wait {
-                self.wait_for_member_request().await;
-            }
+            self.wait_for_member_request().await;
             self.request_members().await?;
 
             // While we're at it, calculate the active service members
@@ -2124,6 +2135,25 @@ impl Room {
         } else {
             Ok(())
         }
+    }
+
+    /// Changed for Dirac: loads the member list for a check of the room
+    /// before a room key goes out, which began at `since`, until there is one
+    /// it can go by (see `Room::members_usable_since()`), with no more
+    /// requests than `budget` has left; it never waits for the room's lists
+    /// that came back behind (see [`MembersRequestWait`]).
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) async fn load_members_for_check(
+        &self,
+        since: u64,
+        budget: &std::sync::atomic::AtomicU32,
+    ) -> Result<()> {
+        if !self.are_events_visible() || self.members_usable_since(since) {
+            return Ok(());
+        }
+        self.request_members_for(Some((since, budget))).await?;
+        self.update_active_service_members().await?;
+        Ok(())
     }
 
     /// Get a specific member of this room.
@@ -3682,8 +3712,11 @@ impl Room {
             let response = self.client.send_to_device(&request).await?;
             self.client.mark_request_as_sent(&request.txn_id, &response).await?;
             // What this client saved for the packet itself (a device told the
-            // key is withheld) is no change of the room.
-            collected = dispatch_state();
+            // key is withheld) is no change of the room: only that, what is
+            // known of devices, is taken over. The room's state, its member
+            // list and its settings stay as the recipients were collected
+            // from, for every packet.
+            collected.1 = olm.recipients_epoch();
         }
 
         Ok(())

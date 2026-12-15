@@ -514,12 +514,15 @@ async fn prepare_message_like_event<'a>(
             // between.
             let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
             let mut attempts = 0;
+            // Changed for Dirac: one budget of member list requests for all
+            // the checks of this attempt, see `MEMBER_LISTS_PER_ATTEMPT`.
+            let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
             let result = loop {
                 attempts += 1;
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
-                let readiness = match ensure_ready_locked(room, true).await {
+                let readiness = match ensure_ready_locked(room, &lists).await {
                     Ok(Some(readiness)) => readiness,
                     Ok(None) | Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => {
                         continue;
@@ -935,6 +938,12 @@ impl<'a> IntoFuture for SendStateEvent<'a> {
     }
 }
 
+/// Changed for Dirac: how many member list requests one attempt to send an
+/// encrypted event, or one preparation, makes at most over all its checks:
+/// enough for the account's own membership to change twice around a join.
+#[cfg(feature = "e2e-encryption")]
+const MEMBER_LISTS_PER_ATTEMPT: u32 = 4;
+
 /// Ensures the room is ready for encrypted events to be sent.
 ///
 /// Changed for Dirac: also used by verification requests, see
@@ -942,12 +951,18 @@ impl<'a> IntoFuture for SendStateEvent<'a> {
 /// message, which is not one (`message`, see `ensure_ready_locked()`).
 #[cfg(feature = "e2e-encryption")]
 pub(crate) async fn ensure_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
+    // Changed for Dirac: a preparation waits while the room's last member
+    // lists came back behind, before the room's lock that a message needs.
+    if !message {
+        room.wait_for_member_request().await;
+    }
     // Changed for Dirac: one at a time per room, each doing all of it (see
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+    let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
     for _ in 0..3 {
-        if ensure_ready_locked(room, message).await?.is_some() {
+        if ensure_ready_locked(room, &lists).await?.is_some() {
             return Ok(());
         }
         // A newer room or device state superseded the share. Collect the
@@ -973,13 +988,17 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room, message: bool) -> 
 ///
 /// Changed for Dirac: a member list asked for after the check began is
 /// enough for it, also when the members were marked missing while it was on
-/// its way (see `Room::members_usable_since()`): at most two are asked for,
-/// and a message (`message`) never waits for the room's lists that came back
-/// behind before (see `Room::sync_members()`). A kept result went by a list
-/// asked for before the next check began: it is kept only if that list was
-/// complete, and holds only while it still is.
+/// its way (see `Room::members_usable_since()`): the first such list ends the
+/// loading, the requests come out of `lists`, shared by the checks of one
+/// attempt, and none waits for the room's lists that came back behind before
+/// (see `Room::sync_members()`). A kept result went by a list asked for
+/// before the next check began: it is kept only if that list was complete,
+/// and holds only while it still is.
 #[cfg(feature = "e2e-encryption")]
-pub(crate) async fn ensure_ready_locked(room: &Room, message: bool) -> Result<Option<Readiness>> {
+pub(crate) async fn ensure_ready_locked(
+    room: &Room,
+    lists: &std::sync::atomic::AtomicU32,
+) -> Result<Option<Readiness>> {
     // Another process may have changed the crypto store: taking its lock
     // builds the Olm machine again then, which no kept result was made with.
     let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
@@ -1002,11 +1021,7 @@ pub(crate) async fn ensure_ready_locked(room: &Room, message: bool) -> Result<Op
         if room.members_usable_since(since) {
             break;
         }
-        if message {
-            room.sync_members_for_message().await?;
-        } else {
-            room.sync_members().await?;
-        }
+        room.load_members_for_check(since, lists).await?;
     }
     if !room.members_usable_since(since) {
         return Err(crate::Error::RoomKeyRecipientsUnsettled);
