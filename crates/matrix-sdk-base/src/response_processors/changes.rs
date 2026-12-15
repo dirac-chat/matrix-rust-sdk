@@ -39,6 +39,8 @@ pub async fn save_only(
 ) -> Result<()> {
     let _timer = timer!(tracing::Level::TRACE, "_method");
 
+    let mut context = context;
+    take_outside_marks(&mut context, state_store);
     save_changes(&context, state_store, state_store_guard, None).await?;
     broadcast_room_info_notable_updates(&context, state_store, state_store_guard)?;
 
@@ -84,6 +86,8 @@ pub async fn save_and_apply_noting(
     let previous_ignored_user_list =
         state_store.get_account_data_event_static().await.ok().flatten();
 
+    let mut context = context;
+    take_outside_marks(&mut context, state_store);
     save_changes(&context, state_store, state_store_guard, sync_token).await?;
     apply_changes(&context, ignore_user_list_changes, previous_ignored_user_list);
     applied();
@@ -92,6 +96,19 @@ pub async fn save_and_apply_noting(
     trace!("applied changes");
 
     Ok(())
+}
+
+/// Changed for Dirac: the room infos about to be saved were copied before
+/// now, perhaps before a mark of their members made outside the state
+/// store's lock (`Room::mark_members_missing`): they take it in, so that what
+/// is saved does not lose it. A mark made after this is taken in when the
+/// infos are applied in memory (`Room::update_room_info_with_store_guard`).
+fn take_outside_marks(context: &mut Context, state_store: &BaseStateStore) {
+    for (room_id, room_info) in &mut context.state_changes.room_infos {
+        if let Some(room) = state_store.room(room_id) {
+            room.take_outside_member_marks(room_info);
+        }
+    }
 }
 
 async fn save_changes(

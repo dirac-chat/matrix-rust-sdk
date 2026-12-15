@@ -126,7 +126,14 @@ impl Room {
         }
 
         let (info, mut reasons) = f(self.clone_info());
-        self.info.set(info);
+        // Changed for Dirac: a mark of the members made since the copy `f`
+        // started from was taken is not lost, see `Room::members_marked_at`.
+        // It is read while the info is locked, after which a new mark waits
+        // for the lock and lands on the info put here.
+        self.info.update(|current| {
+            *current = info;
+            self.take_outside_member_marks(current);
+        });
 
         if reasons.is_empty() {
             // TODO: remove this block! Read
@@ -164,7 +171,9 @@ impl Room {
     where
         F: FnOnce(RoomInfo) -> (RoomInfo, RoomInfoNotableUpdateReasons),
     {
-        let (info, reasons) = f(self.clone_info());
+        let (mut info, reasons) = f(self.clone_info());
+        // Changed for Dirac: see `Room::members_marked_at`.
+        self.take_outside_member_marks(&mut info);
         let mut changes = StateChanges::default();
         changes.add_room(info.clone());
         self.store.save_changes_with_guard(guard, &changes).await?;
@@ -839,6 +848,25 @@ impl RoomInfo {
     /// `moment` (see [`RoomInfo::encryption_moment`]).
     pub fn members_missing_since(&self, moment: u64) -> bool {
         self.members_missing_at > moment
+    }
+
+    /// Changed for Dirac: takes in a mark made on the room outside the
+    /// state store's lock at `at` (see `Room::mark_members_missing`), which a
+    /// copy of this info taken before it does not know of.
+    pub(crate) fn take_outside_mark(&mut self, at: u64) {
+        if at > self.members_missing_at {
+            self.members_synced = false;
+            self.members_missing_at = at;
+        }
+    }
+
+    /// Changed for Dirac: takes in that a member list asked for at `as_of`
+    /// was taken in whole after this copy of the info was taken: the copy's
+    /// marks, none newer than that, are in it.
+    pub(crate) fn take_outside_completion(&mut self, as_of: u64) {
+        if as_of > 0 && !self.members_synced && self.members_missing_at <= as_of {
+            self.members_synced = true;
+        }
     }
 
     /// Returns whether the room members are synced.

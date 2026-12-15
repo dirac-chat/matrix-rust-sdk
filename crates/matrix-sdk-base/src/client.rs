@@ -1409,6 +1409,14 @@ impl BaseClient {
             if let Some((_, _, _, moment)) = asked {
                 room.note_members_list_asked(moment);
             }
+            // Changed for Dirac: a copy of the info taken before this list
+            // and saved after it keeps that it is whole, see
+            // `Room::members_complete_as_of`.
+            if let Some((_, _, _, moment)) = asked
+                && !behind
+            {
+                room.note_members_complete_as_of(moment);
+            }
             behind
         };
 
@@ -3052,6 +3060,54 @@ mod tests {
         assert!(
             client.get_pending_key_bundle_details_for_room(known_room_id).await.unwrap().is_none()
         );
+    }
+
+    /// Changed for Dirac: a save that copied a room's info before its
+    /// members were marked missing outside the state store's lock (an
+    /// invite sent, a new subscription) does not lose that mark, in memory
+    /// or in the store: the list would be believed complete without the
+    /// change that marked it.
+    #[async_test]
+    async fn test_a_save_of_an_older_copy_of_a_room_keeps_a_mark_of_its_members() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!marked:localhost");
+        let room = client.get_or_create_room(room_id, RoomState::Joined);
+        room.mark_members_synced();
+
+        // A sync copies the room's info as it starts...
+        let copy = room.clone_info();
+        // ...the members are marked missing meanwhile...
+        room.mark_members_missing();
+        // ...and the sync saves its copy and puts it in place.
+        let mut context = crate::response_processors::Context::default();
+        context.state_changes.add_room(copy);
+        {
+            let guard = client.state_store_lock().lock().await;
+            crate::response_processors::changes::save_and_apply(
+                context,
+                &client.state_store,
+                &guard,
+                &client.ignore_user_list_changes,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        assert!(!room.are_members_synced(), "the room lost the mark");
+        let stored = client
+            .state_store()
+            .get_room_infos(&RoomLoadSettings::One(room_id.to_owned()))
+            .await
+            .unwrap();
+        assert!(!stored[0].are_members_synced(), "the store lost the mark");
+
+        // A copy put in place directly keeps it too.
+        room.mark_members_synced();
+        let copy = room.clone_info();
+        room.mark_members_missing();
+        room.update_room_info(|_| (copy, Default::default())).await;
+        assert!(!room.are_members_synced(), "the room lost the second mark");
     }
 
     /// Changed for Dirac: whatever a room's members were while the account

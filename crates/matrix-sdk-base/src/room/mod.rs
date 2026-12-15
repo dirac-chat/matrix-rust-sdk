@@ -29,7 +29,11 @@ mod tombstone;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(feature = "unstable-msc4354")]
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 pub use call::CallIntentConsensus;
 pub use create::*;
@@ -111,7 +115,7 @@ pub struct Room {
 
     /// Changed for Dirac: when the newest member list taken in was asked for
     /// ([`Room::members_moment`]), whole or not. Zero until one is.
-    pub(super) members_list_asked_at: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub(super) members_list_asked_at: Arc<AtomicU64>,
 
     /// The sticky events (MSC4354) of this room.
     ///
@@ -119,6 +123,18 @@ pub struct Room {
     /// event don't pay for a map and its maintenance task.
     #[cfg(feature = "unstable-msc4354")]
     pub(super) sticky_events: Arc<OnceLock<crate::sticky::StickyEvents>>,
+
+    /// Changed for Dirac: the moment of the newest [`Room::mark_members_missing`].
+    /// That mark is made outside the state store's lock: a copy of the info
+    /// taken before it and put back or saved after it takes it in from here
+    /// (`RoomInfo::take_outside_mark`), so that it is never lost.
+    pub(super) members_marked_at: Arc<AtomicU64>,
+
+    /// Changed for Dirac: when the newest member list taken in whole was
+    /// asked for. A copy of the info taken before that list and put back or
+    /// saved after it, with no mark newer than this, takes in that the list
+    /// is whole (`RoomInfo::take_outside_completion`). Zero until one is.
+    pub(super) members_complete_as_of: Arc<AtomicU64>,
 }
 
 impl Room {
@@ -166,7 +182,30 @@ impl Room {
             members_list_asked_at: Default::default(),
             #[cfg(feature = "unstable-msc4354")]
             sticky_events: Default::default(),
+            members_marked_at: Default::default(),
+            members_complete_as_of: Default::default(),
         }
+    }
+
+    /// Changed for Dirac: takes in what was decided of the members outside
+    /// a copy of the info taken before it: a mark of the whole list, and a
+    /// list taken in whole (see `Room::members_marked_at` and
+    /// `Room::members_complete_as_of`).
+    pub(crate) fn take_outside_member_marks(&self, info: &mut RoomInfo) {
+        info.take_outside_mark(self.members_marked_at());
+        info.take_outside_completion(self.members_complete_as_of.load(Ordering::SeqCst));
+    }
+
+    /// Changed for Dirac: notes that a member list asked for at `moment` was
+    /// taken in whole, see `Room::members_complete_as_of`.
+    pub(crate) fn note_members_complete_as_of(&self, moment: u64) {
+        self.members_complete_as_of.fetch_max(moment, Ordering::SeqCst);
+    }
+
+    /// Changed for Dirac: the moment of the newest
+    /// [`Room::mark_members_missing`], see `Room::members_marked_at`.
+    pub(crate) fn members_marked_at(&self) -> u64 {
+        self.members_marked_at.load(Ordering::SeqCst)
     }
 
     /// Get the unique room id of the room.

@@ -15,7 +15,7 @@
 
 use std::{
     collections::{BTreeSet, HashMap},
-    mem, slice,
+    slice,
     sync::Arc,
 };
 
@@ -69,13 +69,19 @@ impl Room {
     }
 
     /// Mark this Room as still missing member information.
+    ///
+    /// Changed for Dirac: the mark is kept beside the info too, so that a
+    /// copy of the info taken before it and put back or saved after it
+    /// cannot lose it (see `Room::members_marked_at`).
     pub fn mark_members_missing(&self) {
+        let at = RoomInfo::encryption_moment();
+        self.members_marked_at.fetch_max(at, std::sync::atomic::Ordering::SeqCst);
         self.info.update_if(|info| {
-            // Changed for Dirac: see `RoomInfo::members_missing_at`.
-            info.members_missing_at = RoomInfo::encryption_moment();
             // notify observable subscribers only if the previous value was
             // false
-            mem::replace(&mut info.members_synced, false)
+            let was_synced = info.members_synced;
+            info.take_outside_mark(at);
+            was_synced
         })
     }
 
@@ -89,7 +95,7 @@ impl Room {
     /// Changed for Dirac: whether the member list was marked missing after
     /// `moment` (see [`Room::members_moment`]).
     pub fn members_missing_since(&self, moment: u64) -> bool {
-        self.info.read().members_missing_since(moment)
+        self.members_marked_at() > moment || self.info.read().members_missing_since(moment)
     }
 
     /// Changed for Dirac: whether the stored members can be gone by for
