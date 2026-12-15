@@ -1370,6 +1370,9 @@ impl Room {
                     // newer than the list, see
                     // `BaseClient::receive_all_members_since()`.
                     let asked_at = self.inner.state_save_counter();
+                    // Changed for Dirac: members marked missing after this
+                    // may lack from the list, see the same.
+                    let asked_moment = self.inner.members_moment();
                     let request =
                         get_member_events::v3::Request::new(self.inner.room_id().to_owned());
                     let response = self
@@ -1388,15 +1391,20 @@ impl Room {
                         &self.inner,
                         ticket,
                         asked_at,
+                        asked_moment,
                         &request,
                         &response,
                     ))
                     .await?;
+                    // Changed for Dirac: also asked again when the members
+                    // were marked missing while it was on its way: the list
+                    // asked for after that has the change that marked them.
                     if taken
-                        || !self
+                        || !(self
                             .client
                             .base_client()
                             .own_membership_changed_since(self.inner.room_id(), ticket)
+                            || self.inner.members_missing_since(asked_moment))
                     {
                         break;
                     }

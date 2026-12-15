@@ -8975,6 +8975,120 @@ mod own_membership_tests {
         assert!(room.are_members_synced());
     }
 
+    const BOB: &str = "@bob:localhost";
+
+    fn bobs(event_id: &str, membership: &str) -> Value {
+        json!({
+            "type": "m.room.member",
+            "sender": BOB,
+            "state_key": BOB,
+            "event_id": event_id,
+            "origin_server_ts": 2,
+            "room_id": "!hall:localhost",
+            "content": { "membership": membership },
+        })
+    }
+
+    fn raw_state(event: Value) -> Raw<ruma::events::AnySyncStateEvent> {
+        Raw::new(&event).unwrap().cast_unchecked()
+    }
+
+    /// The room as the sync gives it first: the account joined, Bob with
+    /// `membership`, and the history visible to `visibility`.
+    fn hall_with_bob(hall: &ruma::RoomId, membership: &str, visibility: &str) -> http::Response {
+        let mut room = http::response::Room::new();
+        room.required_state = vec![
+            raw_state(member("$join", "join", ME)),
+            raw_state(bobs("$bob-before", membership)),
+            raw_state(json!({
+                "type": "m.room.history_visibility", "sender": ME, "state_key": "",
+                "event_id": "$visibility", "origin_server_ts": 1,
+                "content": { "history_visibility": visibility },
+            })),
+        ];
+        let joined = if membership == "join" { 2 } else { 1 };
+        room.joined_count = Some(ruma::UInt::from(joined as u32));
+        room.invited_count = Some(ruma::UInt::from(u32::from(membership == "invite")));
+        let mut response = http::Response::new("1".to_owned());
+        response.rooms.insert(hall.to_owned(), room);
+        response
+    }
+
+    /// A sync that shows Bob's new membership only in its timeline, as some
+    /// homeservers do, with the counts that follow from it.
+    fn bob_in_timeline_only(hall: &ruma::RoomId, membership: &str) -> http::Response {
+        let mut room = http::response::Room::new();
+        room.timeline = vec![Raw::new(&bobs("$bob-after", membership)).unwrap().cast_unchecked()];
+        let joined = if membership == "join" { 2 } else { 1 };
+        room.joined_count = Some(ruma::UInt::from(joined as u32));
+        room.invited_count = Some(ruma::UInt::from(0u32));
+        let mut response = http::Response::new("2".to_owned());
+        response.rooms.insert(hall.to_owned(), room);
+        response
+    }
+
+    /// Changed for Dirac: a member list the homeserver put together before
+    /// a membership change that a sync shows only in its timeline (whose
+    /// event is not stored as state) does not make the member list
+    /// complete: it is asked for again, and the room key goes by the list
+    /// that has the change. Before, the old list was taken as complete and
+    /// stayed so: a member who joined was left without the key of a room
+    /// whose history only joined members see, and one who left kept getting
+    /// the keys.
+    #[async_test]
+    async fn test_a_member_list_asked_before_a_membership_shown_only_in_the_timeline_is_asked_again()
+     {
+        // (Bob's membership before, after, the history visibility)
+        for (before, after, visibility) in
+            [("invite", "join", "joined"), ("join", "leave", "shared")]
+        {
+            let server = MatrixMockServer::new().await;
+            let client = server.client_builder().build().await;
+            let hall = owned_room_id!("!hall:localhost");
+            process(&client, &hall_with_bob(&hall, before, visibility)).await;
+            let own = member("$join", "join", ME);
+            let own = dict_with_room(own);
+            let answer = Arc::new(Mutex::new(
+                json!({ "chunk": [own.clone(), bobs("$bob-before", before)] }),
+            ));
+            let reached = Arc::new(Notify::new());
+            let (tell, now) = (reached.clone(), answer.clone());
+            Mock::given(method("GET"))
+                .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/members$"))
+                .respond_with(move |_: &Request| {
+                    tell.notify_one();
+                    let body = now.lock().unwrap().clone();
+                    ResponseTemplate::new(200).set_body_json(body).set_delay(HELD)
+                })
+                .mount(server.server())
+                .await;
+
+            // Bob's membership changes while the list put together before
+            // is on its way, and the sync shows it only in the timeline.
+            let room = client.get_room(&hall).unwrap();
+            let members = tokio::spawn({
+                let room = room.clone();
+                async move { room.request_members().await }
+            });
+            reached.notified().await;
+            *answer.lock().unwrap() = json!({ "chunk": [own, bobs("$bob-after", after)] });
+            process(&client, &bob_in_timeline_only(&hall, after)).await;
+            members.await.unwrap().unwrap();
+
+            let base_room = client.base_client().get_room(&hall).unwrap();
+            let recipients = client.base_client().room_key_recipients(&base_room).await.unwrap();
+            let bob = ruma::user_id!("@bob:localhost");
+            assert_eq!(
+                recipients.iter().any(|user| user == bob),
+                after == "join",
+                "{before} then {after}: the room key goes to {recipients:?}"
+            );
+            let stored = room.get_member_no_sync(bob).await.unwrap().unwrap();
+            assert_eq!(stored.membership().as_str(), after, "{before} then {after}");
+            assert!(room.are_members_synced(), "the list asked for again is complete");
+        }
+    }
+
     #[async_test]
     async fn test_a_disputed_timeline_reaches_the_event_cache_of_a_room_held_as_invited() {
         for expected in [RoomState::Invited, RoomState::Knocked] {

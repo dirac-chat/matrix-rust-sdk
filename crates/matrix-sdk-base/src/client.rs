@@ -1128,22 +1128,35 @@ impl BaseClient {
     /// cannot be read is incomplete and is not taken in either (`false`).
     /// A user the store has joined or invited, whom the list does not name
     /// at all, is removed.
+    ///
+    /// `asked_moment` is [`Room::members_moment`] read before the request
+    /// was sent: a list asked for before the members were marked missing
+    /// since (a sync showed a membership change only in its timeline, whose
+    /// event is not stored, or a change of the member counts) may lack that
+    /// change. It is taken in, as it is newer than what is stored, but the
+    /// members stay marked missing, and `false` is returned.
     pub async fn receive_all_members_since(
         &self,
         room: &Room,
         ticket: MembershipTicket,
         asked_at: u64,
+        asked_moment: u64,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<bool> {
-        self.receive_members(room.room_id(), Some((room, ticket, asked_at)), request, response)
-            .await
+        self.receive_members(
+            room.room_id(),
+            Some((room, ticket, asked_at, asked_moment)),
+            request,
+            response,
+        )
+        .await
     }
 
     async fn receive_members(
         &self,
         room_id: &RoomId,
-        asked: Option<(&Room, MembershipTicket, u64)>,
+        asked: Option<(&Room, MembershipTicket, u64, u64)>,
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<bool> {
@@ -1239,13 +1252,13 @@ impl BaseClient {
 
         context.state_changes.ambiguity_maps.insert(room_id.to_owned(), ambiguity_map);
 
-        {
+        let behind = {
             let state_store_guard = self.state_store_lock().lock().await;
 
             // Changed for Dirac: nothing of a list put together before the
             // account's own membership changed, or asked for another room of
             // this ID, is taken in.
-            if let Some((asked, ticket, asked_at)) = asked {
+            if let Some((asked, ticket, asked_at, _)) = asked {
                 let current = self.state_store.room(room_id).is_some_and(|current| {
                     current
                         .room_member_updates_sender
@@ -1361,8 +1374,21 @@ impl BaseClient {
             )
             .await?;
 
+            // Changed for Dirac: a list asked for before the members were
+            // marked missing since leaves them so, see
+            // `Self::receive_all_members_since()`.
+            let behind = asked.is_some_and(|(_, _, _, moment)| room.members_missing_since(moment));
+            if behind {
+                debug!(
+                    ?room_id,
+                    "The members were marked missing while the member list was asked for"
+                );
+            }
+
             let mut room_info = room.clone_info();
-            room_info.mark_members_synced();
+            if !behind {
+                room_info.mark_members_synced();
+            }
             context.state_changes.add_room(room_info);
 
             processors::changes::save_and_apply(
@@ -1373,7 +1399,8 @@ impl BaseClient {
                 None,
             )
             .await?;
-        }
+            behind
+        };
 
         let _ = room.room_member_updates_sender.send(RoomMembersUpdate::FullReload);
 
@@ -1396,7 +1423,7 @@ impl BaseClient {
             }
         }
 
-        Ok(true)
+        Ok(!behind)
     }
 
     /// Receive a successful filter upload response, the filter id will be

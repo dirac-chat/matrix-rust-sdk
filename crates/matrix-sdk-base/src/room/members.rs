@@ -36,7 +36,7 @@ use ruma::{
 };
 use tracing::debug;
 
-use super::{Room, RoomState};
+use super::{Room, RoomInfo, RoomState};
 use crate::{
     MinimalRoomMemberEvent, StateStore, StoreError,
     deserialized_responses::{DisplayName, MemberEvent, RawSyncOrStrippedState},
@@ -71,10 +71,25 @@ impl Room {
     /// Mark this Room as still missing member information.
     pub fn mark_members_missing(&self) {
         self.info.update_if(|info| {
+            // Changed for Dirac: see `RoomInfo::members_missing_at`.
+            info.members_missing_at = RoomInfo::encryption_moment();
             // notify observable subscribers only if the previous value was
             // false
             mem::replace(&mut info.members_synced, false)
         })
+    }
+
+    /// Changed for Dirac: a moment to compare with
+    /// [`Room::members_missing_since`], read before a member list is asked
+    /// for.
+    pub fn members_moment(&self) -> u64 {
+        RoomInfo::encryption_moment()
+    }
+
+    /// Changed for Dirac: whether the member list was marked missing after
+    /// `moment` (see [`Room::members_moment`]).
+    pub fn members_missing_since(&self, moment: u64) -> bool {
+        self.info.read().members_missing_since(moment)
     }
 
     /// Get the `RoomMember`s of this room that are known to the store, with the

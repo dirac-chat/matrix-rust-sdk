@@ -639,6 +639,14 @@ pub struct RoomInfo {
     /// Flag remembering if the room members are synced.
     pub(crate) members_synced: bool,
 
+    /// Changed for Dirac: when the member list was last marked missing (see
+    /// [`RoomInfo::encryption_moment`], the same clock). A member list asked
+    /// for before then may lack the change that marked it, one a sync shows
+    /// only in the timeline say: it does not make the list complete. Never
+    /// stored.
+    #[serde(skip)]
+    pub(crate) members_missing_at: u64,
+
     /// The prev batch of this room we received during the last sync.
     pub(crate) last_prev_batch: Option<String>,
 
@@ -739,6 +747,7 @@ impl RoomInfo {
             notification_counts: Default::default(),
             summary: Default::default(),
             members_synced: false,
+            members_missing_at: 0,
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
             encryption_state_synced: false,
@@ -812,6 +821,14 @@ impl RoomInfo {
     /// Mark this Room as still missing member information.
     pub fn mark_members_missing(&mut self) {
         self.members_synced = false;
+        // Changed for Dirac: see `RoomInfo::members_missing_at`.
+        self.members_missing_at = Self::encryption_moment();
+    }
+
+    /// Changed for Dirac: whether the member list was marked missing after
+    /// `moment` (see [`RoomInfo::encryption_moment`]).
+    pub fn members_missing_since(&self, moment: u64) -> bool {
+        self.members_missing_at > moment
     }
 
     /// Returns whether the room members are synced.
@@ -1726,6 +1743,7 @@ mod tests {
                 active_service_members: None,
             },
             members_synced: true,
+            members_missing_at: 0,
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,
             encryption_state_synced: true,
