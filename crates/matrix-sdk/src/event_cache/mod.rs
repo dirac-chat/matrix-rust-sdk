@@ -176,6 +176,11 @@ pub enum EventCacheError {
     #[error("The owning client of the event cache has been dropped.")]
     ClientDropped,
 
+    /// Changed for Dirac: the runtime ended, and cancelled a write of the
+    /// event cache to its store before it was done.
+    #[error("The runtime ended before a write of the event cache was done.")]
+    WriteCancelled,
+
     /// An error happening when interacting with the [`LinkedChunk`]'s lazy
     /// loader.
     ///

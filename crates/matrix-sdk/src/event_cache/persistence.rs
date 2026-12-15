@@ -345,7 +345,7 @@ pub(super) async fn send_updates_to_store(
     // waits for it before it reads the store.
     let pending = EventCacheStoreLockGuard::pending_writes(&store).start().await;
 
-    spawn(async move {
+    let joined = spawn(async move {
         trace!(updates = ?cloned_updates, "sending linked chunk updates to the store");
 
         let result = store
@@ -357,8 +357,22 @@ pub(super) async fn send_updates_to_store(
 
         Result::Ok(())
     })
-    .await
-    .expect("joining failed")?;
+    .await;
+    match joined {
+        Ok(result) => result?,
+        // Changed for Dirac: the runtime ended and cancelled the write (a
+        // test's at its end): not a fault, so no panic. Nothing waits for it
+        // there; the caller gets an error.
+        Err(error) if error.is_cancelled() => {
+            trace!("the runtime ended before the linked chunk updates were stored");
+            return Err(EventCacheError::WriteCancelled);
+        }
+        // A panic of the write stays one.
+        #[cfg(not(target_family = "wasm"))]
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+        #[cfg(target_family = "wasm")]
+        Err(_) => panic!("the write of linked chunk updates panicked"),
+    }
 
     // Forward that the store got updated to observers.
     linked_chunk_update_sender.send(RoomEventCacheLinkedChunkUpdate { linked_chunk_id, updates });
@@ -553,4 +567,63 @@ pub async fn find_event_relations(
     let related = related.into_iter().map(|(event, _pos)| event).collect();
 
     Ok(related)
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use std::{
+        pin::pin,
+        task::{Context, Poll},
+    };
+
+    use matrix_sdk_base::{
+        event_cache::store::EventCacheStoreLockGuard,
+        linked_chunk::{ChunkIdentifier, OwnedLinkedChunkId, Update},
+    };
+    use matrix_sdk_common::cross_process_lock::MappedCrossProcessLockState;
+    use ruma::owned_room_id;
+
+    use super::send_updates_to_store;
+    use crate::{
+        event_cache::{EventCacheError, caches::room::LinkedChunkUpdateSender},
+        test_utils::logged_in_client,
+    };
+
+    /// Changed for Dirac: a write of the event cache that its runtime
+    /// cancels as it ends is an error for the caller, not a panic.
+    #[test]
+    fn a_write_cancelled_by_the_runtime_ending_is_no_panic() {
+        let setup = tokio::runtime::Runtime::new().unwrap();
+        let store: EventCacheStoreLockGuard = setup.block_on(async {
+            let client = logged_in_client(None).await;
+            match client.event_cache_store().lock().await.unwrap() {
+                MappedCrossProcessLockState::Clean(store)
+                | MappedCrossProcessLockState::Dirty(store) => store,
+            }
+        });
+        let sender = LinkedChunkUpdateSender::new(
+            #[cfg(feature = "experimental-search")]
+            tokio::sync::mpsc::unbounded_channel().0,
+        );
+        let updates = vec![Update::NewItemsChunk {
+            previous: None,
+            new: ChunkIdentifier::new(0),
+            next: None,
+        }];
+        let id = OwnedLinkedChunkId::Room(owned_room_id!("!hall:localhost"));
+
+        // The write is spawned on a runtime that never runs it, and ends.
+        let ending = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut write = pin!(send_updates_to_store(&store, id, &sender, updates));
+        let mut context = Context::from_waker(std::task::Waker::noop());
+        {
+            let _inside = ending.enter();
+            assert!(write.as_mut().poll(&mut context).is_pending());
+        }
+        drop(ending);
+        let Poll::Ready(result) = write.as_mut().poll(&mut context) else {
+            panic!("the write still waits after its runtime ended");
+        };
+        assert!(matches!(result, Err(EventCacheError::WriteCancelled)), "{result:?}");
+    }
 }
