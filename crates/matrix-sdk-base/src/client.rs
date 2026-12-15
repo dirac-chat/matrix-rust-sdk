@@ -1383,7 +1383,14 @@ impl BaseClient {
             // Changed for Dirac: a list asked for before the members were
             // marked missing since leaves them so, see
             // `Self::receive_all_members_since()`.
-            let behind = asked.is_some_and(|(_, _, _, moment)| room.members_missing_since(moment));
+            // Changed for Dirac: decided on the copy that is saved, so that a
+            // mark made outside the state store's lock before it was taken is
+            // in it (see `Room::mark_members_missing`); one made after is
+            // taken in when it is saved and applied.
+            let mut room_info = room.clone_info();
+            let behind = asked.is_some_and(|(_, _, _, moment)| {
+                room_info.members_missing_since(moment) || room.members_marked_at() > moment
+            });
             if behind {
                 debug!(
                     ?room_id,
@@ -1391,7 +1398,6 @@ impl BaseClient {
                 );
             }
 
-            let mut room_info = room.clone_info();
             if !behind {
                 room_info.mark_members_synced();
             }

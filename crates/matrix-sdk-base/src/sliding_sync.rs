@@ -1134,6 +1134,46 @@ mod tests {
         assert!(!client_room.are_members_synced(), "the count changed beside a new name");
     }
 
+    /// Changed for Dirac: the account's own member event that a sync brings
+    /// again, the one already stored, is no change of its membership: a member
+    /// list asked for meanwhile is not refused for it.
+    #[async_test]
+    async fn test_an_own_member_event_brought_again_is_no_change_of_membership() {
+        let user_id = user_id!("@me:e.uk");
+        let client = logged_in_base_client(Some(user_id)).await;
+        let room_id = room_id!("!r:e.uk");
+        let own = |event_id: &str| {
+            Raw::new(&json!({
+                "type": "m.room.member", "state_key": user_id, "sender": user_id,
+                "event_id": event_id, "origin_server_ts": 1,
+                "content": { "membership": "join" },
+            }))
+            .unwrap()
+            .cast_unchecked()
+        };
+        let process = |event_id: &'static str| {
+            let client = &client;
+            async move {
+                let mut room = http::response::Room::new();
+                room.required_state.push(own(event_id));
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+            }
+        };
+        process("$join").await;
+        let ticket = client.own_membership_ticket();
+        process("$join").await;
+        assert!(!client.own_membership_changed_since(room_id, ticket), "the same event again");
+        process("$join-again").await;
+        assert!(client.own_membership_changed_since(room_id, ticket), "a new event");
+    }
+
     #[async_test]
     async fn test_room_with_unspecified_state_is_added_to_client_and_joined_list() {
         // Given a logged-in client

@@ -45,7 +45,8 @@ use super::{
 use crate::{
     MembershipAction, MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
     RoomInfoNotableUpdateReasons, RoomState,
-    store::BaseStateStore,
+    deserialized_responses::RawAnySyncOrStrippedState,
+    store::{BaseStateStore, StateStore},
     sync::{
         InvitedRoomUpdate, JoinedRoomUpdate, KnockedRoomUpdate, LeftRoomUpdate, State, Timeline,
     },
@@ -121,6 +122,32 @@ pub async fn update_any_room(
         user_id,
         is_new_room,
     );
+    // Changed for Dirac: the account's own member event that this client
+    // already has, brought again (homeservers send it with most syncs), is no
+    // change of its membership.
+    let synced = match synced {
+        Some(synced) if previous == Some(synced) => {
+            let event_id = |json: &str| {
+                serde_json::from_str::<serde_json::Value>(json)
+                    .ok()
+                    .and_then(|event| event["event_id"].as_str().map(str::to_owned))
+            };
+            let brought = raw_state_events
+                .iter()
+                .rev()
+                .find(|raw| is_own_member(&raw.raw, user_id))
+                .and_then(|raw| event_id(raw.raw.json().get()));
+            let stored = state_store
+                .get_state_event(room_id, StateEventType::RoomMember, user_id.as_str())
+                .await?
+                .and_then(|raw| match raw {
+                    RawAnySyncOrStrippedState::Sync(raw) => event_id(raw.json().get()),
+                    RawAnySyncOrStrippedState::Stripped(_) => None,
+                });
+            (brought.is_none() || brought != stored).then_some(synced)
+        }
+        synced => synced,
+    };
     if let Some(synced) = synced {
         let action = if is_new_room {
             state_store.own_memberships.lock().tombstone(room_id)
