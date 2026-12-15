@@ -143,3 +143,50 @@ async fn test_a_stalled_pagination_of_a_focused_timeline_blocks_no_other_room() 
 
     paginating.abort();
 }
+
+#[async_test]
+async fn test_a_clear_never_asks_a_focused_timeline_again_under_the_lock() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let focused_room = room_id!("!focused:example.org");
+    let other_room = room_id!("!other:example.org");
+    let f = EventFactory::new().sender(user_id!("@other:example.org"));
+
+    for room_id in [focused_room, other_room] {
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("live").room(room_id)),
+            )
+            .await;
+    }
+    let context = || {
+        RoomContextResponseTemplate::new(
+            f.text_msg("old").room(focused_room).event_id(event_id!("$old")).into_event(),
+        )
+    };
+    server.mock_room_event_context().room(focused_room).ok(context()).mock_once().mount().await;
+
+    let event_cache = client.event_cache().unwrap();
+    let (focused, _focused_handles) = event_cache
+        .event_focused(focused_room, event_id!("$old"), EventFocusThreadMode::Automatic, 10)
+        .await
+        .unwrap();
+    // Any later `/context` stalls.
+    server
+        .mock_room_event_context()
+        .room(focused_room)
+        .with_delay(STALLED)
+        .ok(context())
+        .mount()
+        .await;
+
+    // Clearing the caches, as a change of the ignored users or Clear Cache
+    // do, ends at once, and every room reads.
+    timeout(PROMPT, event_cache.clear_all_rooms()).await.expect("the clear waited").unwrap();
+    let (other, _other_handles) =
+        timeout(PROMPT, event_cache.room(other_room)).await.expect("opening waited").unwrap();
+    timeout(PROMPT, other.events()).await.expect("reading a room waited").unwrap();
+    timeout(PROMPT, focused.events()).await.expect("reading the focused timeline waited").unwrap();
+}

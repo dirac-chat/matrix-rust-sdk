@@ -119,9 +119,8 @@ pub struct EventFocusedCacheState {
     /// The linked chunk for this event-focused cache.
     chunk: EventLinkedChunk,
 
-    /// The `num_context_events` given to [`Self::start_from`].
-    ///
-    /// This is useful for [`Self::reload`] to load the same amount of events.
+    /// The `num_context_events` given to [`EventFocusedCache::start_from`];
+    /// zero until it was started.
     initial_num_context_events: u16,
 
     /// The thread mode.
@@ -135,29 +134,20 @@ pub struct EventFocusedCacheState {
 }
 
 impl EventFocusedCacheState {
-    /// Reload the event-focused cache: only the last events will be reloaded,
-    /// shrinking the in-memory size of the cache.
+    /// Reload the event-focused cache.
     ///
-    /// Since there is no persistent storage for this cache, `preprocessing` is
-    /// ignored.
+    /// Changed for Dirac: its events came from the homeserver, not from the
+    /// store, so a reload of the states (after another process wrote to the
+    /// store, or a clear) keeps them. Asking `/context` again here would hold
+    /// the state lock, which every room's caches share, until the homeserver
+    /// answered, for minutes on a bad connection. A view that wants them
+    /// fresh opens again.
     #[must_use = "Propagate `VectorDiff` updates via `TimelineVectorDiffs`"]
     pub async fn reload(
         &mut self,
         _preprocessing: ReloadPreprocessing,
     ) -> Result<Vec<VectorDiff<Event>>> {
-        let _ = self.reload_impl().await?;
-
         Ok(self.chunk.updates_as_vector_diffs())
-    }
-
-    /// Replace existing events, then load and store fresh events from
-    /// `/context`.
-    async fn reload_impl(&mut self) -> Result<StartFromResult> {
-        let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
-        let (result, tokens) =
-            Self::fetch_context(room, &self.focused_event_id, self.initial_num_context_events)
-                .await?;
-        Ok(self.take_in_context(result, tokens))
     }
 
     /// Changed for Dirac: asks `/context` for the focused event, and holds no
