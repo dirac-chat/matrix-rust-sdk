@@ -809,6 +809,11 @@ impl RoomInfo {
         // encryption is asked again after a change of membership.
         if self.room_state != room_state {
             self.drop_encryption_state_confirmation();
+            // Changed for Dirac: whatever the members were while the account
+            // was not in the room, they are asked for again once it is.
+            if room_state == RoomState::Joined {
+                self.mark_members_missing();
+            }
         }
         self.room_state = room_state;
     }

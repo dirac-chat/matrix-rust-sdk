@@ -3049,4 +3049,29 @@ mod tests {
             client.get_pending_key_bundle_details_for_room(known_room_id).await.unwrap().is_none()
         );
     }
+
+    /// Changed for Dirac: whatever a room's members were while the account
+    /// was not in it, they are asked for again once it is back, also when
+    /// only the sync tells of the rejoin.
+    #[async_test]
+    async fn test_a_rejoin_known_from_a_sync_marks_the_members_missing() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!rejoined:localhost");
+        let room = client.get_or_create_room(room_id, RoomState::Joined);
+        room.mark_members_synced();
+
+        let mut sync_builder = SyncResponseBuilder::new();
+        let response =
+            sync_builder.add_left_room(LeftRoomBuilder::new(room_id)).build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+
+        let response = sync_builder
+            .add_joined_room(matrix_sdk_test::JoinedRoomBuilder::new(room_id))
+            .build_sync_response();
+        client.receive_sync_response(response).await.unwrap();
+        assert_eq!(room.state(), RoomState::Joined);
+
+        assert!(!room.are_members_synced(), "the list from before the rejoin is believed");
+    }
 }
