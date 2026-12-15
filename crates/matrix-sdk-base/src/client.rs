@@ -1405,6 +1405,10 @@ impl BaseClient {
                 None,
             )
             .await?;
+            // Changed for Dirac: see `Room::members_usable_since()`.
+            if let Some((_, _, _, moment)) = asked {
+                room.note_members_list_asked(moment);
+            }
             behind
         };
 

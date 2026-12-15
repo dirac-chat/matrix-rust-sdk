@@ -1113,6 +1113,25 @@ mod tests {
         room.timeline.push(make_membership_event(alice, MembershipState::Leave));
         process(room).await;
         assert!(!client_room.are_members_synced(), "a membership came in the timeline only");
+
+        // A sender's member event, unchanged, as homeservers send it as state
+        // with most syncs: what is stored is current.
+        client_room.mark_members_synced();
+        let mut room = http::response::Room::new();
+        room.required_state.push(make_membership_event(alice, MembershipState::Join));
+        process(room).await;
+        assert!(client_room.are_members_synced(), "a sender's member event came as state");
+
+        // Another count beside a changed display name, which explains nothing
+        // of it: someone else joined or left.
+        let mut renamed = RoomMemberEventContent::new(MembershipState::Join);
+        renamed.displayname = Some("Alice".to_owned());
+        let mut room = http::response::Room::new();
+        room.joined_count = Some(uint!(4));
+        room.timeline.push(make_state_event(alice, alice.as_str(), renamed.clone(), None));
+        room.required_state.push(make_state_event(alice, alice.as_str(), renamed, None));
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "the count changed beside a new name");
     }
 
     #[async_test]

@@ -381,6 +381,11 @@ pub(crate) struct ClientLocks {
     /// given a room.
     pub(crate) members_request_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
 
+    /// Changed for Dirac: the member list requests of each room that came
+    /// back behind, shared by all who ask, see `Room::sync_members`.
+    pub(crate) members_request_waits:
+        StdMutex<BTreeMap<OwnedRoomId, crate::room::MembersRequestWait>>,
+
     /// Handler to ensure that only one encryption state request is running at a
     /// time, given a room.
     pub(crate) encryption_state_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,
@@ -8973,6 +8978,68 @@ mod own_membership_tests {
         // With nothing in between, the list is taken.
         room.request_members().await.unwrap();
         assert!(room.are_members_synced());
+    }
+
+    /// Serves the room's member list as `answer` holds it when a request
+    /// comes, after `HELD`; `reached` is told of each request once its
+    /// answer is taken, and `asked` counts them.
+    async fn serve_members_held(
+        server: &MatrixMockServer,
+        answer: Arc<Mutex<Value>>,
+    ) -> (Arc<Notify>, Arc<std::sync::atomic::AtomicUsize>) {
+        let reached = Arc::new(Notify::new());
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tell, count) = (reached.clone(), asked.clone());
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/[^/]+/members$"))
+            .respond_with(move |_: &Request| {
+                let body = answer.lock().unwrap().clone();
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tell.notify_one();
+                ResponseTemplate::new(200).set_body_json(body).set_delay(HELD)
+            })
+            .mount(server.server())
+            .await;
+        (reached, asked)
+    }
+
+    /// Changed for Dirac: a member list can be overtaken by the account's
+    /// own membership more than once around a join (the join, then the
+    /// sync's news of it): it is asked for a third time, so that whoever
+    /// asked gets the room's members.
+    #[async_test]
+    async fn test_a_member_list_overtaken_twice_by_own_changes_is_asked_a_third_time() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let hall = owned_room_id!("!hall:localhost");
+        process(&client, &own_member_response(&hall, "join")).await;
+        let answer = Arc::new(Mutex::new(members_answer("$join")));
+        let (reached, asked) = serve_members_held(&server, answer.clone()).await;
+        let room = client.get_room(&hall).unwrap();
+        let members = tokio::spawn({
+            let room = room.clone();
+            async move { room.request_members().await }
+        });
+        let event = |id: &str, membership: &str| {
+            let mut event = member(id, membership, ME);
+            event["room_id"] = json!("!hall:localhost");
+            event
+        };
+        let settled = [
+            ServerMembership::Left(Some(raw_state(event("$kick", "leave")))),
+            ServerMembership::Joined(Some(raw_state(event("$rejoin", "join")))),
+        ];
+        for membership in settled {
+            reached.notified().await;
+            let ticket = client.own_membership_ticket();
+            assert!(room.settle_own_membership(ticket, membership, || true).await.unwrap());
+        }
+        *answer.lock().unwrap() = json!({ "chunk": [event("$rejoin", "join")] });
+        members.await.unwrap().unwrap();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert!(room.are_members_synced(), "the third list is taken");
+        let own = room.get_member_no_sync(ruma::user_id!("@example:localhost")).await.unwrap();
+        assert_eq!(own.unwrap().event().event_id().map(|id| id.as_str()), Some("$rejoin"));
     }
 
     const BOB: &str = "@bob:localhost";

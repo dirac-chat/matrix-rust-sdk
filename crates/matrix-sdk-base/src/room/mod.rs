@@ -109,6 +109,10 @@ pub struct Room {
     /// A sender that will notify receivers when room member updates happen.
     pub room_member_updates_sender: broadcast::Sender<RoomMembersUpdate>,
 
+    /// Changed for Dirac: when the newest member list taken in was asked for
+    /// ([`Room::members_moment`]), whole or not. Zero until one is.
+    pub(super) members_list_asked_at: std::sync::Arc<std::sync::atomic::AtomicU64>,
+
     /// The sticky events (MSC4354) of this room.
     ///
     /// Created on first use, so that rooms that never see a sticky
@@ -159,6 +163,7 @@ impl Room {
             room_info_notable_update_sender,
             seen_knock_request_ids_map: SharedObservable::new_async(None),
             room_member_updates_sender,
+            members_list_asked_at: Default::default(),
             #[cfg(feature = "unstable-msc4354")]
             sticky_events: Default::default(),
         }

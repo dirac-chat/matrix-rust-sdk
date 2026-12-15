@@ -92,6 +92,24 @@ impl Room {
         self.info.read().members_missing_since(moment)
     }
 
+    /// Changed for Dirac: whether the stored members can be gone by for
+    /// something that began at `since` ([`Room::members_moment`]): the list
+    /// is complete, or the newest one taken in was asked for after `since`.
+    /// Such a list has every change made before it was asked for, a member
+    /// who left before then included, even when a later change marked it
+    /// incomplete while it was on its way: it is enough for a message the
+    /// user sent at `since`, and not for one sent after that change.
+    pub fn members_usable_since(&self, since: u64) -> bool {
+        self.are_members_synced()
+            || self.members_list_asked_at.load(std::sync::atomic::Ordering::SeqCst) > since
+    }
+
+    /// Changed for Dirac: notes that a member list asked for at `moment` was
+    /// taken in, see [`Room::members_usable_since`].
+    pub(crate) fn note_members_list_asked(&self, moment: u64) {
+        self.members_list_asked_at.fetch_max(moment, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Get the `RoomMember`s of this room that are known to the store, with the
     /// given memberships.
     pub async fn members(&self, memberships: RoomMemberships) -> StoreResult<Vec<RoomMember>> {

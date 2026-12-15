@@ -637,6 +637,11 @@ pub struct RoomInfo {
     pub(crate) summary: RoomSummary,
 
     /// Flag remembering if the room members are synced.
+    ///
+    /// Changed for Dirac: stored under a new name, so that the flag of an
+    /// earlier build, which could mark a list complete that a change had
+    /// overtaken, is not believed: such a list is asked for again once.
+    #[serde(rename = "members_complete", default)]
     pub(crate) members_synced: bool,
 
     /// Changed for Dirac: when the member list was last marked missing (see
@@ -1785,7 +1790,7 @@ mod tests {
                 "joined_member_count": 5,
                 "invited_member_count": 0,
             },
-            "members_synced": true,
+            "members_complete": true,
             "last_prev_batch": "pb",
             "sync_info": "FullySynced",
             "encryption_state_synced": true,
@@ -1952,7 +1957,7 @@ mod tests {
                 "joined_member_count": 5,
                 "invited_member_count": 0,
             },
-            "members_synced": true,
+            "members_complete": true,
             "last_prev_batch": "pb",
             "sync_info": "FullySynced",
             "encryption_state_synced": true,
@@ -2084,7 +2089,9 @@ mod tests {
         );
         assert_eq!(info.summary.joined_member_count, 5);
         assert_eq!(info.summary.invited_member_count, 0);
-        assert!(info.members_synced);
+        // A list that an earlier build marked complete is not believed: it is
+        // asked for again once, when needed.
+        assert!(!info.members_synced);
         assert_eq!(info.last_prev_batch, Some("pb".to_owned()));
         assert_eq!(info.sync_info, SyncInfo::FullySynced);
         assert!(info.encryption_state_synced);

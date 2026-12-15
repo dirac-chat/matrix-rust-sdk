@@ -123,7 +123,7 @@ impl QrVerification {
             && let Some(room) = self.client.get_room(&in_room.room_id)
             && room.latest_encryption_state().await?.is_encrypted()
         {
-            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room)).await?;
+            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room, true)).await?;
         }
         let request_ended = self
             .client

@@ -221,6 +221,29 @@ pub(crate) mod shared_room_history;
 #[error("the homeserver answered with another event than the one asked for")]
 pub struct MismatchedEventError;
 
+/// Changed for Dirac: how many member list requests of a room may come back
+/// behind in a row before the next one waits (see [`MembersRequestWait`]).
+const MEMBER_REQUESTS_FREE: u32 = 2;
+
+/// Changed for Dirac: the first wait before a member list request, doubled
+/// for each further request that comes back behind.
+const MEMBER_REQUEST_FIRST_WAIT: Duration = Duration::from_millis(500);
+
+/// Changed for Dirac: the longest wait before a member list request.
+const MEMBER_REQUEST_LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+/// Changed for Dirac: the member list requests of a room that came back
+/// behind in a row, whoever asked, and when the next one that is not for a
+/// message may go. A room whose members keep changing faster than a list
+/// comes (gaps in its timeline, changes of its counts) is asked about ever
+/// less often in the background and for the list on screen, never in a loop;
+/// one list taken in whole ends the count. A message never waits for it.
+#[derive(Debug)]
+pub(crate) struct MembersRequestWait {
+    misses: u32,
+    next: Instant,
+}
+
 /// A struct containing methods that are common for Joined, Invited and Left
 /// Rooms
 #[derive(Debug, Clone)]
@@ -1358,13 +1381,17 @@ impl Room {
             .run(self.room_id().to_owned(), async move {
                 // Changed for Dirac: a list put together before a later change
                 // of the account's own membership is not taken in. A fresh one
-                // is asked for then, a few times, so that whoever asked gets
-                // the room's members: the sync's own news of a join completing
-                // meanwhile is such a change. A list not taken in because a
-                // sync brought a newer member event meanwhile is not asked
-                // for again here: a later load decides, see
-                // `BaseClient::receive_all_members_since()`.
-                for _ in 0..3 {
+                // is asked for then, up to three in all, so that whoever asked
+                // gets the room's members: the sync's own news of a join
+                // completing meanwhile is such a change. One that the members
+                // were marked missing while it was on its way is taken in but
+                // not for complete: one more is asked for then, and no more,
+                // a room whose members keep changing would never end (see
+                // `Room::members_usable_since()` for what a message goes by).
+                // A list not taken in because a sync brought a newer member
+                // event meanwhile is not asked for again here: a later load
+                // decides, see `BaseClient::receive_all_members_since()`.
+                for attempt in 0..3 {
                     let ticket = self.client.own_membership_ticket();
                     // Changed for Dirac: member events saved after this are
                     // newer than the list, see
@@ -1396,15 +1423,13 @@ impl Room {
                         &response,
                     ))
                     .await?;
-                    // Changed for Dirac: also asked again when the members
-                    // were marked missing while it was on its way: the list
-                    // asked for after that has the change that marked them.
+                    self.note_member_request(taken);
                     if taken
                         || !(self
                             .client
                             .base_client()
                             .own_membership_changed_since(self.inner.room_id(), ticket)
-                            || self.inner.members_missing_since(asked_moment))
+                            || attempt == 0 && self.inner.members_missing_since(asked_moment))
                     {
                         break;
                     }
@@ -1413,6 +1438,47 @@ impl Room {
                 Ok(())
             })
             .await
+    }
+
+    /// Changed for Dirac: waits before a member list request of this room
+    /// while its last ones came back behind, see [`MembersRequestWait`].
+    async fn wait_for_member_request(&self) {
+        let wait = self
+            .client
+            .locks()
+            .members_request_waits
+            .lock()
+            .unwrap()
+            .get(self.room_id())
+            .filter(|wait| wait.misses >= MEMBER_REQUESTS_FREE)
+            .map(|wait| wait.next.saturating_duration_since(Instant::now()));
+        if let Some(wait) = wait
+            && !wait.is_zero()
+        {
+            debug!(room_id = ?self.room_id(), ?wait, "Waiting before asking for the member list again");
+            matrix_sdk_common::sleep::sleep(wait).await;
+        }
+    }
+
+    /// Changed for Dirac: counts a member list request of this room that
+    /// came back behind, or ends the count with one that was taken in.
+    fn note_member_request(&self, taken: bool) {
+        let mut waits = self.client.locks().members_request_waits.lock().unwrap();
+        if taken {
+            waits.remove(self.room_id());
+            return;
+        }
+        let now = Instant::now();
+        let wait = waits
+            .entry(self.room_id().to_owned())
+            .or_insert(MembersRequestWait { misses: 0, next: now });
+        wait.misses += 1;
+        if wait.misses >= MEMBER_REQUESTS_FREE {
+            let doublings = (wait.misses - MEMBER_REQUESTS_FREE).min(8);
+            wait.next = now
+                + (MEMBER_REQUEST_FIRST_WAIT * 2u32.pow(doublings))
+                    .min(MEMBER_REQUEST_LONGEST_WAIT);
+        }
     }
 
     /// Request to update the encryption state for this room.
@@ -2024,12 +2090,31 @@ impl Room {
     /// This method will de-duplicate requests if it is called multiple times in
     /// quick succession, in that case the return value will be `None`. This
     /// method does nothing if the members are already synced.
+    ///
+    /// Changed for Dirac: waits first while the room's last lists came back
+    /// behind, see [`MembersRequestWait`].
     pub async fn sync_members(&self) -> Result<()> {
+        self.sync_members_waiting(true).await
+    }
+
+    /// Changed for Dirac: [`Room::sync_members`] for a message, which never
+    /// waits for the room's lists that came back behind.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) async fn sync_members_for_message(&self) -> Result<()> {
+        self.sync_members_waiting(false).await
+    }
+
+    async fn sync_members_waiting(&self, wait: bool) -> Result<()> {
         if !self.are_events_visible() {
             return Ok(());
         }
 
         if !self.are_members_synced() {
+            // Before the request is shared with others who ask (see
+            // `Room::request_members`), so that a message never waits.
+            if wait {
+                self.wait_for_member_request().await;
+            }
             self.request_members().await?;
 
             // While we're at it, calculate the active service members
@@ -3454,7 +3539,7 @@ impl Room {
         // `Room::mark_members_missing()`): if that came while this ran, it is
         // done again, so that the message does not wait for it.
         for _ in 0..3 {
-            Box::pin(futures::ensure_room_encryption_ready(self)).await?;
+            Box::pin(futures::ensure_room_encryption_ready(self, false)).await?;
             if self.are_members_synced() {
                 break;
             }
@@ -3498,7 +3583,7 @@ impl Room {
     /// of the deduplicating handler that let a caller take another's result.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all, fields(room_id = ?self.room_id()))]
-    async fn preshare_room_key(&self) -> Result<()> {
+    async fn preshare_room_key(&self, since: u64) -> Result<()> {
         self.ensure_room_joined()?;
 
         // Take and release the lock on the store, if needs be.
@@ -3506,8 +3591,8 @@ impl Room {
 
         {
             // Changed for Dirac: nobody's one-time keys are claimed by a
-            // member list that is not whole (see `Room::share_room_key`).
-            if !self.are_members_synced() {
+            // member list that is not good enough (see `Room::share_room_key`).
+            if !self.members_usable_since(since) {
                 return Err(Error::RoomKeyRecipientsUnsettled);
             }
             // Changed for Dirac: Olm sessions only with the devices of the
@@ -3518,7 +3603,7 @@ impl Room {
             self.client.claim_one_time_keys(members.iter().map(Deref::deref)).await?;
         };
 
-        let response = self.share_room_key().await;
+        let response = self.share_room_key(since).await;
 
         // If one of the responses failed invalidate the group session
         // as using it would end up in undecryptable messages.
@@ -3540,7 +3625,11 @@ impl Room {
     /// Panics if the client isn't logged in.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
-    async fn share_room_key(&self) -> Result<()> {
+    ///
+    /// Changed for Dirac: `since` is when the check that shares it began
+    /// (`Room::members_moment`): the key goes by a member list that is
+    /// complete or was asked for after that (`Room::members_usable_since`).
+    async fn share_room_key(&self, since: u64) -> Result<()> {
         self.ensure_room_joined()?;
 
         // Changed for Dirac: what the recipients were collected from. Each
@@ -3556,7 +3645,7 @@ impl Room {
             (
                 self.state_epoch(),
                 olm.recipients_epoch(),
-                self.are_members_synced(),
+                self.members_usable_since(since),
                 format!(
                     "{:?} {:?}",
                     self.history_visibility_or_default(),
@@ -3566,11 +3655,12 @@ impl Room {
         };
         let mut collected = dispatch_state();
         // Changed for Dirac: recipients are only collected from a member list
-        // that is whole when they are, and each packet then goes out only
-        // while it still is (above): one marked incomplete after the room's
-        // check, while the devices were asked for, is no list to share by.
+        // that is good enough when they are, and each packet then goes out
+        // only while it still is (above): an earlier one marked incomplete
+        // after the room's check began, while the devices were asked for,
+        // is no list to share by.
         if !collected.2 {
-            warn!("The member list is incomplete, not sharing the room key");
+            warn!("The member list is not good enough, not sharing the room key");
             return Err(Error::RoomKeyRecipientsUnsettled);
         }
 
@@ -6536,7 +6626,7 @@ mod tests {
         room.mark_members_synced();
 
         // Step 1, preshare the room keys.
-        room.preshare_room_key().await.unwrap();
+        room.preshare_room_key(0).await.unwrap();
 
         // Step 2, force lock invalidation by pretending another client obtained
         // the lock.

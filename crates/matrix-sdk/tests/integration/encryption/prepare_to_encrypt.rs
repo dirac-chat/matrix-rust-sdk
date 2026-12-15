@@ -1109,3 +1109,229 @@ async fn test_a_member_list_marked_incomplete_during_the_key_query_shares_nothin
     );
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
+
+/// A sliding sync response that shows `events` only in the room's
+/// timeline, as some homeservers do, and says the timeline has a gap if
+/// `limited`.
+fn shown_only_in_the_timeline(
+    room_id: &RoomId,
+    events: &[Value],
+    limited: bool,
+) -> ruma::api::client::sync::sync_events::msc4186::Response {
+    use ruma::{api::client::sync::sync_events::msc4186 as http, serde::Raw};
+    let mut room = http::response::Room::new();
+    room.timeline = events.iter().map(|event| Raw::new(event).unwrap().cast_unchecked()).collect();
+    room.limited = limited;
+    let mut response = http::Response::new("shown".to_owned());
+    response.rooms.insert(room_id.to_owned(), room);
+    response
+}
+
+fn membership(room_id: &RoomId, user: &UserId, event_id: &str, membership: &str) -> Value {
+    json!({
+        "type": "m.room.member", "room_id": room_id, "state_key": user, "sender": user,
+        "event_id": event_id, "origin_server_ts": 2, "content": { "membership": membership },
+    })
+}
+
+/// How many times the room's member list was asked for.
+async fn member_requests(server: &MatrixMockServer) -> usize {
+    server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path().ends_with("/members"))
+        .count()
+}
+
+/// Whether a share went to one of `user`'s devices.
+fn shared_with(shares: &Shares, user: &UserId) -> bool {
+    shares.lock().unwrap().iter().any(|share| share.iter().any(|(u, _)| u == user))
+}
+
+/// Changed for Dirac: membership changes a sync shows only in its timeline
+/// before a message is sent decide its key: the member who left gets none,
+/// the one who joined does, and the key is a new one.
+#[async_test]
+async fn test_changes_shown_before_the_send_decide_its_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let carl_device = carl.device_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    assert_eq!(*shares.lock().unwrap(), vec![devices(&[(bob_id, "BOBDEVICE")])]);
+    let prepared = alice
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .shared_room_key(room_id)
+        .await
+        .expect("a shared key");
+    shares.lock().unwrap().clear();
+
+    let _now =
+        serve_members(&server, &[(alice_id, "join"), (bob_id, "leave"), (&carl_id, "join")]).await;
+    let shown = shown_only_in_the_timeline(
+        room_id,
+        &[
+            membership(room_id, &carl_id, "$carl", "join"),
+            membership(room_id, bob_id, "$bob-left", "leave"),
+        ],
+        false,
+    );
+    alice.process_sliding_sync_test_helper(&shown, &Default::default()).await.unwrap();
+    let asked_before = member_requests(&server).await;
+
+    room.send(RoomMessageEventContent::text_plain("welcome, Carl"))
+        .await
+        .expect("the message should be sent");
+    assert_eq!(member_requests(&server).await - asked_before, 1);
+    assert_eq!(
+        *shares.lock().unwrap(),
+        vec![devices(&[(&carl_id, carl_device.as_str())])],
+        "the new key goes to Carl and not to Bob"
+    );
+    let sent = messages.lock().unwrap()[0]["session_id"].as_str().unwrap().to_owned();
+    assert_ne!(sent, prepared, "a new key after Bob left");
+}
+
+/// Changed for Dirac: a timeline that a sync widens while the member list is
+/// on its way brings old member events, an old leave of Carl, who is in the
+/// room, and an old join of Bob, who has left: they only leave the list to
+/// be asked for again, and the key goes by what the homeserver says, to Carl
+/// and not to Bob. Before, the old events were put over the list: Bob got
+/// the key, and Carl did not.
+#[async_test]
+async fn test_old_member_events_of_a_widened_timeline_do_not_decide_the_key() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+
+    // What the homeserver says, the first time held back.
+    let now = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$bob-left", "leave"),
+        membership(room_id, &carl_id, "$carl-back", "join"),
+    ]});
+    let held = Arc::new(Mutex::new(false));
+    let noted = held.clone();
+    let first = now.clone();
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(move |_: &Request| {
+            *noted.lock().unwrap() = true;
+            ResponseTemplate::new(200).set_body_json(&first).set_delay(HELD_BACK)
+        })
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&now))
+        .with_priority(2)
+        .mount(server.server())
+        .await;
+
+    room.mark_members_missing();
+    let send = {
+        let room = room.clone();
+        tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("hello")).await })
+    };
+    until(|| *held.lock().unwrap()).await;
+    let widened = shown_only_in_the_timeline(
+        room_id,
+        &[
+            membership(room_id, &carl_id, "$carl-left", "leave"),
+            membership(room_id, bob_id, "$bob-joined", "join"),
+        ],
+        false,
+    );
+    alice.process_sliding_sync_test_helper(&widened, &Default::default()).await.unwrap();
+    send.await.unwrap().expect("the message should be sent");
+
+    assert!(shared_with(&shares, &carl_id), "Carl gets the key: {:?}", shares.lock().unwrap());
+    assert!(!shared_with(&shares, bob_id), "Bob gets no key: {:?}", shares.lock().unwrap());
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Changed for Dirac: a message in a room whose member list is overtaken by
+/// a gap in the timeline each time it is asked for, without end, goes out
+/// through the send queue: a list asked for after the send's check began is
+/// enough for it, two are asked for, and Bob, who left before it was sent,
+/// gets no key. Before, the send gave up after its tries, the queue started
+/// over, and the message never went.
+#[async_test]
+async fn test_a_message_is_sent_while_gaps_overtake_every_member_list() {
+    use matrix_sdk::send_queue::RoomSendQueueUpdate;
+
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    shares.lock().unwrap().clear();
+
+    let chunk = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$b", "leave"),
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chunk).set_delay(Duration::from_millis(500)),
+        )
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    // Bob leaves in a gap, and gaps never stop coming.
+    let gap = shown_only_in_the_timeline(room_id, &[], true);
+    alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+    let asked_before = member_requests(&server).await;
+    let gaps = tokio::spawn({
+        let alice = alice.clone();
+        let gap = gap.clone();
+        async move {
+            loop {
+                alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    alice.send_queue().set_enabled(true).await;
+    let queue = room.send_queue();
+    let (_, mut updates) = queue.subscribe().await.unwrap();
+    queue.send(RoomMessageEventContent::text_plain("still here").into()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let RoomSendQueueUpdate::SentEvent { .. } = updates.recv().await.unwrap() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the message should be sent while the gaps go on");
+    gaps.abort();
+
+    assert!(!room.are_members_synced(), "the gaps went on");
+    assert_eq!(member_requests(&server).await - asked_before, 2, "two lists for the message");
+    assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}

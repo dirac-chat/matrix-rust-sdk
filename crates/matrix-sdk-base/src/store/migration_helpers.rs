@@ -92,7 +92,7 @@ impl RoomInfoV1 {
             room_type,
             notification_counts,
             summary,
-            members_synced,
+            members_synced: _,
             last_prev_batch,
             sync_info,
             encryption_state_synced,
@@ -106,7 +106,9 @@ impl RoomInfoV1 {
             room_state: room_type,
             notification_counts,
             summary,
-            members_synced,
+            // Changed for Dirac: a list an earlier build marked complete is
+            // not believed, see `RoomInfo::members_synced`.
+            members_synced: false,
             // Changed for Dirac: never stored.
             members_missing_at: 0,
             last_prev_batch,
@@ -207,5 +209,47 @@ impl BaseRoomInfoV1 {
             topic,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::RoomInfoV1;
+
+    /// Changed for Dirac: a member list that an earlier schema marked
+    /// complete is not believed after the migration either, see
+    /// `RoomInfo::members_synced`.
+    #[test]
+    fn test_the_old_schemas_member_list_flag_is_not_believed() {
+        let old: RoomInfoV1 = serde_json::from_value(json!({
+            "room_id": "!hall:localhost",
+            "room_type": "Joined",
+            "notification_counts": { "highlight_count": 0, "notification_count": 0 },
+            "summary": {
+                "room_heroes": [],
+                "joined_member_count": 2,
+                "invited_member_count": 0,
+            },
+            "members_synced": true,
+            "last_prev_batch": null,
+            "latest_event": null,
+            "base_info": {
+                "avatar": null,
+                "canonical_alias": null,
+                "dm_targets": [],
+                "encryption": null,
+                "guest_access": null,
+                "history_visibility": null,
+                "join_rules": null,
+                "max_power_level": 100,
+                "name": null,
+                "tombstone": null,
+                "topic": null,
+            },
+        }))
+        .unwrap();
+        assert!(!old.migrate(None).are_members_synced());
     }
 }

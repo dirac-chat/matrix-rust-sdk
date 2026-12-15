@@ -175,7 +175,7 @@ impl VerificationRequest {
         {
             // Boxed: the future is large, and this one is awaited deep in an
             // application's own.
-            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room)).await?;
+            Box::pin(crate::room::futures::ensure_room_encryption_ready(&room, true)).await?;
         }
         Ok(())
     }
