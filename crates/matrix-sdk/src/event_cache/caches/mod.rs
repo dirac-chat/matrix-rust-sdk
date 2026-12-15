@@ -293,33 +293,35 @@ impl Caches {
     > {
         let key = event_focused::EventFocusedCacheKey { focused_event_id: event_id, thread_mode };
 
-        Ok(
-            match OwnedRwLockWriteGuard::try_downgrade_map(
-                self.event_focused.clone().write_owned().await,
-                |event_focused_caches| event_focused_caches.get(&key),
-            ) {
-                // Event-focused cache exists.
-                Ok(locked_cache) => locked_cache,
-                // Event-focused cache does not exist, let's create it.
-                Err(mut event_focused_caches) => {
-                    let cache = event_focused::EventFocusedCache::new(
-                        self.room.weak_room().clone(),
-                        key.clone(),
-                        &self.internals.state,
-                        self.internals.linked_chunk_update_sender.clone(),
-                    )
-                    .await?;
-                    cache.start_from(number_of_initial_events, thread_mode).await?;
+        // Event-focused cache exists.
+        if let Ok(locked_cache) = OwnedRwLockReadGuard::try_map(
+            self.event_focused.clone().read_owned().await,
+            |event_focused_caches| event_focused_caches.get(&key),
+        ) {
+            return Ok(locked_cache);
+        }
 
-                    event_focused_caches.insert(key.clone(), cache);
-
-                    OwnedRwLockWriteGuard::downgrade_map(
-                        event_focused_caches,
-                        |event_focused_caches| event_focused_caches.get(&key).unwrap(),
-                    )
-                }
-            },
+        // Event-focused cache does not exist, let's create it.
+        //
+        // Changed for Dirac: with no lock over the room's event-focused caches
+        // while `/context` is asked: a sync of the room takes it, and waiting
+        // for a slow answer under it kept every room from opening.
+        let cache = event_focused::EventFocusedCache::new(
+            self.room.weak_room().clone(),
+            key.clone(),
+            &self.internals.state,
+            self.internals.linked_chunk_update_sender.clone(),
         )
+        .await?;
+        cache.start_from(number_of_initial_events, thread_mode).await?;
+
+        let mut event_focused_caches = self.event_focused.clone().write_owned().await;
+        // Another caller may have made it meanwhile: the two share one state.
+        event_focused_caches.entry(key.clone()).or_insert(cache);
+
+        Ok(OwnedRwLockWriteGuard::downgrade_map(event_focused_caches, |event_focused_caches| {
+            event_focused_caches.get(&key).unwrap()
+        }))
     }
 
     /// Update all the event caches with a [`JoinedRoomUpdate`].
