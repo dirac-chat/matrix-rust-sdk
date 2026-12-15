@@ -1105,6 +1105,12 @@ impl BaseClient {
     ///
     /// - `room_id` - The room id this response belongs to.
     /// - `response` - The raw response that was received from the server.
+    ///
+    /// Changed for Dirac: for tests and benchmarks only. Not knowing when the
+    /// list was asked for, it marks it complete even when a change came
+    /// since: [`Self::receive_all_members_since`] is the way to take one in.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
     #[instrument(skip_all, fields(?room_id))]
     pub async fn receive_all_members(
         &self,
@@ -1116,7 +1122,7 @@ impl BaseClient {
         Ok(())
     }
 
-    /// Changed for Dirac: [`Self::receive_all_members`], for a request sent
+    /// Changed for Dirac: takes in a full member list for a request sent
     /// for `room` after `ticket` was taken. A member list the homeserver put
     /// together before a later change of the account's own membership, or
     /// for a room forgotten and known again since, would bring back what
