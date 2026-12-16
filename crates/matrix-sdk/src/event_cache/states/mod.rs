@@ -321,7 +321,11 @@ impl StateLock {
         guard.store.clear_all_events(Some(room_id)).await?;
 
         // Remove the state.
-        guard.state.by_room.remove(room_id);
+        if let Some(removed) = guard.state.by_room.remove(room_id)
+            && let Some(room) = removed.room
+        {
+            room.focus_generation.advance();
+        }
 
         // The lock stays dirty if it was: only this room's state was dealt
         // with, the other rooms' are still to be reloaded, which the next
@@ -553,7 +557,7 @@ impl<'state> ReloadableStateLockWriteGuard<'state> {
             )
         };
 
-        for (room_id, StateForRoom { room, threads, pinned_events, event_focused }) in rooms {
+        for (room_id, StateForRoom { room, threads, pinned_events, .. }) in rooms {
             // Room.
             if let Some(room_state) = room {
                 let mut room_state = StateLockWriteGuard {
@@ -609,20 +613,8 @@ impl<'state> ReloadableStateLockWriteGuard<'state> {
                 });
             }
 
-            // Event-focused.
-            for event_focused_state in event_focused.values_mut() {
-                let mut event_focused_state = StateLockWriteGuard {
-                    state: StateLockWriteGuardKind::Reference(event_focused_state),
-                    store: self.store.clone(),
-                    _tracing_timer: None,
-                };
-
-                let updates_as_vector_diffs = event_focused_state.reload(preprocessing).await?;
-                let _ = event_focused_state.update_sender.send(TimelineVectorDiffs {
-                    diffs: updates_as_vector_diffs,
-                    origin: EventsOrigin::Cache,
-                });
-            }
+            // Focused rows exist only in memory. Room reload advanced the
+            // generation, so the next open refreshes them outside all locks.
         }
 
         Ok(())

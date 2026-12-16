@@ -102,6 +102,50 @@ pub(super) async fn would_overwrite_redaction(
     }))
 }
 
+/// Specific deletions that apply to an incoming focused context or page.
+/// Read the journal once for the whole batch, under the cache write lock.
+/// Room-wide entries (for example an unfinished fetch) do not say which
+/// events were deleted.
+pub(super) async fn known_deletions(
+    store: &EventCacheStoreLockGuard,
+    room: &crate::Room,
+    events: &[Event],
+) -> Result<HashSet<OwnedEventId>> {
+    let client = room.client();
+    let room_id = room.room_id();
+    let rules = room.redaction_rules();
+    let mut deleted = HashSet::new();
+    for event in events {
+        if let Some(target) =
+            matrix_sdk_common::serde_helpers::extract_redaction_target(event.raw(), &rules)
+        {
+            deleted.insert(target);
+        }
+        let Some(id) = event.event_id() else { continue };
+        if cached_event_is_deleted(event)
+            || store.find_event(room_id, id).await?.as_ref().is_some_and(cached_event_is_deleted)
+            || is_deleted_without_copy(&client, room_id, id).await?
+        {
+            deleted.insert(id.to_owned());
+        }
+    }
+    let journal = client.redaction_targets();
+    if journal.pending().is_none_or(|pending| pending.holds(room_id)) {
+        for target in journal
+            .read(REDACTION_TARGETS_CAP)
+            .await
+            .map_err(|error| EventCacheError::RedactionTargets(Arc::new(error)))?
+        {
+            if target.room_id.as_deref() == Some(room_id)
+                && let RedactionTargetKind::Event(id) = target.kind
+            {
+                deleted.insert(id);
+            }
+        }
+    }
+    Ok(deleted)
+}
+
 fn deleted_without_copy_key(room_id: &RoomId, event_id: &EventId) -> Vec<u8> {
     format!("dirac.deleted_without_copy:{room_id}:{event_id}").into_bytes()
 }

@@ -84,6 +84,9 @@ pub(super) struct Caches {
     pub event_focused:
         Arc<RwLock<HashMap<event_focused::EventFocusedCacheKey, event_focused::EventFocusedCache>>>,
 
+    /// A weak reference lets the last caller cancel an unfinished request.
+    focused_loads: event_focused::FocusLoads,
+
     /// Internals data, used to lazily create caches.
     internals: CachesInternals,
 }
@@ -183,6 +186,7 @@ impl Caches {
             room: room_event_cache,
             threads: Arc::new(RwLock::new(HashMap::new())),
             pinned_events: OnceCell::new(),
+            focused_loads: Default::default(),
             event_focused: Arc::new(RwLock::new(HashMap::new())),
             internals: CachesInternals {
                 state: state.clone(),
@@ -277,49 +281,25 @@ impl Caches {
             .await
     }
 
-    /// Get or create a [`EventFocusedCache`].
-    ///
-    /// [`EventFocusedCache`]: event_focused::EventFocusedCache
-    pub async fn event_focused(
+    /// Return an owned future. The caller must release the room map before
+    /// polling it, including on a cache miss.
+    pub(super) async fn prepare_focus(
         &self,
-        event_id: OwnedEventId,
+        focused_event_id: OwnedEventId,
         thread_mode: event_focused::EventFocusThreadMode,
-        number_of_initial_events: u16,
-    ) -> Result<
-        OwnedRwLockReadGuard<
-            HashMap<event_focused::EventFocusedCacheKey, event_focused::EventFocusedCache>,
-            event_focused::EventFocusedCache,
-        >,
-    > {
-        let key = event_focused::EventFocusedCacheKey { focused_event_id: event_id, thread_mode };
-
-        Ok(
-            match OwnedRwLockWriteGuard::try_downgrade_map(
-                self.event_focused.clone().write_owned().await,
-                |event_focused_caches| event_focused_caches.get(&key),
-            ) {
-                // Event-focused cache exists.
-                Ok(locked_cache) => locked_cache,
-                // Event-focused cache does not exist, let's create it.
-                Err(mut event_focused_caches) => {
-                    let cache = event_focused::EventFocusedCache::new(
-                        self.room.weak_room().clone(),
-                        key.clone(),
-                        &self.internals.state,
-                        self.internals.linked_chunk_update_sender.clone(),
-                    )
-                    .await?;
-                    cache.start_from(number_of_initial_events, thread_mode).await?;
-
-                    event_focused_caches.insert(key.clone(), cache);
-
-                    OwnedRwLockWriteGuard::downgrade_map(
-                        event_focused_caches,
-                        |event_focused_caches| event_focused_caches.get(&key).unwrap(),
-                    )
-                }
-            },
-        )
+        num_context_events: u16,
+    ) -> Result<event_focused::FocusLoad> {
+        let key = event_focused::EventFocusedCacheKey {
+            focused_event_id,
+            thread_mode,
+            num_context_events,
+        };
+        let room = self.room.weak_room().clone();
+        let generation = self.room.state().read().await?.focus_generation.clone();
+        let state = self.internals.state.clone();
+        let sender = self.internals.linked_chunk_update_sender.clone();
+        let published = self.event_focused.clone();
+        Ok(self.focused_loads.get(key, generation, room, state, sender, published))
     }
 
     /// Update all the event caches with a [`JoinedRoomUpdate`].
@@ -948,6 +928,8 @@ mod tests {
             .mount()
             .await;
         let cache = client.event_cache().unwrap();
+        let (focus, _) =
+            cache.event_focused(room_id, target, EventFocusThreadMode::Automatic, 1).await.unwrap();
         let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
         let pinned = caches.pinned_events().await.unwrap();
         let (initial, mut pinned_updates) = pinned.subscribe().await.unwrap();
@@ -958,10 +940,7 @@ mod tests {
                 .unwrap();
         }
         assert!(pinned.subscribe().await.unwrap().0.iter().any(|e| e.event_id() == Some(target)));
-        let focus = caches
-            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
-            .await
-            .unwrap();
+
         let stale = caches.room.find_event(target).await.unwrap().unwrap();
         let prepared = [MaybeResolvedEvent::Resolved(stale)];
 
@@ -1030,6 +1009,8 @@ mod tests {
             .mount()
             .await;
         let cache = client.event_cache().unwrap();
+        let (focus, _) =
+            cache.event_focused(room_id, target, EventFocusThreadMode::Automatic, 1).await.unwrap();
         let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
         let pinned = caches.pinned_events().await.unwrap();
         let (initial, mut pinned_updates) = pinned.subscribe().await.unwrap();
@@ -1039,10 +1020,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        let focus = caches
-            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
-            .await
-            .unwrap();
+
         let (_, mut room_updates) = caches.room.subscribe().await.unwrap();
 
         cache
@@ -1113,11 +1091,9 @@ mod tests {
             .mount()
             .await;
         let cache = client.event_cache().unwrap();
+        let (focus, _) =
+            cache.event_focused(room_id, target, EventFocusThreadMode::Automatic, 1).await.unwrap();
         let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
-        let focus = caches
-            .event_focused(target.to_owned(), EventFocusThreadMode::Automatic, 1)
-            .await
-            .unwrap();
 
         let mut update = JoinedRoomUpdate::default();
         update.timeline.limited = true;

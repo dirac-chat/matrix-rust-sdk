@@ -51,6 +51,8 @@ use matrix_sdk_base::{
     sync::RoomUpdates,
     task_monitor::BackgroundTaskHandle,
 };
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::serde_helpers::extract_redaction_target;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::sync::{
     OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
@@ -68,8 +70,6 @@ use crate::{
     paginators::PaginatorError,
     room::{ListThreadsOptions, WeakRoom},
 };
-#[cfg(feature = "e2e-encryption")]
-use matrix_sdk_common::serde_helpers::extract_redaction_target;
 
 pub(crate) mod back_pagination_queue;
 mod bundles;
@@ -148,6 +148,10 @@ pub enum EventCacheError {
         /// The thread root event ID.
         event_focused_id: EventFocusedCacheKey,
     },
+
+    /// The room was reset while loading a focused context or page.
+    #[error("The room changed while loading event history")]
+    FocusInvalidated,
 
     /// A new cache was inserted at an occupied place, i.e. where an existing
     /// cache state was present.
@@ -586,16 +590,15 @@ impl EventCache {
     ) -> Result<(EventFocusedCache, Arc<EventCacheDropHandles>)> {
         let drop_handles = self.drop_handles.clone();
 
-        let caches_for_room = self.inner.all_caches_for_room(room_id).await?;
-
-        Ok((
-            caches_for_room
-                .event_focused(event_id.to_owned(), thread_mode, number_of_initial_events)
-                .await?
-                .deref()
-                .clone(),
-            drop_handles,
-        ))
+        // Drop the mapped by_room read guard before polling the request.
+        // A queued writer otherwise blocks even lookups in unrelated rooms.
+        let load = self
+            .inner
+            .all_caches_for_room(room_id)
+            .await?
+            .prepare_focus(event_id.to_owned(), thread_mode, number_of_initial_events)
+            .await?;
+        Ok((load.await?, drop_handles))
     }
 
     /// Get the [`ThreadInfo`] of a thread, if any.
@@ -1142,11 +1145,15 @@ impl EventCacheInner {
             let by_room = self.by_room.read().await;
             let mut held = Vec::new();
             for caches in by_room.values() {
+                // Invalidate even unpublished contexts. Prune existing views
+                // in place, including rooms without a live timeline hold.
+                caches.room.state().write().await?.focus_generation.advance();
+                for timeline in caches.event_focused.read().await.values() {
+                    timeline.forget_senders(&newly).await?;
+                }
                 if caches.room.is_held().await? {
                     let threads: Vec<_> = caches.threads.read().await.values().cloned().collect();
-                    let focused: Vec<_> =
-                        caches.event_focused.read().await.values().cloned().collect();
-                    held.push((caches.room.clone(), threads, focused));
+                    held.push((caches.room.clone(), threads));
                 }
             }
             held
@@ -1158,13 +1165,10 @@ impl EventCacheInner {
         // Users no longer ignored need nothing until the room is cleared: their
         // events were never received.
         let _ = unignored;
-        for (room, threads, focused) in &held {
+        for (room, threads) in &held {
             room.forget_senders(&newly).await?;
             for thread in threads {
                 thread.forget_senders(&newly).await?;
-            }
-            for timeline in focused {
-                timeline.forget_senders(&newly).await?;
             }
         }
         let held: Vec<_> = held.into_iter().map(|(room, ..)| room).collect();

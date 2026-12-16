@@ -30,24 +30,37 @@
 //! case where we'd want to persist these caches on disk (e.g., for permalinks
 //! to work across sessions).
 
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
-use eyeball_im::VectorDiff;
+use futures_util::{
+    FutureExt,
+    future::{Shared, WeakShared},
+};
 use matrix_sdk_base::{
     apply_redaction,
     deserialized_responses::TimelineEvent,
-    event_cache::{Event, Gap},
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::OwnedLinkedChunkId,
 };
-use matrix_sdk_common::{linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root};
+use matrix_sdk_common::{
+    BoxFuture, linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root,
+};
 use ruma::{
-    OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, api::Direction,
+    EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, api::Direction,
     events::room::redaction::SyncRoomRedactionEvent, room_version_rules::RedactionRules,
 };
-use tokio::sync::broadcast::{Receiver, Sender};
+use tokio::sync::{
+    RwLock,
+    broadcast::{Receiver, Sender},
+};
 use tracing::{instrument, trace};
 
-use super::super::media::forget_media_of_redacted;
 #[cfg(feature = "e2e-encryption")]
 use super::super::{
     persistence::would_overwrite_redaction,
@@ -55,10 +68,10 @@ use super::super::{
 };
 use super::{
     super::{
-        EventCacheError, EventsOrigin, Result, RoomEventCacheLinkedChunkUpdate,
-        states::{
-            CacheStateLock, ReloadPreprocessing, StateLock, selectors::EventFocusedStateSelector,
-        },
+        EventCacheError, EventsOrigin, Result, RoomEventCacheLinkedChunkUpdate, bundles,
+        media::forget_media_of_redacted,
+        persistence::{cached_event_is_deleted, known_deletions, local_redaction},
+        states::{CacheStateLock, StateLock, selectors::EventFocusedStateSelector},
     },
     TimelineVectorDiffs,
     event_linked_chunk::EventLinkedChunk,
@@ -66,7 +79,9 @@ use super::{
 use crate::{
     Room,
     event_cache::caches::room::LinkedChunkUpdateSender,
-    paginators::{PaginationResult, Paginator, StartFromResult, thread::PaginableThread},
+    paginators::{
+        PaginationResult, PaginationTokens, Paginator, StartFromResult, thread::PaginableThread,
+    },
     room::{IncludeRelations, MessagesOptions, RelationsOptions, WeakRoom},
 };
 
@@ -117,10 +132,8 @@ pub struct EventFocusedCacheState {
     /// The linked chunk for this event-focused cache.
     chunk: EventLinkedChunk,
 
-    /// The `num_context_events` given to [`Self::start_from`].
-    ///
-    /// This is useful for [`Self::reload`] to load the same amount of events.
-    initial_num_context_events: u16,
+    generation: FocusGeneration,
+    loaded_at: usize,
 
     /// The thread mode.
     thread_mode: EventFocusThreadMode,
@@ -133,68 +146,24 @@ pub struct EventFocusedCacheState {
 }
 
 impl EventFocusedCacheState {
-    /// Initialize the cache from a focused event.
-    ///
-    /// This uses `/context` to fetch the event with surrounding context.
-    ///
-    /// This detects if the event is part of a thread and sets up the
-    /// appropriate pagination mode.
-    ///
-    /// Pagination tokens are stored as gaps in the linked chunk:
-    ///
-    /// - Backward token (start): Gap at the front of the linked chunk.
-    /// - Forward token (end): Gap at the back of the linked chunk.
-    #[instrument(skip(self), fields(room_id = %self.room.room_id(), event_id = %self.focused_event_id))]
-    async fn start_from(
-        &mut self,
+    /// Changed for Dirac: asks `/context` for the focused event, and holds no
+    /// lock while it waits for the answer.
+    async fn fetch_context(
+        room: Room,
+        focused_event_id: &EventId,
         num_context_events: u16,
-        thread_mode: EventFocusThreadMode,
-    ) -> Result<StartFromResult> {
-        self.initial_num_context_events = num_context_events;
-        self.thread_mode = thread_mode;
-
-        let result = self.reload_impl().await?;
-
-        // Empty the updates_as_vector_diffs(), since it's impossible for an
-        // observer to have subscribed to this cache yet, since this code is
-        // part of the constructor flow.
-        //
-        // If we didn't empty those, such initial updates would be duplicated,
-        // since the subscriber would get the full initial list of events as
-        // diffs and as a set of initial events.
-        let _ = self.chunk.updates_as_vector_diffs();
-
-        Ok(result)
-    }
-
-    /// Reload the event-focused cache: only the last events will be reloaded,
-    /// shrinking the in-memory size of the cache.
-    ///
-    /// Since there is no persistent storage for this cache, `preprocessing` is
-    /// ignored.
-    #[must_use = "Propagate `VectorDiff` updates via `TimelineVectorDiffs`"]
-    pub async fn reload(
-        &mut self,
-        _preprocessing: ReloadPreprocessing,
-    ) -> Result<Vec<VectorDiff<Event>>> {
-        let _ = self.reload_impl().await?;
-
-        Ok(self.chunk.updates_as_vector_diffs())
-    }
-
-    /// Replace existing events, then load and store fresh events from
-    /// `/context`.
-    async fn reload_impl(&mut self) -> Result<StartFromResult> {
-        let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
-        let num_context_events = self.initial_num_context_events;
-        let thread_mode = self.thread_mode;
-
+    ) -> Result<(StartFromResult, PaginationTokens)> {
         trace!(num_context_events, "fetching event with context via /context");
 
         let paginator = Paginator::new(room);
+        let result = paginator.start_from(focused_event_id, UInt::from(num_context_events)).await?;
 
-        let result =
-            paginator.start_from(&self.focused_event_id, UInt::from(num_context_events)).await?;
+        Ok((result, paginator.tokens()))
+    }
+
+    /// Changed for Dirac: takes in what `/context` answered.
+    fn take_in_context(&mut self, result: StartFromResult, tokens: PaginationTokens) {
+        let thread_mode = self.thread_mode;
 
         // Detect if the focused event is part of a thread.
         let thread_root = match thread_mode {
@@ -231,9 +200,6 @@ impl EventFocusedCacheState {
             }
         };
 
-        // Get pagination tokens from the paginator.
-        let tokens = paginator.tokens();
-
         if let Some(root_id) = thread_root {
             trace!(thread_root = %root_id, "focused event is part of a thread, setting up thread pagination");
 
@@ -249,12 +215,11 @@ impl EventFocusedCacheState {
             // Filter events to only include those in the thread.
             let thread_events = result
                 .events
-                .iter()
+                .into_iter()
                 .filter(|event| {
                     extract_thread_root(event.raw()).as_ref() == Some(&root_id)
                         || event.event_id() == Some(&root_id)
                 })
-                .cloned()
                 .collect();
 
             // Determine backward token (only if we don't have the thread root).
@@ -283,20 +248,17 @@ impl EventFocusedCacheState {
             let events = if hide_thread_events {
                 result
                     .events
-                    .iter()
+                    .into_iter()
                     .filter(|event| extract_thread_root(event.raw()).is_none())
-                    .cloned()
                     .collect()
             } else {
-                result.events.clone()
+                result.events
             };
 
             self.add_initial_events_with_gaps(events, backward_token, forward_token);
         }
 
         self.propagate_changes();
-
-        Ok(result)
     }
 
     /// Add initial events to the chunk, with gaps for pagination tokens.
@@ -306,7 +268,30 @@ impl EventFocusedCacheState {
         prev_gap_token: Option<String>,
         next_gap_token: Option<String>,
     ) {
-        // Clear all existing events as we are about to insert initial events.
+        // A refresh may cover only a small part of an already paged
+        // timeline. Keep its outer gaps and merge by ID, including senders
+        // that are no longer ignored. Never reset a subscriber's rows.
+        if self.chunk.events().next().is_some() {
+            let mut next = None;
+            for event in events.into_iter().rev() {
+                let Some(id) = event.event_id().map(ToOwned::to_owned) else { continue };
+                if let Some((position, previous)) = self.chunk.find_event(&id) {
+                    if !cached_event_is_deleted(&previous) && cached_event_is_deleted(&event) {
+                        self.chunk.replace_event_at(position, event).expect("known event");
+                    }
+                    next = Some(position);
+                } else {
+                    let position = next.unwrap_or_else(|| {
+                        let mut last = self.chunk.revents().next().expect("nonempty").0;
+                        last.increment_index();
+                        last
+                    });
+                    self.chunk.insert_events_at(vec![event], position).expect("known position");
+                    next = self.chunk.find_event(&id).map(|(position, _)| position);
+                }
+            }
+            return;
+        }
         self.chunk.reset();
 
         // Insert backward gap at the back if we have a token, and the events
@@ -358,30 +343,25 @@ impl EventFocusedCacheState {
     /// This finds the gap at the front of the linked chunk, fetches older
     /// events, replaces the gap with the events, and inserts a new gap if there
     /// are more events to fetch.
-    #[instrument(skip(self), fields(room_id = %self.room.room_id()))]
-    async fn paginate_backwards(&mut self, num_events: u16) -> Result<PaginationResult> {
-        let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
-
-        // Find the gap at the front (backward pagination token).
+    ///
+    /// Changed for Dirac: the request is made by
+    /// [`EventFocusedCache::paginate_backwards`], with no lock held; this
+    /// takes in its answer, if the gap it filled is still there.
+    fn take_in_backwards(
+        &mut self,
+        requested: ChunkIdentifier,
+        token: &str,
+        fetched: (Vec<Event>, Option<String>),
+    ) -> PaginationResult {
         let Some((gap_id, gap)) = self.first_chunk_as_gap() else {
-            // No gap at front means we've already hit the start of the
-            // timeline.
-            trace!("no front gap found, already at timeline start");
-            return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
+            // Another pagination filled the gap meanwhile.
+            return PaginationResult { events: Vec::new(), hit_end_of_timeline: true };
         };
-
-        let token = gap.token;
-        trace!(?token, "paginating backwards with token from front gap");
-
-        // Fetch events based on pagination mode.
-        let (mut events, new_token) = match &self.pagination_mode {
-            EventFocusedPaginationMode::Room { .. } => {
-                Self::fetch_room_backwards(&room, num_events, &token).await?
-            }
-            EventFocusedPaginationMode::Thread { thread_root } => {
-                Self::fetch_thread_backwards(&room, num_events, &token, thread_root.clone()).await?
-            }
-        };
+        if gap_id != requested || gap.token != token {
+            // Another pagination went further meanwhile.
+            return PaginationResult { events: Vec::new(), hit_end_of_timeline: false };
+        }
+        let (mut events, new_token) = fetched;
 
         // Events are in the reverse order, per the API contracts defined in the
         // two fetch methods.
@@ -407,7 +387,7 @@ impl EventFocusedCacheState {
         self.propagate_changes();
         self.notify_subscribers(EventsOrigin::Pagination);
 
-        Ok(PaginationResult { events, hit_end_of_timeline: hit_end })
+        PaginationResult { events, hit_end_of_timeline: hit_end }
     }
 
     /// Fetch events for backward room pagination (returns events and optional
@@ -471,29 +451,25 @@ impl EventFocusedCacheState {
     /// This finds the gap at the back of the linked chunk, fetches newer
     /// events, replaces the gap with the events, and inserts a new gap if there
     /// are more events to fetch.
-    #[instrument(skip(self), fields(room_id = %self.room.room_id()))]
-    async fn paginate_forwards(&mut self, num_events: u16) -> Result<PaginationResult> {
-        let room = self.room.get().ok_or(EventCacheError::ClientDropped)?;
-
-        // Find the gap at the back (forward pagination token).
+    ///
+    /// Changed for Dirac: the request is made by
+    /// [`EventFocusedCache::paginate_forwards`], with no lock held; this takes
+    /// in its answer, if the gap it filled is still there.
+    fn take_in_forwards(
+        &mut self,
+        requested: ChunkIdentifier,
+        token: &str,
+        fetched: (Vec<Event>, Option<String>),
+    ) -> PaginationResult {
         let Some((gap_id, gap)) = self.last_chunk_as_gap() else {
-            // No gap at back means we've already hit the end of the timeline.
-            trace!("no back gap found, already at timeline end");
-            return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
+            // Another pagination filled the gap meanwhile.
+            return PaginationResult { events: Vec::new(), hit_end_of_timeline: true };
         };
-
-        let token = gap.token;
-        trace!(?token, "paginating forwards with token from back gap");
-
-        // Fetch events based on pagination mode.
-        let (events, new_token) = match &self.pagination_mode {
-            EventFocusedPaginationMode::Room { .. } => {
-                Self::fetch_room_forwards(&room, num_events, &token).await?
-            }
-            EventFocusedPaginationMode::Thread { thread_root } => {
-                Self::fetch_thread_forwards(&room, num_events, &token, thread_root.clone()).await?
-            }
-        };
+        if gap_id != requested || gap.token != token {
+            // Another pagination went further meanwhile.
+            return PaginationResult { events: Vec::new(), hit_end_of_timeline: false };
+        }
+        let (events, new_token) = fetched;
 
         let hit_end = new_token.is_none();
         let new_gap = new_token.map(|t| Gap { token: t });
@@ -515,7 +491,7 @@ impl EventFocusedCacheState {
         self.propagate_changes();
         self.notify_subscribers(EventsOrigin::Pagination);
 
-        Ok(PaginationResult { events, hit_end_of_timeline: hit_end })
+        PaginationResult { events, hit_end_of_timeline: hit_end }
     }
 
     /// Fetch events for forward room pagination.
@@ -560,6 +536,172 @@ impl EventFocusedCacheState {
     }
 }
 
+/// The room advances this under the state write lock, even when the only
+/// interested party is an unpublished context. A forgotten room's generation
+/// is never shared with a new room of the same ID.
+#[derive(Clone, Debug, Default)]
+pub(in crate::event_cache) struct FocusGeneration(Arc<AtomicUsize>);
+
+struct PageRequest {
+    room: Room,
+    token: String,
+    mode: EventFocusedPaginationMode,
+    generation: FocusGeneration,
+    started: usize,
+    gap_id: ChunkIdentifier,
+}
+
+impl FocusGeneration {
+    pub(in crate::event_cache) fn advance(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn current(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    fn check(&self, started: usize) -> Result<()> {
+        if self.current() != started {
+            return Err(EventCacheError::FocusInvalidated);
+        }
+        Ok(())
+    }
+}
+
+type Request = BoxFuture<'static, Result<EventFocusedCache>>;
+pub(in crate::event_cache) type FocusLoad = Shared<Request>;
+type Published = Arc<RwLock<HashMap<EventFocusedCacheKey, EventFocusedCache>>>;
+
+#[derive(Default, Debug)]
+pub(super) struct FocusLoads(Mutex<HashMap<EventFocusedCacheKey, (usize, WeakShared<Request>)>>);
+
+impl FocusLoads {
+    pub(super) fn get(
+        &self,
+        key: EventFocusedCacheKey,
+        generation: FocusGeneration,
+        room: WeakRoom,
+        state: StateLock,
+        sender: LinkedChunkUpdateSender,
+        published: Published,
+    ) -> FocusLoad {
+        let mut loads = self.0.lock().unwrap();
+        let started = generation.current();
+        loads.retain(|_, (epoch, weak)| {
+            *epoch == started && weak.upgrade().is_some_and(|load| load.peek().is_none())
+        });
+        if let Some((_, weak)) = loads.get(&key)
+            && let Some(load) = weak.upgrade()
+        {
+            return load;
+        }
+
+        let request_key = key.clone();
+        let request: Request = Box::pin(async move {
+            let key = request_key;
+            let existing = published.read().await.get(&key).cloned();
+            generation.check(started)?;
+            if let Some(cache) = &existing {
+                let current = cache.inner.read().await?;
+                generation.check(started)?;
+                if current.loaded_at == started {
+                    return Ok(cache.clone());
+                }
+            }
+            let (mut context, tokens) = EventFocusedCacheState::fetch_context(
+                room.get().ok_or(EventCacheError::ClientDropped)?,
+                &key.focused_event_id,
+                key.num_context_events,
+            )
+            .await?;
+
+            // No map, state or store lock spans the fetch. Only publish after
+            // all fallible work, with no suspension between state and handle.
+            let mut caches = published.write().await;
+            if let Some(cache) = existing {
+                let mut current = cache.inner.write().await?;
+                generation.check(started)?;
+                reconcile(&current.store, &room, &mut context.events).await?;
+                current.take_in_context(context, tokens);
+                current.loaded_at = started;
+                current.notify_subscribers(EventsOrigin::Cache);
+                drop(current);
+                return Ok(cache);
+            }
+            let room_id = room.room_id().to_owned();
+            let selector = EventFocusedStateSelector::new(room_id.clone(), key.clone());
+            let inner = state
+                .try_insert_once_with(selector, async |store| {
+                    generation.check(started)?;
+                    reconcile(&store, &room, &mut context.events).await?;
+                    let mut current = EventFocusedCacheState {
+                        room,
+                        focused_event_id: key.focused_event_id.clone(),
+                        pagination_mode: EventFocusedPaginationMode::Room {
+                            hide_thread_events: false,
+                        },
+                        chunk: EventLinkedChunk::new(),
+                        generation,
+                        loaded_at: started,
+                        thread_mode: key.thread_mode,
+                        update_sender: Sender::new(32),
+                        linked_chunk_update_sender: sender,
+                    };
+                    current.take_in_context(context, tokens);
+                    // The first subscriber receives these in its snapshot.
+                    let _ = current.chunk.updates_as_vector_diffs();
+                    Ok(current)
+                })
+                .await?;
+            let cache = EventFocusedCache { room_id, inner: Arc::new(inner) };
+            caches.insert(key, cache.clone());
+            Ok(cache)
+        });
+        let load = request.shared();
+        loads.insert(key, (started, load.downgrade().expect("unpolled load")));
+        load
+    }
+}
+
+/// Check the local deletion records and current ignore list at commit, for
+/// both context and pages. Even a target absent from every cache may have
+/// been deleted since the request went out.
+async fn reconcile(
+    store: &EventCacheStoreLockGuard,
+    weak: &WeakRoom,
+    events: &mut Vec<Event>,
+) -> Result<()> {
+    let room = weak.get().ok_or(EventCacheError::ClientDropped)?;
+    let client = room.client();
+    let sender = client.user_id().ok_or(EventCacheError::ClientDropped)?;
+    let rules = room.redaction_rules();
+    let deleted = known_deletions(store, &room, events).await?;
+    let mut kept = Vec::with_capacity(events.len());
+    for mut event in events.drain(..) {
+        let Some(id) = event.event_id() else { continue };
+        if !cached_event_is_deleted(&event) && deleted.contains(id) {
+            let redaction = local_redaction(id, sender);
+            let Some(raw) = apply_redaction(
+                event.raw(),
+                redaction.raw().cast_ref_unchecked::<SyncRoomRedactionEvent>(),
+                &rules,
+            ) else {
+                continue;
+            };
+            event.replace_raw(raw.cast_unchecked());
+        } else if bundles::may_carry_edits(&event)
+            && let Some(clean) = bundles::without_deleted_bundled_edits(store, weak, &event).await?
+        {
+            event = clean;
+        }
+        kept.push(event);
+    }
+    let ignored = client.subscribe_to_ignore_user_list_changes().get();
+    kept.retain(|event| !event.sender().is_some_and(|sender| ignored.contains(&sender)));
+    *events = kept;
+    Ok(())
+}
+
 /// A cache for an event-focused timeline.
 ///
 /// This represents a timeline centred around a specific event (e.g., from a
@@ -582,38 +724,6 @@ pub struct EventFocusedCache {
 }
 
 impl EventFocusedCache {
-    /// Create a new empty event-focused cache.
-    pub(super) async fn new(
-        room: WeakRoom,
-        key: EventFocusedCacheKey,
-        state: &StateLock,
-        linked_chunk_update_sender: LinkedChunkUpdateSender,
-    ) -> Result<Self> {
-        let room_id = room.room_id().to_owned();
-
-        let cache_state = state
-            .try_insert_once_with(
-                EventFocusedStateSelector::new(room_id.clone(), key.clone()),
-                |_store_guard| async {
-                    Ok(EventFocusedCacheState {
-                        room,
-                        focused_event_id: key.focused_event_id,
-                        pagination_mode: EventFocusedPaginationMode::Room {
-                            hide_thread_events: false,
-                        },
-                        chunk: EventLinkedChunk::new(),
-                        initial_num_context_events: 0, // dummy value
-                        thread_mode: EventFocusThreadMode::Automatic, // dummy value
-                        update_sender: Sender::new(32),
-                        linked_chunk_update_sender,
-                    })
-                },
-            )
-            .await?;
-
-        Ok(Self { room_id, inner: Arc::new(cache_state) })
-    }
-
     /// Get the room ID of this cache.
     pub fn room_id(&self) -> &RoomId {
         &self.room_id
@@ -649,26 +759,89 @@ impl EventFocusedCache {
         Ok(self.inner.read().await?.last_chunk_as_gap().is_none())
     }
 
-    /// Start the event-focused timeline from the focused event, fetching
-    /// context events and detecting thread membership.
-    pub(super) async fn start_from(
-        &self,
-        num_context_events: u16,
-        thread_mode: EventFocusThreadMode,
-    ) -> Result<StartFromResult> {
-        self.inner.write().await?.start_from(num_context_events, thread_mode).await
+    /// Changed for Dirac: what a pagination needs to ask the homeserver,
+    /// read under the lock, which the request itself never holds.
+    async fn pagination_request(&self, backwards: bool) -> Result<Option<PageRequest>> {
+        let state = self.inner.read().await?;
+        let room = state.room.get().ok_or(EventCacheError::ClientDropped)?;
+        let gap = if backwards { state.first_chunk_as_gap() } else { state.last_chunk_as_gap() };
+        Ok(gap.map(|(gap_id, gap)| PageRequest {
+            room,
+            token: gap.token,
+            mode: state.pagination_mode.clone(),
+            generation: state.generation.clone(),
+            started: state.generation.current(),
+            gap_id,
+        }))
     }
 
     /// Paginate backwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
+    #[instrument(skip(self), fields(room_id = %self.room_id))]
     pub async fn paginate_backwards(&self, num_events: u16) -> Result<PaginationResult> {
-        self.inner.write().await?.paginate_backwards(num_events).await
+        let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
+            self.pagination_request(true).await?
+        else {
+            // No gap at front means we've already hit the start of the
+            // timeline.
+            trace!("no front gap found, already at timeline start");
+            return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
+        };
+        trace!(?token, "paginating backwards with token from front gap");
+
+        let mut fetched = match mode {
+            EventFocusedPaginationMode::Room { .. } => {
+                EventFocusedCacheState::fetch_room_backwards(&room, num_events, &token).await?
+            }
+            EventFocusedPaginationMode::Thread { thread_root } => {
+                EventFocusedCacheState::fetch_thread_backwards(
+                    &room,
+                    num_events,
+                    &token,
+                    thread_root,
+                )
+                .await?
+            }
+        };
+
+        let mut state = self.inner.write().await?;
+        generation.check(started)?;
+        reconcile(&state.store, &state.room, &mut fetched.0).await?;
+        Ok(state.take_in_backwards(gap_id, &token, fetched))
     }
 
     /// Paginate forwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
+    #[instrument(skip(self), fields(room_id = %self.room_id))]
     pub async fn paginate_forwards(&self, num_events: u16) -> Result<PaginationResult> {
-        self.inner.write().await?.paginate_forwards(num_events).await
+        let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
+            self.pagination_request(false).await?
+        else {
+            // No gap at back means we've already hit the end of the timeline.
+            trace!("no back gap found, already at timeline end");
+            return Ok(PaginationResult { events: Vec::new(), hit_end_of_timeline: true });
+        };
+        trace!(?token, "paginating forwards with token from back gap");
+
+        let mut fetched = match mode {
+            EventFocusedPaginationMode::Room { .. } => {
+                EventFocusedCacheState::fetch_room_forwards(&room, num_events, &token).await?
+            }
+            EventFocusedPaginationMode::Thread { thread_root } => {
+                EventFocusedCacheState::fetch_thread_forwards(
+                    &room,
+                    num_events,
+                    &token,
+                    thread_root,
+                )
+                .await?
+            }
+        };
+
+        let mut state = self.inner.write().await?;
+        generation.check(started)?;
+        reconcile(&state.store, &state.room, &mut fetched.0).await?;
+        Ok(state.take_in_forwards(gap_id, &token, fetched))
     }
 
     /// Get the thread root event ID if this linked chunk is in thread mode.
@@ -775,7 +948,7 @@ impl EventFocusedCache {
     /// Admit a verification from a focused-only event after it was decrypted.
     /// Check the current copy and the journal while holding the cache lock.
     #[cfg(feature = "e2e-encryption")]
-    pub(in super::super) async fn admit_late_verification(&self, id: &ruma::EventId) -> Result<()> {
+    pub(in super::super) async fn admit_late_verification(&self, id: &EventId) -> Result<()> {
         use matrix_sdk_base::deserialized_responses::TimelineEventKind;
 
         let state = self.inner.read().await?;
@@ -815,6 +988,8 @@ pub struct EventFocusedCacheKey {
     pub focused_event_id: OwnedEventId,
     /// The thread mode for this cache.
     pub thread_mode: EventFocusThreadMode,
+    /// Number of events requested around the target.
+    pub num_context_events: u16,
 }
 
 /// A small type to send updates in all channels.

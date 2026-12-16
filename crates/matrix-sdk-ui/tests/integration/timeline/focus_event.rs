@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -962,4 +963,77 @@ async fn test_focused_timeline_read_marker_on_hidden_event() {
     assert_eq!(items[1].as_event().unwrap().event_id(), Some(event_id_a));
     assert_matches!(items[2].as_virtual().unwrap(), VirtualTimelineItem::ReadMarker);
     assert_eq!(items[3].as_event().unwrap().event_id(), Some(event_id!("$b")));
+}
+
+#[async_test]
+async fn test_room_lag_keeps_event_focus() {
+    let room_id = room_id!("!busy:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let f = EventFactory::new().room(room_id).sender(User::Bob);
+    let target = event_id!("$focus");
+    server
+        .mock_room_event_context()
+        .room(room_id)
+        .with_delay(Duration::from_secs(3))
+        .ok(RoomContextResponseTemplate::new(f.text_msg("target").event_id(target).into_event()))
+        .mock_once()
+        .mount()
+        .await;
+    server.mock_room_state_encryption().plain().mount().await;
+    let room = server.sync_joined_room(&client, room_id).await;
+    let build = TimelineBuilder::new(&room)
+        .with_focus(TimelineFocus::Event {
+            target: target.to_owned(),
+            num_context_events: 20,
+            thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: false },
+        })
+        .build();
+    let (timeline, ()) = tokio::join!(build, async {
+        // The builder has subscribed to the room but cannot consume its
+        // 32-slot receiver until the context arrives.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !server
+                .server()
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .any(|r| r.url.path().contains("/context/"))
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        for _ in 0..35 {
+            server
+                .sync_room(
+                    &client,
+                    JoinedRoomBuilder::new(room_id).add_timeline_event(f.text_msg("live")),
+                )
+                .await;
+        }
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id).add_timeline_event(f.reaction(target, "👍")),
+            )
+            .await;
+    });
+    let timeline = timeline.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (items, _) = timeline.subscribe().await;
+            assert_eq!(items.len(), 2);
+            let item = items[1].as_event().unwrap();
+            assert_eq!(item.event_id(), Some(target));
+            if !item.reactions().is_empty() {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("missed the reaction during lag");
 }

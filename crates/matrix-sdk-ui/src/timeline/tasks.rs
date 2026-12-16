@@ -18,6 +18,7 @@
 use std::collections::BTreeSet;
 
 use eyeball::Subscriber as EyeballSubscriber;
+use eyeball_im::VectorDiff;
 use matrix_sdk::{
     event_cache::{
         EventFocusThreadMode, EventFocusedCache, EventsOrigin, PinnedEventsCache, RoomEventCache,
@@ -288,9 +289,28 @@ pub(in crate::timeline) async fn room_event_cache_updates_task(
 
                 room_event_cache_subscriber = new_subscriber;
 
-                timeline_controller
-                    .replace_with_initial_remote_events(initial_events, RemoteEventOrigin::Cache)
-                    .await;
+                // The focused receiver owns the rows and restores them
+                // from its own cache on lag. The room only supplies missed
+                // aggregations, just as on its normal update path.
+                match timeline_focus {
+                    TimelineFocus::Live { .. } => {
+                        timeline_controller
+                            .replace_with_initial_remote_events(
+                                initial_events,
+                                RemoteEventOrigin::Cache,
+                            )
+                            .await
+                    }
+                    TimelineFocus::Event { .. } => {
+                        timeline_controller
+                            .handle_remote_aggregations(
+                                vec![VectorDiff::Append { values: initial_events.into() }],
+                                RemoteEventOrigin::Cache,
+                            )
+                            .await
+                    }
+                    _ => {}
+                }
 
                 continue;
             }

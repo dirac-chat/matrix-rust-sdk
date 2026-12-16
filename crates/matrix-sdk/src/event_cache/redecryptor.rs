@@ -2533,9 +2533,9 @@ mod tests {
             .mount()
             .await;
         let cache = client.event_cache().unwrap();
+        let (focus, _) =
+            cache.event_focused(room_id, id, EventFocusThreadMode::Automatic, 1).await.unwrap();
         let caches = cache.inner.all_caches_for_room(room_id).await.unwrap();
-        let focus =
-            caches.event_focused(id.to_owned(), EventFocusThreadMode::Automatic, 1).await.unwrap();
         assert!(caches.room.find_event(id).await.unwrap().is_none());
         let entry = focus.events().await.unwrap().pop().unwrap();
         let info = entry.encryption_info().expect("the focused copy is decrypted");

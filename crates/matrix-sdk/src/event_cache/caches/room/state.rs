@@ -74,6 +74,10 @@ use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
 pub struct RoomEventCacheState {
+    /// Shared with detached context and page requests. Only advanced under
+    /// the cache write lock, including when there are no published views.
+    pub(in crate::event_cache) focus_generation: super::super::event_focused::FocusGeneration,
+
     /// Whether thread support has been enabled for the event cache.
     pub enabled_thread_support: bool,
 
@@ -227,6 +231,7 @@ impl RoomEventCacheState {
         };
 
         Ok(RoomEventCacheState {
+            focus_generation: Default::default(),
             own_user_id,
             enabled_thread_support,
             room_id,
@@ -467,6 +472,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         preprocessing: ReloadPreprocessing,
     ) -> Result<Vec<VectorDiff<Event>>, EventCacheError> {
+        self.focus_generation.advance();
         match preprocessing {
             ReloadPreprocessing::ForgetAll => {
                 // Clear the `LinkedChunk` and broadcast the updates to the
@@ -563,6 +569,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         ) {
             error!("error when replacing the linked chunk: {err}");
 
+            self.focus_generation.advance();
             self.state.room_linked_chunk.reset();
             self.propagate_changes().await?;
 
