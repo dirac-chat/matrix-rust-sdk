@@ -45,7 +45,6 @@ mod deleted_media;
 // Changed for Dirac: rooms and threads held while shown.
 mod held;
 mod read_receipts;
-mod stalled;
 mod thread_gaps;
 mod threads;
 
