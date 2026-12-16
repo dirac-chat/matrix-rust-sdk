@@ -536,7 +536,6 @@ impl EventCacheInner {
         let event_ids: BTreeSet<_> =
             resolved_utds.iter().map(|resolved_utd| resolved_utd.event_id.clone()).collect();
 
-        let all_caches = self.all_caches_for_room(room_id).await?;
         let mut maybe_resolved_events = Vec::with_capacity(resolved_utds.len());
         let mut verification_candidates: BTreeMap<_, _> = if admit_verification {
             resolved_utds
@@ -549,6 +548,20 @@ impl EventCacheInner {
         } else {
             BTreeMap::new()
         };
+        // Changed for Dirac: what the sync applied is held before the
+        // room's caches, as every other reader does: a sync response holds
+        // it while it opens the cache of a room it meets first, which waits
+        // for every reader of the caches. Held until the verification
+        // events are admitted, in the room cache and the event-focused ones.
+        let client = self.client().ok();
+        let applied = if !verification_candidates.is_empty()
+            && let Some(client) = &client
+        {
+            Some(client.hold_applied_sync().await)
+        } else {
+            None
+        };
+        let all_caches = self.all_caches_for_room(room_id).await?;
 
         // # Room cache, thread caches, and pinned-event cache
         //
@@ -568,14 +581,6 @@ impl EventCacheInner {
         // logic described above.
         {
             let room_cache = &all_caches.room;
-            let client = self.client().ok();
-            let applied = if !verification_candidates.is_empty()
-                && let Some(client) = &client
-            {
-                Some(client.hold_applied_sync().await)
-            } else {
-                None
-            };
             let mut state = room_cache.state().write().await?;
 
             let mut maybe_resolved_in_memory_events = Vec::new();
@@ -632,7 +637,7 @@ impl EventCacheInner {
             // decryption. Keep the write lock through admission so a sync
             // redaction cannot intervene.
             if !verification_events.is_empty()
-                && let Some(client) = client
+                && let Some(client) = &client
             {
                 verification_events.sort_by_key(|(event, _)| {
                     (!is_verification_request(event), event.origin_server_ts())
@@ -724,14 +729,6 @@ impl EventCacheInner {
             // accumulate over time. Consider keeping track of which linked
             // chunk contains which event ID, to avoid doing the linear searches
             // here.
-            let client = self.client().ok();
-            let applied = if !verification_candidates.is_empty()
-                && let Some(client) = &client
-            {
-                Some(client.hold_applied_sync().await)
-            } else {
-                None
-            };
             let focused = all_caches.event_focused.read().await;
             let mut verifications = Vec::new();
             for cache in focused.values() {
@@ -2151,6 +2148,106 @@ mod tests {
             .await
             .expect("the request decrypted late is known");
         assert!(!request.we_started());
+    }
+
+    // Changed for Dirac: a verification event decrypted late waits for what
+    // the sync applied before it holds the room's caches. A sync response
+    // that meets a room for the first time holds the former while it opens
+    // the cache of that room, which waits for every reader of the caches:
+    // the other order left both waiting for good.
+    #[async_test]
+    async fn test_verification_decrypted_late_never_holds_up_a_sync_opening_a_room() {
+        use matrix_sdk_base::RoomState;
+        use ruma::events::{
+            key::verification::VerificationMethod,
+            room::message::{KeyVerificationRequestEventContent, MessageType},
+        };
+
+        let room_id = room_id!("!test:localhost");
+        let (alice, bob, matrix_mock_server, _) = set_up_clients(room_id, true, false).await;
+        let request_id = event_id!("$waiting-request");
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            KeyVerificationRequestEventContent::new(
+                "Alice asks to verify".to_owned(),
+                vec![VerificationMethod::SasV1],
+                alice.device_id().unwrap().to_owned(),
+                bob.user_id().unwrap().to_owned(),
+            ),
+        ));
+        let (event, _room_key) =
+            send_encrypted(&matrix_mock_server, &alice, room_id, request_id, content).await;
+
+        let event_cache = bob.event_cache().unwrap();
+        // Drive the real resolution future ourselves so we can suspend
+        // exactly at its lease acquisition, without a timer or another sync.
+        event_cache.drop_handles.redecryptor.get().unwrap().abort();
+        let (room_cache, _) = event_cache.room(room_id).await.unwrap();
+        let (_, mut subscriber) = room_cache.subscribe().await.unwrap();
+        sync_room(
+            &matrix_mock_server,
+            &bob,
+            JoinedRoomBuilder::new(room_id).add_timeline_event(event.clone()),
+        )
+        .await;
+        assert_appended_as_utds(&mut subscriber, 1).await;
+
+        let keys = alice
+            .olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .export_room_keys(|session| session.room_id() == room_id)
+            .await
+            .unwrap();
+        assert!(!keys.is_empty());
+        let new_room = room_id!("!new:localhost");
+        bob.base_client().get_or_create_room(new_room, RoomState::Joined);
+        let applying = bob.applying_sync().await;
+        bob.olm_machine_for_testing()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .import_exported_room_keys(keys, |_, _| {})
+            .await
+            .unwrap();
+        let decrypted = bob
+            .get_room(room_id)
+            .unwrap()
+            .decrypt_event(event.cast_ref_unchecked(), None)
+            .await
+            .unwrap();
+        assert_let!(TimelineEventKind::Decrypted(decrypted_event) = decrypted.kind);
+        assert!(super::late_verification_event(&decrypted_event.event).is_some());
+        let resolution = event_cache.inner.on_resolved_utds(
+            room_id,
+            vec![super::ResolvedUtd {
+                event_id: request_id.to_owned(),
+                decrypted_event,
+                actions: None,
+            }],
+            true,
+        );
+        futures_util::pin_mut!(resolution);
+        assert!(futures_util::poll!(&mut resolution).is_pending());
+
+        // The sync must still be able to take the room map for writing.
+        timeout(event_cache.room(new_room), Duration::from_secs(2))
+            .await
+            .expect("the sync opens the cache of a new room")
+            .unwrap();
+        applying.commit();
+        resolution.await.unwrap();
+
+        // Then the request is taken in.
+        assert_let_timeout!(
+            Duration::from_secs(1),
+            Ok(RoomEventCacheUpdate::UpdateTimelineEvents(TimelineVectorDiffs { .. })) =
+                subscriber.recv()
+        );
+        let alice_id = alice.user_id().unwrap();
+        assert!(bob.encryption().get_verification_request(alice_id, request_id).await.is_some());
     }
 
     // Changed for Dirac: what the verification machine answers to an event
