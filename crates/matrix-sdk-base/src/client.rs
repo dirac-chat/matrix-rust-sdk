@@ -1350,17 +1350,21 @@ impl BaseClient {
                 }
 
                 // Changed for Dirac: the list names everyone with a
-                // membership in the room; a user stored as joined or invited
-                // whom it does not name at all is no member any more, unless
-                // a sync saved them since it was asked for.
+                // membership in the room. Absence also contradicts a join
+                // or invite saved while the list was in flight. As above,
+                // neither answer is known to be newer in that case.
                 let gone: Vec<OwnedUserId> = self
                     .state_store
                     .get_user_ids(room_id, Memberships::ACTIVE)
                     .await?
                     .into_iter()
                     .filter(|user| !named.contains(user))
-                    .filter(|user| !self.state_store.member_saved_since(room_id, user.as_str(), asked_at))
                     .collect();
+                if gone.iter().any(|user| {
+                    self.state_store.member_saved_since(room_id, user.as_str(), asked_at)
+                }) {
+                    return Ok(false);
+                }
                 if !gone.is_empty() {
                     debug!(?room_id, ?gone, "Removing members the full member list does not name");
                     context
@@ -1411,6 +1415,10 @@ impl BaseClient {
                 None,
             )
             .await?;
+            // Order this list against sync requests, including retries of
+            // an older position. A tick does not change any own membership.
+            let received = self.state_store.own_memberships.lock().tick();
+            room.note_members_list_received(received);
             // Changed for Dirac: see `Room::members_usable_since()`.
             if let Some((_, _, _, moment)) = asked {
                 room.note_members_list_asked(moment);

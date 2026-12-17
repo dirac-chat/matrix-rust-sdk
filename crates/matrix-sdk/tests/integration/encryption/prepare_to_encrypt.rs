@@ -1151,6 +1151,60 @@ fn shared_with(shares: &Shares, user: &UserId) -> bool {
     shares.lock().unwrap().iter().any(|share| share.iter().any(|(u, _)| u == user))
 }
 
+/// A delayed sync can carry the join from before the member list, or a
+/// real rejoin. Only the latter should receive the new room key.
+#[async_test]
+async fn test_a_late_join_crossing_a_full_list() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    let mut delayed = shown_only_in_the_timeline(room_id, &[], false);
+    delayed.rooms.get_mut(room_id).unwrap().required_state.push(
+        ruma::serde::Raw::new(&membership(room_id, bob_id, "$old", "join"))
+            .unwrap()
+            .cast_unchecked(),
+    );
+
+    let _roster = serve_members(&server, &[(alice_id, "join"), (bob_id, "leave")]).await;
+    room.sync_members().await.unwrap();
+    assert!(room.are_members_synced());
+    alice.process_sliding_sync_test_helper(&delayed, &Default::default()).await.unwrap();
+    room.send(RoomMessageEventContent::text_plain("after the leave")).await.unwrap();
+    assert!(!shared_with(&shares, bob_id), "the old join gave Bob the key");
+    let requests = member_requests(&server).await;
+    room.send(RoomMessageEventContent::text_plain("still away")).await.unwrap();
+    assert_eq!(member_requests(&server).await, requests);
+    assert!(!shared_with(&shares, bob_id));
+    assert_eq!(messages.lock().unwrap().len(), 2);
+}
+
+#[async_test]
+async fn test_a_real_rejoin_crossing_a_full_list() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    room.sync_members().await.unwrap();
+    assert!(room.are_members_synced());
+
+    let _now = serve_members(&server, &[(alice_id, "join"), (bob_id, "join")]).await;
+    let mut delayed = shown_only_in_the_timeline(room_id, &[], false);
+    delayed.rooms.get_mut(room_id).unwrap().required_state.push(
+        ruma::serde::Raw::new(&membership(room_id, bob_id, "$back", "join"))
+            .unwrap()
+            .cast_unchecked(),
+    );
+    alice.process_sliding_sync_test_helper(&delayed, &Default::default()).await.unwrap();
+    room.send(RoomMessageEventContent::text_plain("welcome back")).await.unwrap();
+    assert!(shared_with(&shares, bob_id), "the rejoin needs the key");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
 /// Changed for Dirac: membership changes a sync shows only in its timeline
 /// before a message is sent decide its key: the member who left gets none,
 /// the one who joined does, and the key is a new one.

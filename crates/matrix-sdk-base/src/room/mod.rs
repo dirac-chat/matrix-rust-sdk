@@ -114,8 +114,13 @@ pub struct Room {
     pub room_member_updates_sender: broadcast::Sender<RoomMembersUpdate>,
 
     /// Changed for Dirac: when the newest member list taken in was asked for
-    /// ([`Room::members_moment`]), whole or not. Zero until one is.
+    /// ([`Room::members_moment`]), whole or not. Zero until one is taken
+    /// in, or if an older sync may have overwritten it.
     pub(super) members_list_asked_at: Arc<AtomicU64>,
+
+    /// Changed for Dirac: the last full list on the same clock as the
+    /// first send of a sliding sync position. Updated under the store lock.
+    members_list_received_at: Arc<AtomicU64>,
 
     /// The sticky events (MSC4354) of this room.
     ///
@@ -170,6 +175,12 @@ impl Room {
         // encryption belongs to the room it was said to; a store may hand
         // back what was saved with it.
         room_info.drop_encryption_state_confirmation();
+        // A subscription or invite may have marked this list missing just
+        // before exit, without another store save. Keep the cached members,
+        // but require a fresh list the first time completeness matters.
+        if room_info.are_members_synced() {
+            room_info.mark_members_missing();
+        }
         let (room_member_updates_sender, _) = broadcast::channel(10);
         Self {
             own_user_id: own_user_id.into(),
@@ -180,11 +191,31 @@ impl Room {
             seen_knock_request_ids_map: SharedObservable::new_async(None),
             room_member_updates_sender,
             members_list_asked_at: Default::default(),
+            members_list_received_at: Default::default(),
             #[cfg(feature = "unstable-msc4354")]
             sticky_events: Default::default(),
             members_marked_at: Default::default(),
             members_complete_as_of: Default::default(),
         }
+    }
+
+    /// Remember when a list landed on the clock used by sliding sync.
+    pub(crate) fn note_members_list_received(&self, at: crate::MembershipTicket) {
+        self.members_list_received_at.store(at.0, Ordering::SeqCst);
+    }
+
+    /// A retry uses the position's first send. An unknown send time is
+    /// treated as older than any list received in this session.
+    pub(crate) fn sync_crossed_list(&self, sent_at: Option<crate::MembershipTicket>) -> bool {
+        sent_at.unwrap_or(crate::MembershipTicket::EARLIEST).0
+            < self.members_list_received_at.load(Ordering::SeqCst)
+    }
+
+    /// Unlike a gap, a conflicting write can undo a change already in the
+    /// list. Even a check that began before the list must load it again.
+    pub(crate) fn invalidate_member_list(&self) {
+        self.mark_members_missing();
+        self.members_list_asked_at.store(0, Ordering::SeqCst);
     }
 
     /// Changed for Dirac: takes in what was decided of the members outside

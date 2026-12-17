@@ -399,6 +399,100 @@ mod tests {
         client_on(Arc::new(MemoryStore::new())).await
     }
 
+    #[async_test]
+    async fn test_restart_after_unsaved_member_mark() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        process_sent_at(&client, &own_member("$join", "join"), client.own_membership_ticket())
+            .await;
+        let room = client.get_room(hall()).unwrap();
+        room.mark_members_synced();
+        let mut changes = StateChanges::default();
+        changes.add_room(room.clone_info());
+        store.save_changes(&changes).await.unwrap();
+
+        // Stop immediately after a subscription marked the list incomplete.
+        room.mark_members_missing();
+        drop(room);
+        drop(client);
+        let restarted = client_on(store).await;
+        let room = restarted.get_room(hall()).unwrap();
+        assert!(room.get_member(me()).await.unwrap().is_some(), "cached members stay visible");
+        assert!(!room.members_usable_since(room.members_moment()), "lost the unsaved mark");
+    }
+
+    #[async_test]
+    async fn test_a_list_cannot_confirm_a_concurrent_join_it_omits() {
+        use ruma::api::client::membership::get_member_events::v3 as members;
+
+        let client = client().await;
+        let room = client.get_or_create_room(hall(), RoomState::Joined);
+        let sent = client.own_membership_ticket();
+        let asked_at = room.state_save_counter();
+        let moment = room.members_moment();
+        process_sent_at(&client, &other_join("@gone:localhost"), sent).await;
+        let request = members::Request::new(hall().to_owned());
+        let list = members::Response::new(vec![]);
+        assert!(
+            !client
+                .receive_all_members_since(&room, sent, asked_at, moment, &request, &list)
+                .await
+                .unwrap()
+        );
+        assert!(!room.members_usable_since(moment));
+    }
+
+    fn other_join(user: &str) -> http::Response {
+        let mut entry = http::response::Room::new();
+        entry.required_state.push(
+            Raw::new(&json!({
+                "type": "m.room.member", "state_key": user, "sender": user,
+                "event_id": format!("$join-{user}"), "origin_server_ts": 1,
+                "content": { "membership": "join" },
+            }))
+            .unwrap()
+            .cast_unchecked(),
+        );
+        response(entry)
+    }
+
+    #[async_test]
+    async fn test_member_grant_crossing_a_full_list() {
+        use ruma::api::client::membership::get_member_events::v3 as members;
+
+        let client = client().await;
+        let room = client.get_or_create_room(hall(), RoomState::Joined);
+        let sent = client.own_membership_ticket();
+        let since = room.members_moment();
+        let request = members::Request::new(hall().to_owned());
+        let list = members::Response::new(vec![]);
+        assert!(
+            client
+                .receive_all_members_since(
+                    &room,
+                    sent,
+                    room.state_save_counter(),
+                    room.members_moment(),
+                    &request,
+                    &list,
+                )
+                .await
+                .unwrap()
+        );
+
+        // A later request can bring a new member without another list.
+        let later = client.own_membership_ticket();
+        process_sent_at(&client, &other_join("@new:localhost"), later).await;
+        assert!(room.are_members_synced());
+        // A repeated join changes no recipients, even on an older request.
+        process_sent_at(&client, &other_join("@new:localhost"), sent).await;
+        assert!(room.are_members_synced());
+        // An older request adds a member absent from the list. Even a check
+        // that began before the list cannot use it after that overwrite.
+        process_sent_at(&client, &other_join("@gone:localhost"), sent).await;
+        assert!(!room.members_usable_since(since));
+    }
+
     fn stripped_invite(inviter: &str) -> Raw<AnyStrippedStateEvent> {
         Raw::new(&json!({
             "type": "m.room.member",

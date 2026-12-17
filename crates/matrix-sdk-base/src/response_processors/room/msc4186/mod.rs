@@ -30,7 +30,7 @@ use ruma::{
     assign,
     events::{
         AnyRoomAccountDataEvent, AnyStrippedStateEvent, AnySyncStateEvent, StateEventType,
-        room::member::MembershipState,
+        room::member::{MembershipState, RoomMemberEventContent},
     },
     serde::Raw,
 };
@@ -46,7 +46,7 @@ use crate::{
     MembershipAction, MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
     RoomInfoNotableUpdateReasons, RoomState,
     deserialized_responses::RawAnySyncOrStrippedState,
-    store::{BaseStateStore, StateStore},
+    store::{BaseStateStore, StateStore, StateStoreExt as _},
     sync::{
         InvitedRoomUpdate, JoinedRoomUpdate, KnockedRoomUpdate, LeftRoomUpdate, State, Timeline,
     },
@@ -254,6 +254,13 @@ pub async fn update_any_room(
 
     #[cfg(not(feature = "e2e-encryption"))]
     let mut new_user_ids = ();
+
+    // A sync already in flight when /members landed may bring back a
+    // departed member, or undo a real rejoin. Invalidate before the store
+    // can expose that change, including for checks predating the list.
+    if room.sync_crossed_list(sent_at) && changes_recipients(&room, &mut raw_state_events).await? {
+        room.invalidate_member_list();
+    }
 
     state_events::sync::dispatch(
         context,
@@ -498,6 +505,50 @@ fn synced_membership(
         }
     });
     own.or(is_new_room.then_some(RoomState::Joined))
+}
+
+/// Compare only membership states that affect key sharing. A repeated
+/// join or a profile update needs no new list. Invites and joins differ
+/// because the room's history may be visible only to joined members.
+async fn changes_recipients(
+    room: &Room,
+    events: &mut [RawStateEventWithKeys<AnySyncStateEvent>],
+) -> Result<bool> {
+    let mut incoming = BTreeMap::new();
+    for raw in events {
+        if raw.event_type != StateEventType::RoomMember
+            || raw.state_key == room.own_user_id().as_str()
+        {
+            continue;
+        }
+        let Some(event) = raw.deserialize_as(|e| as_variant!(e, AnySyncStateEvent::RoomMember))
+        else {
+            return Ok(true);
+        };
+        incoming.insert(event.state_key().clone(), event.membership().clone());
+    }
+    if incoming.is_empty() {
+        return Ok(false);
+    }
+
+    let stored = room
+        .store
+        .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(
+            room.room_id(),
+            incoming.keys(),
+        )
+        .await?;
+    let active = |m: &MembershipState| matches!(m, MembershipState::Join | MembershipState::Invite);
+    for raw in stored {
+        let Ok(member) = raw.deserialize() else { return Ok(true) };
+        if let Some(new) = incoming.remove(member.user_id())
+            && &new != member.membership()
+            && (active(&new) || active(member.membership()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(incoming.values().any(active))
 }
 
 /// Whether a state event is the account's own member event.
