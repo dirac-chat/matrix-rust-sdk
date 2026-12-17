@@ -2123,6 +2123,15 @@ mod tests {
         assert_eq!(focused_again.events().await.unwrap().len(), 1);
     }
 
+    /// Changed for Dirac: the idle thread cap is for native targets only.
+    #[async_test]
+    async fn test_threads_idle_cap_is_native_only() {
+        #[cfg(not(target_family = "wasm"))]
+        assert_eq!(super::caches::MAX_IDLE_THREADS_PER_ROOM, Some(4));
+        #[cfg(target_family = "wasm")]
+        assert_eq!(super::caches::MAX_IDLE_THREADS_PER_ROOM, None);
+    }
+
     #[async_test]
     async fn test_threads_idle_cap_evicts_and_reloads() {
         let client = logged_in_client(None).await;
@@ -2180,10 +2189,24 @@ mod tests {
         {
             let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
             let threads = caches.threads.read().await;
-            // Subscribed thread 0 + at most 4 idle threads (t2..t5); oldest idle t1 evicted.
             assert!(threads.contains_key(roots[0]), "subscribed thread must stay loaded");
-            assert!(!threads.contains_key(roots[1]), "oldest idle thread t1 should be evicted");
-            assert!(threads.len() <= 5, "expected at most 1 subscribed + 4 idle threads, got {}", threads.len());
+            match super::caches::MAX_IDLE_THREADS_PER_ROOM {
+                // Subscribed thread 0 + at most 4 idle threads (t2..t5); oldest idle t1 evicted.
+                Some(max) => {
+                    assert_eq!(max, 4);
+                    assert!(
+                        !threads.contains_key(roots[1]),
+                        "oldest idle thread t1 should be evicted"
+                    );
+                    assert!(
+                        threads.len() <= 5,
+                        "expected at most 1 subscribed + 4 idle threads, got {}",
+                        threads.len()
+                    );
+                }
+                // Changed for Dirac: on WASM no thread is evicted, as no room is.
+                None => assert_eq!(threads.len(), roots.len(), "no thread should be evicted"),
+            }
         }
 
         // Re-opening evicted thread t1 cleanly reloads its reply from the store.

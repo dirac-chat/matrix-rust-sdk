@@ -21,7 +21,7 @@ use eyeball_im::VectorDiff;
 use futures_util::{StreamExt as _, stream};
 use matrix_sdk_base::{
     apply_redaction,
-    event_cache::{Event, Gap},
+    event_cache::{Event, Gap, store::EventCacheStoreLockGuard},
     linked_chunk::{LinkedChunkId, OwnedLinkedChunkId, Position, Update},
     serde_helpers::{extract_redaction_target, extract_relation},
     sync::Timeline,
@@ -345,6 +345,11 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
     async fn reload_from_storage(&mut self) -> Result<()> {
         let room_id = self.state.room_id.clone();
         let linked_chunk_id = LinkedChunkId::PinnedEvents(&room_id);
+
+        // Changed for Dirac: a write that an earlier state of these pinned
+        // events left running is waited for first, as for a room: what is
+        // read is taken as what the store holds.
+        EventCacheStoreLockGuard::pending_writes(&self.store).settled().await;
 
         let (last_chunk, chunk_id_gen) = self.store.load_last_chunk(linked_chunk_id).await?;
 

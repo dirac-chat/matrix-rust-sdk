@@ -161,6 +161,13 @@ impl ThreadEventCacheState {
     ) -> Result<Self> {
         let linked_chunk_id = LinkedChunkId::Thread(&room_id, &thread_id);
 
+        // Changed for Dirac: what is loaded is taken as in step with the
+        // store, as for a room: a write that an earlier state of this thread
+        // left running (its caller cancelled, then the thread evicted as
+        // idle) is waited for first. Otherwise the reload misses what it
+        // brings and its chunk identifiers can collide with the late write's.
+        EventCacheStoreLockGuard::pending_writes(&store_guard).settled().await;
+
         // Load the thread info.
         //
         // It will register the thread in the list of threads. It does nothing

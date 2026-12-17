@@ -59,9 +59,16 @@ pub mod subscriber;
 pub mod thread;
 
 /// Changed for Dirac: maximum number of idle, unsubscribed, unheld thread
-/// caches retained in memory per room. Persisted thread chunks remain in the
-/// store and reload cleanly on demand.
-const MAX_IDLE_THREADS_PER_ROOM: usize = 4;
+/// caches retained in memory per room on native targets. Persisted thread
+/// chunks remain in the store and reload cleanly on demand.
+///
+/// On WASM there is no cap, as rooms are never evicted there either: a thread
+/// reloaded from IndexedDB costs a slow cold open, and the caches are kept
+/// warm on purpose.
+#[cfg(not(target_family = "wasm"))]
+pub(super) const MAX_IDLE_THREADS_PER_ROOM: Option<usize> = Some(4);
+#[cfg(target_family = "wasm")]
+pub(super) const MAX_IDLE_THREADS_PER_ROOM: Option<usize> = None;
 
 /// A type to hold all the caches for a given room.
 #[derive(Debug)]
@@ -269,8 +276,10 @@ impl Caches {
 
                     threads.insert(thread_id.clone(), cache);
                     self.touch_thread(&thread_id);
-                    if threads.len() > MAX_IDLE_THREADS_PER_ROOM {
-                        self.evict_idle_threads_locked(&mut threads, Some(&thread_id)).await;
+                    if let Some(max) = MAX_IDLE_THREADS_PER_ROOM
+                        && threads.len() > max
+                    {
+                        self.evict_idle_threads_locked(&mut threads, Some(&thread_id), max).await;
                     }
 
                     OwnedRwLockWriteGuard::downgrade_map(threads, |threads| {
@@ -340,11 +349,14 @@ impl Caches {
     }
 
     /// Changed for Dirac: evict idle, unsubscribed, unheld threads beyond
-    /// [`MAX_IDLE_THREADS_PER_ROOM`].
+    /// [`MAX_IDLE_THREADS_PER_ROOM`], if there is a cap.
     pub(super) async fn evict_idle_threads(&self) {
+        let Some(max) = MAX_IDLE_THREADS_PER_ROOM else {
+            return;
+        };
         let mut threads = self.threads.write().await;
-        if threads.len() > MAX_IDLE_THREADS_PER_ROOM {
-            self.evict_idle_threads_locked(&mut threads, None).await;
+        if threads.len() > max {
+            self.evict_idle_threads_locked(&mut threads, None, max).await;
         }
     }
 
@@ -352,6 +364,7 @@ impl Caches {
         &self,
         threads: &mut HashMap<OwnedEventId, thread::ThreadEventCache>,
         keep_thread_id: Option<&EventId>,
+        max: usize,
     ) {
         let candidates: Vec<OwnedEventId> = {
             let lru = self.thread_lru.lock().unwrap();
@@ -373,11 +386,7 @@ impl Caches {
             }
             ordered
         };
-        let keep = if keep_thread_id.is_some() {
-            MAX_IDLE_THREADS_PER_ROOM.saturating_sub(1)
-        } else {
-            MAX_IDLE_THREADS_PER_ROOM
-        };
+        let keep = if keep_thread_id.is_some() { max.saturating_sub(1) } else { max };
         if candidates.len() <= keep {
             return;
         }
@@ -1266,5 +1275,111 @@ mod tests {
         let event = focused.iter().find(|e| e.event_id() == Some(target)).unwrap();
         assert!(event.raw().deserialize().unwrap().is_redacted());
         assert!(!event.raw().json().get().contains("found by jumping"));
+    }
+
+    /// Changed for Dirac: a thread write whose caller was cancelled runs on;
+    /// a reload of the thread, after it was evicted as idle, waits for it, so
+    /// that it holds every event and its next write fits with the store.
+    #[async_test]
+    async fn test_a_reloaded_thread_waits_for_a_write_left_running() {
+        use futures_util::FutureExt as _;
+        use matrix_sdk_base::{
+            RoomState,
+            event_cache::store::{EventCacheStoreLockGuard, EventCacheStoreLockState},
+            sync::RoomUpdates,
+        };
+
+        let client = crate::test_utils::logged_in_client(None).await;
+        let room_id = room_id!("!threads:saucisse.bzh");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let event_cache = client.event_cache().unwrap();
+        let f = EventFactory::new().room(room_id).sender(user_id!("@alice:saucisse.bzh"));
+
+        let sync = |events: Vec<matrix_sdk_base::event_cache::Event>| {
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(
+                room_id.to_owned(),
+                JoinedRoomUpdate {
+                    timeline: Timeline { events, ..Default::default() },
+                    ..Default::default()
+                },
+            );
+            updates
+        };
+
+        let root = event_id!("$root");
+        let (first, cancelled, last) =
+            (event_id!("$first"), event_id!("$cancelled"), event_id!("$last"));
+        event_cache
+            .inner
+            .handle_room_updates(sync(vec![
+                f.text_msg("root").event_id(root).into(),
+                f.text_msg("first").in_thread(root, root).event_id(first).into(),
+            ]))
+            .await
+            .unwrap();
+
+        // A write to the thread starts, and its caller stops waiting for it.
+        let (thread, drop_handles) = event_cache.thread(room_id, root).await.unwrap();
+        let timeline = Timeline {
+            events: vec![f.text_msg("cancelled").in_thread(root, first).event_id(cancelled).into()],
+            ..Default::default()
+        };
+        let caller = thread.handle_joined_room_update(timeline, MaybeReceiptEventContent::none());
+        assert!(caller.now_or_never().is_none(), "the write should still be running");
+        drop(thread);
+        drop(drop_handles);
+
+        let store = match client.event_cache_store().lock().await.unwrap() {
+            EventCacheStoreLockState::Clean(guard) | EventCacheStoreLockState::Dirty(guard) => {
+                guard
+            }
+        };
+        assert!(
+            EventCacheStoreLockGuard::pending_writes(&store).settled().now_or_never().is_none(),
+            "the write of the cancelled caller should still be pending"
+        );
+        drop(store);
+
+        // More threads open than the idle cap keeps: the thread is evicted.
+        let others = [
+            event_id!("$t1"),
+            event_id!("$t2"),
+            event_id!("$t3"),
+            event_id!("$t4"),
+            event_id!("$t5"),
+        ];
+        for other in others {
+            event_cache.thread(room_id, other).await.unwrap();
+        }
+        {
+            let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+            assert!(
+                !caches.threads.read().await.contains_key(root),
+                "the thread should be evicted"
+            );
+        }
+
+        // Opened again, it holds every event the store got.
+        let (thread, _drop_handles) = event_cache.thread(room_id, root).await.unwrap();
+        let (events, _subscriber) = thread.subscribe().await.unwrap();
+        for id in [first, cancelled] {
+            assert!(events.iter().any(|event| event.event_id() == Some(id)), "{id} is missing");
+        }
+
+        // And the next sync writes to it.
+        event_cache
+            .inner
+            .handle_room_updates(sync(vec![
+                f.text_msg("last").in_thread(root, cancelled).event_id(last).into(),
+            ]))
+            .await
+            .unwrap();
+        let (events, _subscriber) = thread.subscribe().await.unwrap();
+        for id in [first, cancelled, last] {
+            let count =
+                events.iter().filter(|event| event.event_id().as_deref() == Some(id)).count();
+            assert_eq!(count, 1, "{id} should be there once");
+        }
     }
 }
