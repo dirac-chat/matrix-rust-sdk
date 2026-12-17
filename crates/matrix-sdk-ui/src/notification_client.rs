@@ -17,7 +17,10 @@ use std::{
     collections::BTreeMap,
     ops::Deref,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -37,7 +40,7 @@ use ruma::{
     api::client::sync::sync_events::msc4186 as http,
     assign,
     events::{
-        AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContentChange,
+        AnyGlobalAccountDataEvent, AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContentChange,
         AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType,
         StateEventContentChange, StateEventType, TimelineEventType,
         room::{
@@ -321,6 +324,34 @@ impl NotificationClient {
                 self.get_notification_with_context(room_id, event_id).await
             }
         }
+    }
+
+    /// Changed for Dirac: [`Self::get_notification`], and whether the
+    /// account's global account data, as the homeserver has it now, is in
+    /// this client's store: the first answer of this call's own sliding sync
+    /// carried it ([`AccountData::Current`]). Never another call's sync:
+    /// what an overlapping one brings does not count for this one.
+    #[instrument(skip(self))]
+    pub async fn get_notification_noting_account_data(
+        &self,
+        room_id: &RoomId,
+        event_id: &EventId,
+    ) -> (Result<NotificationStatus, Error>, AccountData) {
+        let request = NotificationItemsRequest {
+            room_id: room_id.to_owned(),
+            event_ids: vec![event_id.to_owned()],
+        };
+        let (fetched, account_data) = self.notifications_with_sliding_sync(&[request]).await;
+        let status = fetched.and_then(|mut fetched| {
+            fetched.remove(event_id).unwrap_or(Ok(NotificationStatus::EventNotFound))
+        });
+        let status = match status {
+            Ok(NotificationStatus::EventNotFound) => {
+                self.get_notification_with_context(room_id, event_id).await
+            }
+            status => status,
+        };
+        (status, account_data)
     }
 
     /// Fetches the content of several notifications.
@@ -675,11 +706,25 @@ impl NotificationClient {
     async fn try_sliding_sync(
         &self,
         requests: &[NotificationItemsRequest],
+        account_data: &mut AccountData,
     ) -> Result<BTreeMap<OwnedEventId, SyncedNotificationEvent>, Error> {
         const MAX_SLIDING_SYNC_ATTEMPTS: u64 = 3;
         // Serialize all the calls to this method by taking a lock at the
         // beginning, that will be dropped later.
         let _guard = self.notification_sync_mutex.lock().await;
+
+        // Changed for Dirac: whether this sync's first answer carried global
+        // account data. Counted only while the lock is held: this client's
+        // only sync that brings account data is this one, one at a time.
+        let global_data = Arc::new(AtomicBool::new(false));
+        let global_data_handler = self.client.add_event_handler({
+            let global_data = global_data.clone();
+            move |_: Raw<AnyGlobalAccountDataEvent>| {
+                global_data.store(true, Ordering::SeqCst);
+                async {}
+            }
+        });
+        let _global_data_guard = self.client.event_handler_drop_guard(global_data_handler);
 
         // Set up a sliding sync that only subscribes to the room that had the
         // notification, so we can figure out the full event and associated
@@ -870,10 +915,21 @@ impl NotificationClient {
         // Sum the expected event count for each room
         let expected_event_count = requests.iter().map(|req| req.event_ids.len()).sum::<usize>();
 
+        let mut first = true;
         loop {
-            if stream.next().await.is_none() {
+            let Some(answer) = stream.next().await else {
                 // Sliding sync aborted early.
                 break;
+            };
+            // Changed for Dirac: the first answer is to a request without a
+            // position, which the homeserver answers with all of the
+            // account's global account data, if with any. Later ones bring
+            // only what changed since.
+            if std::mem::take(&mut first)
+                && answer.is_ok()
+                && global_data.load(Ordering::SeqCst)
+            {
+                *account_data = AccountData::Current;
             }
 
             let event_count = raw_notifications.lock().unwrap().len();
@@ -999,7 +1055,26 @@ impl NotificationClient {
         &self,
         requests: &[NotificationItemsRequest],
     ) -> Result<BatchNotificationFetchingResult, Error> {
-        let raw_events = self.try_sliding_sync(requests).await?;
+        self.notifications_with_sliding_sync(requests).await.0
+    }
+
+    /// Changed for Dirac: [`Self::get_notifications_with_sliding_sync`], and
+    /// what its sync said of the account's global account data.
+    async fn notifications_with_sliding_sync(
+        &self,
+        requests: &[NotificationItemsRequest],
+    ) -> (Result<BatchNotificationFetchingResult, Error>, AccountData) {
+        let mut account_data = AccountData::NotCarried;
+        let fetched = self.fetch_with_sliding_sync(requests, &mut account_data).await;
+        (fetched, account_data)
+    }
+
+    async fn fetch_with_sliding_sync(
+        &self,
+        requests: &[NotificationItemsRequest],
+        account_data: &mut AccountData,
+    ) -> Result<BatchNotificationFetchingResult, Error> {
+        let raw_events = self.try_sliding_sync(requests, account_data).await?;
 
         let mut batch_result = BatchNotificationFetchingResult::new();
 
@@ -1226,6 +1301,18 @@ fn is_event_redacted(event: &AnySyncTimelineEvent) -> bool {
         AnySyncTimelineEvent::MessageLike(msg) => msg.is_redacted(),
         _ => false,
     }
+}
+
+/// Changed for Dirac: what the sliding sync of one notification fetch said
+/// of the account's global account data
+/// ([`NotificationClient::get_notification_noting_account_data`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountData {
+    /// Its first answer carried it: the client's store holds it as the
+    /// homeserver had it then, and a type it does not hold has no event.
+    Current,
+    /// Nothing proves that it is current: the sync failed, or carried none.
+    NotCarried,
 }
 
 #[derive(Debug)]
@@ -1541,9 +1628,84 @@ mod tests {
     use strass::assert_let;
 
     use crate::notification_client::{
-        NotificationClient, NotificationItem, NotificationItemsRequest, NotificationProcessSetup,
-        NotificationStatus, RawNotificationEvent,
+        AccountData, NotificationClient, NotificationItem, NotificationItemsRequest,
+        NotificationProcessSetup, NotificationStatus, RawNotificationEvent,
     };
+
+    /// Dirac: whether a fetch's own sync carried the account's global
+    /// account data is told by that fetch alone. A room new to the client
+    /// proves nothing; what an earlier fetch brought does not count for a
+    /// later one whose sync failed.
+    #[async_test]
+    async fn test_a_fetch_tells_whether_its_own_sync_carried_the_account_data() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!a:b.c");
+        let event_id = owned_event_id!("$mention:b.c");
+        let event = EventFactory::new()
+            .room(room_id)
+            .sender(user_id!("@sender:b.c"))
+            .text_msg("hello")
+            .event_id(&event_id)
+            .into_raw_sync();
+        let answer = |global: serde_json::Value| {
+            serde_json::json!({
+                "pos": "1",
+                "lists": {},
+                "rooms": { room_id.as_str(): { "timeline": [event.clone()] } },
+                "extensions": { "account_data": { "global": global } },
+            })
+        };
+        let notification_client =
+            NotificationClient::new(client.clone(), NotificationProcessSetup::MultipleProcesses)
+                .await
+                .unwrap();
+
+        // The room is new to the notification client, and no account data
+        // came with it.
+        {
+            let _mock = server
+                .mock_sliding_sync()
+                .ok_json(answer(serde_json::json!([])))
+                .mount_as_scoped()
+                .await;
+            let (status, account_data) = notification_client
+                .get_notification_noting_account_data(room_id, &event_id)
+                .await;
+            assert_let!(Ok(NotificationStatus::Event(_)) = status);
+            assert_eq!(account_data, AccountData::NotCarried);
+        }
+        // It came.
+        {
+            let global = serde_json::json!([{
+                "type": "chat.dirac.blocked_mentions.v1.x",
+                "content": { "user_id": "@sender:b.c", "blocked": true },
+            }]);
+            let _mock =
+                server.mock_sliding_sync().ok_json(answer(global)).mount_as_scoped().await;
+            let (status, account_data) = notification_client
+                .get_notification_noting_account_data(room_id, &event_id)
+                .await;
+            assert_let!(Ok(NotificationStatus::Event(_)) = status);
+            assert_eq!(account_data, AccountData::Current);
+        }
+        // The next fetch's sync fails: what the one before brought does not
+        // count for it.
+        {
+            let _mock = server
+                .mock_sliding_sync()
+                .respond_with_code_and_json(
+                    400,
+                    serde_json::json!({ "errcode": "M_BAD_JSON", "error": "not now" }),
+                )
+                .mount_as_scoped()
+                .await;
+            let (_, account_data) = notification_client
+                .get_notification_noting_account_data(room_id, &event_id)
+                .await;
+            assert_eq!(account_data, AccountData::NotCarried);
+        }
+    }
 
     #[async_test]
     async fn test_notification_item_returns_thread_id() {
@@ -1603,10 +1765,13 @@ mod tests {
         // was included in the sync response
         let event_id = owned_event_id!("$a:b.c");
         let result = notification_client
-            .try_sliding_sync(&[NotificationItemsRequest {
-                room_id: owned_room_id!("!other:b.c"),
-                event_ids: vec![event_id.clone()],
-            }])
+            .try_sliding_sync(
+                &[NotificationItemsRequest {
+                    room_id: owned_room_id!("!other:b.c"),
+                    event_ids: vec![event_id.clone()],
+                }],
+                &mut AccountData::NotCarried,
+            )
             .await
             .expect("Could not run sliding sync");
 
@@ -1614,10 +1779,13 @@ mod tests {
 
         // Now try fetching the invite for the previously ignored room
         let result = notification_client
-            .try_sliding_sync(&[NotificationItemsRequest {
-                room_id: room_id.to_owned(),
-                event_ids: vec![event_id.clone()],
-            }])
+            .try_sliding_sync(
+                &[NotificationItemsRequest {
+                    room_id: room_id.to_owned(),
+                    event_ids: vec![event_id.clone()],
+                }],
+                &mut AccountData::NotCarried,
+            )
             .await
             .expect("Could not run sliding sync");
 

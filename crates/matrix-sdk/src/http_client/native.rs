@@ -204,10 +204,12 @@ impl HttpClient {
             let guard = guard.clone();
             async {
                 // Changed for Dirac: the client in use now, for each send; and
-                // sent again over the one that replaces it, where it can be.
+                // sent again over the one that replaces it, where it can be:
+                // not one to be sent once (`RequestConfig::no_replay`).
                 let (send_progress, guard) = (send_progress, guard);
                 let again = guard.is_none()
                     && !config.renewed_by_caller
+                    && !config.no_replay
                     && super::sent_again_when_renewed(request.method(), request.uri().path());
                 let response = loop {
                     let mut renewals = self.connections.renewals.subscribe();

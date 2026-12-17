@@ -143,9 +143,14 @@ impl RequestConfig {
 
     /// Changed for Dirac: send the request once: no retry after a transient
     /// error, and none after a token refresh that its `M_UNKNOWN_TOKEN`
-    /// answer started. The refresh still happens; the request's error comes
-    /// back. For a request whose repeat could undo what another device did
-    /// meanwhile, such as an upload of cross-signing keys.
+    /// answer started, nor over new connections when they are renewed while
+    /// it is under way ([`HttpClient::renew_connections`]): it waits for its
+    /// answer on the one it went out on. The refresh still happens; the
+    /// request's error comes back. For a request whose repeat could undo
+    /// what another device did meanwhile, such as an upload of cross-signing
+    /// keys.
+    ///
+    /// [`HttpClient::renew_connections`]: crate::HttpClient::renew_connections
     #[must_use]
     pub fn no_replay(mut self) -> Self {
         self.retry_limit = Some(0);

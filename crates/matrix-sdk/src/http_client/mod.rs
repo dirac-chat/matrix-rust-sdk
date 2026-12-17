@@ -1074,6 +1074,56 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_a_request_sent_once_is_not_sent_again_over_the_new_connections() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Answers on its first connection only after a while, as a slow
+        // homeserver; at once on any later one.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (arrived, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let slow = std::mem::take(&mut first);
+                let arrived = arrived.clone();
+                spawn(async move {
+                    let mut request = [0; 4096];
+                    let _ = stream.read(&mut request).await;
+                    arrived.send(()).unwrap();
+                    if slow {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+                    let _ = stream.read(&mut request).await;
+                });
+            }
+        });
+        let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
+            Some(super::MakeClients(Arc::new(|| {
+                Some(super::Clients { inner: named("second"), bodies: None })
+            }))),
+        );
+        let asking = {
+            let client = client.clone();
+            spawn(async move {
+                let request = http::Request::get(format!("http://{address}/"))
+                    .body(bytes::Bytes::new())
+                    .unwrap();
+                client.send_raw(request, Some(RequestConfig::default().no_replay())).await
+            })
+        };
+        arrivals.recv().await.unwrap();
+
+        *client.connections.heard.lock().unwrap() -= Duration::from_secs(60);
+        assert!(client.renew_if_silent(Duration::from_secs(5)));
+        // Answered on the connection it went out on, and sent only there.
+        tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap().unwrap();
+        assert!(arrivals.try_recv().is_err(), "sent again over the new connections");
+    }
+
+    #[async_test]
     async fn test_a_request_after_a_silence_does_not_wait_on_a_dead_connection() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
