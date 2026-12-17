@@ -662,6 +662,7 @@ impl Room {
     #[instrument(skip_all, fields(room_id = ?self.inner.room_id(), ?options))]
     pub async fn messages(&self, options: MessagesOptions) -> Result<Messages> {
         let room_id = self.inner.room_id();
+        let request_config = options.request_config;
         let request = options.into_request(room_id);
         // Dirac: the page's redaction targets are kept before it is
         // returned, so before anything filters it or advances a token.
@@ -669,7 +670,8 @@ impl Room {
         let intent = self.begin_redaction_capture("messages", replay).await?;
         let mut targets = BTreeSet::new();
         let fetched = async {
-            let http_response = self.client.send(request).await?;
+            let http_response =
+                self.client.send(request).with_request_config(request_config).await?;
             let rules = self.redaction_rules();
             for event in &http_response.chunk {
                 targets_of_json(event.json(), &rules, &mut targets);

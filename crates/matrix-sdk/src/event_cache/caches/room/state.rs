@@ -722,12 +722,19 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     }
 
     /// Changed for Dirac: tell of the events of a page that filled (part of) a
-    /// gap, if a sync left them out: the cache has events from before them.
-    /// `known` are those of the page the cache had already. To be called once
-    /// the page is in the linked chunk and its diffs are taken.
+    /// gap, if a sync left them out: the cache has events from before them,
+    /// loaded or, `stored_before`, only stored (a room that is not held keeps
+    /// its last chunk loaded alone). `known` are those of the page the cache
+    /// had already. To be called once the page is in the linked chunk and its
+    /// diffs are taken.
     ///
     /// See [`super::super::super::EventCache::subscribe_to_filled_gaps`].
-    pub(super) fn tell_of_filled_gap(&self, page: &[Event], known: &HashSet<OwnedEventId>) {
+    pub(super) fn tell_of_filled_gap(
+        &self,
+        page: &[Event],
+        known: &HashSet<OwnedEventId>,
+        stored_before: bool,
+    ) {
         let Some(oldest) = page.first().and_then(|event| event.event_id()) else {
             return;
         };
@@ -740,7 +747,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 .is_some_and(|order| order > 0)
         };
         // A page that brought some again reached back to them.
-        if known.is_empty() && !has_older() {
+        if known.is_empty() && !stored_before && !has_older() {
             return;
         }
         self.state.linked_chunk_update_sender.send_filled_gap(&self.state.room_id, || {

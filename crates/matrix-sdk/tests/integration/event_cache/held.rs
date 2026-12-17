@@ -804,6 +804,94 @@ async fn test_the_events_a_sync_left_out_are_told_of_and_older_history_is_not() 
     }
 }
 
+/// In a room that is not held, which keeps only its last chunk loaded, a
+/// back-pagination (the one of the read receipts, say) whose page does not
+/// reach back to the stored events tells of what the sync left out all the
+/// same: events are stored before the gap. The room's history is not told of.
+#[async_test]
+async fn test_what_a_sync_left_out_is_told_of_when_the_page_does_not_reach_stored_events() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!unloaded:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+    let mut filled = event_cache.subscribe_to_filled_gaps();
+
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")))
+                .set_timeline_prev_batch("history".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("6").event_id(event_id!("$6")))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    assert_eq!(ids(&cache.events().await.unwrap()), ["$6"], "unloaded to its last chunk");
+
+    server
+        .mock_room_messages()
+        .match_from("gap")
+        .ok(RoomMessagesResponseTemplate::default().end_token("gap2").events(vec![
+            f.text_msg("5").event_id(event_id!("$5")),
+            f.text_msg("4").event_id(event_id!("$4")),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    cache.pagination().run_backwards_once(20).await.unwrap();
+    assert_eq!(next_filled(&mut filled).await, ["$4", "$5"]);
+
+    // Narrowed: what is left of the gap still has events stored before it.
+    server
+        .mock_room_messages()
+        .match_from("gap2")
+        .ok(RoomMessagesResponseTemplate::default()
+            .end_token("gap3")
+            .events(vec![f.text_msg("3").event_id(event_id!("$3"))]))
+        .mock_once()
+        .mount()
+        .await;
+    cache.pagination().run_backwards_once(20).await.unwrap();
+    assert_eq!(next_filled(&mut filled).await, ["$3"]);
+    assert!(filled.is_empty());
+
+    // Further back, the stored events and then the room's history, which is
+    // not told of.
+    server
+        .mock_room_messages()
+        .match_from("gap3")
+        .ok(RoomMessagesResponseTemplate::default())
+        .mock_once()
+        .mount()
+        .await;
+    server
+        .mock_room_messages()
+        .match_from("history")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![f.text_msg("0").event_id(event_id!("$0"))]))
+        .mock_once()
+        .mount()
+        .await;
+    for _ in 0..4 {
+        if cache.pagination().run_backwards_once(20).await.unwrap().reached_start {
+            break;
+        }
+    }
+    assert!(ids(&cache.events().await.unwrap()).starts_with(&["$0".to_owned()]));
+    assert!(filled.is_empty(), "the room's history was told of");
+}
+
 /// A sync may tell that it skipped events without bringing any: the homeserver
 /// leaves out what an ignored user wrote last. The gap is then after every
 /// loaded event, and no diff tells of it: the holder is told all the same, and
@@ -876,4 +964,167 @@ async fn test_a_gap_after_the_newest_event_is_told_and_filled() {
     assert_eq!(room_event_cache.pagination().fill_gap("tail2", 20).await.unwrap(), GapFill::Closed);
     assert_eq!(ids(&room_event_cache.events().await.unwrap()), ["$1", "$2", "$3"]);
     assert_eq!(room_event_cache.inner_gaps().await.unwrap(), []);
+}
+
+/// What a sync left out of a room that is not held, as the room list's sync
+/// leaves it (its newest event and a gap), is filled in place with one
+/// request: the page is cut at the newest event stored before the gap, which
+/// is not loaded, so nothing moves, and only those events are told of. A gap
+/// that is filled, held, of the room's history, too far back or older than
+/// asked for is not asked for at all.
+#[async_test]
+async fn test_what_a_sync_left_out_of_a_room_not_held_is_filled_in_place() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder.with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+        })
+        .build()
+        .await;
+    let room_id = room_id!("!quiet:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+    let mut filled = event_cache.subscribe_to_filled_gaps();
+
+    // The room's first sync: its history is a gap with nothing before it.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1")).server_ts(1_000))
+                .add_timeline_event(f.text_msg("2").event_id(event_id!("$2")).server_ts(2_000))
+                .set_timeline_prev_batch("history".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    assert_eq!(cache.pagination().fill_left_out(20, 100, None, false).await.unwrap(), None);
+
+    // Then a sync brings only the newest of three.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")).server_ts(5_000))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    assert_eq!(ids(&cache.events().await.unwrap()), ["$5"], "unloaded to its last chunk");
+    // Too far back, or older than asked for: nothing is asked.
+    assert_eq!(cache.pagination().fill_left_out(20, 0, None, false).await.unwrap(), None);
+    let later = ruma::MilliSecondsSinceUnixEpoch(ruma::UInt::new(6_000).unwrap());
+    assert_eq!(cache.pagination().fill_left_out(20, 100, Some(later), false).await.unwrap(), None);
+
+    // A page smaller than what is missing narrows the gap; the next closes it.
+    server
+        .mock_room_messages()
+        .match_from("gap")
+        .ok(RoomMessagesResponseTemplate::default()
+            .end_token("gap2")
+            .events(vec![f.text_msg("4").event_id(event_id!("$4")).server_ts(4_000)]))
+        .mock_once()
+        .mount()
+        .await;
+    let since = ruma::MilliSecondsSinceUnixEpoch(ruma::UInt::new(3_000).unwrap());
+    assert_eq!(
+        cache.pagination().fill_left_out(1, 100, Some(since), false).await.unwrap(),
+        Some(GapFill::Narrowed)
+    );
+    assert_eq!(next_filled(&mut filled).await, ["$4"]);
+    // Narrowed, it is no longer the gap the last sync left: only asked for
+    // when the caller knows it goes on.
+    assert_eq!(cache.pagination().fill_left_out(20, 100, None, false).await.unwrap(), None);
+    server
+        .mock_room_messages()
+        .match_from("gap2")
+        .ok(RoomMessagesResponseTemplate::default().end_token("older").events(vec![
+            f.text_msg("3").event_id(event_id!("$3")).server_ts(3_000),
+            f.text_msg("2").event_id(event_id!("$2")).server_ts(2_000),
+            f.text_msg("1").event_id(event_id!("$1")).server_ts(1_000),
+        ]))
+        .mock_once()
+        .mount()
+        .await;
+    assert_eq!(
+        cache.pagination().fill_left_out(20, 100, None, true).await.unwrap(),
+        Some(GapFill::Closed)
+    );
+    assert_eq!(next_filled(&mut filled).await, ["$3"]);
+    assert!(filled.is_empty());
+    assert_eq!(ids(&cache.events().await.unwrap()), ["$3", "$4", "$5"]);
+
+    // Filled: nothing is asked again (a request would find no mock). Looking
+    // for a gap loads what the store holds before: the events before the gap,
+    // where they were, and the history before them, the gap it was, which is
+    // not asked for either.
+    assert_eq!(cache.pagination().fill_left_out(20, 100, None, true).await.unwrap(), None);
+    assert_eq!(ids(&cache.events().await.unwrap()), ["$1", "$2", "$3", "$4", "$5"]);
+    assert!(filled.is_empty());
+
+    // A held room's gaps are its holder's to fill.
+    let held_id = room_id!("!held-quiet:example.org");
+    let g = EventFactory::new().room(held_id).sender(user_id!("@other:example.org"));
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(held_id)
+                .add_timeline_event(g.text_msg("a").event_id(event_id!("$a"))),
+        )
+        .await;
+    let (held, _drop_handles) = event_cache.room(held_id).await.unwrap();
+    let _hold = held.hold().await.unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(held_id)
+                .add_timeline_event(g.text_msg("c").event_id(event_id!("$c")))
+                .set_timeline_prev_batch("held gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    assert_eq!(held.inner_gaps().await.unwrap().len(), 1);
+    assert_eq!(held.pagination().fill_left_out(20, 100, None, true).await.unwrap(), None);
+}
+
+/// A read of what a sync left out is one request, also for a client that
+/// tries again by itself: a wait the homeserver asks for is its caller's.
+#[async_test]
+async fn test_a_read_of_what_a_sync_left_out_is_not_tried_again_by_itself() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| {
+            builder
+                .request_config(matrix_sdk::config::RequestConfig::new())
+                .with_threading_support(ThreadingSupport::Enabled { with_subscriptions: false })
+        })
+        .build()
+        .await;
+    let room_id = room_id!("!busy:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("1").event_id(event_id!("$1"))),
+        )
+        .await;
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let (cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    server.mock_room_messages().error_rate_limited().expect(1).mount().await;
+    let started = std::time::Instant::now();
+    assert!(cache.pagination().fill_left_out(20, 100, None, false).await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2), "it waited: {:?}", started.elapsed());
+    server.server().verify().await;
 }

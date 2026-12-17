@@ -72,6 +72,10 @@ pub struct MessagesOptions {
 
     /// A [`RoomEventFilter`] to filter returned events with.
     pub filter: RoomEventFilter,
+
+    /// Changed for Dirac: how the request is sent, if not as the client's
+    /// requests are.
+    pub request_config: Option<crate::config::RequestConfig>,
 }
 
 impl MessagesOptions {
@@ -79,7 +83,14 @@ impl MessagesOptions {
     ///
     /// All other parameters will be defaulted.
     pub fn new(dir: Direction) -> Self {
-        Self { from: None, to: None, dir, limit: uint!(10), filter: RoomEventFilter::default() }
+        Self {
+            from: None,
+            to: None,
+            dir,
+            limit: uint!(10),
+            filter: RoomEventFilter::default(),
+            request_config: None,
+        }
     }
 
     /// Creates `MessagesOptions` with `dir` set to `Backward`.
@@ -121,7 +132,7 @@ impl MessagesOptions {
 #[cfg(not(tarpaulin_include))]
 impl fmt::Debug for MessagesOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { from, to, dir, limit, filter } = self;
+        let Self { from, to, dir, limit, filter, request_config: _ } = self;
 
         let mut s = f.debug_struct("MessagesOptions");
         s.maybe_field("from", from).maybe_field("to", to).field("dir", dir).field("limit", limit);
