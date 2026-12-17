@@ -17,17 +17,14 @@ use std::{
     collections::BTreeMap,
     ops::Deref,
     pin::pin,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use futures_util::StreamExt as _;
 use itertools::Itertools;
 use matrix_sdk::{
-    Client, ClientBuildError, SlidingSyncList, SlidingSyncMode,
+    Client, ClientBuildError, SlidingSync, SlidingSyncList, SlidingSyncMode,
     room::{PushContext, Room},
 };
 use matrix_sdk_base::{
@@ -40,7 +37,7 @@ use ruma::{
     api::client::sync::sync_events::msc4186 as http,
     assign,
     events::{
-        AnyGlobalAccountDataEvent, AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContentChange,
+        AnyMessageLikeEventContent, AnyStateEvent, AnyStateEventContentChange,
         AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType,
         StateEventContentChange, StateEventType, TimelineEventType,
         room::{
@@ -181,7 +178,10 @@ pub struct NotificationClient {
     /// to make sure that repeated calls to `get_notification` won't cause
     /// multiple requests with the same `conn_id` we're using for notifications.
     /// This mutex solves this by sequentializing the requests.
-    notification_sync_mutex: AsyncMutex<()>,
+    ///
+    /// Changed for Dirac: it holds the last of these sliding syncs, whose
+    /// answers the next one waits to see taken in.
+    notification_sync_mutex: AsyncMutex<Option<SlidingSync>>,
 
     /// A mutex to serialize requests to the encryption sliding sync that's used
     /// in case we didn't have the keys to decipher an event.
@@ -239,7 +239,7 @@ impl NotificationClient {
         Ok(NotificationClient {
             client,
             parent_client,
-            notification_sync_mutex: AsyncMutex::new(()),
+            notification_sync_mutex: AsyncMutex::new(None),
             encryption_sync_mutex: AsyncMutex::new(()),
             process_setup,
             timeouts: NotificationClientTimeouts::default(),
@@ -711,20 +711,15 @@ impl NotificationClient {
         const MAX_SLIDING_SYNC_ATTEMPTS: u64 = 3;
         // Serialize all the calls to this method by taking a lock at the
         // beginning, that will be dropped later.
-        let _guard = self.notification_sync_mutex.lock().await;
+        let mut guard = self.notification_sync_mutex.lock().await;
 
-        // Changed for Dirac: whether this sync's first answer carried global
-        // account data. Counted only while the lock is held: this client's
-        // only sync that brings account data is this one, one at a time.
-        let global_data = Arc::new(AtomicBool::new(false));
-        let global_data_handler = self.client.add_event_handler({
-            let global_data = global_data.clone();
-            move |_: Raw<AnyGlobalAccountDataEvent>| {
-                global_data.store(true, Ordering::SeqCst);
-                async {}
-            }
-        });
-        let _global_data_guard = self.client.event_handler_drop_guard(global_data_handler);
+        // Changed for Dirac: the answer of an earlier call canceled while it
+        // was being taken in is taken in by itself, also once that call let
+        // go of the lock. This call starts after it: what that older answer
+        // stores never lands after what this one's stores.
+        if let Some(earlier) = guard.as_ref() {
+            earlier.responses_taken_in().await;
+        }
 
         // Set up a sliding sync that only subscribes to the room that had the
         // notification, so we can figure out the full event and associated
@@ -897,6 +892,8 @@ impl NotificationClient {
             .add_list(invites)
             .build()
             .await?;
+        // Changed for Dirac: waited for by the next call (above).
+        *guard = Some(sync.clone());
 
         sync.add_room_subscriptions(
             &room_ids.iter().map(|id| id.deref()).collect::<Vec<&RoomId>>(),
@@ -924,10 +921,10 @@ impl NotificationClient {
             // Changed for Dirac: the first answer is to a request without a
             // position, which the homeserver answers with all of the
             // account's global account data, if with any. Later ones bring
-            // only what changed since.
+            // only what changed since. Told by this sync's own answer, which
+            // the store held once it was taken in.
             if std::mem::take(&mut first)
-                && answer.is_ok()
-                && global_data.load(Ordering::SeqCst)
+                && answer.as_ref().is_ok_and(|summary| summary.global_account_data)
             {
                 *account_data = AccountData::Current;
             }
@@ -1615,9 +1612,10 @@ pub enum Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
     use matrix_sdk::test_utils::mocks::MatrixMockServer;
+    use matrix_sdk_common::{executor::spawn, sleep::sleep};
     use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
     use ruma::{
         api::client::sync::sync_events::msc4186,
@@ -1669,9 +1667,8 @@ mod tests {
                 .ok_json(answer(serde_json::json!([])))
                 .mount_as_scoped()
                 .await;
-            let (status, account_data) = notification_client
-                .get_notification_noting_account_data(room_id, &event_id)
-                .await;
+            let (status, account_data) =
+                notification_client.get_notification_noting_account_data(room_id, &event_id).await;
             assert_let!(Ok(NotificationStatus::Event(_)) = status);
             assert_eq!(account_data, AccountData::NotCarried);
         }
@@ -1681,11 +1678,9 @@ mod tests {
                 "type": "chat.dirac.blocked_mentions.v1.x",
                 "content": { "user_id": "@sender:b.c", "blocked": true },
             }]);
-            let _mock =
-                server.mock_sliding_sync().ok_json(answer(global)).mount_as_scoped().await;
-            let (status, account_data) = notification_client
-                .get_notification_noting_account_data(room_id, &event_id)
-                .await;
+            let _mock = server.mock_sliding_sync().ok_json(answer(global)).mount_as_scoped().await;
+            let (status, account_data) =
+                notification_client.get_notification_noting_account_data(room_id, &event_id).await;
             assert_let!(Ok(NotificationStatus::Event(_)) = status);
             assert_eq!(account_data, AccountData::Current);
         }
@@ -1700,11 +1695,80 @@ mod tests {
                 )
                 .mount_as_scoped()
                 .await;
-            let (_, account_data) = notification_client
-                .get_notification_noting_account_data(room_id, &event_id)
-                .await;
+            let (_, account_data) =
+                notification_client.get_notification_noting_account_data(room_id, &event_id).await;
             assert_eq!(account_data, AccountData::NotCarried);
         }
+    }
+
+    /// Dirac: a fetch that was canceled once its sync's answer was being
+    /// taken in goes on taking it in after its lock is released. What that
+    /// answer carried never counts for the next fetch, nor lands after what
+    /// the next fetch's own answer stored.
+    #[async_test]
+    async fn test_a_canceled_fetch_s_late_answer_does_not_count_for_the_next() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!a:b.c");
+        let event_id = owned_event_id!("$mention:b.c");
+        let event = EventFactory::new()
+            .room(room_id)
+            .sender(user_id!("@sender:b.c"))
+            .text_msg("hello")
+            .event_id(&event_id)
+            .into_raw_sync();
+        let answer = |global: serde_json::Value| {
+            serde_json::json!({
+                "pos": "1",
+                "lists": {},
+                "rooms": { room_id.as_str(): { "timeline": [event.clone()] } },
+                "extensions": { "account_data": { "global": global } },
+            })
+        };
+        let setting = |blocked: bool| {
+            serde_json::json!([{
+                "type": "chat.dirac.blocked_mentions.v1.x",
+                "content": { "user_id": "@sender:b.c", "blocked": blocked },
+            }])
+        };
+        let notification_client = Arc::new(
+            NotificationClient::new(client.clone(), NotificationProcessSetup::MultipleProcesses)
+                .await
+                .unwrap(),
+        );
+
+        // The first fetch's answer carries an older setting; its taking in
+        // waits for a reader, and the fetch is canceled meanwhile.
+        server.mock_sliding_sync().ok_json(answer(setting(true))).up_to_n_times(1).mount().await;
+        let held = notification_client.client.hold_applied_sync().await;
+        let first = spawn({
+            let notification_client = notification_client.clone();
+            let event_id = event_id.clone();
+            async move {
+                notification_client.get_notification_noting_account_data(room_id, &event_id).await
+            }
+        });
+        // Its answer is being taken in once it waits for what is held.
+        while notification_client.client.try_hold_applied_sync().is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+        first.abort();
+        let _ = first.await;
+
+        // The next fetch's own answer carries none.
+        server.mock_sliding_sync().ok_json(answer(serde_json::json!([]))).mount().await;
+        let second = spawn({
+            let notification_client = notification_client.clone();
+            let event_id = event_id.clone();
+            async move {
+                notification_client.get_notification_noting_account_data(room_id, &event_id).await
+            }
+        });
+        sleep(Duration::from_millis(200)).await;
+        drop(held);
+        let (status, account_data) = second.await.unwrap();
+        assert_let!(Ok(NotificationStatus::Event(_)) = status);
+        assert_eq!(account_data, AccountData::NotCarried);
     }
 
     #[async_test]

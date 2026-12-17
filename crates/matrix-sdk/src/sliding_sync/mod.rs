@@ -427,6 +427,9 @@ impl SlidingSync {
         let pos = Some(sliding_sync_response.pos.clone());
 
         let must_process_rooms_response = self.must_process_rooms_response().await;
+        // Changed for Dirac: stored with the rooms' part of the response.
+        let global_account_data = must_process_rooms_response
+            && !sliding_sync_response.extensions.account_data.global.is_empty();
 
         trace!(yes = must_process_rooms_response, "Must process rooms response?");
 
@@ -570,7 +573,7 @@ impl SlidingSync {
                 updated_lists
             };
 
-            UpdateSummary { lists: updated_lists, rooms: updated_rooms }
+            UpdateSummary { lists: updated_lists, rooms: updated_rooms, global_account_data }
         };
 
         // Everything went well, we can update the position markers.
@@ -965,6 +968,13 @@ impl SlidingSync {
         // any list.
         !self.inner.room_subscriptions.read().unwrap().is_empty()
             || !self.inner.lists.read().await.is_empty()
+    }
+
+    /// Changed for Dirac: waits until no response of this sliding sync is
+    /// being taken in, also one whose request was canceled after it came
+    /// (its taking in goes on by itself).
+    pub async fn responses_taken_in(&self) {
+        drop(self.inner.position.lock().await);
     }
 
     /// Send a single sliding sync request, and returns the response summary.
@@ -1519,6 +1529,9 @@ pub struct UpdateSummary {
     pub lists: Vec<String>,
     /// The rooms that have seen updates
     pub rooms: Vec<OwnedRoomId>,
+    /// Changed for Dirac: this response carried global account data, and
+    /// the client's store held it once the response was taken in.
+    pub global_account_data: bool,
 }
 
 /// Define what kind of poll timeout [`SlidingSync`] must use.
