@@ -1060,5 +1060,58 @@ mod tests {
         assert!(!is_emoji("👨\u{0001}\u{200D}💻"));
         assert!(!is_emoji("👍🏻👍🏻"));
     }
-}
 
+    /// The table agrees with `emojis` 0.9.1, which it replaced, on every
+    /// emoji with each of its skin tones, with and without variation
+    /// selectors, and on every code point alone or with one modifier.
+    #[test]
+    fn agrees_with_the_emojis_crate() {
+        use std::collections::BTreeSet;
+
+        const FE0F: char = '\u{FE0F}';
+
+        let mut candidates = BTreeSet::new();
+        for emoji in emojis::iter() {
+            let tones = emoji.skin_tones().into_iter().flatten();
+            for form in std::iter::once(emoji).chain(tones) {
+                let chars: Vec<char> = form.as_str().chars().collect();
+                candidates.insert(form.as_str().to_owned());
+                candidates.insert(chars.iter().filter(|&&c| c != FE0F).collect::<String>());
+                for i in 0..chars.len() {
+                    // Without one of its variation selectors.
+                    if chars[i] == FE0F {
+                        let mut without = chars.clone();
+                        without.remove(i);
+                        candidates.insert(without.into_iter().collect());
+                    }
+                    // With one more after any of its characters.
+                    let mut with = chars.clone();
+                    with.insert(i + 1, FE0F);
+                    candidates.insert(with.into_iter().collect());
+                }
+            }
+        }
+        for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+            candidates.insert(c.to_string());
+            for modifier in [FE0F, '\u{20E3}', '\u{1F3FB}', '\u{1F3FF}'] {
+                candidates.insert(format!("{c}{modifier}"));
+            }
+        }
+
+        let mismatches: Vec<String> = candidates
+            .iter()
+            .filter(|s| is_emoji(s) != emojis::get(s).is_some())
+            .map(|s| {
+                let points: Vec<String> = s.chars().map(|c| format!("{:X}", c as u32)).collect();
+                format!("{} (table: {}, emojis: {})", points.join(" "), is_emoji(s), !is_emoji(s))
+            })
+            .collect();
+        assert!(
+            mismatches.is_empty(),
+            "{} of {} disagree, first: {:#?}",
+            mismatches.len(),
+            candidates.len(),
+            &mismatches[..mismatches.len().min(40)]
+        );
+    }
+}

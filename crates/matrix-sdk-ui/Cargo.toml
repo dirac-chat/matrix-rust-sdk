@@ -81,6 +81,8 @@ uniffi = { workspace = true, optional = true }
 anyhow.workspace = true
 assert-json-diff.workspace = true
 assert_matches.workspace = true
+# Changed for Dirac: only to check `emoji.rs` against the crate it replaced.
+emojis = "=0.9.1"
 eyeball-im-util.workspace = true
 matrix-sdk = { workspace = true, features = ["testing", "sqlite", "rustls-aws-lc-rs"] }
 matrix-sdk-test.workspace = true
