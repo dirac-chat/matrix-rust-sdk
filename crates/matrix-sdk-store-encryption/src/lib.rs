@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 // Copyright 2021 Damir Jelić
 //
@@ -295,7 +296,7 @@ impl StoreCipher {
             if let Ok(deserialized) = rmp_serde::from_slice(encrypted) {
                 deserialized
             } else {
-                serde_json::from_slice(encrypted)?
+                Self::from_json_slice(encrypted)?
             };
 
         let key = match encrypted.kdf_info {
@@ -565,11 +566,16 @@ impl StoreCipher {
     /// # anyhow::Ok(()) };
     /// ```
     pub fn decrypt_value<T: DeserializeOwned>(&self, value: &[u8]) -> Result<T, Error> {
-        let value: EncryptedValue = serde_json::from_slice(value)?;
+        let value: EncryptedValue = Self::from_json_slice(value)?;
         let mut plaintext = self.decrypt_value_data(value)?;
-        let ret = serde_json::from_slice(&plaintext);
+        let ret = Self::from_json_slice(&plaintext);
         plaintext.zeroize();
         Ok(ret?)
+    }
+
+    fn from_json_slice<T: DeserializeOwned>(slice: &[u8]) -> serde_json::Result<T> {
+        let s = std::str::from_utf8(slice).map_err(serde::de::Error::custom)?;
+        serde_json::from_str(s)
     }
 
     /// Decrypt a base64-encoded value after it was fetched from the key/value

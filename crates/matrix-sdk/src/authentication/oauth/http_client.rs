@@ -206,7 +206,7 @@ pub(super) fn check_http_response_status_code<T: ErrorResponse + 'static>(
     let error = if reason.is_empty() {
         RequestTokenError::Other("server returned an empty error response".to_owned())
     } else {
-        match serde_json::from_slice(reason) {
+        match matrix_sdk_common::serde_helpers::from_json_slice(reason) {
             Ok(error) => RequestTokenError::ServerResponse(error),
             Err(error) => RequestTokenError::Other(error.to_string()),
         }

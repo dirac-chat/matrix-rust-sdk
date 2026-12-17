@@ -28,6 +28,8 @@
 
 #![forbid(missing_docs)]
 
+#[cfg(not(target_family = "wasm"))]
+use std::collections::VecDeque;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -38,6 +40,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
 
 use matrix_sdk_base::{
     cross_process_lock::{CrossProcessLockError, MappedCrossProcessLockState},
@@ -423,6 +427,10 @@ impl EventCache {
             config: StdRwLock::new(EventCacheConfig::default()),
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            room_lru: StdMutex::new(VecDeque::new()),
+            #[cfg(not(target_family = "wasm"))]
+            max_cached_rooms: AtomicUsize::new(DEFAULT_MAX_CACHED_ROOMS),
             auto_shrink_sender,
             generic_update_sender,
             linked_chunk_update_sender,
@@ -983,6 +991,14 @@ impl Default for EventCacheConfig {
     }
 }
 
+/// Changed for Dirac: maximum number of cold (unsubscribed, unheld) rooms
+/// retained in [`EventCacheInner::by_room`] on native targets. Web keeps rooms
+/// loaded so IndexedDB cold opens stay unaffected.
+#[cfg(target_os = "android")]
+const DEFAULT_MAX_CACHED_ROOMS: usize = 16;
+#[cfg(all(not(target_family = "wasm"), not(target_os = "android")))]
+const DEFAULT_MAX_CACHED_ROOMS: usize = 32;
+
 type CachesByRoom = HashMap<OwnedRoomId, Caches>;
 
 struct EventCacheInner {
@@ -1001,6 +1017,16 @@ struct EventCacheInner {
     //
     // It's behind an `Arc` to get owned locks.
     by_room: Arc<RwLock<CachesByRoom>>,
+
+    /// Changed for Dirac: LRU access order of rooms in [`Self::by_room`] on
+    /// native targets (front = least recently used, back = most recently used).
+    #[cfg(not(target_family = "wasm"))]
+    room_lru: StdMutex<VecDeque<OwnedRoomId>>,
+
+    /// Changed for Dirac: soft cap on rooms held in [`Self::by_room`] on
+    /// native targets; active/subscribed/held rooms are never evicted.
+    #[cfg(not(target_family = "wasm"))]
+    max_cached_rooms: AtomicUsize,
 
     /// A sender for notifications that a room _may_ need to be auto-shrunk.
     ///
@@ -1099,6 +1125,8 @@ impl EventCacheInner {
 
         // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
+        #[cfg(not(target_family = "wasm"))]
+        self.remove_from_room_lru(room_id);
 
         Ok(())
     }
@@ -1298,6 +1326,80 @@ impl EventCacheInner {
         Ok(())
     }
 
+    /// Changed for Dirac: record `room_id` as most recently used.
+    #[cfg(not(target_family = "wasm"))]
+    fn touch_room(&self, room_id: &RoomId) {
+        let mut lru = self.room_lru.lock().unwrap();
+        if lru.back().is_some_and(|id| id == room_id) {
+            return;
+        }
+        lru.retain(|id| id != room_id);
+        lru.push_back(room_id.to_owned());
+    }
+
+    /// Changed for Dirac: remove `room_id` from the room LRU list.
+    #[cfg(not(target_family = "wasm"))]
+    fn remove_from_room_lru(&self, room_id: &RoomId) {
+        self.room_lru.lock().unwrap().retain(|id| id != room_id);
+    }
+
+    /// Changed for Dirac: evict cold idle rooms beyond `max_cached_rooms`.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn evict_cold_rooms(&self) {
+        let cap = self.max_cached_rooms.load(Ordering::Relaxed);
+        if self.by_room.read().await.len() <= cap {
+            return;
+        }
+        let mut by_room = self.by_room.write().await;
+        self.evict_cold_rooms_locked(&mut by_room, None).await;
+    }
+
+    /// Changed for Dirac: evict cold idle rooms beyond `max_cached_rooms`
+    /// while already holding the exclusive `by_room` write lock.
+    #[cfg(not(target_family = "wasm"))]
+    async fn evict_cold_rooms_locked(
+        &self,
+        by_room: &mut CachesByRoom,
+        keep_room_id: Option<&RoomId>,
+    ) {
+        let cap = self.max_cached_rooms.load(Ordering::Relaxed);
+        let excess = by_room.len().saturating_sub(cap);
+        if excess == 0 {
+            return;
+        }
+        let candidates: Vec<OwnedRoomId> = {
+            let lru = self.room_lru.lock().unwrap();
+            let mut ordered: Vec<OwnedRoomId> = lru
+                .iter()
+                .filter(|id| {
+                    keep_room_id.is_none_or(|keep| id.as_str() != keep.as_str())
+                        && by_room.get(*id).is_some_and(Caches::is_eviction_candidate)
+                })
+                .cloned()
+                .collect();
+            for (id, caches) in by_room.iter() {
+                if keep_room_id.is_none_or(|keep| id.as_str() != keep.as_str())
+                    && caches.is_eviction_candidate()
+                    && !ordered.contains(id)
+                {
+                    ordered.push(id.clone());
+                }
+            }
+            ordered
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        let evicted = self.state.evict_idle_rooms(by_room, &candidates, excess).await;
+        if !evicted.is_empty() {
+            let mut lru = self.room_lru.lock().unwrap();
+            for room_id in evicted {
+                by_room.remove(&room_id);
+                lru.retain(|id| id != &room_id);
+            }
+        }
+    }
+
     /// Return all the event caches associated to a specific room.
     async fn all_caches_for_room(
         &self,
@@ -1308,7 +1410,11 @@ impl EventCacheInner {
         match OwnedRwLockReadGuard::try_map(self.by_room.clone().read_owned().await, |by_room| {
             by_room.get(room_id)
         }) {
-            Ok(caches) => Ok(caches),
+            Ok(caches) => {
+                #[cfg(not(target_family = "wasm"))]
+                self.touch_room(room_id);
+                Ok(caches)
+            }
 
             Err(by_room_guard) => {
                 // Slow-path: the entry doesn't exist; let's acquire a write
@@ -1322,7 +1428,11 @@ impl EventCacheInner {
                     match OwnedRwLockWriteGuard::try_downgrade_map(by_room_guard, |by_room| {
                         by_room.get(room_id)
                     }) {
-                        Ok(caches) => return Ok(caches),
+                        Ok(caches) => {
+                            #[cfg(not(target_family = "wasm"))]
+                            self.touch_room(room_id);
+                            return Ok(caches);
+                        }
                         Err(by_room_guard) => by_room_guard,
                     };
 
@@ -1338,6 +1448,11 @@ impl EventCacheInner {
                 .await?;
 
                 by_room_guard.insert(room_id.to_owned(), caches);
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    self.touch_room(room_id);
+                    self.evict_cold_rooms_locked(&mut by_room_guard, Some(room_id)).await;
+                }
 
                 Ok(OwnedRwLockWriteGuard::try_downgrade_map(by_room_guard, |by_room| {
                     by_room.get(room_id)
@@ -1811,5 +1926,272 @@ mod tests {
 
         // Creating room B's caches again works.
         event_cache.room(room_id_b).await.unwrap();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_by_room_lru_eviction_and_reload() {
+        let client = logged_in_client(None).await;
+        let r1 = room_id!("!r1:saucisse.bzh");
+        let r2 = room_id!("!r2:saucisse.bzh");
+        let r3 = room_id!("!r3:saucisse.bzh");
+        for r in [r1, r2, r3] {
+            client.base_client().get_or_create_room(r, RoomState::Joined);
+        }
+
+        let event_cache = client.event_cache().unwrap();
+        event_cache.inner.max_cached_rooms.store(2, std::sync::atomic::Ordering::Relaxed);
+
+        let sender = user_id!("@alice:saucisse.bzh");
+        let push_msg = |r: &ruma::RoomId, id: &ruma::EventId, body: &str| {
+            let f = EventFactory::new().room(r).sender(sender);
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(
+                r.to_owned(),
+                JoinedRoomUpdate {
+                    timeline: Timeline {
+                        events: vec![f.text_msg(body).event_id(id).into()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            updates
+        };
+
+        event_cache.inner.handle_room_updates(push_msg(r1, event_id!("$1"), "first")).await.unwrap();
+        event_cache.inner.handle_room_updates(push_msg(r2, event_id!("$2"), "second")).await.unwrap();
+        event_cache.inner.handle_room_updates(push_msg(r3, event_id!("$3"), "third")).await.unwrap();
+
+        {
+            let by_room = event_cache.inner.by_room.read().await;
+            assert_eq!(by_room.len(), 2);
+            assert!(!by_room.contains_key(r1), "oldest idle room r1 should be evicted");
+            assert!(by_room.contains_key(r2));
+            assert!(by_room.contains_key(r3));
+        }
+
+        // Reload r1: its stored event is still present and r2 becomes the evicted LRU room.
+        {
+            let (room1, _drop_handles) = event_cache.room(r1).await.unwrap();
+            let ev = room1.find_event(event_id!("$1")).await.unwrap().expect("r1 reloaded from store");
+            assert_event_matches_msg(&ev, "first");
+        }
+        {
+            let by_room = event_cache.inner.by_room.read().await;
+            assert_eq!(by_room.len(), 2);
+            assert!(by_room.contains_key(r1));
+            assert!(!by_room.contains_key(r2));
+            assert!(by_room.contains_key(r3));
+        }
+
+        // Syncing a duplicate of `$1` alongside a new `$4` into r1 deduplicates cleanly.
+        let f1 = EventFactory::new().room(r1).sender(sender);
+        let mut dup_and_new = RoomUpdates::default();
+        dup_and_new.joined.insert(
+            r1.to_owned(),
+            JoinedRoomUpdate {
+                timeline: Timeline {
+                    events: vec![
+                        f1.text_msg("first").event_id(event_id!("$1")).into(),
+                        f1.text_msg("fourth").event_id(event_id!("$4")).into(),
+                    ],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        event_cache.inner.handle_room_updates(dup_and_new).await.unwrap();
+
+        let (room1, _drop_handles) = event_cache.room(r1).await.unwrap();
+        let events = room1.events().await.unwrap();
+        let ids: Vec<_> = events.iter().filter_map(|e| e.event_id()).collect();
+        assert_eq!(ids, vec![event_id!("$1"), event_id!("$4")]);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_by_room_eviction_protects_active_subscribers_and_holds() {
+        let client = logged_in_client(None).await;
+        let r1 = room_id!("!sub:saucisse.bzh");
+        let r2 = room_id!("!hold:saucisse.bzh");
+        let r3 = room_id!("!idle:saucisse.bzh");
+        for r in [r1, r2, r3] {
+            client.base_client().get_or_create_room(r, RoomState::Joined);
+        }
+
+        let event_cache = client.event_cache().unwrap();
+        event_cache.inner.max_cached_rooms.store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let (room1, _drop1) = event_cache.room(r1).await.unwrap();
+        let (_events1, sub1) = room1.subscribe().await.unwrap();
+
+        let (room2, _drop2) = event_cache.room(r2).await.unwrap();
+        let hold2 = room2.hold().await.unwrap();
+
+        // Opening r3 must NOT evict r1 (subscribed) or r2 (held).
+        {
+            let (_room3, _drop3) = event_cache.room(r3).await.unwrap();
+        }
+        {
+            let by_room = event_cache.inner.by_room.read().await;
+            assert!(by_room.contains_key(r1), "subscribed room must not be evicted");
+            assert!(by_room.contains_key(r2), "held room must not be evicted");
+            assert!(by_room.contains_key(r3));
+        }
+
+        // Release r1 and r2; the auto-shrink task evicts cold rooms back down to the cap.
+        drop(sub1);
+        drop(room1);
+        drop(hold2);
+        drop(room2);
+
+        matrix_sdk_common::timeout::timeout(
+            async {
+                while event_cache.inner.by_room.read().await.len() > 1 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("cold rooms should be evicted down to cap after subscribers and holds drop");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_event_focused_idle_cleanup() {
+        use crate::{
+            event_cache::EventFocusThreadMode,
+            test_utils::mocks::{MatrixMockServer, RoomContextResponseTemplate},
+        };
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!focus:example.org");
+        let target = event_id!("$focused");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        server.sync_room(&client, JoinedRoomBuilder::new(room_id)).await;
+        server
+            .mock_room_event_context()
+            .match_event_id()
+            .ok(RoomContextResponseTemplate::new(
+                f.text_msg("hello").event_id(target).into(),
+            ))
+            .mount()
+            .await;
+
+        let event_cache = client.event_cache().unwrap();
+        let (focused, _drop_handles) = event_cache
+            .event_focused(room_id, target, EventFocusThreadMode::Automatic, 5)
+            .await
+            .unwrap();
+        let (_events, rx) = focused.subscribe().await.unwrap();
+
+        {
+            let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+            assert_eq!(caches.event_focused.read().await.len(), 1);
+        }
+
+        // Dropping the receiver and handle triggers idle eviction via auto-shrink.
+        drop(rx);
+        drop(focused);
+
+        matrix_sdk_common::timeout::timeout(
+            async {
+                loop {
+                    let len = {
+                        let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+                        caches.event_focused.read().await.len()
+                    };
+                    if len == 0 {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("idle event_focused cache should be evicted once handle and subscriber drop");
+
+        // Focusing the same event again cleanly reloads without `CacheStateAlreadyExists`.
+        let (focused_again, _drop_handles) = event_cache
+            .event_focused(room_id, target, EventFocusThreadMode::Automatic, 5)
+            .await
+            .unwrap();
+        assert_eq!(focused_again.events().await.unwrap().len(), 1);
+    }
+
+    #[async_test]
+    async fn test_threads_idle_cap_evicts_and_reloads() {
+        let client = logged_in_client(None).await;
+        let room_id = room_id!("!threads:saucisse.bzh");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+
+        let event_cache = client.event_cache().unwrap();
+        let sender = user_id!("@alice:saucisse.bzh");
+        let f = EventFactory::new().room(room_id).sender(sender);
+
+        let roots = [
+            event_id!("$t0"),
+            event_id!("$t1"),
+            event_id!("$t2"),
+            event_id!("$t3"),
+            event_id!("$t4"),
+            event_id!("$t5"),
+        ];
+        let replies = [
+            event_id!("$r0"),
+            event_id!("$r1"),
+            event_id!("$r2"),
+            event_id!("$r3"),
+            event_id!("$r4"),
+            event_id!("$r5"),
+        ];
+
+        // Keep thread 0 actively subscribed so it is protected from idle eviction.
+        let (thread0, _drop0) = event_cache.thread(room_id, roots[0]).await.unwrap();
+        let (_ev0, _sub0) = thread0.subscribe().await.unwrap();
+
+        // Sync a root and a threaded reply for each of the 6 threads in order so
+        // LRU ordering is deterministic (`t1` is the oldest idle thread).
+        for i in 0..roots.len() {
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(
+                room_id.to_owned(),
+                JoinedRoomUpdate {
+                    timeline: Timeline {
+                        events: vec![
+                            f.text_msg(format!("root {i}")).event_id(roots[i]).into(),
+                            f.text_msg(format!("reply {i}"))
+                                .in_thread(roots[i], roots[i])
+                                .event_id(replies[i])
+                                .into(),
+                        ],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            event_cache.inner.handle_room_updates(updates).await.unwrap();
+        }
+
+        {
+            let caches = event_cache.inner.all_caches_for_room(room_id).await.unwrap();
+            let threads = caches.threads.read().await;
+            // Subscribed thread 0 + at most 4 idle threads (t2..t5); oldest idle t1 evicted.
+            assert!(threads.contains_key(roots[0]), "subscribed thread must stay loaded");
+            assert!(!threads.contains_key(roots[1]), "oldest idle thread t1 should be evicted");
+            assert!(threads.len() <= 5, "expected at most 1 subscribed + 4 idle threads, got {}", threads.len());
+        }
+
+        // Re-opening evicted thread t1 cleanly reloads its reply from the store.
+        let (thread1, _drop1) = event_cache.thread(room_id, roots[1]).await.unwrap();
+        let (evs, _sub1) = thread1.subscribe().await.unwrap();
+        assert!(
+            evs.iter().any(|e| e.event_id() == Some(replies[1])),
+            "evicted thread should reload its persisted reply from store"
+        );
     }
 }

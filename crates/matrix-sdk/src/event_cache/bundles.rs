@@ -147,7 +147,9 @@ pub(super) async fn carriers(room: &WeakRoom, edit_id: &EventId) -> Result<Vec<O
     let Some(room) = room.get() else { return Ok(Vec::new()) };
     let key = carriers_key(room.room_id(), edit_id);
     let value = room.client().state_store().get_custom_value(&key).await.map_err(store_error)?;
-    Ok(value.and_then(|value| serde_json::from_slice(&value).ok()).unwrap_or_default())
+    Ok(value
+        .and_then(|value| matrix_sdk_common::serde_helpers::from_json_slice(&value).ok())
+        .unwrap_or_default())
 }
 
 /// Keeps in the state store that `event` carries its bundled edits, for those

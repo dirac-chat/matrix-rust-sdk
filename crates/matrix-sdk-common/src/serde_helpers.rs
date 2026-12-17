@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -27,6 +28,14 @@ use ruma::{
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
+
+/// Changed for Dirac: deserializes JSON from a UTF-8 byte slice through
+/// [`serde_json::from_str`] rather than [`serde_json::from_slice`], avoiding
+/// duplicate `SliceRead` monomorphizations alongside `StrRead`.
+pub fn from_json_slice<'a, T: Deserialize<'a>>(slice: &'a [u8]) -> serde_json::Result<T> {
+    let s = std::str::from_utf8(slice).map_err(serde::de::Error::custom)?;
+    serde_json::from_str(s)
+}
 
 #[derive(Deserialize)]
 struct RelatesTo {

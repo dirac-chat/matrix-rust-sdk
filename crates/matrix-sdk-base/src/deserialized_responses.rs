@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2022 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,10 +15,9 @@
 
 //! SDK-specific variations of response types from Ruma.
 
-use std::{collections::BTreeMap, fmt, hash::Hash, iter, sync::LazyLock};
+use std::{collections::BTreeMap, fmt, hash::Hash, iter};
 
 pub use matrix_sdk_common::deserialized_responses::*;
-use regex::Regex;
 use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedRoomId, OwnedUserId, UInt,
     UserId,
@@ -71,42 +71,42 @@ pub struct AmbiguityChanges {
     pub changes: BTreeMap<OwnedRoomId, BTreeMap<OwnedEventId, AmbiguityChange>>,
 }
 
-static MXID_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(DisplayName::MXID_PATTERN)
-        .expect("We should be able to create a regex from our static MXID pattern")
-});
-static LEFT_TO_RIGHT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(DisplayName::LEFT_TO_RIGHT_PATTERN)
-        .expect("We should be able to create a regex from our static left-to-right pattern")
-});
-static HIDDEN_CHARACTERS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(DisplayName::HIDDEN_CHARACTERS_PATTERN)
-        .expect("We should be able to create a regex from our static hidden characters pattern")
-});
+/// Changed for Dirac: direct character checks replacing the six static
+/// [`regex::Regex`] patterns previously used by [`DisplayName`].
+fn is_left_to_right_mark(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202f}' | '\u{200e}' | '\u{200f}')
+}
 
-/// Regex to match `i` characters.
-///
-/// This is used to replace an `i` with a lowercase `l`, i.e. to mark "Hello"
-/// and "HeIlo" as ambiguous. Decancer will lowercase an `I` for us.
-static I_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[i]").expect("We should be able to create a regex from our uppercase I pattern")
-});
+fn is_hidden_character(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2000}'..='\u{200d}'
+            | '\u{0300}'..='\u{036f}'
+            | '\u{2062}'..='\u{2063}'
+            | '\u{2800}'
+            | '\u{061c}'
+            | '\u{feff}'
+    )
+}
 
-/// Regex to match `0` characters.
-///
-/// This is used to replace an `0` with a lowercase `o`, i.e. to mark "HellO"
-/// and "Hell0" as ambiguous. Decancer will lowercase an `O` for us.
-static ZERO_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[0]").expect("We should be able to create a regex from our zero pattern")
-});
-
-/// Regex to match a couple of dot-like characters, also matches an actual dot.
-///
-/// This is used to replace a `.` with a `:`, i.e. to mark "@mxid.domain.tld" as
-/// ambiguous.
-static DOT_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("[.\u{1d16d}]").expect("We should be able to create a regex from our dot pattern")
-});
+/// Matches the previous `@.+[:.].+` regex without compiling a regex engine.
+fn looks_like_mxid_str(s: &str) -> bool {
+    s.split('\n').any(|line| {
+        let Some((_, after_at)) = line.split_once('@') else {
+            return false;
+        };
+        let mut chars = after_at.chars();
+        if chars.next().is_none() {
+            return false;
+        }
+        while let Some(c) = chars.next() {
+            if matches!(c, ':' | '.') {
+                return chars.next().is_some();
+            }
+        }
+        false
+    })
+}
 
 /// A high-level wrapper for strings representing display names.
 ///
@@ -159,26 +159,6 @@ impl PartialEq for DisplayName {
 }
 
 impl DisplayName {
-    /// Regex pattern matching an MXID.
-    const MXID_PATTERN: &'static str = "@.+[:.].+";
-
-    /// Regex pattern matching some left-to-right formatting marks:
-    ///     * LTR and RTL marks U+200E and U+200F
-    ///     * LTR/RTL and other directional formatting marks U+202A - U+202F
-    const LEFT_TO_RIGHT_PATTERN: &'static str = "[\u{202a}-\u{202f}\u{200e}\u{200f}]";
-
-    /// Regex pattern matching bunch of unicode control characters and otherwise
-    /// misleading/invisible characters.
-    ///
-    /// This includes:
-    ///     * various width spaces U+2000 - U+200D
-    ///     * Combining characters U+0300 - U+036F
-    ///     * Blank/invisible characters (U2800, U2062-U2063)
-    ///     * Arabic Letter RTL mark U+061C
-    ///     * Zero width no-break space (BOM) U+FEFF
-    const HIDDEN_CHARACTERS_PATTERN: &'static str =
-        "[\u{2000}-\u{200D}\u{300}-\u{036f}\u{2062}-\u{2063}\u{2800}\u{061c}\u{feff}]";
-
     /// Creates a new [`DisplayName`] from the given raw string.
     ///
     /// The raw display name is transformed into a Unicode-normalized form, with
@@ -188,20 +168,27 @@ impl DisplayName {
     /// [`DisplayName::is_inherently_ambiguous`] will return `true`, and
     /// [`DisplayName::as_normalized_str()`] will return `None.
     pub fn new(raw: &str) -> Self {
-        let normalized = raw.nfd().collect::<String>();
-        let replaced = DOT_REGEX.replace_all(&normalized, ":");
-        let replaced = HIDDEN_CHARACTERS_REGEX.replace_all(&replaced, "");
+        let replaced: String = raw
+            .nfd()
+            .filter(|&c| !is_hidden_character(c))
+            .map(|c| if matches!(c, '.' | '\u{1d16d}') { ':' } else { c })
+            .collect();
 
         let decancered = decancer::cure!(&replaced).ok().map(|cured| {
-            let removed_left_to_right = LEFT_TO_RIGHT_REGEX.replace_all(cured.as_ref(), "");
-            let replaced = I_REGEX.replace_all(&removed_left_to_right, "l");
-            // We re-run the dot replacement because decancer normalized a lot
-            // of weird characets into a `.`, it just doesn't do that for
-            // /u{1d16d}.
-            let replaced = DOT_REGEX.replace_all(&replaced, ":");
-            let replaced = ZERO_REGEX.replace_all(&replaced, "o");
-
-            replaced.to_string()
+            cured
+                .as_ref()
+                .chars()
+                .filter(|&c| !is_left_to_right_mark(c))
+                .map(|c| match c {
+                    'i' => 'l',
+                    // We re-run the dot replacement because decancer normalized a lot
+                    // of weird characters into a `.`, it just doesn't do that for
+                    // `\u{1d16d}`.
+                    '.' | '\u{1d16d}' => ':',
+                    '0' => 'o',
+                    c => c,
+                })
+                .collect()
         });
 
         Self { raw: raw.to_owned(), decancered }
@@ -233,14 +220,14 @@ impl DisplayName {
     }
 
     fn has_hidden_characters(&self) -> bool {
-        HIDDEN_CHARACTERS_REGEX.is_match(&self.raw)
+        self.raw.chars().any(is_hidden_character)
     }
 
     fn looks_like_an_mxid(&self) -> bool {
         self.decancered
             .as_deref()
-            .map(|d| MXID_REGEX.is_match(d))
-            .unwrap_or_else(|| MXID_REGEX.is_match(&self.raw))
+            .map(looks_like_mxid_str)
+            .unwrap_or_else(|| looks_like_mxid_str(&self.raw))
     }
 }
 

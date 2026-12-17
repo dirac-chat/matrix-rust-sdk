@@ -107,7 +107,7 @@ pub(super) async fn auto_shrink_linked_chunk_task(
 
         let maybe_diffs = match message {
             AutoShrinkMessage::Room { room_id } => {
-                let ControlFlow::Continue(caches) = all_caches(inner.as_ref(), &room_id).await
+                let ControlFlow::Continue(caches) = existing_caches(inner.as_ref(), &room_id).await
                 else {
                     continue;
                 };
@@ -127,36 +127,59 @@ pub(super) async fn auto_shrink_linked_chunk_task(
                     {
                         error!(%room_id, ?err, "clearing a room after an ignore user list change");
                     }
+                    drop(caches_for_all_rooms);
+                    #[cfg(not(target_family = "wasm"))]
+                    inner.evict_cold_rooms().await;
                     continue;
                 }
 
-                match caches.room().state().write().await {
+                let res = match caches.room().state().write().await {
                     Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
                     Err(err) => {
                         warn!(%room_id, ?err, "Failed to get the `RoomEventCacheStateLock`");
                         continue;
                     }
-                }
+                };
+                // Drop `caches` (the `by_room` read guard) before attempting
+                // cold-room eviction, which acquires `by_room.write()`.
+                drop(caches);
+                #[cfg(not(target_family = "wasm"))]
+                inner.evict_cold_rooms().await;
+                res
             }
 
             AutoShrinkMessage::Thread { room_id, thread_id } => {
-                let ControlFlow::Continue(caches) = all_caches(inner.as_ref(), &room_id).await
+                let ControlFlow::Continue(caches) = existing_caches(inner.as_ref(), &room_id).await
                 else {
                     continue;
                 };
 
-                let Ok(cache) = caches.thread(thread_id.clone()).await else {
-                    warn!(%room_id, %thread_id, "Failed to get the `ThreadEventCache`");
+                let Ok(cache) = OwnedRwLockReadGuard::try_map(
+                    caches.threads.clone().read_owned().await,
+                    |threads| threads.get(&thread_id),
+                ) else {
                     continue;
                 };
 
-                match cache.state().write().await {
+                let res = match cache.state().write().await {
                     Ok(mut state) => state.auto_shrink_if_no_subscribers().await,
                     Err(err) => {
                         warn!(%room_id, ?err, "Failed to get the `ThreadEventCacheStateLock`");
                         continue;
                     }
+                };
+                drop(cache);
+                caches.evict_idle_threads().await;
+                res
+            }
+
+            AutoShrinkMessage::EventFocused { room_id, key } => {
+                if let ControlFlow::Continue(caches) =
+                    existing_caches(inner.as_ref(), &room_id).await
+                {
+                    caches.evict_idle_event_focused(Some(&key)).await;
                 }
+                continue;
             }
         };
 
@@ -184,16 +207,17 @@ pub(super) async fn auto_shrink_linked_chunk_task(
 
     info!("Auto-shrink linked chunk task has been closed, exiting");
 
-    async fn all_caches(
+    /// Changed for Dirac: look up an already-loaded room without reloading an
+    /// evicted one from storage just to shrink it.
+    async fn existing_caches(
         inner: &EventCacheInner,
         room_id: &RoomId,
     ) -> ControlFlow<(), OwnedRwLockReadGuard<CachesByRoom, Caches>> {
-        match inner.all_caches_for_room(room_id).await {
+        match OwnedRwLockReadGuard::try_map(inner.by_room.clone().read_owned().await, |by_room| {
+            by_room.get(room_id)
+        }) {
             Ok(caches) => ControlFlow::Continue(caches),
-            Err(err) => {
-                warn!(?err, "Failed to get the `Caches`");
-                ControlFlow::Break(())
-            }
+            Err(_) => ControlFlow::Break(()),
         }
     }
 }

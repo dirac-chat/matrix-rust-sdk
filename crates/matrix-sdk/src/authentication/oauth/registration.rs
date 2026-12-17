@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 Kévin Commaille
 // Copyright 2026 Nordeck IT + Consulting GmbH <info@nordeck.net>
 //
@@ -70,7 +71,7 @@ pub(super) async fn register_client(
     check_http_response_status_code(&response)?;
     check_http_response_json_content_type(&response)?;
 
-    let response = serde_json::from_slice(&response.into_body())
+    let response = matrix_sdk_common::serde_helpers::from_json_slice(&response.into_body())
         .map_err(OAuthClientRegistrationError::FromJson)?;
 
     Ok(response)

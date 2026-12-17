@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -15,7 +16,6 @@
 use std::fmt;
 
 use as_variant::as_variant;
-use regex::Regex;
 #[cfg(feature = "unstable-msc4426")]
 use ruma::profile::{CallProfileField, StatusProfileField};
 use ruma::{
@@ -490,9 +490,6 @@ impl UpdatedRoomDisplayName {
     }
 }
 
-const WHITESPACE_REGEX: &str = r"\s+";
-const INVALID_SYMBOLS_REGEX: &str = r"[#,:\{\}\\]+";
-
 impl RoomDisplayName {
     /// Transforms the current display name into the name part of a
     /// `RoomAliasId`.
@@ -505,20 +502,27 @@ impl RoomDisplayName {
             Self::Empty => "",
         };
 
-        let whitespace_regex =
-            Regex::new(WHITESPACE_REGEX).expect("`WHITESPACE_REGEX` should be valid");
-        let symbol_regex =
-            Regex::new(INVALID_SYMBOLS_REGEX).expect("`INVALID_SYMBOLS_REGEX` should be valid");
-
-        // Replace whitespaces with `-`
-        let sanitised = whitespace_regex.replace_all(room_name, "-");
-        // Remove non-ASCII characters and ASCII control characters
-        let sanitised =
-            String::from_iter(sanitised.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()));
-        // Remove other problematic ASCII symbols
-        let sanitised = symbol_regex.replace_all(&sanitised, "");
-        // Lowercased
-        sanitised.to_lowercase()
+        // Changed for Dirac: direct character scan replacing two compiled
+        // regexes (`\s+` and `[#,:\{\}\\]+`).
+        let mut sanitised = String::with_capacity(room_name.len());
+        let mut in_whitespace = false;
+        for c in room_name.chars() {
+            if c.is_whitespace() {
+                if !in_whitespace {
+                    sanitised.push('-');
+                    in_whitespace = true;
+                }
+                continue;
+            }
+            in_whitespace = false;
+            if c.is_ascii()
+                && !c.is_ascii_control()
+                && !matches!(c, '#' | ',' | ':' | '{' | '}' | '\\')
+            {
+                sanitised.push(c.to_ascii_lowercase());
+            }
+        }
+        sanitised
     }
 }
 

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2026 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -36,5 +37,11 @@ impl PinnedEventsCacheUpdateSender {
     /// Create a new [`Receiver`] of [`TimelineVectorDiffs`].
     pub(super) fn new_pinned_events_receiver(&self) -> Receiver<TimelineVectorDiffs> {
         self.thread_sender.subscribe()
+    }
+
+    /// Changed for Dirac: number of active receivers on this broadcast channel.
+    #[cfg(not(target_family = "wasm"))]
+    pub(in crate::event_cache) fn receiver_count(&self) -> usize {
+        self.thread_sender.receiver_count()
     }
 }

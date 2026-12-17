@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! Cache utilities.
 //!
 //! A `SlidingSync` instance can be stored in a cache, and restored from the
@@ -111,7 +112,11 @@ pub(super) async fn restore_sliding_sync_list(
     match storage
         .get_custom_value(storage_key_for_list.as_bytes())
         .await?
-        .map(|custom_value| serde_json::from_slice::<FrozenSlidingSyncList>(&custom_value))
+        .map(|custom_value| {
+            matrix_sdk_common::serde_helpers::from_json_slice::<FrozenSlidingSyncList>(
+                &custom_value,
+            )
+        })
     {
         Some(Ok(frozen_list)) => {
             // List has been found and successfully deserialized.
@@ -188,7 +193,8 @@ pub(super) async fn restore_sliding_sync_state(
 
             if let Ok(Some(blob)) =
                 olm_machine.store().get_custom_value(&instance_storage_key).await
-                && let Ok(frozen_pos) = serde_json::from_slice::<FrozenSlidingSyncPos>(&blob)
+                && let Ok(frozen_pos) =
+                    matrix_sdk_common::serde_helpers::from_json_slice::<FrozenSlidingSyncPos>(&blob)
             {
                 trace!("Successfully read the `Sliding Sync` pos from the crypto store cache");
                 restored_fields.pos = frozen_pos.pos;

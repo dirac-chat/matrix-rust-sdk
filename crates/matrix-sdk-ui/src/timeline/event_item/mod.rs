@@ -750,7 +750,7 @@ impl EventTimelineItem {
                 return false;
             }
 
-            graphemes.iter().all(|g| emojis::get(g).is_some())
+            graphemes.iter().all(|g| crate::emoji::is_emoji(g))
         } else {
             false
         }

@@ -357,6 +357,103 @@ impl StateLock {
             .then(|| CacheStateLock::new(cache_state_selector, self.clone()))
             .ok_or_else(|| EventCacheError::CacheStateAlreadyExists)
     }
+
+    /// Changed for Dirac: remove an idle [`EventFocusedCacheState`] from
+    /// memory if it has no remaining update receivers. Returns `true` if the
+    /// state was removed (or already absent).
+    pub(super) async fn remove_idle_event_focused(
+        &self,
+        room_id: &RoomId,
+        key: &EventFocusedCacheKey,
+    ) -> bool {
+        let mut state = self.inner.locked_state.write().await;
+        let Some(room_state) = state.by_room.get_mut(room_id) else {
+            return true;
+        };
+        let idle = room_state
+            .event_focused
+            .get(key)
+            .is_none_or(|focused| focused.update_sender.receiver_count() == 0);
+        if idle {
+            room_state.event_focused.remove(key);
+        }
+        idle
+    }
+
+    /// Changed for Dirac: from `candidates` (ordered oldest-first and already
+    /// verified to have no external `ThreadEventCache` handles), remove idle
+    /// thread states beyond `keep` from memory, returning the evicted thread
+    /// IDs. Persisted thread data in the store is left intact.
+    pub(super) async fn remove_idle_threads(
+        &self,
+        room_id: &RoomId,
+        candidates: &[OwnedEventId],
+        keep: usize,
+    ) -> Vec<OwnedEventId> {
+        let mut state = self.inner.locked_state.write().await;
+        let Some(room_state) = state.by_room.get_mut(room_id) else {
+            return Vec::new();
+        };
+        let idle: Vec<OwnedEventId> = candidates
+            .iter()
+            .filter(|thread_id| {
+                room_state.threads.get(*thread_id).is_none_or(ThreadEventCacheState::is_idle)
+            })
+            .cloned()
+            .collect();
+        let to_evict = idle.len().saturating_sub(keep);
+        let mut evicted = Vec::with_capacity(to_evict);
+        for thread_id in idle.into_iter().take(to_evict) {
+            room_state.threads.remove(&thread_id);
+            evicted.push(thread_id);
+        }
+        evicted
+    }
+
+    /// Changed for Dirac: on native targets, evict up to `max_evict` idle
+    /// rooms from in-memory [`State::by_room`] while leaving their persisted
+    /// events untouched in the store. Callers must hold the exclusive write
+    /// lock on [`CachesByRoom`] and have verified that every candidate has no
+    /// external handles.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) async fn evict_idle_rooms(
+        &self,
+        _caches_for_all_rooms_exclusive_lock_guard: &CachesByRoom,
+        candidates: &[OwnedRoomId],
+        max_evict: usize,
+    ) -> Vec<OwnedRoomId> {
+        if candidates.is_empty() || max_evict == 0 {
+            return Vec::new();
+        }
+        let mut state = self.inner.locked_state.write().await;
+        let mut evicted = Vec::with_capacity(max_evict.min(candidates.len()));
+        for room_id in candidates {
+            if evicted.len() >= max_evict {
+                break;
+            }
+            let is_idle = state.by_room.get(room_id).is_none_or(|room_state| {
+                room_state.room.as_ref().is_none_or(RoomEventCacheState::is_idle)
+                    && room_state.threads.values().all(ThreadEventCacheState::is_idle)
+                    && room_state
+                        .event_focused
+                        .values()
+                        .all(|focused| focused.update_sender.receiver_count() == 0)
+                    && room_state
+                        .pinned_events
+                        .as_ref()
+                        .is_none_or(|pinned| pinned.update_sender.receiver_count() == 0)
+            });
+            if is_idle {
+                if let Some(removed) = state.by_room.remove(room_id)
+                    && let Some(room) = removed.room
+                {
+                    room.focus_generation.advance();
+                }
+                evicted.push(room_id.clone());
+            }
+        }
+        evicted
+    }
 }
 
 impl fmt::Debug for StateLock {

@@ -33,7 +33,7 @@ use matrix_sdk_base::SendOutsideWasm;
 use ruma::api::{
     IncomingResponse, OutgoingRequest, OutgoingRequestExt, SupportedVersions,
     auth_scheme::{self, AuthScheme, SendAccessToken},
-    error::{DeserializationError, FromHttpResponseError, IntoHttpError},
+    error::{FromHttpResponseError, IntoHttpError},
     path_builder,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -523,10 +523,18 @@ impl HttpClient {
         let config = config.unwrap_or(self.request_config);
 
         async move {
-            let response = self
-                .send_http_request::<RawResponse>(request, config, Default::default(), None)
-                .await?;
-            Ok(response.0)
+            let result = self
+                .send_http_request_raw(
+                    request,
+                    config,
+                    Default::default(),
+                    None,
+                    check_endpoint_error::<ruma::api::error::Error>,
+                )
+                .await
+                .map(|response| response.into_body().to_vec());
+            log_response_outcome(result.as_ref().err());
+            result
         }
         .instrument(make_span(self, &config))
     }
@@ -542,41 +550,95 @@ impl HttpClient {
         R: IncomingResponse,
         HttpError: From<FromHttpResponseError<R::EndpointError>>,
     {
-        // some functions split out so they only get compiled once, not
-        // monomorphized per response type
-        fn record_request_uri_and_size(request: &http::Request<Bytes>) {
-            let method = request.method();
-
-            let mut uri_parts = request.uri().clone().into_parts();
-
-            // Erase the query parameters for the sake of secrecy (in case a
-            // token is present).
-            if let Some(path_and_query) = &mut uri_parts.path_and_query {
-                *path_and_query =
-                    path_and_query.path().try_into().expect("path is valid PathAndQuery");
+        let result = match self
+            .send_http_request_raw(
+                request,
+                config,
+                send_progress,
+                guard,
+                check_endpoint_error::<R::EndpointError>,
+            )
+            .await
+        {
+            Ok(response) => {
+                let (parts, body) = response.into_parts();
+                let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
+                R::try_from_http_response_inner(response).map_err(|error| {
+                    HttpError::from(FromHttpResponseError::<R::EndpointError>::from(error))
+                })
             }
+            Err(error) => Err(error),
+        };
+        log_response_outcome(result.as_ref().err());
+        result
+    }
 
-            let uri = http::Uri::from_parts(uri_parts).expect("created from valid URI");
+    /// Changed for Dirac: non-generic transport core shared by every endpoint
+    /// so semaphore acquisition, retries, cut-off, and response reading are
+    /// compiled once instead of monomorphized per response type.
+    async fn send_http_request_raw(
+        &self,
+        request: http::Request<Bytes>,
+        config: RequestConfig,
+        send_progress: SharedObservable<TransmissionProgress>,
+        guard: Option<DispatchGuard>,
+        check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
+    ) -> Result<http::Response<Bytes>, HttpError> {
+        record_request_uri_and_size(&request);
 
-            let span = tracing::Span::current();
-            span.record("method", debug(method)).record("uri", uri.to_string());
+        // Changed for Dirac: see `Self::end_requests`.
+        let is_refresh = request.uri().path().ends_with("/refresh");
+        let sends = Sends { waiting: AtomicBool::new(true), is_refresh };
+        let sending = async {
+            // will be automatically dropped at the end of this block
+            let _handle = self.concurrent_request_semaphore.acquire().await;
+            self.send_request(request, config, send_progress, guard, &sends, check_error).await
+        };
 
-            // POST, PUT, PATCH are the only methods that are reasonably used in
-            // conjunction with request bodies
-            if [Method::POST, Method::PUT, Method::PATCH].contains(method) {
-                let request_size = request.body().len().try_into().unwrap_or(u64::MAX);
-                span.record(
-                    "request_size",
-                    ByteSize(request_size).display().si_short().to_string(),
-                );
+        // There's a bunch of state in send_request, factor out a pinned
+        // inner future to reduce the size of futures that await this
+        // function.
+        Box::pin(async {
+            tokio::select! {
+                biased;
+                answered = sending => answered,
+                () = self.cut_off(&sends.waiting), if !is_refresh => {
+                    Err(HttpError::Transport("the client is being put away".to_owned()))
+                }
             }
-        }
-        // these macros expand to a lot of code, also want to skip
-        // monomorphization for them even though they might look super simple
-        fn log_got_response() {
-            debug!("Got response");
-        }
-        fn log_error(e: &HttpError) {
+        })
+        .await
+    }
+}
+
+fn record_request_uri_and_size(request: &http::Request<Bytes>) {
+    let method = request.method();
+
+    let mut uri_parts = request.uri().clone().into_parts();
+
+    // Erase the query parameters for the sake of secrecy (in case a
+    // token is present).
+    if let Some(path_and_query) = &mut uri_parts.path_and_query {
+        *path_and_query = path_and_query.path().try_into().expect("path is valid PathAndQuery");
+    }
+
+    let uri = http::Uri::from_parts(uri_parts).expect("created from valid URI");
+
+    let span = tracing::Span::current();
+    span.record("method", debug(method)).record("uri", uri.to_string());
+
+    // POST, PUT, PATCH are the only methods that are reasonably used in
+    // conjunction with request bodies
+    if [Method::POST, Method::PUT, Method::PATCH].contains(method) {
+        let request_size = request.body().len().try_into().unwrap_or(u64::MAX);
+        span.record("request_size", ByteSize(request_size).display().si_short().to_string());
+    }
+}
+
+fn log_response_outcome(error: Option<&HttpError>) {
+    match error {
+        None => debug!("Got response"),
+        Some(e) => {
             // Changed for Dirac: a user-interactive authentication challenge
             // is the homeserver's question, not an error, and its session ID
             // and stage parameters stay out of the log.
@@ -590,41 +652,25 @@ impl HttpClient {
             }
             error!("Error while sending request: {e:?}");
         }
-
-        record_request_uri_and_size(&request);
-
-        // Changed for Dirac: see `Self::end_requests`.
-        let is_refresh = request.uri().path().ends_with("/refresh");
-        let sends = Sends { waiting: AtomicBool::new(true), is_refresh };
-        let sending = async {
-            // will be automatically dropped at the end of this block
-            let _handle = self.concurrent_request_semaphore.acquire().await;
-            self.send_request::<R>(request, config, send_progress, guard, &sends).await
-        };
-
-        // There's a bunch of state in send_request, factor out a pinned
-        // inner future to reduce the size of futures that await this
-        // function.
-        let answered = Box::pin(async {
-            tokio::select! {
-                biased;
-                answered = sending => answered,
-                () = self.cut_off(&sends.waiting), if !is_refresh => {
-                    Err(HttpError::Transport("the client is being put away".to_owned()))
-                }
-            }
-        });
-        match answered.await {
-            Ok(response) => {
-                log_got_response();
-                Ok(response)
-            }
-            Err(e) => {
-                log_error(&e);
-                Err(e)
-            }
-        }
     }
+}
+
+/// Changed for Dirac: checks whether an HTTP response carries an error status
+/// (>= 400), converting it through `E::from_http_response`. Instantiated once
+/// per endpoint error type rather than once per response type.
+fn check_endpoint_error<E>(
+    response: http::Response<Bytes>,
+) -> Result<http::Response<Bytes>, HttpError>
+where
+    E: ruma::api::EndpointError,
+    HttpError: From<FromHttpResponseError<E>>,
+{
+    if response.status().as_u16() < 400 {
+        return Ok(response);
+    }
+    let (parts, body) = response.into_parts();
+    let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
+    Err(HttpError::from(FromHttpResponseError::Server(E::from_http_response(response))))
 }
 
 // Split out so it only gets compiled once, not monomorphized per request type.
@@ -641,20 +687,6 @@ fn make_span(client: &HttpClient, config: &RequestConfig) -> tracing::Span {
         response_size = tracing::field::Empty,
         sentry_event_id = tracing::field::Empty
     )
-}
-
-/// The raw body of a response to a request sent with
-/// [`HttpClient::send_raw()`].
-struct RawResponse(Vec<u8>);
-
-impl IncomingResponse for RawResponse {
-    type EndpointError = ruma::api::error::Error;
-
-    fn try_from_http_response_inner(
-        response: http::Response<&[u8]>,
-    ) -> Result<Self, DeserializationError> {
-        Ok(Self(response.body().to_vec()))
-    }
 }
 
 /// Progress of sending or receiving a payload.

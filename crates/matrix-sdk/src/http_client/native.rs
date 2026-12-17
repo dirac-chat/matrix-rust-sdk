@@ -28,7 +28,6 @@ use http::header::CONTENT_LENGTH;
 #[cfg(not(target_family = "wasm"))]
 use reqwest::Certificate;
 use reqwest::tls;
-use ruma::api::{IncomingResponse, IncomingResponseExt as _, error::FromHttpResponseError};
 use tracing::{debug, info, warn};
 
 use super::{DEFAULT_REQUEST_TIMEOUT, HttpClient, TransmissionProgress, response_to_http_response};
@@ -52,18 +51,15 @@ struct Patience<'a> {
 }
 
 impl HttpClient {
-    pub(super) async fn send_request<R>(
+    pub(super) async fn send_request(
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
         guard: Option<super::DispatchGuard>,
         sends: &super::Sends,
-    ) -> HttpResult<R>
-    where
-        R: IncomingResponse,
-        HttpError: From<FromHttpResponseError<R::EndpointError>>,
-    {
+        check_error: fn(http::Response<Bytes>) -> HttpResult<http::Response<Bytes>>,
+    ) -> HttpResult<http::Response<Bytes>> {
         // some functions split out so they only get compiled once, not
         // monomorphized per request type
         fn make_backoff(config: &RequestConfig) -> ExponentialBuilder {
@@ -232,9 +228,7 @@ impl HttpClient {
                     }
                 };
                 self.note_heard();
-                let (parts, body) = response.into_parts();
-                let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
-                R::try_from_http_response(response).map_err(HttpError::from)
+                check_error(response)
             }
         };
 

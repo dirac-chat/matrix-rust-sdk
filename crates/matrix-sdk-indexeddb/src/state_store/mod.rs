@@ -249,7 +249,9 @@ fn deserialize_value<T: DeserializeOwned>(
         Some(cipher) => {
             use zeroize::Zeroize;
             let mut plaintext = cipher.decrypt_value_data(event.into_serde()?)?;
-            let ret = serde_json::from_slice(&plaintext);
+            let ret = std::str::from_utf8(&plaintext)
+                .map_err(serde::de::Error::custom)
+                .and_then(serde_json::from_str);
             plaintext.zeroize();
             Ok(ret?)
         }

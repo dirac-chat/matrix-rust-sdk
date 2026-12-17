@@ -18,6 +18,7 @@
 use std::{
     collections::{BTreeMap, btree_map},
     fmt,
+    sync::Arc,
     time::Duration,
 };
 
@@ -236,6 +237,10 @@ impl Client {
         // Well, the same thing as if this condition didn't exist: if the
         // receiver would be created right after `send` is called, it would have
         // missed the update. That's okay.
+        if self.inner.room_updates_arc_sender.receiver_count() > 0 {
+            let _ = self.inner.room_updates_arc_sender.send(Arc::new(rooms.clone()));
+        }
+
         if self.inner.room_updates_sender.receiver_count() > 0 {
             // Ignore errors when there are no receivers.
             let _ = self.inner.room_updates_sender.send(rooms.clone());

@@ -144,6 +144,15 @@ pub struct RoomEventCacheState {
 }
 
 impl RoomEventCacheState {
+    /// Changed for Dirac: whether this room state has no active subscribers,
+    /// no active holds, and no pending ignore-list clear.
+    #[cfg(not(target_family = "wasm"))]
+    pub(in crate::event_cache) fn is_idle(&self) -> bool {
+        self.subscribers_handle.count() == 0
+            && self.holds_handle.count() == 0
+            && !self.stale_until_released
+    }
+
     /// Create a new state, or reload it from storage if it's been enabled.
     ///
     /// Not all events are going to be loaded. Only a portion of them. The

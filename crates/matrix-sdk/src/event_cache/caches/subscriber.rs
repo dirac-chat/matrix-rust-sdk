@@ -24,6 +24,8 @@ use ruma::{OwnedEventId, OwnedRoomId};
 use tokio::sync::{broadcast::Receiver, mpsc};
 use tracing::{trace, warn};
 
+use super::event_focused::EventFocusedCacheKey;
+
 /// A structure that can generate handles for subscribers, and count them. See
 /// [`SubscriberHandle`] to learn more.
 #[derive(Default)]
@@ -236,6 +238,17 @@ pub enum AutoShrinkMessage {
         room_id: OwnedRoomId,
         /// The thread ID (root).
         thread_id: OwnedEventId,
+    },
+
+    /// Changed for Dirac: ask to evict an idle [`EventFocusedCache`] once its
+    /// last handle is dropped.
+    ///
+    /// [`EventFocusedCache`]: super::event_focused::EventFocusedCache
+    EventFocused {
+        /// The room ID of the event-focused cache.
+        room_id: OwnedRoomId,
+        /// The key of the event-focused cache.
+        key: EventFocusedCacheKey,
     },
 }
 

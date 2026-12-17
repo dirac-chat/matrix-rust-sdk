@@ -185,6 +185,13 @@ impl RoomEventCache {
         Ok(self.inner.state.read().await?.holds_handle().count() > 0)
     }
 
+    /// Changed for Dirac: whether no external handle to this cache exists
+    /// outside [`crate::event_cache::Caches`].
+    #[cfg(not(target_family = "wasm"))]
+    pub(in super::super) fn is_unreferenced(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
     /// Changed for Dirac: for a held room, after a change of the ignored
     /// users: the events of `senders` (newly ignored) go, from memory and from
     /// the store, in place; the others stay where they are. The room is

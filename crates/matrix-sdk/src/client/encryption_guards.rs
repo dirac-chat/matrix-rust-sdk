@@ -123,12 +123,12 @@ enum Legacy {
 /// Reads a record; whether it must be written again in this version's form.
 /// One that cannot be read requires encryption: it may have said so.
 fn decode(room_id: &RoomId, value: &[u8]) -> (Protection, bool) {
-    if let Ok(stored) = serde_json::from_slice::<Stored>(value)
+    if let Ok(stored) = matrix_sdk_common::serde_helpers::from_json_slice::<Stored>(value)
         && stored.v == VERSION
     {
         return (stored.protection, false);
     }
-    let protection = match serde_json::from_slice::<Legacy>(value) {
+    let protection = match matrix_sdk_common::serde_helpers::from_json_slice::<Legacy>(value) {
         Ok(Legacy::Expected | Legacy::Unknown) => {
             Protection { required: true, ..Default::default() }
         }
@@ -312,7 +312,7 @@ impl Client {
                 }
             };
             if let Some(value) = legacy {
-                match serde_json::from_slice::<Vec<Value>>(&value) {
+                match matrix_sdk_common::serde_helpers::from_json_slice::<Vec<Value>>(&value) {
                     Ok(items) => {
                         let mut kept = true;
                         for item in items {
@@ -350,7 +350,8 @@ impl Client {
             // A room whose queue cannot be read is left as it is.
             let mut held: Vec<(OwnedRoomId, ruma::OwnedTransactionId)> =
                 match store.get_custom_value(LEGACY_HELD_ROWS_KEY).await? {
-                    Some(value) => serde_json::from_slice(&value).unwrap_or_default(),
+                    Some(value) => matrix_sdk_common::serde_helpers::from_json_slice(&value)
+                        .unwrap_or_default(),
                     None => Vec::new(),
                 };
             match store.load_rooms_with_unsent_requests().await {
@@ -418,7 +419,7 @@ impl Client {
             return Ok(false);
         };
         let held: Vec<(OwnedRoomId, ruma::OwnedTransactionId)> =
-            serde_json::from_slice(&value).unwrap_or_default();
+            matrix_sdk_common::serde_helpers::from_json_slice(&value).unwrap_or_default();
         for (room_id, transaction_id) in &held {
             // One cancelled meanwhile is gone: nothing to release.
             let still_held = store
@@ -545,7 +546,8 @@ impl Client {
 
     async fn pending_writes_in_store(&self) -> Result<BTreeSet<OwnedRoomId>> {
         Ok(match self.state_store().get_custom_value(WRITES_KEY).await? {
-            Some(value) => serde_json::from_slice(&value).unwrap_or_else(|_| {
+            Some(value) => matrix_sdk_common::serde_helpers::from_json_slice(&value)
+                .unwrap_or_else(|_| {
                 warn!("the list of encryption writes on their way cannot be read");
                 BTreeSet::new()
             }),

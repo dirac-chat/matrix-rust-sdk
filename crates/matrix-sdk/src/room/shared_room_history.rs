@@ -510,7 +510,7 @@ pub(crate) async fn maybe_accept_key_bundle(room: &Room, inviter: &UserId) -> Re
         }
     };
 
-    match serde_json::from_slice(&bundle_content) {
+    match matrix_sdk_common::serde_helpers::from_json_slice(&bundle_content) {
         Ok(bundle) => {
             olm_machine
                 .store()

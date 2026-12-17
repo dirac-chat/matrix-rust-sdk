@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2023 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -329,7 +330,10 @@ impl SafeEncodeSerializer {
         if let Some(cipher) = &self.store_cipher {
             cipher.decrypt_value(value).map_err(CryptoStoreError::backend)
         } else {
-            serde_json::from_slice(value).map_err(CryptoStoreError::backend)
+            std::str::from_utf8(value)
+                .map_err(serde::de::Error::custom)
+                .and_then(serde_json::from_str)
+                .map_err(CryptoStoreError::backend)
         }
     }
 
@@ -353,7 +357,9 @@ impl SafeEncodeSerializer {
         });
 
         // Then deserialize the JSON.
-        Ok(serde_json::from_slice(&plaintext)?)
+        Ok(std::str::from_utf8(&plaintext)
+            .map_err(serde::de::Error::custom)
+            .and_then(serde_json::from_str)?)
     }
 }
 

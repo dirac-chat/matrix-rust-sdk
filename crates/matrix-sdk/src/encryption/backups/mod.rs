@@ -280,7 +280,7 @@ fn entry_mark(entry: &download::Entry<'_>) -> u64 {
         forwarded_count: Option<u64>,
         is_verified: Option<bool>,
     }
-    let listed = serde_json::from_slice::<Listed>(entry.data).ok();
+    let listed = matrix_sdk_common::serde_helpers::from_json_slice::<Listed>(entry.data).ok();
     let mut hasher = std::hash::DefaultHasher::new();
     entry.session_id.hash(&mut hasher);
     listed
@@ -1100,9 +1100,11 @@ impl Backups {
         let public_key = decryption_key.megolm_v1_public_key().to_base64();
         let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
         let earlier = match olm_machine.store().get_custom_value(RESTORE_PROGRESS).await {
-            Ok(Some(bytes)) => serde_json::from_slice::<RestoreProgress>(&bytes)
-                .ok()
-                .filter(|earlier| earlier.serves(&restore.version, &public_key, now)),
+            Ok(Some(bytes)) => {
+                matrix_sdk_common::serde_helpers::from_json_slice::<RestoreProgress>(&bytes)
+                    .ok()
+                    .filter(|earlier| earlier.serves(&restore.version, &public_key, now))
+            }
             Ok(None) => None,
             Err(error) => {
                 warn!(?error, "Could not read how far an earlier restore came");
@@ -1208,9 +1210,9 @@ impl Backups {
                 let room_key =
                     OwnedRoomId::try_from(entry.room_id.as_str()).ok().and_then(|room_id| {
                         let key =
-                            serde_json::from_slice::<ruma::api::client::backup::KeyBackupData>(
-                                entry.data,
-                            )
+                            matrix_sdk_common::serde_helpers::from_json_slice::<
+                                ruma::api::client::backup::KeyBackupData,
+                            >(entry.data)
                             .ok()?;
                         let key = decryption_key.decrypt_session_data(key.session_data).ok()?;
                         Some(ExportedRoomKey::from_backed_up_room_key(
@@ -2502,7 +2504,7 @@ impl DeletionMarker {
 
     /// The version a stored pause is about.
     fn version_of(stored: &[u8]) -> String {
-        serde_json::from_slice::<Self>(stored)
+        matrix_sdk_common::serde_helpers::from_json_slice::<Self>(stored)
             .map(|marker| marker.version)
             .unwrap_or_else(|_| String::from_utf8_lossy(stored).into_owned())
     }

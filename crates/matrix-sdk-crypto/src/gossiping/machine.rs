@@ -1060,7 +1060,8 @@ impl GossipMachine {
         else {
             return Ok(Vec::new());
         };
-        let mut kept: Vec<(GossipRequest, u64)> = serde_json::from_slice(&value)?;
+        let mut kept: Vec<(GossipRequest, u64)> =
+            matrix_sdk_common::serde_helpers::from_json_slice(&value)?;
         let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().get());
         let kept_for = SUPERSEDED_KEPT.as_millis() as u64;
         kept.retain(|(_, at)| now.saturating_sub(*at) < kept_for);

@@ -227,8 +227,8 @@ impl<'a> Entries<'a> {
             return Err(Malformed(self.at));
         }
         self.skip_string()?;
-        let key =
-            serde_json::from_slice(&self.body[start..self.at]).map_err(|_| Malformed(start))?;
+        let key = matrix_sdk_common::serde_helpers::from_json_slice(&self.body[start..self.at])
+            .map_err(|_| Malformed(start))?;
         self.expect(b':')?;
         self.space();
         Ok(Some(key))

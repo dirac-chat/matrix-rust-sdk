@@ -133,6 +133,11 @@ pub struct ThreadEventCacheState {
 }
 
 impl ThreadEventCacheState {
+    /// Changed for Dirac: whether this thread state has no active subscribers
+    /// and no active holds.
+    pub(in crate::event_cache) fn is_idle(&self) -> bool {
+        self.subscribers_handle.count() == 0 && self.holds_handle.count() == 0
+    }
     /// Create a new state, or reload it from storage if it's been enabled.
     ///
     /// Not all events are going to be loaded. Only a portion of them. The

@@ -58,6 +58,7 @@ use ruma::{
 use tokio::sync::{
     RwLock,
     broadcast::{Receiver, Sender},
+    mpsc,
 };
 use tracing::{instrument, trace};
 
@@ -75,6 +76,7 @@ use super::{
     },
     TimelineVectorDiffs,
     event_linked_chunk::EventLinkedChunk,
+    subscriber::AutoShrinkMessage,
 };
 use crate::{
     Room,
@@ -576,6 +578,17 @@ type Published = Arc<RwLock<HashMap<EventFocusedCacheKey, EventFocusedCache>>>;
 pub(super) struct FocusLoads(Mutex<HashMap<EventFocusedCacheKey, (usize, WeakShared<Request>)>>);
 
 impl FocusLoads {
+    /// Changed for Dirac: whether any focus load is currently in flight.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn has_active(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .values()
+            .any(|(_, weak)| weak.upgrade().is_some_and(|load| load.peek().is_none()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn get(
         &self,
         key: EventFocusedCacheKey,
@@ -583,6 +596,7 @@ impl FocusLoads {
         room: WeakRoom,
         state: StateLock,
         sender: LinkedChunkUpdateSender,
+        auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
         published: Published,
     ) -> FocusLoad {
         let mut loads = self.0.lock().unwrap();
@@ -602,7 +616,7 @@ impl FocusLoads {
             let existing = published.read().await.get(&key).cloned();
             generation.check(started)?;
             if let Some(cache) = &existing {
-                let current = cache.inner.read().await?;
+                let current = cache.inner.state.read().await?;
                 generation.check(started)?;
                 if current.loaded_at == started {
                     return Ok(cache.clone());
@@ -619,7 +633,7 @@ impl FocusLoads {
             // all fallible work, with no suspension between state and handle.
             let mut caches = published.write().await;
             if let Some(cache) = existing {
-                let mut current = cache.inner.write().await?;
+                let mut current = cache.inner.state.write().await?;
                 generation.check(started)?;
                 reconcile(&current.store, &room, &mut context.events).await?;
                 current.take_in_context(context, tokens);
@@ -653,7 +667,14 @@ impl FocusLoads {
                     Ok(current)
                 })
                 .await?;
-            let cache = EventFocusedCache { room_id, inner: Arc::new(inner) };
+            let cache = EventFocusedCache {
+                inner: Arc::new(EventFocusedCacheInner {
+                    room_id,
+                    key: key.clone(),
+                    state: inner,
+                    auto_shrink_sender,
+                }),
+            };
             caches.insert(key, cache.clone());
             Ok(cache)
         });
@@ -702,6 +723,13 @@ async fn reconcile(
     Ok(())
 }
 
+struct EventFocusedCacheInner {
+    room_id: OwnedRoomId,
+    key: EventFocusedCacheKey,
+    state: CacheStateLock<EventFocusedStateSelector>,
+    auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+}
+
 /// A cache for an event-focused timeline.
 ///
 /// This represents a timeline centred around a specific event (e.g., from a
@@ -719,14 +747,33 @@ async fn reconcile(
 /// This is a shallow data structure, and can be cloned cheaply.
 #[derive(Clone)]
 pub struct EventFocusedCache {
-    room_id: OwnedRoomId,
-    inner: Arc<CacheStateLock<EventFocusedStateSelector>>,
+    inner: Arc<EventFocusedCacheInner>,
+}
+
+impl Drop for EventFocusedCache {
+    fn drop(&mut self) {
+        // Changed for Dirac: when the last external handle drops, only the
+        // cache map's own entry remains (strong_count == 2 -> 1); ask the
+        // auto-shrink task to evict it if it has no remaining receivers.
+        if Arc::strong_count(&self.inner) == 2 {
+            let _ = self.inner.auto_shrink_sender.try_send(AutoShrinkMessage::EventFocused {
+                room_id: self.inner.room_id.clone(),
+                key: self.inner.key.clone(),
+            });
+        }
+    }
 }
 
 impl EventFocusedCache {
+    /// Changed for Dirac: whether no external handle to this cache exists
+    /// outside the room's `event_focused` map.
+    pub(in super::super) fn is_unreferenced(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
     /// Get the room ID of this cache.
     pub fn room_id(&self) -> &RoomId {
-        &self.room_id
+        &self.inner.room_id
     }
 
     /// Read all current events.
@@ -734,14 +781,14 @@ impl EventFocusedCache {
     /// Use [`EventFocusedCache::subscribe`] to get all current events, plus a
     /// subscriber.
     pub async fn events(&self) -> Result<Vec<Event>> {
-        let state = self.inner.read().await?;
+        let state = self.inner.state.read().await?;
 
         Ok(state.chunk.events().map(|(_position, item)| item.clone()).collect())
     }
 
     /// Subscribe to updates from this event-focused timeline.
     pub async fn subscribe(&self) -> Result<(Vec<Event>, Receiver<TimelineVectorDiffs>)> {
-        let state = self.inner.read().await?;
+        let state = self.inner.state.read().await?;
         let events = state.chunk.events().map(|(_position, item)| item.clone()).collect();
         let recv = state.update_sender.subscribe();
         Ok((events, recv))
@@ -750,19 +797,19 @@ impl EventFocusedCache {
     /// Check if we've hit the start of the timeline (no more backward
     /// pagination possible).
     pub async fn hit_timeline_start(&self) -> Result<bool> {
-        Ok(self.inner.read().await?.first_chunk_as_gap().is_none())
+        Ok(self.inner.state.read().await?.first_chunk_as_gap().is_none())
     }
 
     /// Check if we've hit the end of the timeline (no more forward pagination
     /// possible).
     pub async fn hit_timeline_end(&self) -> Result<bool> {
-        Ok(self.inner.read().await?.last_chunk_as_gap().is_none())
+        Ok(self.inner.state.read().await?.last_chunk_as_gap().is_none())
     }
 
     /// Changed for Dirac: what a pagination needs to ask the homeserver,
     /// read under the lock, which the request itself never holds.
     async fn pagination_request(&self, backwards: bool) -> Result<Option<PageRequest>> {
-        let state = self.inner.read().await?;
+        let state = self.inner.state.read().await?;
         let room = state.room.get().ok_or(EventCacheError::ClientDropped)?;
         let gap = if backwards { state.first_chunk_as_gap() } else { state.last_chunk_as_gap() };
         Ok(gap.map(|(gap_id, gap)| PageRequest {
@@ -777,7 +824,7 @@ impl EventFocusedCache {
 
     /// Paginate backwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
-    #[instrument(skip(self), fields(room_id = %self.room_id))]
+    #[instrument(skip(self), fields(room_id = %self.room_id()))]
     pub async fn paginate_backwards(&self, num_events: u16) -> Result<PaginationResult> {
         let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
             self.pagination_request(true).await?
@@ -804,7 +851,7 @@ impl EventFocusedCache {
             }
         };
 
-        let mut state = self.inner.write().await?;
+        let mut state = self.inner.state.write().await?;
         generation.check(started)?;
         reconcile(&state.store, &state.room, &mut fetched.0).await?;
         Ok(state.take_in_backwards(gap_id, &token, fetched))
@@ -812,7 +859,7 @@ impl EventFocusedCache {
 
     /// Paginate forwards in this event-focused timeline, be it room or thread
     /// pagination depending on the mode.
-    #[instrument(skip(self), fields(room_id = %self.room_id))]
+    #[instrument(skip(self), fields(room_id = %self.room_id()))]
     pub async fn paginate_forwards(&self, num_events: u16) -> Result<PaginationResult> {
         let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
             self.pagination_request(false).await?
@@ -838,7 +885,7 @@ impl EventFocusedCache {
             }
         };
 
-        let mut state = self.inner.write().await?;
+        let mut state = self.inner.state.write().await?;
         generation.check(started)?;
         reconcile(&state.store, &state.room, &mut fetched.0).await?;
         Ok(state.take_in_forwards(gap_id, &token, fetched))
@@ -846,7 +893,7 @@ impl EventFocusedCache {
 
     /// Get the thread root event ID if this linked chunk is in thread mode.
     pub async fn thread_root(&self) -> Result<Option<OwnedEventId>> {
-        Ok(match &self.inner.read().await?.pagination_mode {
+        Ok(match &self.inner.state.read().await?.pagination_mode {
             EventFocusedPaginationMode::Thread { thread_root } => Some(thread_root.clone()),
             _ => None,
         })
@@ -858,7 +905,7 @@ impl EventFocusedCache {
         redactions: &[(OwnedEventId, &Event)],
         rules: &RedactionRules,
     ) -> Result<()> {
-        let mut state = self.inner.write().await?;
+        let mut state = self.inner.state.write().await?;
         let mut changed = false;
         for (target, redaction) in redactions {
             let Some((position, mut event)) = state.chunk.find_event(target) else {
@@ -895,7 +942,7 @@ impl EventFocusedCache {
         if senders.is_empty() {
             return Ok(());
         }
-        let mut state = self.inner.write().await?;
+        let mut state = self.inner.state.write().await?;
         let gone: Vec<_> = state
             .chunk
             .events()
@@ -921,7 +968,7 @@ impl EventFocusedCache {
     ) -> Result<Vec<OwnedEventId>> {
         use matrix_sdk_base::deserialized_responses::TimelineEventKind;
 
-        let mut state = self.inner.write().await?;
+        let mut state = self.inner.state.write().await?;
 
         let current =
             state.chunk.current_resolutions(&state.store, self.room_id(), resolved_events).await?;
@@ -951,7 +998,7 @@ impl EventFocusedCache {
     pub(in super::super) async fn admit_late_verification(&self, id: &EventId) -> Result<()> {
         use matrix_sdk_base::deserialized_responses::TimelineEventKind;
 
-        let state = self.inner.read().await?;
+        let state = self.inner.state.read().await?;
         let Some((_, event)) = state.chunk.find_event(id) else { return Ok(()) };
         let TimelineEventKind::Decrypted(decrypted) = &event.kind else { return Ok(()) };
         if !is_redacted(&event)

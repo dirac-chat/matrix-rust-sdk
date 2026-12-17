@@ -14,9 +14,9 @@
 // limitations under the License.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     ops::Not,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use aggregator::EphemeralEvents;
@@ -30,8 +30,8 @@ use matrix_sdk_base::{
 };
 use matrix_sdk_common::serde_helpers::{extract_redaction_target, extract_thread_root};
 use ruma::{
-    OwnedEventId, RoomId, events::AnySyncTimelineEvent, room_version_rules::RoomVersionRules,
-    serde::Raw,
+    EventId, OwnedEventId, RoomId, events::AnySyncTimelineEvent,
+    room_version_rules::RoomVersionRules, serde::Raw,
 };
 use tokio::sync::{
     OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast::Sender, mpsc,
@@ -58,6 +58,11 @@ pub mod room;
 pub mod subscriber;
 pub mod thread;
 
+/// Changed for Dirac: maximum number of idle, unsubscribed, unheld thread
+/// caches retained in memory per room. Persisted thread chunks remain in the
+/// store and reload cleanly on demand.
+const MAX_IDLE_THREADS_PER_ROOM: usize = 4;
+
 /// A type to hold all the caches for a given room.
 #[derive(Debug)]
 pub(super) struct Caches {
@@ -71,6 +76,10 @@ pub(super) struct Caches {
     /// [`ThreadEventCache`]: thread::ThreadEventCache
     // An `Arc` is used to get an owned lock.
     pub threads: Arc<RwLock<HashMap<OwnedEventId, thread::ThreadEventCache>>>,
+
+    /// Changed for Dirac: LRU access order of threads in [`Self::threads`]
+    /// (front = least recently used, back = most recently used).
+    thread_lru: Mutex<VecDeque<OwnedEventId>>,
 
     /// The one and only [`PinnedEventsCache`].
     ///
@@ -185,6 +194,7 @@ impl Caches {
         Ok(Self {
             room: room_event_cache,
             threads: Arc::new(RwLock::new(HashMap::new())),
+            thread_lru: Mutex::new(VecDeque::new()),
             pinned_events: OnceCell::new(),
             focused_loads: Default::default(),
             event_focused: Arc::new(RwLock::new(HashMap::new())),
@@ -226,7 +236,10 @@ impl Caches {
                 |threads| threads.get(&thread_id),
             ) {
                 // Thread exists.
-                Ok(locked_cache) => locked_cache,
+                Ok(locked_cache) => {
+                    self.touch_thread(&thread_id);
+                    locked_cache
+                }
                 // Thread does not exist, let's create it.
                 Err(mut threads) => {
                     let room = &self.room;
@@ -255,6 +268,10 @@ impl Caches {
                     }
 
                     threads.insert(thread_id.clone(), cache);
+                    self.touch_thread(&thread_id);
+                    if threads.len() > MAX_IDLE_THREADS_PER_ROOM {
+                        self.evict_idle_threads_locked(&mut threads, Some(&thread_id)).await;
+                    }
 
                     OwnedRwLockWriteGuard::downgrade_map(threads, |threads| {
                         threads.get(&thread_id).unwrap()
@@ -289,6 +306,7 @@ impl Caches {
         thread_mode: event_focused::EventFocusThreadMode,
         num_context_events: u16,
     ) -> Result<event_focused::FocusLoad> {
+        self.evict_idle_event_focused(None).await;
         let key = event_focused::EventFocusedCacheKey {
             focused_event_id,
             thread_mode,
@@ -298,8 +316,146 @@ impl Caches {
         let generation = self.room.state().read().await?.focus_generation.clone();
         let state = self.internals.state.clone();
         let sender = self.internals.linked_chunk_update_sender.clone();
+        let auto_shrink_sender = self.internals.auto_shrink_sender.clone();
         let published = self.event_focused.clone();
-        Ok(self.focused_loads.get(key, generation, room, state, sender, published))
+        Ok(self.focused_loads.get(
+            key,
+            generation,
+            room,
+            state,
+            sender,
+            auto_shrink_sender,
+            published,
+        ))
+    }
+
+    /// Changed for Dirac: record `thread_id` as most recently used.
+    fn touch_thread(&self, thread_id: &EventId) {
+        let mut lru = self.thread_lru.lock().unwrap();
+        if lru.back().is_some_and(|id| id == thread_id) {
+            return;
+        }
+        lru.retain(|id| id != thread_id);
+        lru.push_back(thread_id.to_owned());
+    }
+
+    /// Changed for Dirac: evict idle, unsubscribed, unheld threads beyond
+    /// [`MAX_IDLE_THREADS_PER_ROOM`].
+    pub(super) async fn evict_idle_threads(&self) {
+        let mut threads = self.threads.write().await;
+        if threads.len() > MAX_IDLE_THREADS_PER_ROOM {
+            self.evict_idle_threads_locked(&mut threads, None).await;
+        }
+    }
+
+    async fn evict_idle_threads_locked(
+        &self,
+        threads: &mut HashMap<OwnedEventId, thread::ThreadEventCache>,
+        keep_thread_id: Option<&EventId>,
+    ) {
+        let candidates: Vec<OwnedEventId> = {
+            let lru = self.thread_lru.lock().unwrap();
+            let mut ordered: Vec<OwnedEventId> = lru
+                .iter()
+                .filter(|id| {
+                    keep_thread_id.is_none_or(|keep| id.as_str() != keep.as_str())
+                        && threads.get(*id).is_some_and(thread::ThreadEventCache::is_unreferenced)
+                })
+                .cloned()
+                .collect();
+            for (id, cache) in threads.iter() {
+                if keep_thread_id.is_none_or(|keep| id.as_str() != keep.as_str())
+                    && cache.is_unreferenced()
+                    && !ordered.contains(id)
+                {
+                    ordered.push(id.clone());
+                }
+            }
+            ordered
+        };
+        let keep = if keep_thread_id.is_some() {
+            MAX_IDLE_THREADS_PER_ROOM.saturating_sub(1)
+        } else {
+            MAX_IDLE_THREADS_PER_ROOM
+        };
+        if candidates.len() <= keep {
+            return;
+        }
+        let evicted = self
+            .internals
+            .state
+            .remove_idle_threads(self.room.room_id(), &candidates, keep)
+            .await;
+        if !evicted.is_empty() {
+            let mut lru = self.thread_lru.lock().unwrap();
+            for id in evicted {
+                threads.remove(&id);
+                lru.retain(|entry| entry != &id);
+            }
+        }
+    }
+
+    /// Changed for Dirac: evict idle [`EventFocusedCache`] entries that have
+    /// neither live external handles nor active update receivers.
+    pub(super) async fn evict_idle_event_focused(
+        &self,
+        target: Option<&event_focused::EventFocusedCacheKey>,
+    ) {
+        let mut published = self.event_focused.write().await;
+        if let Some(key) = target {
+            if published.get(key).is_some_and(event_focused::EventFocusedCache::is_unreferenced)
+                && self
+                    .internals
+                    .state
+                    .remove_idle_event_focused(self.room.room_id(), key)
+                    .await
+            {
+                published.remove(key);
+            }
+            return;
+        }
+        if published.is_empty() {
+            return;
+        }
+        let candidates: Vec<_> = published
+            .iter()
+            .filter_map(|(k, v)| v.is_unreferenced().then(|| k.clone()))
+            .collect();
+        for key in candidates {
+            if self
+                .internals
+                .state
+                .remove_idle_event_focused(self.room.room_id(), &key)
+                .await
+            {
+                published.remove(&key);
+            }
+        }
+    }
+
+    /// Changed for Dirac: quick handle-level check before taking the state
+    /// write lock to evict a cold room from memory.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn is_eviction_candidate(&self) -> bool {
+        if !self.room.is_unreferenced()
+            || self.room.update_sender().room_receiver_count() > 0
+            || self.focused_loads.has_active()
+        {
+            return false;
+        }
+        if self.pinned_events.get().is_some_and(|pinned| !pinned.is_unreferenced()) {
+            return false;
+        }
+        let Ok(threads) = self.threads.try_read() else {
+            return false;
+        };
+        if !threads.values().all(thread::ThreadEventCache::is_unreferenced) {
+            return false;
+        }
+        let Ok(focused) = self.event_focused.try_read() else {
+            return false;
+        };
+        focused.values().all(event_focused::EventFocusedCache::is_unreferenced)
     }
 
     /// Update all the event caches with a [`JoinedRoomUpdate`].
@@ -328,6 +484,7 @@ impl Caches {
             avatar_changes,
         } = updates;
 
+        self.evict_idle_event_focused(None).await;
         self.apply_redactions_to_focused_events(&original_timeline.events).await?;
         let mut deleted_replies = self.replies_deleted_by(&original_timeline.events).await?;
 
@@ -470,6 +627,7 @@ impl Caches {
             ambiguity_changes,
         } = updates;
 
+        self.evict_idle_event_focused(None).await;
         self.apply_redactions_to_focused_events(&original_timeline.events).await?;
 
         let threads_with_gap;

@@ -728,7 +728,8 @@ impl Recovery {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(crate::Error::NoOlmMachine)?;
         let value = olm.store().get_custom_value(KEY_CHANGE).await.map_err(crate::Error::from)?;
-        Ok(value.and_then(|value| serde_json::from_slice(&value).ok()))
+        Ok(value
+            .and_then(|value| matrix_sdk_common::serde_helpers::from_json_slice(&value).ok()))
     }
 
     async fn save_key_change(&self, change: Option<&KeyChange>) -> Result<()> {

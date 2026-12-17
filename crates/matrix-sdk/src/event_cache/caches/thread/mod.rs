@@ -114,6 +114,12 @@ impl fmt::Debug for ThreadEventCache {
 }
 
 impl ThreadEventCache {
+    /// Changed for Dirac: whether no external handle to this cache exists
+    /// outside [`crate::event_cache::Caches::threads`].
+    pub(in super::super) fn is_unreferenced(&self) -> bool {
+        Arc::strong_count(&self.inner) == 1
+    }
+
     /// Create a new empty thread event cache.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn new(

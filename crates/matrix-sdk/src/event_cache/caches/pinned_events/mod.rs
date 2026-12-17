@@ -589,6 +589,13 @@ struct PinnedEventsCacheInner {
 }
 
 impl PinnedEventsCache {
+    /// Changed for Dirac: whether no external handle to this cache exists
+    /// outside [`crate::event_cache::Caches::pinned_events`].
+    #[cfg(not(target_family = "wasm"))]
+    pub(in super::super) fn is_unreferenced(&self) -> bool {
+        Arc::strong_count(&self._task) == 1
+    }
+
     /// Creates a new [`PinnedEventsCache`] for the given room.
     pub(in super::super) async fn new(
         weak_room: &WeakRoom,

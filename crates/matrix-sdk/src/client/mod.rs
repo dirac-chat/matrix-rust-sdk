@@ -529,6 +529,10 @@ pub(crate) struct ClientInner {
     /// sync response.
     pub(crate) room_updates_sender: broadcast::Sender<RoomUpdates>,
 
+    /// Changed for Dirac: shared `Arc<RoomUpdates>` broadcast so multiple
+    /// observers share one allocation per sync instead of deep-cloning.
+    pub(crate) room_updates_arc_sender: broadcast::Sender<Arc<RoomUpdates>>,
+
     /// Changed for Dirac: how far the sync responses have been taken in; see
     /// [`SyncApplied`].
     pub(crate) sync_applied: watch::Sender<SyncApplied>,
@@ -707,6 +711,7 @@ impl ClientInner {
             // A single `RoomUpdates` is sent once per sync, so we assume that
             // 32 is sufficient ballast for all observers to catch up.
             room_updates_sender: broadcast::Sender::new(32),
+            room_updates_arc_sender: broadcast::Sender::new(32),
             sync_applied: watch::Sender::new(SyncApplied::default()),
             unrecovered_syncs: Default::default(),
             recovering_syncs: Mutex::new(()),
@@ -1733,6 +1738,13 @@ impl Client {
     /// a sync response.
     pub fn subscribe_to_all_room_updates(&self) -> broadcast::Receiver<RoomUpdates> {
         self.inner.room_updates_sender.subscribe()
+    }
+
+    /// Changed for Dirac: subscribe to all updates to all rooms, shared behind
+    /// an [`Arc`] so multiple observers do not deep-clone [`RoomUpdates`] on
+    /// every sync.
+    pub fn subscribe_to_all_room_updates_shared(&self) -> broadcast::Receiver<Arc<RoomUpdates>> {
+        self.inner.room_updates_arc_sender.subscribe()
     }
 
     /// Changed for Dirac: how far the sync responses have been taken in. A

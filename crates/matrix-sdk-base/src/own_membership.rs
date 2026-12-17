@@ -311,7 +311,11 @@ impl OwnMemberships {
     /// [`Self::drop_old_tombstones`]: a forget cut short is finished however
     /// long ago it was.
     pub(crate) fn load_tombstones(&mut self, blob: &[u8]) {
-        let Ok(saved) = serde_json::from_slice::<BTreeMap<OwnedRoomId, Tombstone>>(blob) else {
+        let Ok(saved) =
+            matrix_sdk_common::serde_helpers::from_json_slice::<BTreeMap<OwnedRoomId, Tombstone>>(
+                blob,
+            )
+        else {
             return;
         };
         for (room_id, tombstone) in saved {

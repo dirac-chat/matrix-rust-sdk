@@ -76,7 +76,9 @@ pub(super) async fn load(room: &WeakRoom) -> Result<RoomGap> {
     let Some(room) = room.get() else { return Ok(RoomGap::default()) };
     let client: Client = room.client();
     let value = client.state_store().get_custom_value(&key(&room)).await.map_err(store_error)?;
-    Ok(value.and_then(|value| serde_json::from_slice(&value).ok()).unwrap_or_default())
+    Ok(value
+        .and_then(|value| matrix_sdk_common::serde_helpers::from_json_slice(&value).ok())
+        .unwrap_or_default())
 }
 
 async fn save(room: &WeakRoom, gap: &RoomGap) -> Result<()> {

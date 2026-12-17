@@ -416,7 +416,7 @@ fn now(db: &CryptoStoreWrapper) -> u64 {
 /// versions are moved in, once: their entries need verification before use.
 async fn load(db: &CryptoStoreWrapper) -> Result<Archive, CryptoStoreError> {
     let mut archive: Archive = match db.get_custom_value(ARCHIVE).await? {
-        Some(value) => serde_json::from_slice(&value)?,
+        Some(value) => matrix_sdk_common::serde_helpers::from_json_slice(&value)?,
         None => Archive::default(),
     };
 
@@ -426,15 +426,15 @@ async fn load(db: &CryptoStoreWrapper) -> Result<Archive, CryptoStoreError> {
     }
     let mut earlier: Vec<PickledCrossSigningIdentity> = Vec::new();
     if let Some(value) = db.get_custom_value(EARLIER_KEPT_IDENTITIES).await? {
-        let kept: Vec<Earlier> = serde_json::from_slice(&value)?;
+        let kept: Vec<Earlier> = matrix_sdk_common::serde_helpers::from_json_slice(&value)?;
         earlier.extend(kept.into_iter().map(|entry| entry.identity));
     }
     if let Some(value) = db.get_custom_value(EARLIER_PENDING_RESETS).await? {
-        let pending: Vec<Earlier> = serde_json::from_slice(&value)?;
+        let pending: Vec<Earlier> = matrix_sdk_common::serde_helpers::from_json_slice(&value)?;
         earlier.extend(pending.into_iter().map(|entry| entry.identity));
     }
     if let Some(value) = db.get_custom_value(EARLIER_PENDING_RESET).await? {
-        earlier.push(serde_json::from_slice(&value)?);
+        earlier.push(matrix_sdk_common::serde_helpers::from_json_slice(&value)?);
     }
     if !earlier.is_empty() {
         info!(count = earlier.len(), "Moving the kept identities of an earlier version in");

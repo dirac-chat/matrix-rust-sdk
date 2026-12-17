@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2021 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -246,7 +247,7 @@ impl BackupDecryptionKey {
         let pk = self.get_pk_decryption();
 
         let mut decrypted = pk.decrypt(&message)?;
-        let result = serde_json::from_slice(&decrypted);
+        let result = matrix_sdk_common::serde_helpers::from_json_slice(&decrypted);
 
         decrypted.zeroize();
 
