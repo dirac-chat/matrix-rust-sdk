@@ -306,6 +306,16 @@ impl EventTimelineItem {
         as_variant!(&self.kind, EventTimelineItemKind::Local(local) => &local.transaction_id)
     }
 
+    /// Changed for Dirac: the transaction ID this device sent the event
+    /// with: a local echo's, or that of the remote event it became, when
+    /// known.
+    pub fn sent_transaction_id(&self) -> Option<&TransactionId> {
+        match &self.kind {
+            EventTimelineItemKind::Local(local) => Some(&local.transaction_id),
+            EventTimelineItemKind::Remote(remote) => remote.transaction_id.as_deref(),
+        }
+    }
+
     /// Get the event ID of this item.
     ///
     /// If this returns `Some(_)`, the event was successfully created by the

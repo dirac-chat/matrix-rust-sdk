@@ -729,6 +729,11 @@ impl Client {
     }
 }
 
+/// Changed for Dirac: an edit of an event that was being sent, saved as a
+/// request of its own once the event was sent: its transaction ID, its
+/// content and when it was made.
+type PromotedEdit = (OwnedTransactionId, SerializableEventContent, MilliSecondsSinceUnixEpoch);
+
 pub(super) struct SendQueueData {
     /// Mapping of room to their unique send queue.
     rooms: RwLock<BTreeMap<OwnedRoomId, RoomSendQueue>>,
@@ -1067,8 +1072,36 @@ impl RoomSendQueue {
             // Try to apply dependent requests now; those applying to previously
             // failed attempts (local echoes) would succeed now.
             let mut new_updates = Vec::new();
-            if let Err(err) = queue.apply_dependent_requests(&mut new_updates).await {
+            let mut promoted_edits = Vec::new();
+            if let Err(err) =
+                queue.apply_dependent_requests(&mut new_updates, &mut promoted_edits).await
+            {
                 warn!("errors when applying dependent requests: {err}");
+            }
+
+            // Changed for Dirac: an edit queued while its event was being sent
+            // is now a request of its own; observers learn of it as of any
+            // local echo, so that a timeline shows it on the sent event at
+            // once rather than once the homeserver gives it back.
+            if !promoted_edits.is_empty()
+                && let Some(room) = room.get()
+            {
+                let room_queue = room.send_queue();
+                for (transaction_id, serialized_event, created_at) in promoted_edits {
+                    new_updates.push(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                        transaction_id: transaction_id.clone(),
+                        content: LocalEchoContent::Event {
+                            serialized_event,
+                            send_handle: SendHandle {
+                                room: room_queue.clone(),
+                                transaction_id,
+                                media_handles: vec![],
+                                created_at,
+                            },
+                            send_error: None,
+                        },
+                    }));
+                }
             }
 
             for up in new_updates {
@@ -2504,8 +2537,19 @@ impl QueueStorage {
             return Ok(false);
         }
 
-        if guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
-            == Some(transaction_id)
+        // Changed for Dirac: an event with an edit waiting for it may have
+        // reached the homeserver already (see
+        // `try_apply_single_dependent_request`): a later edit waits behind
+        // that one, as if the event were being sent.
+        let edit_waits =
+            store.load_dependent_queued_requests(&self.room_id).await?.iter().any(|dependent| {
+                dependent.parent_transaction_id == transaction_id
+                    && matches!(dependent.kind, DependentQueuedRequestKind::EditEvent { .. })
+            });
+
+        if edit_waits
+            || guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
+                == Some(transaction_id)
         {
             if !edit_if_being_sent {
                 return Ok(false);
@@ -2998,12 +3042,38 @@ impl QueueStorage {
             })
             .collect();
 
+        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
+
+        // Changed for Dirac: an event with an edit waiting for it to be sent
+        // shows the edit, the newest one, as it did before the client stopped.
+        let mut waiting_edits: HashMap<OwnedTransactionId, (MilliSecondsSinceUnixEpoch, _)> =
+            HashMap::new();
+        for dependent in &dependent_requests {
+            if dependent.parent_key.is_some() {
+                continue;
+            }
+            let DependentQueuedRequestKind::EditEvent { new_content } = &dependent.kind else {
+                continue;
+            };
+            let newer = waiting_edits
+                .get(&dependent.parent_transaction_id)
+                .is_none_or(|(created_at, _)| *created_at <= dependent.created_at);
+            if newer {
+                waiting_edits.insert(
+                    dependent.parent_transaction_id.clone(),
+                    (dependent.created_at, new_content.clone()),
+                );
+            }
+        }
+
         let local_requests = queued_requests.into_iter().filter_map(|queued| {
             Some(LocalEcho {
                 transaction_id: queued.transaction_id.clone(),
                 content: match queued.kind {
                     QueuedRequestKind::Event { content, .. } => LocalEchoContent::Event {
-                        serialized_event: content,
+                        serialized_event: waiting_edits
+                            .remove(&queued.transaction_id)
+                            .map_or(content, |(_, edited)| edited),
                         send_handle: SendHandle {
                             room: room.clone(),
                             transaction_id: queued.transaction_id,
@@ -3037,13 +3107,12 @@ impl QueueStorage {
             })
         });
 
-        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
-
         let reactions_and_medias =
             dependent_requests.into_iter().filter_map(|dep| match dep.kind {
                 DependentQueuedRequestKind::EditEvent { .. }
                 | DependentQueuedRequestKind::RedactEventWithReason { .. } => {
-                    // TODO: reflect local edits/redacts too?
+                    // TODO: reflect local redacts too? (Changed for Dirac: an
+                    // edit is shown in its event's echo, above.)
                     None
                 }
 
@@ -3187,6 +3256,7 @@ impl QueueStorage {
         client: &Client,
         dependent_request: DependentQueuedRequest,
         new_updates: &mut Vec<RoomSendQueueUpdate>,
+        promoted_edits: &mut Vec<PromotedEdit>,
     ) -> Result<bool, RoomSendQueueError> {
         let store = client.state_store();
 
@@ -3272,19 +3342,46 @@ impl QueueStorage {
                         edit_event.event_type().to_string(),
                     );
 
+                    let edit_transaction_id: OwnedTransactionId =
+                        dependent_request.own_transaction_id.into();
                     store
                         .save_send_queue_request(
                             &self.room_id,
-                            dependent_request.own_transaction_id.into(),
+                            edit_transaction_id.clone(),
                             dependent_request.created_at,
-                            serializable.into(),
+                            serializable.clone().into(),
                             Self::HIGH_PRIORITY,
                         )
                         .await
                         .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                    promoted_edits.push((
+                        edit_transaction_id,
+                        serializable,
+                        dependent_request.created_at,
+                    ));
                 } else {
                     // The parent event is still local; update the local echo.
                     let parent_transaction_id = &dependent_request.parent_transaction_id;
+
+                    // Changed for Dirac: only when its last attempt was refused
+                    // (it is wedged). An attempt that failed otherwise, or that
+                    // a stop of the client cut short, may have reached the
+                    // homeserver, which answers a new attempt with the same
+                    // transaction ID with the event as first sent: the edit
+                    // would be lost. It waits for the event to be sent, and is
+                    // then sent as an edit of it.
+                    let refused = store
+                        .load_send_queue_requests(&self.room_id)
+                        .await
+                        .map_err(RoomSendQueueStorageError::StateStoreError)?
+                        .iter()
+                        .any(|request| {
+                            request.transaction_id == *parent_transaction_id
+                                && request.error.is_some()
+                        });
+                    if !refused {
+                        return Ok(false);
+                    }
 
                     let request = QueuedRequestKind::Event {
                         content: new_content,
@@ -3456,6 +3553,7 @@ impl QueueStorage {
     async fn apply_dependent_requests(
         &self,
         new_updates: &mut Vec<RoomSendQueueUpdate>,
+        promoted_edits: &mut Vec<PromotedEdit>,
     ) -> Result<(), RoomSendQueueError> {
         let guard = self.store.lock().await;
 
@@ -3540,7 +3638,10 @@ impl QueueStorage {
                 continue;
             }
 
-            match self.try_apply_single_dependent_request(&client, dependent, new_updates).await {
+            match self
+                .try_apply_single_dependent_request(&client, dependent, new_updates, promoted_edits)
+                .await
+            {
                 Ok(should_remove) => {
                     if should_remove {
                         // The dependent request has been successfully applied,

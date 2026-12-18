@@ -1729,6 +1729,16 @@ impl<'a, 'o> TimelineEventHandler<'a, 'o> {
 /// `old_item` _should_ always be a local timeline item usually, but it can be a
 /// remote timeline item.
 fn transfer_details(new_item: &mut EventTimelineItem, old_item: &EventTimelineItem) {
+    // Changed for Dirac: the remote event keeps the transaction ID it was sent
+    // with, also when it comes from the send queue rather than from a sync
+    // (whose `unsigned` names it).
+    if let EventTimelineItemKind::Remote(remote) = &mut new_item.kind
+        && remote.transaction_id.is_none()
+        && let Some(transaction_id) = old_item.transaction_id()
+    {
+        remote.transaction_id = Some(transaction_id.to_owned());
+    }
+
     let TimelineItemContent::MsgLike(new_msglike) = &mut new_item.content else {
         return;
     };

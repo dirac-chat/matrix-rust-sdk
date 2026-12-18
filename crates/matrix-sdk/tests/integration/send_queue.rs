@@ -196,6 +196,20 @@ macro_rules! assert_update {
         (txn, send_handle, room_message)
     }};
 
+    // Changed for Dirac: an edit saved while its event was being sent is
+    // announced as a new local echo once the event is sent and the edit is
+    // queued for real. Returns the edit's transaction id.
+    (($global_watch:ident, $watch:ident) => promoted edit) => {{
+        assert_let!(
+            Ok(Ok(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
+                content: LocalEchoContent::Event { send_error: None, .. },
+                transaction_id: txn,
+            }))) = timeout(Duration::from_secs(1), $watch.recv()).await
+        );
+        assert_matches!($global_watch.recv().await, Ok(SendQueueUpdate { update: RoomSendQueueUpdate::NewLocalEvent(_), .. }));
+        txn
+    }};
+
     // Check the next stream event is a local echo for a message with the
     // content $body. Returns a tuple of (transaction_id, send_handle).
     (($global_watch:ident, $watch:ident) => local echo { body = $body:expr }) => {{
@@ -1348,6 +1362,9 @@ async fn test_edit() {
     // The queue sends the first event, without the edit.
     assert_update!((global_watch, watch) => sent { txn = txn1, });
 
+    // Changed for Dirac: the edit is announced as a local echo first.
+    assert_update!((global_watch, watch) => promoted edit);
+
     // The queue sends the edit; we can't check the transaction id because it's
     // unknown.
     assert_update!((global_watch, watch) => sent {});
@@ -1489,6 +1506,9 @@ async fn test_edit_with_poll_start() {
 
     // Now the server will process the events in order.
     assert_update!((global_watch, watch) => sent { txn = txn1, });
+
+    // Changed for Dirac: the edit is announced as a local echo first.
+    assert_update!((global_watch, watch) => promoted edit);
 
     // Let a bit of time to process the edit event sent to the server for txn1.
     assert_update!((global_watch, watch) => sent {});
@@ -4925,6 +4945,9 @@ async fn test_update_caption_while_sending_media_event() {
     // Then the event is sent.
     sleep(Duration::from_secs(1)).await;
     assert_update!((global_watch, watch) => sent { txn = upload_txn, });
+
+    // Changed for Dirac: the edit is announced as a local echo first.
+    assert_update!((global_watch, watch) => promoted edit);
 
     // Then the edit event is set, with another transaction id we don't know
     // about.
