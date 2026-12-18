@@ -277,6 +277,10 @@ pub(crate) struct ResetActivity {
     dispatch: Arc<Mutex<()>>,
     /// Held while queued own signatures are sent: one sender at a time.
     signatures: Arc<Mutex<()>>,
+    /// Held while the signatures an identity owes are sent and paid, see
+    /// `Encryption::upload_reset_signatures()`: two answers to our own keys
+    /// that come together send them once.
+    owed: Arc<Mutex<()>>,
     /// False once a pass found no own signatures left to send; set again by
     /// every pass that leaves some, see `Client::flush_own_signatures()`.
     signatures_pending: std::sync::atomic::AtomicBool,
@@ -3115,6 +3119,12 @@ impl Encryption {
         master_key: &str,
         upload_signatures_req: UploadSignaturesRequest,
     ) -> Result<()> {
+        // One sender at a time, and only while they are still owed: another
+        // caller may have read the same debt and paid it meanwhile.
+        let _turn = self.client.inner.e2ee.reset_activity.owed.clone().lock_owned().await;
+        if !olm.owes_reset_signatures(master_key).await? {
+            return Ok(());
+        }
         if !olm.signed_by_served_identity(&upload_signatures_req).await? {
             warn!("Not sending the signatures of a reset whose keys no longer sign for us");
             return Ok(());

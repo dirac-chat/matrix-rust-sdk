@@ -1446,6 +1446,13 @@ impl OlmMachine {
         Ok(None)
     }
 
+    /// Changed for Dirac: whether the identity with the master key
+    /// `master_key`, unpadded base64, still owes this device's signatures,
+    /// see [`OlmMachine::owed_reset_signatures()`].
+    pub async fn owes_reset_signatures(&self, master_key: &str) -> Result<bool, CryptoStoreError> {
+        Ok(kept::owed(&self.inner.store).await?.iter().any(|owed| owed == master_key))
+    }
+
     /// Changed for Dirac: note that the signatures of the identity with the
     /// master key `master_key`, unpadded base64, which
     /// [`OlmMachine::owed_reset_signatures()`] returned, went out, or that

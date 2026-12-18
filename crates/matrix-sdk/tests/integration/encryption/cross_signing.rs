@@ -2242,6 +2242,38 @@ async fn test_another_reset_retires_a_set_aside_identity() {
     assert_eq!(status(&client, &our_key).await, retired);
 }
 
+/// Two answers that serve this device without its lost signature come
+/// together: the signature is sent once. The second answer finds it owed
+/// while the first upload waits for the homeserver, and the upload it would
+/// make was paid by then.
+#[async_test]
+async fn test_a_lost_signature_is_sent_once_for_answers_that_come_together() {
+    const SIGNATURES: &str = "/keys/signatures/upload";
+    let user_id = ruma::user_id!("@alice:example.org");
+    let device_id = ruma::device_id!("ALICEDEVICE");
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, _) = alice_with_identity(&server, dir.path()).await;
+    let before = requests_to(&server, SIGNATURES).await;
+    let slow = MockSwitch::new();
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/.*/keys/signatures/upload"))
+        .and(slow.matcher())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "failures": {} }))
+                .set_delay(Duration::from_millis(500)),
+        )
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    server.lose_device_signatures(user_id, device_id);
+    tokio::join!(ask(&client), ask(&client));
+    assert_eq!(requests_to(&server, SIGNATURES).await, before + 1);
+}
+
 /// The homeserver loses the signature of this device that it served before:
 /// the device, which holds the keys of its identity, sends it again by
 /// itself, and the account's other devices see it as verified again. A
