@@ -3296,10 +3296,20 @@ impl<'a> MockEndpoint<'a, SyncEndpoint> {
         client: &Client,
         func: F,
     ) -> SyncResponse {
-        let _scope = self.ok(func).mount_as_scoped().await;
+        let scope = self.ok(func).mount_as_scoped().await;
 
-        client.sync_once(Default::default()).await.unwrap()
+        let response = client.sync_once(Default::default()).await.unwrap();
+        drop_scoped(scope).await;
+        response
     }
+}
+
+/// Changed for Dirac: drops a scoped mock the way a sync helper must. Dropping
+/// a [`MockGuard`] waits for the mock server's lock in a blocking executor; a
+/// task whose Tokio budget the sync used up meanwhile gets no answer there and
+/// waits forever. The drop is run without that budget.
+async fn drop_scoped(scope: MockGuard) {
+    tokio::task::unconstrained(async move { drop(scope) }).await;
 }
 
 /// A prebuilt mock for reading the encryption state of a room.
@@ -5874,12 +5884,13 @@ impl<'a> MockEndpoint<'a, SlidingSyncEndpoint> {
         on_builder: F,
         response: msc4186::Response,
     ) {
-        let _scope = self.ok(response).mount_as_scoped().await;
+        let scope = self.ok(response).mount_as_scoped().await;
 
         let sliding_sync =
             on_builder(client.sliding_sync("test_id").unwrap()).build().await.unwrap();
 
         let _summary = sliding_sync.sync_once().await.unwrap();
+        drop_scoped(scope).await;
     }
 }
 
