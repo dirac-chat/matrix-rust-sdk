@@ -2557,7 +2557,10 @@ impl Client {
     ///    room's history, a leave or a ban. Continuwuity shows a former member
     ///    the events of that time, and nothing at all of a room whose history
     ///    is `shared`; there the answer is [`ServerMembership::Left`] without
-    ///    an event, which may also be a ban.
+    ///    an event, which may also be a ban. A room whose history visibility
+    ///    this client does not hold (the sync left it out) is asked too, and
+    ///    a history that fails there is no answer rather than a failed
+    ///    question: the room is left all the same.
     ///
     /// Each request is sent once, without the client's retries: a caller that
     /// asks again later decides when, and sees a rate limit as it came. The
@@ -2631,18 +2634,22 @@ impl Client {
         }
 
         // 4. Who removed the account, and why, where the history shows it.
-        let readable_while_member = self.get_room(room_id).is_some_and(|room| {
-            matches!(
-                room.history_visibility(),
-                Some(HistoryVisibility::Joined | HistoryVisibility::Invited)
-            )
-        });
-        if readable_while_member
-            && let Some(said) = self.own_leave_in_history(room_id, &own_user_id).await?
-        {
-            return Ok(said);
-        }
-        Ok(ServerMembership::Left(None))
+        let visibility = self.get_room(room_id).map(|room| room.history_visibility());
+        let said = match visibility {
+            Some(Some(HistoryVisibility::Joined | HistoryVisibility::Invited)) => {
+                self.own_leave_in_history(room_id, &own_user_id).await?
+            }
+            // Not held here: the history may show it, and the room is left
+            // whatever it says.
+            Some(None) => {
+                self.own_leave_in_history(room_id, &own_user_id).await.unwrap_or_else(|error| {
+                    debug!(?room_id, ?error, "Could not read the history of a room left");
+                    None
+                })
+            }
+            _ => None,
+        };
+        Ok(said.unwrap_or(ServerMembership::Left(None)))
     }
 
     /// The account's leave or ban, as the latest of its member events in the
@@ -8598,6 +8605,9 @@ mod own_membership_tests {
         let hall = owned_room_id!("!hall:localhost");
         let history = |visibility: &str| {
             let mut response = own_member_response(&hall, "join");
+            if visibility.is_empty() {
+                return response;
+            }
             let room = response.rooms.get_mut(&hall).unwrap();
             room.required_state.push(
                 Raw::new(&json!({
@@ -8618,7 +8628,10 @@ mod own_membership_tests {
             ("joined", (200, chunk.clone()), "banned $ban", 1),
             ("invited", (200, chunk.clone()), "banned $ban", 1),
             // A room whose history is shared shows a former member nothing.
-            ("shared", (200, chunk), "left ", 0),
+            ("shared", (200, chunk.clone()), "left ", 0),
+            // One whose history visibility is not held here may show it.
+            ("", (200, chunk), "banned $ban", 1),
+            ("", (500, json!({ "errcode": "M_UNKNOWN", "error": "down" })), "left ", 1),
             ("joined", (200, json!({ "chunk": [], "start": "s9" })), "left ", 1),
             ("joined", (403, json!({ "errcode": "M_FORBIDDEN", "error": "no" })), "left ", 1),
             // A history that fails is no answer: the question fails.
