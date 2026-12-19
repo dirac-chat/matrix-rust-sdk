@@ -535,6 +535,22 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             }
 
             gap_chunk_id
+        } else if state.thread_linked_chunk().chunks().any(|chunk| chunk.is_gap())
+            || state
+                .store
+                .load_previous_chunk(
+                    LinkedChunkId::Thread(&state.room_id, &state.thread_id),
+                    state.thread_linked_chunk().first_chunk().identifier(),
+                )
+                .await?
+                .is_some()
+        {
+            // Changed for Dirac: asked from the end of the thread, which held
+            // nothing before its loaded replies then. A gap came meanwhile,
+            // loaded or stored only, with the replies after it: the answer
+            // does not go before them. The pagination starts over from the
+            // gap.
+            return Ok(None);
         } else {
             None
         };

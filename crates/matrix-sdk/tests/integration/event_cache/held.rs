@@ -671,6 +671,85 @@ async fn test_two_gaps_in_a_row_are_one() {
     assert_eq!(&events[events.len() - 4..], ["$0", "$1", "$2", "$3"]);
 }
 
+/// A back-pagination of a room that holds nothing asks from the end of the
+/// room once no sync has brought a token in time (a busy homeserver). A sync
+/// with a gap that comes before the answer brings newer events: the answer
+/// never goes in front of them, and paging back reaches every event in order.
+#[async_test]
+async fn test_a_page_asked_from_the_end_never_goes_after_a_gap_that_came_meanwhile() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room_id = room_id!("!late:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+    let event_cache = client.event_cache().unwrap();
+
+    // The room is known, with nothing in its timeline yet.
+    server.sync_room(&client, JoinedRoomBuilder::new(room_id)).await;
+    let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+    assert!(room_event_cache.events().await.unwrap().is_empty());
+
+    // The gap's pages, the newest first.
+    server
+        .mock_room_messages()
+        .match_from("gap")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![
+                f.text_msg("4").event_id(event_id!("$4")),
+                f.text_msg("3").event_id(event_id!("$3")),
+            ])
+            .end_token("more"))
+        .mount()
+        .await;
+    server
+        .mock_room_messages()
+        .match_from("more")
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("2").event_id(event_id!("$2")),
+            f.text_msg("1").event_id(event_id!("$1")),
+            f.text_msg("0").event_id(event_id!("$0")),
+        ]))
+        .mount()
+        .await;
+    // Asked from the end, when the newest event was the third: the answer
+    // comes late.
+    server
+        .mock_room_messages()
+        .with_delay(Duration::from_millis(1_000))
+        .ok(RoomMessagesResponseTemplate::default().events(vec![
+            f.text_msg("2").event_id(event_id!("$2")),
+            f.text_msg("1").event_id(event_id!("$1")),
+            f.text_msg("0").event_id(event_id!("$0")),
+        ]))
+        // Only for a request from no token.
+        .with_priority(10)
+        .mount()
+        .await;
+
+    // The pagination waits for a token from a sync, in vain, then asks from
+    // the end of the room.
+    let pagination = room_event_cache.pagination();
+    let paging = tokio::spawn(async move { pagination.run_backwards_once(20).await });
+    tokio::time::sleep(Duration::from_millis(3_400)).await;
+
+    // The sync comes meanwhile, after more events than its limit.
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")))
+                .set_timeline_prev_batch("gap".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+    let _ = paging.await.unwrap().unwrap();
+    let _ = room_event_cache.pagination().run_backwards_once(20).await.unwrap();
+
+    assert_eq!(
+        ids(&room_event_cache.events().await.unwrap()),
+        ["$0", "$1", "$2", "$3", "$4", "$5"]
+    );
+}
+
 #[async_test]
 async fn test_a_timeline_from_a_loaded_event_closes_the_gaps_after_it() {
     let server = MatrixMockServer::new().await;

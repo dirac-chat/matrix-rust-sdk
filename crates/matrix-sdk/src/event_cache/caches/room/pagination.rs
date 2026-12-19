@@ -660,6 +660,24 @@ impl PaginatedCache for Arc<RoomEventCacheInner> {
             }
 
             gap_chunk_id
+        } else if state.room_linked_chunk().chunks().any(|chunk| chunk.is_gap())
+            || state
+                .store
+                .load_previous_chunk(
+                    LinkedChunkId::Room(&state.state.room_id),
+                    state.room_linked_chunk().first_chunk().identifier(),
+                )
+                .await?
+                .is_some()
+        {
+            // Changed for Dirac: asked from the end of the room, which held
+            // nothing then (no sync had brought a token in time). A sync with
+            // a gap came meanwhile, loaded or stored only (a room that is not
+            // held keeps its last chunk loaded alone): its events are newer
+            // than the gap, and the answer, older than what the gap stands
+            // for or part of it, does not go before them. The pagination
+            // starts over from the gap.
+            return Ok(None);
         } else {
             None
         };
