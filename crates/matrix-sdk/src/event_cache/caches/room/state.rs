@@ -813,6 +813,37 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         result
     }
 
+    /// Changed for Dirac: loads the chunk stored right before the first
+    /// loaded one when it is a gap; any other chunk stays in the store.
+    /// Nothing is written: the gap is in the store already.
+    async fn load_stored_gap_before_first_chunk(&mut self) -> Result<(), EventCacheError> {
+        let first_chunk = {
+            let first_chunk = self.state.room_linked_chunk.first_chunk();
+            if first_chunk.lazy_previous().is_none() {
+                return Ok(());
+            }
+            first_chunk.identifier()
+        };
+        // Updates not yet stored must not be drained with the ones below.
+        self.propagate_changes().await?;
+        let previous = self
+            .store
+            .load_previous_chunk(LinkedChunkId::Room(&self.state.room_id), first_chunk)
+            .await?;
+        let Some(previous) = previous.filter(|chunk| matches!(chunk.content, ChunkContent::Gap(_)))
+        else {
+            return Ok(());
+        };
+        if let Err(err) = self.state.room_linked_chunk.insert_new_chunk_as_first(previous) {
+            error!("error when inserting the gap stored before the first chunk: {err}");
+            return Ok(());
+        }
+        // Read from the store: nothing to write back. A gap is no event, so
+        // observers are told of nothing.
+        let _ = self.state.room_linked_chunk.store_updates().take();
+        Ok(())
+    }
+
     /// Whether the room is known to hold nothing at all, neither in memory
     /// nor in the store, without asking the store: only for a client that is
     /// the only user of its store, while the in-memory linked chunk is known
@@ -962,6 +993,18 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // existing events, because we are pushing all _new_ `events` at the
         // back.
         self.remove_events(in_memory_duplicated_event_ids, in_store_duplicated_event_ids).await?;
+
+        // Changed for Dirac: with no event loaded, the gap of this sync comes
+        // right after the chunk stored before the first loaded one. A gap
+        // there (one the room list's sync left, say, before an event this
+        // sync brought again) stands for the same missing events and is
+        // loaded, so that it goes as any gap followed by a gap does, also
+        // from the store. Kept in the store, it would come back once the
+        // gaps in front of it are filled, and paging back from it would bring
+        // the newest events again, to put them before the oldest.
+        if has_new_gap && self.state.room_linked_chunk.events().next().is_none() {
+            self.load_stored_gap_before_first_chunk().await?;
+        }
 
         self.state.room_linked_chunk.push_live_events(
             prev_batch_token.map(|prev_token| Gap { token: prev_token }),

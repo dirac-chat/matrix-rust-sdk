@@ -1365,19 +1365,11 @@ async fn test_no_gap_stored_after_deduplicated_backpagination() {
         .mount()
         .await;
 
-    // Run pagination once: it will consume prev-batch2 first, which is the most
-    // recent token, which returns an empty batch, thus indicating the start of
-    // the room; but we still have a chunk in storage, so it appears like it's
-    // not the start _yet_.
-    let pagination = room_event_cache.pagination();
-
-    let outcome = pagination.run_backwards_once(20).await.unwrap();
-    assert!(outcome.reached_start.not());
-    assert!(outcome.events.is_empty());
-    assert!(stream.is_empty());
-
-    // For prev-batch, the back-pagination returns two events we already know,
-    // and a previous batch token.
+    // Changed for Dirac: the gap of the first sync, right before the event the
+    // second brought again, stands for the same missing events as the second
+    // sync's gap, and went with it, also from the store. Paging back from
+    // prev-batch2, which returns an empty batch, reaches the start of the
+    // room: prev-batch is never asked.
     server
         .mock_room_messages()
         .match_from("prev-batch")
@@ -1386,21 +1378,22 @@ async fn test_no_gap_stored_after_deduplicated_backpagination() {
             f.text_msg("world").event_id(event_id!("$2")).into_raw_timeline(),
             f.text_msg("hello").event_id(event_id!("$1")).into_raw_timeline(),
         ]))
-        .mock_once()
+        .expect(0)
         .mount()
         .await;
 
-    // Run pagination a second time: it will consume prev-batch, which is the
-    // least recent token.
+    let pagination = room_event_cache.pagination();
+
     let outcome = pagination.run_backwards_once(20).await.unwrap();
     assert!(outcome.reached_start);
     assert!(outcome.events.is_empty());
     assert!(stream.is_empty());
 
-    // If this back-pagination fails, that's because it's trying to hit network.
-    // In that case, it means we stored the gap with the prev-batch3 token,
-    // while we shouldn't have to, since it is useless; all events were
-    // deduplicated from the previous pagination.
+    // Paging back again asks nothing either.
+    let outcome = pagination.run_backwards_once(20).await.unwrap();
+    assert!(outcome.reached_start);
+    assert!(outcome.events.is_empty());
+    assert!(stream.is_empty());
 
     let (events, stream) = room_event_cache.subscribe().await.unwrap();
     assert_event_matches_msg(&events[0], "hello");

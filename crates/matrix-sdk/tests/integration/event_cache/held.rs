@@ -1207,3 +1207,106 @@ async fn test_a_read_of_what_a_sync_left_out_is_not_tried_again_by_itself() {
     assert!(started.elapsed() < Duration::from_secs(2), "it waited: {:?}", started.elapsed());
     server.server().verify().await;
 }
+
+/// The room list's sync stores a room's newest event alone, with a gap before
+/// it, and the next run loads only that event. The timeline's limited answer
+/// brings it again with the events before it and a gap of its own: the gap
+/// only in the store stands for the same missing events and goes too, so
+/// that once paging back reaches the start of the room it never comes back
+/// to bring the newest events again before the oldest.
+#[async_test]
+async fn test_a_gap_only_in_the_store_before_a_sync_gap_goes_with_it() {
+    let state_store = Arc::new(MemoryStateStore::new());
+    let event_cache_store = MemoryStore::new();
+    let server = MatrixMockServer::new().await;
+    let client_on_the_stores = || {
+        let state_store = state_store.clone();
+        let event_cache_store = event_cache_store.clone();
+        server
+            .client_builder()
+            .on_builder(move |builder| {
+                builder.store_config(
+                    StoreConfig::new(CrossProcessLockConfig::MultiProcess {
+                        holder_name: "one".to_owned(),
+                    })
+                    .state_store(state_store)
+                    .event_cache_store(event_cache_store),
+                )
+            })
+            .build()
+    };
+    let room_id = room_id!("!stored:example.org");
+    let f = EventFactory::new().room(room_id).sender(user_id!("@other:example.org"));
+
+    // A run in which the room list's sync stores the newest event alone.
+    {
+        let client = client_on_the_stores().await;
+        server
+            .sync_room(
+                &client,
+                JoinedRoomBuilder::new(room_id)
+                    .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")))
+                    .set_timeline_prev_batch("list".to_owned())
+                    .set_timeline_limited(),
+            )
+            .await;
+        let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        assert_eq!(ids(&cache.events().await.unwrap()), ["$5"]);
+    }
+
+    // The next run loads only that event, and the room is shown when the
+    // timeline's limited answer comes.
+    let client = client_on_the_stores().await;
+    let (cache, _drop_handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+    let _hold = cache.hold().await.unwrap();
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id)
+                .add_timeline_event(f.text_msg("3").event_id(event_id!("$3")))
+                .add_timeline_event(f.text_msg("4").event_id(event_id!("$4")))
+                .add_timeline_event(f.text_msg("5").event_id(event_id!("$5")))
+                .set_timeline_prev_batch("sub".to_owned())
+                .set_timeline_limited(),
+        )
+        .await;
+
+    server
+        .mock_room_messages()
+        .match_from("sub")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![
+                f.text_msg("2").event_id(event_id!("$2")),
+                f.text_msg("1").event_id(event_id!("$1")),
+                f.text_msg("0").event_id(event_id!("$0")),
+            ])
+            .end_token("start"))
+        .mount()
+        .await;
+    server
+        .mock_room_messages()
+        .match_from("start")
+        .ok(RoomMessagesResponseTemplate::default())
+        .mount()
+        .await;
+    // What paging back from the room list's gap brings: the events right
+    // before the newest, which are loaded already.
+    server
+        .mock_room_messages()
+        .match_from("list")
+        .ok(RoomMessagesResponseTemplate::default()
+            .events(vec![
+                f.text_msg("4").event_id(event_id!("$4")),
+                f.text_msg("3").event_id(event_id!("$3")),
+            ])
+            .end_token("older"))
+        .expect(0)
+        .mount()
+        .await;
+
+    for _ in 0..4 {
+        let _ = cache.pagination().run_backwards_once(20).await.unwrap();
+    }
+    assert_eq!(ids(&cache.events().await.unwrap()), ["$0", "$1", "$2", "$3", "$4", "$5"]);
+    assert_eq!(cache.inner_gaps().await.unwrap(), []);
+}
