@@ -170,7 +170,7 @@ struct Keys {
 /// # anyhow::Ok(()) });
 /// ```
 pub struct MatrixMockServer {
-    server: MockServer,
+    server: ServerApart,
 
     /// Make the sync response builder stateful, to keep in memory the batch
     /// token and avoid the client ignoring subsequent responses after the first
@@ -184,6 +184,35 @@ pub struct MatrixMockServer {
     /// client is doing the request by mapping the token to the user_id
     token_to_user_id_map: Arc<Mutex<BTreeMap<String, OwnedUserId>>>,
     token_counter: AtomicU32,
+}
+
+/// Changed for Dirac: the [`wiremock`] server, let go of on a thread of its
+/// own. When dropped, it checks its expectations by blocking on a future that
+/// reads a tokio lock. In a test's task whose cooperative budget is spent,
+/// that read answers "not yet" and wakes the blocking executor at once, again
+/// and again: the test spins until it is stopped. A thread outside the
+/// runtime has no budget to spend.
+struct ServerApart(Option<MockServer>);
+
+impl std::ops::Deref for ServerApart {
+    type Target = MockServer;
+
+    fn deref(&self) -> &MockServer {
+        self.0.as_ref().expect("the server is held until the mock server is dropped")
+    }
+}
+
+impl Drop for ServerApart {
+    fn drop(&mut self) {
+        if let Some(server) = self.0.take() {
+            // An expectation that failed still fails the test.
+            if let Err(failed) = std::thread::spawn(move || drop(server)).join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(failed);
+            }
+        }
+    }
 }
 
 impl std::ops::Deref for MatrixMockServer {
@@ -200,7 +229,7 @@ impl MatrixMockServer {
         let server = MockServer::start().await;
         let keys: Arc<Mutex<Keys>> = Default::default();
         Self {
-            server,
+            server: ServerApart(Some(server)),
             sync_response_builder: Default::default(),
             keys,
             token_to_user_id_map: Default::default(),
@@ -212,7 +241,7 @@ impl MatrixMockServer {
     pub fn from_server(server: MockServer) -> Self {
         let keys: Arc<Mutex<Keys>> = Default::default();
         Self {
-            server,
+            server: ServerApart(Some(server)),
             sync_response_builder: Default::default(),
             keys,
             token_to_user_id_map: Default::default(),

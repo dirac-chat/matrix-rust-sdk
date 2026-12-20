@@ -2241,3 +2241,32 @@ async fn test_sync_processing_of_custom_stripped_join_rule() {
         .await
         .expect("We should be able to process the sync despite there being a custom join rule");
 }
+
+/// Changed for Dirac: a mock server dropped by a task whose cooperative
+/// budget is spent lets go of it. Its check of the expectations blocked on a
+/// tokio lock, which answered "not yet" for as long as the task did not yield,
+/// and the task could not yield while it blocked: the test spun until it was
+/// stopped.
+#[test]
+fn test_a_mock_server_dropped_with_the_budget_spent_lets_go() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let server = MatrixMockServer::new().await;
+            // Spent without yielding: each answer of a ready channel takes
+            // one unit of the budget.
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            while tokio::task::coop::has_budget_remaining() {
+                sender.send(()).unwrap();
+                assert!(receiver.recv().now_or_never().is_some());
+            }
+            drop(server);
+        });
+        let _ = done.send(());
+    });
+    assert!(
+        finished.recv_timeout(Duration::from_secs(30)).is_ok(),
+        "the mock server was not let go of"
+    );
+}
