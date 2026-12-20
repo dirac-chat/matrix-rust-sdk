@@ -63,9 +63,29 @@ async fn setup_mocking_sliding_sync_server(
         .await
 }
 
+/// Changed for Dirac: a mock server of the test's own, outside wiremock's
+/// pool, for a test that counts every request its server received: a pooled
+/// one can still get requests from the client of a test that ran on it
+/// before, as long as that client's tasks run on.
+async fn own_server() -> MatrixMockServer {
+    MatrixMockServer::from_server(MockServer::builder().start().await)
+}
+
+/// Changed for Dirac: waits until both connections reached the server once
+/// (a set 150 ms was too short under load), for up to 30 seconds.
+async fn both_syncs_reached(encryption_pos: &Mutex<i32>, room_pos: &Mutex<i32>) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while *encryption_pos.lock().unwrap() < 1 || *room_pos.lock().unwrap() < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both sync connections reached the server");
+}
+
 #[async_test]
 async fn test_sync_service_state() -> anyhow::Result<()> {
-    let server = MatrixMockServer::new().await;
+    let server = own_server().await;
     let client = server.client_builder().build().await;
 
     let encryption_pos = Arc::new(Mutex::new(0));
@@ -226,34 +246,36 @@ async fn test_sync_service_state() -> anyhow::Result<()> {
 
 #[async_test]
 async fn test_sync_service_client_sync_presence_is_used_by_both_syncs() -> anyhow::Result<()> {
-    let server = MatrixMockServer::new().await;
+    let server = own_server().await;
     let client = server.client_builder().build().await;
 
     let encryption_pos = Arc::new(Mutex::new(0));
     let room_pos = Arc::new(Mutex::new(0));
-    let _guard = setup_mocking_sliding_sync_server(&server, encryption_pos, room_pos).await;
+    let _guard =
+        setup_mocking_sliding_sync_server(&server, encryption_pos.clone(), room_pos.clone()).await;
 
     let sync_service = SyncService::builder(client).build().await.unwrap();
     sync_service.start().await;
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    both_syncs_reached(&encryption_pos, &room_pos).await;
 
     sync_service.stop().await;
 
     assert_sliding_sync_presence_for_conn_ids(&server, None, &["encryption", "room-list"]).await;
 
-    let server = MatrixMockServer::new().await;
+    let server = own_server().await;
     let client = server.client_builder().build().await;
     client.set_presence(PresenceState::Offline, None, false).await?;
 
     let encryption_pos = Arc::new(Mutex::new(0));
     let room_pos = Arc::new(Mutex::new(0));
-    let _guard = setup_mocking_sliding_sync_server(&server, encryption_pos, room_pos).await;
+    let _guard =
+        setup_mocking_sliding_sync_server(&server, encryption_pos.clone(), room_pos.clone()).await;
 
     let sync_service = SyncService::builder(client).build().await.unwrap();
     sync_service.start().await;
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    both_syncs_reached(&encryption_pos, &room_pos).await;
 
     sync_service.stop().await;
 

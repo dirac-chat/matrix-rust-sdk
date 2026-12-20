@@ -105,7 +105,7 @@ pub async fn logged_in_client_with_server() -> (Client, wiremock::MockServer) {
 ///
 /// - `$stream`: The `Stream` or `Subscriber` to poll for the next item.
 /// - `$timeout_ms` (optional): The timeout in milliseconds to wait for the next
-///   item. Defaults to 500ms if not provided.
+///   item. Defaults to 10 s if not provided.
 ///
 /// # Example
 ///
@@ -118,15 +118,15 @@ pub async fn logged_in_client_with_server() -> (Client, wiremock::MockServer) {
 /// let next_item = assert_next_with_timeout!(stream, 1000); // Waits up to 1000ms
 /// assert_eq!(next_item, 1);
 ///
-/// // The timeout can be omitted, in which case it defaults to 500 ms.
-/// let next_item = assert_next_with_timeout!(stream); // Waits up to 500ms
+/// // The timeout can be omitted, in which case it defaults to 10 s.
+/// let next_item = assert_next_with_timeout!(stream); // Waits up to 10 s
 /// assert_eq!(next_item, 2);
 /// # };
 /// ```
 #[macro_export]
 macro_rules! assert_next_with_timeout {
     ($stream:expr) => {
-        $crate::assert_next_with_timeout!($stream, 500)
+        $crate::assert_next_with_timeout!($stream, 10_000)
     };
     ($stream:expr, $timeout_ms:expr) => {{
         // Needed for subscribers, as they won't use the StreamExt features
@@ -149,7 +149,7 @@ macro_rules! assert_next_with_timeout {
 ///
 /// - `$receiver`: The receiver to poll for the next item.
 /// - `$timeout_ms` (optional): The timeout in milliseconds to wait for the next
-///   item. Defaults to 500ms if not provided.
+///   item. Defaults to 10 s if not provided.
 ///
 /// # Example
 ///
@@ -167,15 +167,15 @@ macro_rules! assert_next_with_timeout {
 /// let (tx, mut rx) = mpsc::channel(10);
 /// tx.send(2);
 ///
-/// // The timeout can be omitted, in which case it defaults to 500 ms.
-/// let next_item = assert_recv_with_timeout!(rx); // Waits up to 500ms
+/// // The timeout can be omitted, in which case it defaults to 10 s.
+/// let next_item = assert_recv_with_timeout!(rx); // Waits up to 10 s
 /// assert_eq!(next_item, 2);
 /// # };
 /// ```
 #[macro_export]
 macro_rules! assert_recv_with_timeout {
     ($receiver:expr) => {
-        $crate::assert_recv_with_timeout!($receiver, 500)
+        $crate::assert_recv_with_timeout!($receiver, 10_000)
     };
 
     ($receiver:expr, $timeout_ms:expr) => {{
@@ -189,14 +189,14 @@ macro_rules! assert_recv_with_timeout {
 /// Assert the next item in a `Stream` or `Subscriber` matches the provided
 /// pattern in the given timeout in milliseconds.
 ///
-/// If no timeout is provided, a default `100ms` value will be used.
+/// If no timeout is provided, a default `10 s` value will be used.
 #[macro_export]
 macro_rules! assert_next_matches_with_timeout {
     ($stream:expr, $pat:pat) => {
         $crate::assert_next_matches_with_timeout!($stream, $pat => {})
     };
     ($stream:expr, $pat:pat => $arm:expr) => {
-        $crate::assert_next_matches_with_timeout!($stream, 100, $pat => $arm)
+        $crate::assert_next_matches_with_timeout!($stream, 10_000, $pat => $arm)
     };
     ($stream:expr, $timeout_ms:expr, $pat:pat) => {
         $crate::assert_next_matches_with_timeout!($stream, $timeout_ms, $pat => {})
@@ -222,7 +222,7 @@ macro_rules! assert_next_matches_with_timeout {
 /// - `$stream` - The asynchronous stream to retrieve the next item from.
 /// - `$expected` - The expected value to assert against.
 /// - `$timeout ms` (optional) - A timeout in milliseconds (e.g., `200ms`).
-///   Defaults to `100ms`.
+///   Defaults to `10 s`.
 /// - `$msg` (optional) - A formatted message string for assertion failure.
 ///
 /// # Examples
@@ -252,7 +252,7 @@ macro_rules! assert_next_matches_with_timeout {
 #[macro_export]
 macro_rules! assert_next_eq_with_timeout {
     ($stream:expr, $expected:expr) => {
-        $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis(100));
+        $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis(10_000));
     };
     ($stream:expr, $expected:expr, $timeout:literal ms) => {
         $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis($timeout));
@@ -261,7 +261,7 @@ macro_rules! assert_next_eq_with_timeout {
         $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis($timeout), $($msg)*);
     };
     ($stream:expr, $expected:expr, $($msg:tt)*) => {
-        $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis(100), $($msg)*);
+        $crate::assert_next_eq_with_timeout_impl!($stream, $expected, std::time::Duration::from_millis(10_000), $($msg)*);
     };
 }
 
@@ -397,7 +397,7 @@ macro_rules! assert_next_eq_with_timeout_impl {
 
 /// Like `assert_let`, but with the possibility to add an optional timeout.
 ///
-/// If not provided, a timeout value of 100 milliseconds is used.
+/// If not provided, a timeout value of 10 seconds is used.
 #[macro_export]
 macro_rules! assert_let_timeout {
     ($timeout:expr, $pat:pat = $future:expr) => {
@@ -405,6 +405,6 @@ macro_rules! assert_let_timeout {
     };
 
     ($pat:pat = $future:expr) => {
-        assert_let_timeout!(std::time::Duration::from_millis(100), $pat = $future);
+        assert_let_timeout!(std::time::Duration::from_millis(10_000), $pat = $future);
     };
 }

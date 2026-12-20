@@ -1260,7 +1260,10 @@ mod tests {
     /// The event cache takes the store's cross-process lock once for all the
     /// rooms of a response, not once per room: on the web each taking is a
     /// transaction in the store, and a first sync has a hundred rooms.
-    #[async_test]
+    ///
+    /// In paused time: the lock's heartbeat extends the lease every 50 ms
+    /// with the same call, and under load the eight rooms took longer.
+    #[tokio::test(start_paused = true)]
     async fn test_a_first_sync_of_many_rooms_takes_the_event_cache_lease_once() {
         use matrix_sdk_base::{
             event_cache::store::ControlledMemoryStore,
