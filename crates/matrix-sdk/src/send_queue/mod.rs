@@ -205,6 +205,10 @@ pub use progress::AbstractProgress;
 /// failed against the state store.
 const STORE_ERROR_BACKOFF: Duration = Duration::from_millis(250);
 
+/// Changed for Dirac: how long the homeserver is given to accept an event;
+/// a dead homeserver is still found out, and the send tried again.
+pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// A client-wide send queue, for all the rooms known by a client.
 pub struct SendQueue {
     client: Client,
@@ -1539,10 +1543,15 @@ impl RoomSendQueue {
             } => {
                 let (event, event_type) = content.into_raw();
 
+                // Changed for Dirac: waited for as long as a plain client
+                // waits, rather than the 30 seconds of other requests: a
+                // homeserver that takes 30 to 40 seconds to accept a message
+                // accepts it, and a send cut off then would stop the room's
+                // queue. Sent again under the same transaction ID.
                 let future = room
                     .send_raw(&event_type, &event)
                     .with_transaction_id(&request.transaction_id)
-                    .with_request_config(RequestConfig::short_retry())
+                    .with_request_config(RequestConfig::short_retry().timeout(EVENT_SEND_TIMEOUT))
                     .with_local_media(local_media);
 
                 #[cfg(feature = "unstable-msc4354")]
