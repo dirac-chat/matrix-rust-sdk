@@ -1900,7 +1900,10 @@ impl Room {
     /// the deadline) fails. What it finds is saved, and an encryption event
     /// requires encryption from then on.
     async fn read_encryption_state(&self) -> Result<bool> {
-        const DEADLINE: Duration = Duration::from_secs(20);
+        // Long enough for a slow homeserver: one that answers in 15 to 30
+        // seconds was asked again and again before, each time with a request
+        // it still had to answer, and the message waited all the same.
+        const DEADLINE: Duration = Duration::from_secs(45);
         let request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
             StateEventType::RoomEncryption,
@@ -1908,7 +1911,7 @@ impl Room {
         );
         let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
         let config =
-            RequestConfig::new().disable_retry().uncached().timeout(Duration::from_secs(10));
+            RequestConfig::new().disable_retry().uncached().timeout(Duration::from_secs(30));
         let send = self.client.send(request).with_request_config(config);
         let answer = match timeout(send.into_future(), DEADLINE).await {
             Ok(answer) => answer,
