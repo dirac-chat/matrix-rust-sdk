@@ -25,6 +25,10 @@ pub use bytes;
 // Changed for Dirac: `Refusals`.
 #[cfg(not(target_family = "wasm"))]
 pub use http_client::HttpSettings;
+/// Changed for Dirac: see `http_client::gate`.
+pub use http_client::gate::{
+    homeserver_answered, refused_until as homeserver_refused_until, wait_for_homeserver,
+};
 pub use http_client::{HttpClient, Refusals};
 pub use matrix_sdk_base::{
     CallIntentConsensus, ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent,

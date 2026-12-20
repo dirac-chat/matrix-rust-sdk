@@ -1,0 +1,260 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+//! Changed for Dirac: one rate limit gate per homeserver, shared by every
+//! request of every client of this process that goes to it.
+//!
+//! A homeserver, or the proxy in front of it, that answers a request with
+//! 429 (whatever its error code: one proxy answers `M_UNKNOWN`, "Server is
+//! unavailable", to every client while the homeserver behind it is slow) or
+//! 503 limits the client, not the request: every other request sent before
+//! the limit ends is refused too, and counts against the client. So once one
+//! request is refused that way, nothing more goes to that homeserver until
+//! the time it asked for has passed (`retry_after_ms` or `Retry-After`), or,
+//! when it named none, a pause that doubles with each refusal in a row from
+//! [`FIRST_PAUSE`] up to [`LONGEST_PAUSE`]. A little random time is added, so
+//! that clients refused together do not all come back in the same moment.
+//! Requests wait at the gate rather than fail; each request's own retries
+//! wait there too. When it opens, what keys and messages depend on (the
+//! syncs, key queries, claims and uploads, to-device messages, the key
+//! backup, token refreshes: [`is_priority`]) goes at once, and everything
+//! else a few seconds later, spread out.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
+
+use ruma::time::Instant;
+
+/// The pause after a refusal that named no time, doubled for each further
+/// refusal in a row.
+pub(crate) const FIRST_PAUSE: Duration = Duration::from_secs(2);
+
+/// The longest pause after a refusal that named no time.
+pub(crate) const LONGEST_PAUSE: Duration = Duration::from_secs(60);
+
+/// The longest pause a homeserver's own time can impose: a mistaken
+/// `Retry-After` must not stop the account for good.
+const LONGEST_ASKED: Duration = Duration::from_secs(10 * 60);
+
+/// The most random time added to a pause, as a share of it.
+const JITTER_SHARE: f64 = 0.2;
+
+/// How long, at most, a request that is not a priority ([`is_priority`])
+/// waits after the gate opens, at random.
+const BEHIND_PRIORITY: Duration = Duration::from_secs(3);
+
+/// Whether a request to `path` goes first when the gate opens: what the
+/// syncs, the encryption keys and the session depend on.
+pub(crate) fn is_priority(path: &str) -> bool {
+    path.ends_with("/sync")
+        || path.contains("/keys/")
+        || path.contains("/sendToDevice/")
+        || path.contains("/room_keys/")
+        || path.ends_with("/refresh")
+        || path.contains("/login")
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// Until when nothing is sent.
+    closed_until: Option<Instant>,
+    /// Refusals in a row, with no request answered otherwise in between.
+    streak: u32,
+}
+
+/// The gate of one homeserver.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    state: Mutex<State>,
+}
+
+static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
+
+/// The gate of the homeserver `uri` goes to, by its host and port.
+pub(crate) fn gate_for(uri: &http::Uri) -> Option<Arc<Gate>> {
+    let authority = uri.authority()?.as_str().to_ascii_lowercase();
+    Some(GATES.lock().unwrap().entry(authority).or_default().clone())
+}
+
+/// The gate of the homeserver of `url`, by its host and port.
+fn gate_for_url(url: &url::Url) -> Option<Arc<Gate>> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let authority = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    };
+    Some(GATES.lock().unwrap().entry(authority).or_default().clone())
+}
+
+/// Until when requests to the homeserver of `homeserver` (its base URL) wait
+/// for a rate limit, if they do now.
+pub fn refused_until(homeserver: &url::Url) -> Option<Instant> {
+    gate_for_url(homeserver)?.closed_until()
+}
+
+/// For a request sent to `url` outside the SDK's client: waits until the
+/// homeserver's gate is open.
+pub async fn wait_for_homeserver(url: &url::Url) {
+    if let Some(gate) = gate_for_url(url) {
+        gate.pass(is_priority(url.path())).await;
+    }
+}
+
+/// For a request sent to `url` outside the SDK's client: the homeserver
+/// answered with `status`, asking to wait `retry_after` if it said.
+pub fn homeserver_answered(url: &url::Url, status: u16, retry_after: Option<Duration>) {
+    let Some(gate) = gate_for_url(url) else { return };
+    if matches!(status, 429 | 503) {
+        gate.refused(retry_after);
+    } else {
+        gate.answered();
+    }
+}
+
+/// A random share of `wait`, at most [`JITTER_SHARE`] of it, from the same
+/// source of randomness on every target.
+fn jitter(wait: Duration) -> Duration {
+    let random = ruma::TransactionId::new();
+    let folded = random.as_str().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let share = (folded % 1_000) as f64 / 1_000.0 * JITTER_SHARE;
+    wait.mul_f64(share)
+}
+
+impl Gate {
+    /// Until when nothing is sent, if that is still to come.
+    pub(crate) fn closed_until(&self) -> Option<Instant> {
+        self.state.lock().unwrap().closed_until.filter(|until| *until > Instant::now())
+    }
+
+    /// How long a request sent now may wait here at the most: the pause
+    /// left, and for one that is not a `priority` the random wait after it.
+    pub(crate) fn longest_wait(&self, priority: bool) -> Option<Duration> {
+        let left = self.closed_until()?.saturating_duration_since(Instant::now());
+        Some(if priority { left } else { left + BEHIND_PRIORITY })
+    }
+
+    /// Waits until the gate is open; a request that is not a `priority`
+    /// that had to wait waits a little longer, at random, so that the
+    /// priorities go first.
+    pub(crate) async fn pass(&self, priority: bool) {
+        let mut waited = false;
+        while let Some(until) = self.closed_until() {
+            let left = until.saturating_duration_since(Instant::now());
+            tracing::debug!(?left, "waiting for the homeserver's rate limit");
+            matrix_sdk_common::sleep::sleep(left).await;
+            waited = true;
+        }
+        if waited && !priority {
+            matrix_sdk_common::sleep::sleep(jitter(BEHIND_PRIORITY).mul_f64(1.0 / JITTER_SHARE))
+                .await;
+        }
+    }
+
+    /// The homeserver refused a request for a while (429, 503), asking to wait
+    /// `asked` if it said.
+    pub(crate) fn refused(&self, asked: Option<Duration>) {
+        let mut state = self.state.lock().unwrap();
+        state.streak = state.streak.saturating_add(1);
+        let wait = match asked {
+            Some(asked) => asked.min(LONGEST_ASKED),
+            None => FIRST_PAUSE.saturating_mul(1 << (state.streak - 1).min(16)).min(LONGEST_PAUSE),
+        };
+        let until = Instant::now() + wait + jitter(wait);
+        if state.closed_until.is_none_or(|closed| closed < until) {
+            tracing::warn!(
+                ?wait,
+                streak = state.streak,
+                "the homeserver limits the rate: pausing every request to it"
+            );
+            state.closed_until = Some(until);
+        }
+    }
+
+    /// The homeserver answered a request otherwise.
+    pub(crate) fn answered(&self) {
+        self.state.lock().unwrap().streak = 0;
+    }
+
+    /// Takes in what came of a send: a refusal for the rate limit, an
+    /// answer, or nothing from the homeserver at all.
+    pub(crate) fn note<T>(&self, result: &Result<T, crate::HttpError>) {
+        match result {
+            Ok(_) => self.answered(),
+            Err(error) => {
+                let Some(api_error) = error.as_client_api_error() else { return };
+                if matches!(api_error.status_code.as_u16(), 429 | 503) {
+                    let asked = match error.retry_kind() {
+                        crate::error::RetryKind::Transient { retry_after } => retry_after,
+                        _ => None,
+                    };
+                    self.refused(asked);
+                } else {
+                    self.answered();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_closes_the_gate_for_the_time_asked_and_a_little_more() {
+        let gate = Gate::default();
+        assert!(gate.closed_until().is_none());
+        let before = Instant::now();
+        gate.refused(Some(Duration::from_secs(10)));
+        let until = gate.closed_until().unwrap();
+        let wait = until - before;
+        assert!(wait >= Duration::from_secs(10), "{wait:?}");
+        assert!(wait <= Duration::from_secs(12) + Duration::from_millis(50), "{wait:?}");
+    }
+
+    #[test]
+    fn refusals_without_a_time_double_the_pause_until_an_answer() {
+        let gate = Gate::default();
+        let waits: Vec<Duration> = (0..8)
+            .map(|_| {
+                let before = Instant::now();
+                gate.state.lock().unwrap().closed_until = None;
+                gate.refused(None);
+                gate.closed_until().unwrap() - before
+            })
+            .collect();
+        for (i, wait) in waits.iter().enumerate() {
+            let base = FIRST_PAUSE.saturating_mul(1 << i).min(LONGEST_PAUSE);
+            assert!(*wait >= base && *wait <= base.mul_f64(1.21), "{i}: {wait:?}");
+        }
+        gate.answered();
+        gate.state.lock().unwrap().closed_until = None;
+        let before = Instant::now();
+        gate.refused(None);
+        assert!(gate.closed_until().unwrap() - before <= FIRST_PAUSE.mul_f64(1.21));
+    }
+
+    #[test]
+    fn a_shorter_refusal_never_shortens_a_longer_one() {
+        let gate = Gate::default();
+        gate.refused(Some(Duration::from_secs(30)));
+        let long = gate.closed_until().unwrap();
+        gate.refused(Some(Duration::from_secs(1)));
+        assert_eq!(gate.closed_until().unwrap(), long);
+    }
+
+    #[test]
+    fn one_gate_per_homeserver_whatever_the_path() {
+        let a: http::Uri = "https://Example.org/_matrix/client/v3/sync".parse().unwrap();
+        let b: http::Uri = "https://example.org/_matrix/client/v3/rooms/x/send".parse().unwrap();
+        let c: http::Uri = "https://example.org:8448/_matrix/client/v3/sync".parse().unwrap();
+        assert!(Arc::ptr_eq(&gate_for(&a).unwrap(), &gate_for(&b).unwrap()));
+        assert!(!Arc::ptr_eq(&gate_for(&a).unwrap(), &gate_for(&c).unwrap()));
+        let url = url::Url::parse("https://example.org:8448/").unwrap();
+        gate_for(&c).unwrap().refused(Some(Duration::from_secs(5)));
+        assert!(refused_until(&url).is_some());
+    }
+}

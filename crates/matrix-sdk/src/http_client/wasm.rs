@@ -94,6 +94,13 @@ impl HttpClient {
     ) -> Result<http::Response<Bytes>, HttpError> {
         tracing::debug!("Sending request");
 
+        // Changed for Dirac: nothing goes to a homeserver that limits the
+        // rate until its pause is over (`gate`).
+        let gate = super::gate::gate_for(request.uri());
+        if let Some(gate) = &gate {
+            gate.pass(super::gate::is_priority(request.uri().path())).await;
+        }
+
         let before = ruma::time::Instant::now();
 
         // Changed for Dirac: the last check before the body is handed to the
@@ -153,7 +160,11 @@ impl HttpClient {
             .record("response_size", response_size.display().si_short().to_string())
             .record("request_duration", tracing::field::debug(request_duration));
 
-        check_error(response)
+        let checked = check_error(response);
+        if let Some(gate) = &gate {
+            gate.note(&checked);
+        }
+        checked
     }
 }
 

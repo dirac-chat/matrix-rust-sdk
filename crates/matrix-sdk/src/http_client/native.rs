@@ -211,6 +211,14 @@ impl HttpClient {
                     && !config.renewed_by_caller
                     && !config.no_replay
                     && super::sent_again_when_renewed(request.method(), request.uri().path());
+                // Changed for Dirac: nothing goes to a homeserver that limits
+                // the rate until its pause is over (`gate`).
+                let gate = super::gate::gate_for(request.uri());
+                if let Some(gate) = &gate {
+                    sends.waiting.store(true, Ordering::SeqCst);
+                    gate.pass(super::gate::is_priority(request.uri().path())).await;
+                    sends.waiting.store(false, Ordering::SeqCst);
+                }
                 let response = loop {
                     let mut renewals = self.connections.renewals.subscribe();
                     let client = self.client_for(&request);
@@ -230,7 +238,11 @@ impl HttpClient {
                     }
                 };
                 self.note_heard();
-                check_error(response)
+                let checked = check_error(response);
+                if let Some(gate) = &gate {
+                    gate.note(&checked);
+                }
+                checked
             }
         };
 
@@ -255,7 +267,25 @@ impl HttpClient {
                 if self.requests_end() && !sends.is_refresh {
                     return None;
                 }
-                adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)
+                let wait =
+                    adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)?;
+                // Changed for Dirac: a patient request also waits for the
+                // homeserver's gate before it is sent again; that wait counts
+                // against its patience.
+                if let Some(patience) = &patience
+                    && super::refused_for_a_while(err)
+                    && let Some(gated) = super::gate::gate_for(request.uri()).and_then(|gate| {
+                        gate.longest_wait(super::gate::is_priority(request.uri().path()))
+                    })
+                {
+                    return super::within_patience(
+                        patience.patience,
+                        patience.first_sent,
+                        Some(wait.max(gated)),
+                        None,
+                    );
+                }
+                Some(wait)
             })
             .notify(|error, duration| {
                 sends.waiting.store(true, Ordering::SeqCst);

@@ -41,6 +41,7 @@ use tracing::{Instrument, debug, error, field::debug, trace};
 
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
 
+pub(crate) mod gate;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]
@@ -1352,7 +1353,9 @@ mod tests {
 
     #[async_test]
     async fn test_a_patient_request_ends_with_the_refusal_once_its_patience_is_over() {
-        let patience = Duration::from_secs(2);
+        // Longer than the homeserver's gate holds a request after the first
+        // refusal (two seconds, a little more at random).
+        let patience = Duration::from_secs(6);
         let (client, asked, _server) = refused_whoami(
             RequestConfig::default().retry_limit(3).patient_with_refusals(patience),
             u8::MAX,
@@ -1396,9 +1399,10 @@ mod tests {
         assert_eq!(since.get(), None, "an answer ends the refusal");
 
         // A refusal that outlasts the request's patience is still told,
-        // since its first send.
+        // since its first send. (Longer than the homeserver's gate holds a
+        // request after the first refusal, so that it is sent again.)
         let (client, _asked, _server) = refused_whoami(
-            RequestConfig::default().retry_limit(3).patient_with_refusals(Duration::from_secs(1)),
+            RequestConfig::default().retry_limit(3).patient_with_refusals(Duration::from_secs(6)),
             u8::MAX,
             overloaded,
         )
