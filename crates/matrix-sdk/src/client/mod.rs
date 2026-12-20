@@ -181,9 +181,11 @@ use crate::search_index::SearchIndex;
 const RETENTION_CONFIGURATION_TTL: Duration = Duration::from_hours(6);
 
 /// How long each silence lasts after which [`Client::send_until_answered`]
-/// sends its request once more.
-const SILENT_REQUEST_WAITS: [Duration; 3] =
-    [Duration::from_secs(3), Duration::from_secs(5), Duration::from_secs(10)];
+/// sends its request once more: once, after most of a request's time. A
+/// homeserver that is slow, rather than a connection that lost the request,
+/// is not sent copies of it (3, 5 and 10 seconds before: on a homeserver
+/// that took 3 to 40 seconds to answer, each receipt went out four times).
+const SILENT_REQUEST_WAITS: [Duration; 1] = [Duration::from_secs(20)];
 
 #[cfg(not(target_family = "wasm"))]
 type NotificationHandlerFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -2964,7 +2966,7 @@ impl Client {
     }
 
     /// Changed for Dirac: sends a request that may arrive more than once (a
-    /// receipt), and sends it again after a few seconds without an answer: a
+    /// receipt), and sends it again once after 20 seconds without an answer: a
     /// request or an answer lost on a poor connection would otherwise be
     /// noticed only once the request times out. What was sent before is still
     /// waited for, so that a slow homeserver is not given up, and the first
