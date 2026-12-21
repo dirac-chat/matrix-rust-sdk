@@ -54,7 +54,7 @@ use std::{
     },
 };
 
-use matrix_sdk_common::deserialized_responses::TimelineEvent;
+use matrix_sdk_common::{deserialized_responses::TimelineEvent, executor::spawn};
 use ruma::{OwnedEventId, OwnedRoomId, RoomId, room_version_rules::RedactionRules};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -566,11 +566,23 @@ impl RedactionTargets {
 
     /// Records in one transaction, withholding its rooms first. On a
     /// failure they stay withheld.
+    ///
+    /// The write runs to its end, in a task of its own, also when its caller
+    /// is dropped meanwhile (a fetch the user stopped): a room published for
+    /// a write that never lands would stay withheld for the whole run.
     pub async fn record(&self, write: RedactionTargetsWrite) -> Result<()> {
         if write.is_empty() {
             return Ok(());
         }
         self.publish(write.held(), write.everything);
+        let targets = self.clone();
+        spawn(async move { targets.record_published(write).await })
+            .await
+            .map_err(|error| super::StoreError::backend(std::io::Error::other(error.to_string())))?
+    }
+
+    /// Records what [`Self::record`] published.
+    async fn record_published(&self, write: RedactionTargetsWrite) -> Result<()> {
         let recorded = self.ask(RedactionTargetsRequest::Record(write.clone())).await;
         if recorded.is_err() {
             self.failed(write.held(), write.everything);
