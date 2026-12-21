@@ -2763,33 +2763,39 @@ mod test {
 
         let backup_decryption_key = BackupDecryptionKey::new();
         let matching_public_key = derive_public_key_from(&backup_decryption_key).to_base64();
+        // Each state of the homeserver's backup is mounted for as long as it
+        // lasts, however often it is asked: the backup's own tasks ask for it
+        // as well, and with a set number of answers one of theirs could take
+        // the answer meant for the question checked here (a 404 under load).
         // Resuming, then the first confirmation.
-        server
+        let state = server
             .mock_room_keys_version()
             .exists_with_key(&matching_public_key)
-            .up_to_n_times(2)
-            .mount()
+            .mount_as_scoped()
             .await;
         queue_backup_decryption_key_secret(client.clone(), &backup_decryption_key.to_base64())
             .await;
         backups.maybe_resume_backups().await.unwrap();
         let confirmed = backups.confirmed_decryption_key().await.unwrap().expect("confirmed");
         assert_eq!(confirmed.to_base64(), backup_decryption_key.to_base64());
+        drop(state);
 
         // Another device replaced the backup on the homeserver; this device
         // has not learned it, and still backs up to the old one.
         let other = derive_public_key_from(&BackupDecryptionKey::new()).to_base64();
-        server.mock_room_keys_version().exists_with_key(&other).up_to_n_times(1).mount().await;
+        let state = server.mock_room_keys_version().exists_with_key(&other).mount_as_scoped().await;
         assert!(backups.current_decryption_key().await.unwrap().is_some());
         assert!(backups.confirmed_decryption_key().await.unwrap().is_none());
+        drop(state);
 
         // Another device turned the backup off.
-        server.mock_room_keys_version().none().up_to_n_times(1).mount().await;
+        let state = server.mock_room_keys_version().none().mount_as_scoped().await;
         assert!(backups.current_decryption_key().await.unwrap().is_some());
         assert!(backups.confirmed_decryption_key().await.unwrap().is_none());
+        drop(state);
 
         // The homeserver could not be asked.
-        server.mock_room_keys_version().error500().up_to_n_times(1).mount().await;
+        let _state = server.mock_room_keys_version().error500().mount_as_scoped().await;
         assert!(backups.confirmed_decryption_key().await.is_err());
     }
 

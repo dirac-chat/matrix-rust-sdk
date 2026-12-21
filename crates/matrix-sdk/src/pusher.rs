@@ -67,11 +67,14 @@ mod tests {
 
     use crate::test_utils::logged_in_client;
 
-    async fn mock_api(server: MockServer) {
+    // Changed for Dirac: borrows the server. Taken by value, it went back to
+    // wiremock's pool before the request was sent, and a test running beside
+    // this one could take it and answer with its own mocks (a 404 under load).
+    async fn mock_api(server: &MockServer) {
         Mock::given(method("POST"))
             .and(path("_matrix/client/r0/pushers/set"))
             .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY))
-            .mount(&server)
+            .mount(server)
             .await;
     }
 
@@ -90,7 +93,7 @@ mod tests {
     async fn test_set_pusher() {
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
-        mock_api(server).await;
+        mock_api(&server).await;
 
         let response = client.pusher().set(dummy_pusher().into(), false).await;
 
@@ -119,7 +122,7 @@ mod tests {
     async fn test_delete_pusher() {
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
-        mock_api(server).await;
+        mock_api(&server).await;
 
         // prepare pusher ids
         let pusher_ids = PusherIds::new("pushKey".to_owned(), "app_id".to_owned());

@@ -7686,14 +7686,16 @@ mod tests {
 
     // Changed for Dirac: a "not found" for a room this account created
     // 15,000 ms ago or more is taken at once, after one question; one
-    // created 14,999 ms ago is asked about again once its settle time is
+    // created 14,000 ms ago is asked about again once its settle time is
     // over, and the earlier answer is not reused. A room someone else created
-    // is never delayed, and its age is not even asked for.
+    // is never delayed, and its age is not even asked for. (The young room
+    // was 14,999 ms old: its settle time ended a millisecond after the
+    // answer came, before the question was asked under load.)
     #[async_test]
     async fn test_the_settle_time_holds_a_negative_only_for_a_young_room_of_the_account() {
         let own = user_id!("@example:localhost");
         for (creator, age, reads) in
-            [(own, 15_000, 1), (own, 14_999, 2), (user_id!("@other:example.org"), 0, 1)]
+            [(own, 15_000, 1), (own, 14_000, 2), (user_id!("@other:example.org"), 0, 1)]
         {
             let server = MatrixMockServer::new().await;
             let client = server.client_builder().build().await;

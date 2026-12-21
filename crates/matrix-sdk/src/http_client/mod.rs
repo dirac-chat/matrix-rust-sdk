@@ -1182,6 +1182,17 @@ mod tests {
         assert!(super::parse_header_lines("").is_empty());
     }
 
+    /// Changed for Dirac: waits until `counter` is `count` or more, for up to
+    /// 30 seconds.
+    async fn requests_reach(counter: &AtomicU8, count: u8) {
+        let _ = tokio::time::timeout(Duration::from_secs(30), async {
+            while counter.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+
     #[async_test]
     async fn test_ensure_concurrent_request_limit_is_observed() {
         let (client_builder, server) = test_client_builder_with_server().await;
@@ -1216,7 +1227,9 @@ mod tests {
             futures_util::future::join_all((0..10).map(|_| client.whoami())).await
         });
 
-        // give it some time to issue the requests
+        // Changed for Dirac: until the five are there (a set 300 ms was too
+        // short under load), then a while longer for any more.
+        requests_reach(&counter, 5).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
 
         assert_eq!(
@@ -1260,8 +1273,9 @@ mod tests {
             futures_util::future::join_all((0..254).map(|_| client.whoami())).await
         });
 
-        // give it some time to issue the requests
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Changed for Dirac: until they are all there (a set second was too
+        // short under load: 104 of 254 got there).
+        requests_reach(&counter, 254).await;
 
         assert_eq!(counter.load(Ordering::SeqCst), 254, "Not all requests passed through");
         bg_task.abort();
