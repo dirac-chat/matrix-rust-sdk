@@ -80,7 +80,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN, gave_up_waiting},
+    health::{ANSWER_MARGIN, AfterFailure, Health, Hold, Kept, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result,
@@ -166,39 +166,34 @@ fn worth_sending_again(error: &crate::Error) -> bool {
 /// Changed for Dirac: how long the sync loop waits before it sends a request
 /// that failed again.
 #[derive(Clone, Copy, Debug, Default)]
-struct Wait {
-    until: Option<Instant>,
-    /// The homeserver asked for it.
-    asked: bool,
-}
+struct Wait(Option<Hold>);
 
 impl Wait {
-    fn new(wait: Duration, asked: bool) -> Self {
-        Self { until: Some(Instant::now() + wait), asked }
-    }
-
-    /// Something changed that may help: not waited for any longer, unless the
-    /// homeserver asked for it.
-    fn cut_short(&mut self) {
-        if !self.asked {
-            self.until = None;
+    /// The connection was left for a new one, after a change of the device's
+    /// network if `network_changed`: not waited for any longer, unless that
+    /// says nothing about what is waited for.
+    fn cut_short(&mut self, network_changed: bool) {
+        let kept = self.0.map(|hold| hold.kept).unwrap_or_default();
+        if kept == Kept::No || network_changed && kept == Kept::UntilNetworkChange {
+            self.0 = None;
         }
     }
 
     /// Waits until the request may be sent. Another sync of this client that
-    /// is answered meanwhile shows that this one may be too: the syncs come
-    /// back together.
+    /// is answered meanwhile shows that a refused one may be too: the syncs
+    /// come back together.
     async fn over(self, client: &Client) {
-        if let Some(left) =
-            self.until.and_then(|until| until.checked_duration_since(Instant::now()))
+        if let Some((left, kept)) = self
+            .0
+            .and_then(|hold| Some((hold.until.checked_duration_since(Instant::now())?, hold.kept)))
         {
-            if self.asked {
-                sleep(left).await;
-            } else {
+            if kept == Kept::No {
                 select! {
                     () = sleep(left) => {}
                     () = client.next_sync_response() => {}
                 }
+            } else {
+                sleep(left).await;
             }
         }
         // Waited for here as well, where the time does not count as the
@@ -1158,7 +1153,7 @@ impl SlidingSync {
 
             let mut ongoing = false;
             // Until when the next request waits after a failed one.
-            let mut wait = Wait::new(self.inner.health.before_start(), false);
+            let mut wait = Wait(self.inner.health.started(continuous));
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1182,6 +1177,7 @@ impl SlidingSync {
                 let mut move_on = false;
                 let mut may_tell = true;
                 let mut left = false;
+                let mut network_changed = false;
 
                 let update_summary = {
                     let mut iteration = pin!(async {
@@ -1222,10 +1218,11 @@ impl SlidingSync {
                             // Changed for Dirac: the connection is to be left;
                             // the request under way is sent again over a new
                             // one, and answered at once.
-                            () = &mut left_connection, if !left => {
+                            asked = &mut left_connection, if !left => {
                                 debug!("Sync stream: the connection was left, sending again");
                                 self.inner.health.prove();
                                 left = true;
+                                network_changed = asked;
                                 move_on = true;
                             }
 
@@ -1244,7 +1241,12 @@ impl SlidingSync {
                             update_summary = &mut iteration => break Some(Some(update_summary)),
                         }
 
-                        if move_on && !started.load(Ordering::SeqCst) {
+                        // One the homeserver may be long at work on is
+                        // waited for: it would go on beside the next.
+                        if move_on
+                            && !started.load(Ordering::SeqCst)
+                            && !self.inner.health.must_finish(network_changed)
+                        {
                             break Some(None);
                         }
                     }
@@ -1258,7 +1260,7 @@ impl SlidingSync {
                     Some(None) => {
                         ongoing = false;
                         if left {
-                            wait.cut_short();
+                            wait.cut_short(network_changed);
                         }
                         continue;
                     }
@@ -1300,13 +1302,10 @@ impl SlidingSync {
                                     && let crate::Error::Http(http_error) = &error
                                     && let Some((status, asked)) = refusal(http_error)
                                 {
-                                    let after = self.inner.health.refused(status, asked);
-                                    warn!(status, ?after, "A sync request was refused, sending it again");
+                                    let hold = self.inner.health.refused(status, asked);
+                                    warn!(status, ?hold, "A sync request was refused, sending it again");
                                     ongoing = false;
-                                    // Another sync's answer does not say that
-                                    // the homeserver is done with this one.
-                                    let kept = asked.is_some() || gave_up_waiting(status);
-                                    wait = Wait::new(after, kept);
+                                    wait = Wait(Some(hold));
                                     continue;
                                 }
 
@@ -1318,10 +1317,10 @@ impl SlidingSync {
                                     // connection will not come either.
                                     self.inner.client.renew_sync_after_silence();
                                 }
-                                if let AfterFailure::Again(after) = next {
-                                    warn!(?error, ?after, "A sync request failed, sending it again");
+                                if let AfterFailure::Again(hold) = next {
+                                    warn!(?error, ?hold, "A sync request failed, sending it again");
                                     ongoing = false;
-                                    wait = Wait::new(after, false);
+                                    wait = Wait(Some(hold));
                                     continue;
                                 }
 
@@ -1343,12 +1342,13 @@ impl SlidingSync {
     /// again over a new connection. After another request's silence, not when
     /// the one under way already asks for an answer at once: cutting it short
     /// again and again would keep a slow homeserver from ever answering. Once
-    /// someone comes back to the app, only when it is a long poll.
+    /// someone comes back to the app, only when it is a long poll. Says
+    /// whether it was asked for: the device's network changed, or it slept.
     async fn left_connection(
         &self,
         renewed: &mut watch::Receiver<SyncRenewed>,
         connections: &mut watch::Receiver<u64>,
-    ) {
+    ) -> bool {
         // What came before this is in the request, which is sent after it.
         let mut before = *renewed.borrow_and_update();
         connections.mark_unchanged();
@@ -1370,7 +1370,7 @@ impl SlidingSync {
                 || silent && !health.proving()
                 || now.attended != before.attended && health.long_polling()
             {
-                return;
+                return now.asked != before.asked;
             }
             before = now;
         }
