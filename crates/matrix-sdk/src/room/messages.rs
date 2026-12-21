@@ -37,6 +37,11 @@ use ruma::{
 use super::Room;
 use crate::Result;
 
+/// Changed for Dirac: the most events one `/messages` request asks for,
+/// whatever its caller wants: a larger page keeps a homeserver at work long
+/// after the client has stopped waiting for it.
+const MESSAGES_LIMIT_MAX: u32 = 100;
+
 /// Options for [`messages`][super::Room::messages].
 ///
 /// See that method and [the specification][spec] for more details.
@@ -123,7 +128,7 @@ impl MessagesOptions {
         assign!(get_message_events::v3::Request::new(room_id.to_owned(), self.dir), {
             from: self.from,
             to: self.to,
-            limit: self.limit,
+            limit: self.limit.min(MESSAGES_LIMIT_MAX.into()),
             filter: self.filter,
         })
     }
