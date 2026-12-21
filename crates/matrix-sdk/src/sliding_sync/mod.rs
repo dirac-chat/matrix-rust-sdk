@@ -79,7 +79,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, ATTENDED_MARGIN, ATTENDED_POLL, AfterFailure, Health, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result, client::SyncRenewed, config::RequestConfig, error::RetryKind,
@@ -698,12 +698,9 @@ impl SlidingSync {
             PollTimeout::Default => Some(self.inner.poll_timeout),
         };
         // Changed for Dirac: a loop that must know whether the homeserver
-        // answers does not ask it to wait, and one whose answers someone
-        // waits for not for long.
-        let attended = self.inner.client.sync_attended();
+        // answers does not ask it to wait.
         let timeout = if driver.is_loop() {
-            let longest = if attended { ATTENDED_POLL } else { Duration::MAX };
-            timeout.map(|poll| self.inner.health.poll(poll.min(longest)))
+            timeout.map(|poll| self.inner.health.poll(poll))
         } else {
             timeout
         };
@@ -744,13 +741,7 @@ impl SlidingSync {
                 // The answer may take the homeserver long to put together.
                 whole.saturating_sub(poll)
             } else {
-                let margin = if poll.is_zero() {
-                    PROOF_MARGIN
-                } else if attended {
-                    ATTENDED_MARGIN
-                } else {
-                    ANSWER_MARGIN
-                };
+                let margin = if poll.is_zero() { PROOF_MARGIN } else { ANSWER_MARGIN };
                 margin.min(self.inner.network_timeout)
             };
             let wait = self.inner.health.sent(poll, margin, first);
@@ -1265,7 +1256,7 @@ impl SlidingSync {
     /// again over a new connection. After another request's silence, not when
     /// the one under way already asks for an answer at once: cutting it short
     /// again and again would keep a slow homeserver from ever answering. Once
-    /// someone waits for the answer, only when it is a long poll.
+    /// someone comes back to the app, only when it is a long poll.
     async fn left_connection(
         &self,
         renewed: &mut watch::Receiver<SyncRenewed>,
@@ -1290,7 +1281,7 @@ impl SlidingSync {
             let silent = new_connections || now.silent != before.silent;
             if now.asked != before.asked
                 || silent && !health.proving()
-                || now.attended != before.attended && health.waits_too_long()
+                || now.attended != before.attended && health.long_polling()
             {
                 return;
             }
@@ -3841,10 +3832,11 @@ mod tests {
         Ok(())
     }
 
-    // Changed for Dirac: while someone waits for what the sync brings, its
-    // polls are short, and a long one under way is not waited for.
+    // Changed for Dirac: when someone comes back to the app, a long poll under
+    // way is sent again to be answered at once, which shows whether the
+    // connection still works; after that the polls are as long as ever.
     #[async_test]
-    async fn test_a_sync_someone_waits_for_polls_for_a_short_time() -> Result<()> {
+    async fn test_coming_back_to_the_app_proves_the_connection_once() -> Result<()> {
         let server = MockServer::start().await;
         let client = logged_in_client(Some(server.uri())).await;
         let answer = || ResponseTemplate::new(200).set_body_json(json!({ "pos": "0" }));
@@ -3885,7 +3877,7 @@ mod tests {
         }
         let polls = polls().await;
         let before = polls.len() - 2;
-        assert_eq!(polls[before..], ["0", "10000"]);
+        assert_eq!(polls[before..], ["0", "30000"]);
         Ok(())
     }
 

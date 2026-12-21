@@ -486,7 +486,7 @@ pub(crate) struct ClientInner {
     /// sent again over new connections ([`Client::renew_sync`]).
     pub(crate) sync_renewed: watch::Sender<SyncRenewed>,
 
-    /// Changed for Dirac: whether someone waits for what the syncs bring
+    /// Changed for Dirac: whether someone uses the app
     /// ([`Client::set_sync_attended`]).
     pub(crate) sync_attended: std::sync::atomic::AtomicBool,
 
@@ -4844,27 +4844,20 @@ impl Client {
         self.inner.sync_renewed.send_modify(|renewed| renewed.silent += 1);
     }
 
-    /// Changed for Dirac: whether someone uses the app and waits for what the
-    /// syncs bring. While so, the loops ask the homeserver to wait for a
-    /// shorter time: an answer that got lost on the way looks like a
-    /// homeserver with nothing to say until that time is over. It costs a few
-    /// more small requests a minute, so not while nobody looks. Once someone
-    /// is there again, a longer request under way is sent anew, to be
-    /// answered at once.
+    /// Changed for Dirac: whether someone uses the app. Once someone does
+    /// again, the long polls under way are sent anew, to be answered at once:
+    /// that shows soon whether the connection still works, and costs one small
+    /// request a loop each time someone comes back. The polls are no shorter
+    /// meanwhile: a connection that dies is found by its pings, which are no
+    /// requests, and an answer that got lost by the time it was due.
     ///
-    /// Nothing changes in a browser, which shares its few connections out by
-    /// the length of the polls.
+    /// Nothing changes in a browser, whose page asks for that itself
+    /// ([`Self::renew_sync`]).
     pub fn set_sync_attended(&self, attended: bool) {
         let before = self.inner.sync_attended.swap(attended, std::sync::atomic::Ordering::SeqCst);
         if attended && !before && cfg!(not(target_family = "wasm")) {
             self.inner.sync_renewed.send_modify(|renewed| renewed.attended += 1);
         }
-    }
-
-    /// Changed for Dirac: whether the loops poll for a shorter time.
-    pub(crate) fn sync_attended(&self) -> bool {
-        cfg!(not(target_family = "wasm"))
-            && self.inner.sync_attended.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Changed for Dirac: resolves the next time the syncs are asked to leave
