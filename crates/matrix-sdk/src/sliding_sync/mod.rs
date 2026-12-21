@@ -107,6 +107,10 @@ enum Driver {
     Loop {
         /// Whether this request follows an answered one.
         ongoing: bool,
+        /// Whether the loop runs for as long as the app does
+        /// ([`SlidingSync::sync_continuously`]) and goes on through any
+        /// refusal, rather than for a few answers somebody waits for.
+        continuous: bool,
         /// Sends the outgoing E2EE requests, when they are sent beside the
         /// loop ([`SlidingSync::sync_continuously`]).
         #[cfg(feature = "e2e-encryption")]
@@ -122,6 +126,10 @@ impl Driver {
 
     fn is_loop(&self) -> bool {
         matches!(self, Self::Loop { .. })
+    }
+
+    fn is_continuous(&self) -> bool {
+        matches!(self, Self::Loop { continuous: true, .. })
     }
 
     /// What sends the outgoing E2EE requests beside the loop, if anything.
@@ -801,13 +809,15 @@ impl SlidingSync {
                 margin.min(self.inner.network_timeout)
             };
             let wait = self.inner.health.sent(poll, margin, first);
-            // One refused for a while is sent again by the loop as well, to
-            // be answered at once instead of as the long poll it was.
+            // One refused for a while is sent again by a continuous loop as
+            // well, to be answered at once instead of as the long poll it was.
+            let patience =
+                if driver.is_continuous() { Duration::ZERO } else { SYNC_REFUSAL_PATIENCE };
             RequestConfig::default()
                 .timeout(wait)
                 .retry_limit(1)
                 .renewed_by_caller()
-                .patient_with_refusals(Duration::ZERO)
+                .patient_with_refusals(patience)
         } else {
             // Changed for Dirac: a homeserver that refuses the sync for a
             // while (overloaded, limiting the rate) is reachable.
@@ -1145,8 +1155,6 @@ impl SlidingSync {
             #[cfg(feature = "e2e-encryption")]
             let outgoing =
                 continuous.then(|| Outgoing::start(&self.inner.client, self.is_e2ee_enabled()));
-            #[cfg(not(feature = "e2e-encryption"))]
-            let _ = continuous;
 
             let mut ongoing = false;
             // Until when the next request waits after a failed one.
@@ -1154,6 +1162,7 @@ impl SlidingSync {
             loop {
                 let driver = Driver::Loop {
                     ongoing,
+                    continuous,
                     #[cfg(feature = "e2e-encryption")]
                     outgoing: outgoing.as_ref().map(Outgoing::waker),
                 };
@@ -1287,7 +1296,8 @@ impl SlidingSync {
                                 // One refused is sent again for as long as it
                                 // takes: whatever refuses it can be reached, and
                                 // the loop, its position with it, goes on.
-                                if let crate::Error::Http(http_error) = &error
+                                if continuous
+                                    && let crate::Error::Http(http_error) = &error
                                     && let Some((status, asked)) = refusal(http_error)
                                 {
                                     let after = self.inner.health.refused(status, asked);
