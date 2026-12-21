@@ -206,14 +206,44 @@ impl HttpError {
         }
     }
 
-    /// Added for Dirac: as [`HttpError::retry_kind`], but for a request that
-    /// needed another one first (the supported versions) which failed, by that
-    /// one's error: a homeserver that rate limits it is not a reason to give up
-    /// on a queued message.
-    pub(crate) fn retry_kind_of_cause(&self) -> RetryKind {
+    /// Added for Dirac: whether what was queued may still go through although
+    /// this attempt at it failed: anything but Matrix's own refusal of it.
+    /// What a proxy answers (a page that is no Matrix answer, whatever its
+    /// status), a busy or failing homeserver, a lost connection and a missing
+    /// answer say nothing about the request itself.
+    pub(crate) fn may_pass(&self) -> bool {
         match self {
-            HttpError::Cached(error) => error.retry_kind_of_cause(),
-            error => error.retry_kind(),
+            HttpError::Cached(error) => error.may_pass(),
+            HttpError::RefreshToken(RefreshTokenError::MatrixAuth(error))
+                if !self.is_rejected_token() =>
+            {
+                error.may_pass()
+            }
+            HttpError::Reqwest(_) | HttpError::Transport(_) => true,
+            HttpError::Api(error) => match error.as_ref() {
+                FromHttpResponseError::Server(UiaaResponse::MatrixError(error)) => {
+                    match (error.error_kind(), error.status_code) {
+                        (Some(ErrorKind::LimitExceeded(_)), _) => true,
+                        (Some(ErrorKind::Unrecognized | ErrorKind::TooLarge), _)
+                        | (_, StatusCode::PAYLOAD_TOO_LARGE) => false,
+                        (Some(_), status) => {
+                            status.is_server_error()
+                                || matches!(
+                                    status,
+                                    StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+                                )
+                        }
+                        (None, _) => true,
+                    }
+                }
+                FromHttpResponseError::Server(UiaaResponse::AuthResponse(_)) => false,
+                // An answer that is not what the homeserver gives: a proxy's
+                // page, or one cut short.
+                _ => true,
+            },
+            _ => {
+                matches!(self.retry_kind(), RetryKind::Transient { .. } | RetryKind::NetworkFailure)
+            }
         }
     }
 
@@ -223,6 +253,20 @@ impl HttpError {
         match self {
             HttpError::Reqwest(error) => error.is_timeout(),
             HttpError::Transport(error) => error == REQUEST_TIMED_OUT,
+            _ => false,
+        }
+    }
+
+    /// Changed for Dirac: whether the request ended because its connection
+    /// could not be made, or was cut before an answer came.
+    pub(crate) fn is_lost_connection(&self) -> bool {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            HttpError::Reqwest(error) if error.is_connect() => true,
+            HttpError::Reqwest(error) => {
+                !error.is_timeout() && !error.is_body() && !error.is_decode()
+            }
+            HttpError::Transport(_) => !self.is_unanswered(),
             _ => false,
         }
     }
@@ -328,7 +372,9 @@ impl RetryKind {
             _ => {
                 // Special case: unknown server error from a reverse proxy, the
                 // server might recover
-                if status_code.as_u16() == STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR {
+                // Changed for Dirac: and the others such a proxy has for a
+                // server it cannot reach (521 to 524).
+                if (STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR..=524).contains(&status_code.as_u16()) {
                     Some(RetryKind::Transient { retry_after: None })
                 } else if status_code.is_client_error() || status_code.is_server_error() {
                     Some(RetryKind::Permanent)
@@ -998,27 +1044,27 @@ mod tests {
 
     /// Added for Dirac.
     #[test]
-    fn test_retry_kind_of_a_failed_cached_request() {
+    fn test_only_a_matrix_refusal_is_final_for_what_is_queued() {
+        let answered = |status: u16, body: &str| {
+            let response = http::Response::builder().status(status).body(body.as_bytes()).unwrap();
+            HttpError::Api(Box::new(FromHttpResponseError::Server(
+                RumaApiError::from_http_response(response),
+            )))
+        };
+        for status in [403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524] {
+            assert!(answered(status, "<html>no</html>").may_pass(), "{status}");
+        }
+        assert!(answered(429, r#"{"errcode": "M_UNKNOWN", "error": "busy"}"#).may_pass());
+        assert!(!answered(413, "<html>too large</html>").may_pass());
+        assert!(!answered(403, r#"{"errcode": "M_FORBIDDEN", "error": "no"}"#).may_pass());
+        assert!(!answered(413, r#"{"errcode": "M_TOO_LARGE", "error": "no"}"#).may_pass());
+
+        // Also of a request this one needed first.
         let cached = |error| HttpError::Cached(std::sync::Arc::new(error));
-        assert_matches!(
-            cached(refresh_failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": 2000}"#,
-            ))
-            .retry_kind_of_cause(),
-            RetryKind::Transient { retry_after: Some(delay) } => {
-                assert_eq!(delay, Duration::from_secs(2));
-            }
-        );
-        assert_matches!(
-            cached(HttpError::Transport(super::REQUEST_TIMED_OUT.to_owned()))
-                .retry_kind_of_cause(),
-            RetryKind::NetworkFailure
-        );
-        assert_matches!(
-            cached(HttpError::RefreshToken(RefreshTokenError::RefreshTokenRequired))
-                .retry_kind_of_cause(),
-            RetryKind::Permanent
+        assert!(cached(HttpError::Transport(super::REQUEST_TIMED_OUT.to_owned())).may_pass());
+        assert!(cached(refresh_failure(StatusCode::BAD_GATEWAY, "")).may_pass());
+        assert!(
+            !cached(HttpError::RefreshToken(RefreshTokenError::RefreshTokenRequired)).may_pass()
         );
     }
 

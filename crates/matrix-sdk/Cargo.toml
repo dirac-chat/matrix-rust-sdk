@@ -203,6 +203,7 @@ web-sys = { workspace = true, features = [
     "Request",
     "RequestCache",
     "RequestInit",
+    "RequestMode",
     "RequestRedirect",
     "Response",
     "ProgressEvent",

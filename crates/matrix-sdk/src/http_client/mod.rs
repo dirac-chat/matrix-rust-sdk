@@ -130,6 +130,8 @@ pub struct HttpClient {
     next_request_id: Arc<AtomicU64>,
     /// Changed for Dirac: see [`Self::refusals`].
     refusals: SharedObservable<Option<Refusals>>,
+    /// Changed for Dirac: see [`Self::unreachable_since`].
+    unreachable: SharedObservable<Option<ruma::time::Instant>>,
     /// Changed for Dirac: until when requests under way may still be
     /// answered, once they are to end ([`Self::end_requests`]).
     ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
@@ -260,6 +262,7 @@ impl HttpClient {
             ),
             next_request_id: AtomicU64::new(0).into(),
             refusals: SharedObservable::new(None),
+            unreachable: SharedObservable::new(None),
             ending: Default::default(),
         }
     }
@@ -318,6 +321,23 @@ impl HttpClient {
     /// which goes on being sent.
     pub fn refusals(&self) -> eyeball::Subscriber<Option<Refusals>> {
         self.refusals.subscribe()
+    }
+
+    /// Changed for Dirac: since when no request reaches the homeserver: the
+    /// first connection since its last answer that could not be made, or was
+    /// cut. Any answer at all, a refusal too, ends it: whatever gives one can
+    /// be reached. A request that merely gets no answer in time says nothing
+    /// either way.
+    pub fn unreachable_since(&self) -> Option<ruma::time::Instant> {
+        self.unreachable.get()
+    }
+
+    /// Changed for Dirac: notes that a request failed with `error` before
+    /// any answer came ([`Self::unreachable_since`]).
+    pub(crate) fn note_not_sent(&self, error: &HttpError) {
+        if error.is_lost_connection() && self.unreachable.get().is_none() {
+            self.unreachable.set(Some(ruma::time::Instant::now()));
+        }
     }
 
     /// Changed for Dirac: notes what came of a send of a request sent with
@@ -429,9 +449,12 @@ impl HttpClient {
     }
 
     /// Changed for Dirac: a request was answered.
-    #[cfg(not(target_family = "wasm"))]
     fn note_heard(&self) {
-        *self.connections.heard.lock().unwrap() = std::time::SystemTime::now();
+        self.unreachable.set_if_not_eq(None);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            *self.connections.heard.lock().unwrap() = std::time::SystemTime::now();
+        }
     }
 
     /// The client that sends `request`: the one for bodies when it carries
@@ -868,6 +891,33 @@ pub(crate) const PATIENT_WAIT_MAX: Duration = Duration::from_secs(5);
 /// very request that the homeserver fails on, every time.
 pub(crate) fn refused_for_a_while(error: &HttpError) -> bool {
     error.as_client_api_error().is_some_and(|error| matches!(error.status_code.as_u16(), 429 | 503))
+}
+
+/// Changed for Dirac: whether `error` is an answer saying that the homeserver
+/// takes no requests at the moment, and the wait it asked for: a refusal for
+/// a while ([`refused_for_a_while`]), or a gateway that does not get through
+/// to the homeserver. Also when it answered what the request needed first
+/// (the renewal of the session's token, the supported versions). For the
+/// syncs, which go on asking whatever the answer: something answers, so the
+/// device is connected. An internal error (500) is none, as it may be this
+/// very request that the homeserver fails on.
+pub(crate) fn refusal(error: &HttpError) -> Option<(u16, Option<Duration>)> {
+    match error {
+        HttpError::Cached(error) => return refusal(error),
+        HttpError::RefreshToken(crate::RefreshTokenError::MatrixAuth(error)) => {
+            return refusal(error);
+        }
+        _ => {}
+    }
+    let status = error.as_client_api_error()?.status_code.as_u16();
+    if !matches!(status, 429 | 502 | 503 | 504 | 520..=524) {
+        return None;
+    }
+    let asked = match error.retry_kind() {
+        crate::error::RetryKind::Transient { retry_after } => retry_after,
+        _ => None,
+    };
+    Some((status, asked))
 }
 
 /// Changed for Dirac: the wait before a request refused for a while is sent

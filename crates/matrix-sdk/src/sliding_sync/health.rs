@@ -61,6 +61,21 @@ const FAILURES_MAX: u32 = 3;
 /// for the next.
 const FAILURE_WAIT: Duration = Duration::from_millis(500);
 
+/// The longest wait after a refusal that named no time: whoever refuses can
+/// be reached, and may answer the next one.
+const REFUSAL_WAIT_MAX: Duration = Duration::from_secs(8);
+
+/// The same once [`REFUSALS_LONG`] refusals came in a row, which takes some
+/// two minutes.
+const REFUSAL_WAIT_LONG: Duration = Duration::from_secs(30);
+
+/// The longest wait a refusal can ask for: a mistaken one must not stop the
+/// sync for good.
+const REFUSAL_ASKED_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// See [`REFUSAL_WAIT_LONG`].
+const REFUSALS_LONG: u32 = 18;
+
 /// A request cut off after at least this long was cut as a long poll, by
 /// something between here and the homeserver that ends quiet connections.
 const CUT_AFTER: Duration = Duration::from_secs(4);
@@ -127,6 +142,9 @@ pub struct SyncHealth {
     pub failed: u32,
     /// How the last of them failed.
     pub failure: Option<SyncFailure>,
+    /// When it was last refused since the last answer: it waits as long as
+    /// the refusal asked, or a moment, before it asks again.
+    pub refused: Option<Instant>,
 }
 
 impl SyncHealth {
@@ -155,6 +173,8 @@ struct Inner {
     /// Requests in a row that got no answer, and that failed otherwise.
     unanswered: u32,
     failures: u32,
+    /// Refusals in a row, with no answer in between.
+    refusals: u32,
     /// How long the homeserver lately took for an answer it was asked for at
     /// once.
     latency: Duration,
@@ -178,6 +198,22 @@ struct Sent {
     first: bool,
 }
 
+impl Inner {
+    /// Learns from a request that failed how long a poll may be on the way
+    /// to the homeserver before something cuts it.
+    fn note_cut(&mut self, sent: Option<Sent>, now: Instant) {
+        let Some(Sent { at, poll, .. }) = sent else { return };
+        let took = now.saturating_duration_since(at);
+        if took >= CUT_AFTER && took < poll {
+            self.cuts += 1;
+            if self.cuts >= 2 {
+                self.longest_poll = Some(took.mul_f32(0.7).max(SHORTEST_POLL));
+                self.cuts = 0;
+            }
+        }
+    }
+}
+
 /// Keeps a loop's [`SyncHealth`], and plans its requests by it.
 #[derive(Debug)]
 pub(super) struct Health(StdMutex<Inner>);
@@ -188,6 +224,7 @@ impl Health {
             health: SyncHealth::default(),
             unanswered: 0,
             failures: 0,
+            refusals: 0,
             latency: Duration::ZERO,
             prove: false,
             longest_poll: None,
@@ -267,14 +304,15 @@ impl Health {
             KNOWN_MARGIN_MAX.max(inner.latency.saturating_mul(2 * LATENCY_MARGIN))
         };
         let known = !first && !inner.latency.is_zero();
-        let grown = if known && inner.unanswered % UNANSWERED_MAX != UNANSWERED_MAX - 1 {
-            inner.unanswered.min(1)
-        } else {
-            inner.unanswered.min(12)
-        };
+        // Every third one gets all the time there is: the homeserver may
+        // have become slow, and one cut short each time never answers.
+        let patient = inner.unanswered % UNANSWERED_MAX == UNANSWERED_MAX - 1;
+        let grown = if known { inner.unanswered.min(1) } else { inner.unanswered.min(12) };
+        let least = if patient && !first { KNOWN_MARGIN_MAX } else { Duration::ZERO };
         let margin = margin
             .max(inner.latency.saturating_mul(LATENCY_MARGIN))
             .mul_f32(1.5_f32.powi(grown as i32))
+            .max(least)
             .min(most.max(margin));
         let wait = poll.saturating_add(margin);
         let now = Instant::now();
@@ -313,6 +351,7 @@ impl Health {
         inner.prove = false;
         inner.unanswered = 0;
         inner.failures = 0;
+        inner.refusals = 0;
         inner.health = SyncHealth {
             phase: SyncPhase::Handling,
             since: Some(now),
@@ -320,6 +359,7 @@ impl Health {
             due: Some(now + HANDLING_MARGIN),
             failed: 0,
             failure: None,
+            refused: None,
         };
     }
 
@@ -334,6 +374,30 @@ impl Health {
             inner.health.since = Some(Instant::now());
             inner.health.due = None;
         }
+    }
+
+    /// The homeserver, or something before it, refused the request with
+    /// `status` ([`crate::http_client::refusal`]), asking to be left alone for
+    /// `asked`. The loop goes on however often that happens. Gives how long
+    /// to wait before the request is sent again.
+    pub(super) fn refused(&self, status: u16, asked: Option<Duration>) -> Duration {
+        let mut inner = self.0.lock().unwrap();
+        let now = Instant::now();
+        inner.health.failed = inner.health.failed.saturating_add(1);
+        inner.health.failure = Some(SyncFailure::Status(status));
+        inner.health.refused = Some(now);
+        inner.prove = true;
+        let sent = inner.sent.take();
+        inner.note_cut(sent, now);
+        // As after any other failure: nothing is known to be wrong yet.
+        let soon = now + FAILED_MARGIN;
+        inner.health.due = Some(inner.health.due.map_or(soon, |due| due.min(soon)));
+        inner.refusals = inner.refusals.saturating_add(1);
+        let longest =
+            if inner.refusals < REFUSALS_LONG { REFUSAL_WAIT_MAX } else { REFUSAL_WAIT_LONG };
+        asked.map(|asked| asked.min(REFUSAL_ASKED_MAX)).unwrap_or_else(|| {
+            FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest)
+        })
     }
 
     /// The request ended with `failure`, one worth sending again if `again`.
@@ -371,16 +435,7 @@ impl Health {
         // An answer is due about now: nothing is known to be wrong yet.
         let soon = now + FAILED_MARGIN;
         inner.health.due = Some(inner.health.due.map_or(soon, |due| due.min(soon)));
-        if let Some(Sent { at, poll, .. }) = sent {
-            let took = now.saturating_duration_since(at);
-            if took >= CUT_AFTER && took < poll {
-                inner.cuts += 1;
-                if inner.cuts >= 2 {
-                    inner.longest_poll = Some(took.mul_f32(0.7).max(SHORTEST_POLL));
-                    inner.cuts = 0;
-                }
-            }
-        }
+        inner.note_cut(sent, now);
         inner.failures = inner.failures.saturating_add(1);
         if inner.failures % FAILURES_MAX == 0 {
             AfterFailure::End
@@ -459,6 +514,30 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_request_is_sent_again_for_as_long_as_it_takes() {
+        let health = Health::new();
+        let mut waits = Vec::new();
+        for _ in 0..20 {
+            health.sent(Duration::ZERO, PROOF_MARGIN, false);
+            waits.push(health.refused(429, None).as_millis());
+        }
+        assert_eq!(waits[..6], [500, 1_000, 2_000, 4_000, 8_000, 8_000]);
+        assert_eq!(waits[17..], [30_000; 3]);
+        assert_eq!(health.get().failure, Some(SyncFailure::Status(429)));
+        assert!(health.get().refused.is_some());
+        // The time asked for is kept to.
+        assert_eq!(health.refused(503, Some(Duration::from_secs(90))), Duration::from_secs(90));
+        // The next is to be answered at once: no long poll hides that the
+        // homeserver takes requests again.
+        assert_eq!(health.poll(POLL), Duration::ZERO);
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        health.answered();
+        assert_eq!(health.get().refused, None);
+        health.sent(POLL, ANSWER_MARGIN, false);
+        assert_eq!(health.refused(429, None).as_millis(), 500);
+    }
+
+    #[test]
     fn a_slow_homeserver_gets_more_time() {
         let health = Health::new();
         health.0.lock().unwrap().latency = Duration::from_secs(12);
@@ -494,7 +573,7 @@ mod tests {
             health.failed(SyncFailure::NoAnswer, true);
         }
         let most = KNOWN_MARGIN_MAX.as_secs();
-        assert_eq!(waits, [8, 12, 18, 12, 12, most]);
+        assert_eq!(waits, [8, 12, most, 12, 12, most]);
     }
 
     #[test]

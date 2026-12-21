@@ -19,6 +19,13 @@
 //! when the homeserver named none: the syncs' refusals must not keep a
 //! message back long after the homeserver takes requests again.
 //!
+//! The syncs ([`is_sync`]) wait two, four, then eight seconds, and eight from
+//! there on: they are what finds that the homeserver takes requests again.
+//! Only after some two minutes of refusals do they ask as rarely as
+//! everything else. Both syncs of an account go when the gate opens, and a
+//! request answered after the last refusal opens it at once for everything
+//! that waits, unless the homeserver named a time.
+//!
 //! `M_LIMIT_EXCEEDED` is the homeserver's own limit, which it keeps for each
 //! kind of request (Synapse's messages, receipts, presence, ...): it pauses
 //! only optional requests (reads that are not [`is_priority`]) of the same
@@ -51,6 +58,14 @@ pub(crate) const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 /// [`is_prompt`].
 const LONGEST_PROMPT_PAUSE: Duration = Duration::from_secs(5);
 
+/// The longest pause after a refusal that named no time for a sync
+/// ([`is_sync`]), until [`SYNC_STREAK`] pauses in a row have passed.
+pub(crate) const LONGEST_SYNC_PAUSE: Duration = Duration::from_secs(8);
+
+/// How many pauses in a row, some two minutes, it takes for a sync to wait
+/// as long as anything else.
+const SYNC_STREAK: u32 = 7;
+
 /// The longest pause a homeserver's own time can impose: a mistaken
 /// `Retry-After` must not stop the account for good.
 const LONGEST_ASKED: Duration = Duration::from_secs(10 * 60);
@@ -71,6 +86,12 @@ fn is_priority(path: &str) -> bool {
         || path.contains("/room_keys/")
         || path.ends_with("/refresh")
         || path.contains("/login")
+}
+
+/// Whether a request to `path` is a sync, or the question whether the
+/// homeserver can be reached that comes before one.
+fn is_sync(path: &str) -> bool {
+    path.ends_with("/sync") || path.ends_with("/client/versions")
 }
 
 /// Whether a request to `path` is one a message being sent, or the keys to
@@ -110,10 +131,16 @@ fn kind(path: &str) -> String {
 
 #[derive(Debug, Default)]
 struct State {
-    /// Until when nothing is sent but what [`is_prompt`].
+    /// Until when nothing is sent but what [`is_prompt`] or [`is_sync`].
     closed_until: Option<Instant>,
+    /// Until when no sync is sent.
+    sync_until: Option<Instant>,
     /// Until when not even that is sent.
     prompt_until: Option<Instant>,
+    /// Until when the homeserver asked to be left alone.
+    asked_until: Option<Instant>,
+    /// When the last refusal came.
+    refused_at: Option<Instant>,
     /// Until when no optional request of a [`kind`] is sent
     /// (`M_LIMIT_EXCEEDED`).
     limited: HashMap<String, Instant>,
@@ -125,6 +152,8 @@ struct State {
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     state: Mutex<State>,
+    /// Told when the gate opens before its time.
+    opened: tokio::sync::Notify,
 }
 
 static GATES: LazyLock<Mutex<HashMap<String, Arc<Gate>>>> = LazyLock::new(Default::default);
@@ -172,7 +201,7 @@ pub fn homeserver_answered(
     match status {
         429 if limit_exceeded(body) => gate.limited(url.path(), retry_after),
         429 | 503 => gate.refused(retry_after),
-        _ => gate.answered(),
+        _ => gate.answered(None),
     }
 }
 
@@ -198,7 +227,7 @@ fn limit_exceeded(body: &[u8]) -> bool {
 
 /// Whether a request that waited goes as soon as the gate opens.
 fn goes_first(path: &str) -> bool {
-    is_priority(path) || is_prompt(path)
+    is_priority(path) || is_prompt(path) || is_sync(path)
 }
 
 /// A random share of `wait`, at most [`JITTER_SHARE`] of it, from the same
@@ -222,7 +251,13 @@ impl Gate {
     /// still to come.
     pub(crate) fn closed_until(&self, method: &str, path: &str) -> Option<Instant> {
         let state = self.state.lock().unwrap();
-        let mut until = if is_prompt(path) { state.prompt_until } else { state.closed_until };
+        let mut until = if is_prompt(path) {
+            state.prompt_until
+        } else if is_sync(path) {
+            state.sync_until
+        } else {
+            state.closed_until
+        };
         if !is_essential(method, path) && !state.limited.is_empty() {
             until = until.max(state.limited.get(&kind(path)).copied());
         }
@@ -240,11 +275,18 @@ impl Gate {
     /// and does not go first waits a little longer, at random.
     pub(crate) async fn pass(&self, method: &str, path: &str) {
         let mut waited = Duration::ZERO;
-        while let Some(until) = self.closed_until(method, path) {
-            let left = until.saturating_duration_since(Instant::now());
+        loop {
+            // Made before the look, so that an opening in between is heard.
+            let opened = self.opened.notified();
+            let Some(until) = self.closed_until(method, path) else { break };
+            let from = Instant::now();
+            let left = until.saturating_duration_since(from);
             tracing::debug!(?left, "waiting for the homeserver's rate limit");
-            matrix_sdk_common::sleep::sleep(left).await;
-            waited += left;
+            tokio::select! {
+                () = matrix_sdk_common::sleep::sleep(left) => {}
+                () = opened => {}
+            }
+            waited += Instant::now().saturating_duration_since(from);
         }
         if !waited.is_zero() && !goes_first(path) {
             let behind = waited.min(BEHIND_PRIORITY);
@@ -257,11 +299,14 @@ impl Gate {
     pub(crate) fn refused(&self, asked: Option<Duration>) {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
+        state.refused_at = Some(now);
         if let Some(asked) = asked {
             let wait = asked.min(LONGEST_ASKED);
             let until = now + wait + jitter(wait);
             put_off(&mut state.closed_until, until);
+            put_off(&mut state.sync_until, until);
             put_off(&mut state.prompt_until, until);
+            put_off(&mut state.asked_until, until);
             tracing::warn!(?wait, "the homeserver limits the rate: pausing requests to it");
             return;
         }
@@ -282,6 +327,17 @@ impl Gate {
                 "the homeserver limits the rate: pausing requests to it"
             );
         }
+        if state.sync_until.is_none_or(|until| until <= now) {
+            // Not capped, it is the same pause to the moment.
+            let longest =
+                if state.streak <= SYNC_STREAK { LONGEST_SYNC_PAUSE } else { LONGEST_PAUSE };
+            let capped = wait.min(longest);
+            let until = now + capped + jitter(capped);
+            state.sync_until = Some(match state.closed_until {
+                Some(closed) if capped == wait => closed,
+                _ => until,
+            });
+        }
         let wait = wait.min(LONGEST_PROMPT_PAUSE);
         put_off(&mut state.prompt_until, now + wait + jitter(wait));
     }
@@ -298,16 +354,31 @@ impl Gate {
         *limited = (*limited).max(until);
     }
 
-    /// The homeserver answered a request otherwise.
-    pub(crate) fn answered(&self) {
-        self.state.lock().unwrap().streak = 0;
+    /// The homeserver answered a request otherwise; `served` says when a
+    /// request that it did what it was asked for was sent. One sent after
+    /// the last refusal shows that it takes requests again: what waits here
+    /// waits no longer than the homeserver asked.
+    pub(crate) fn answered(&self, served: Option<Instant>) {
+        let mut state = self.state.lock().unwrap();
+        state.streak = 0;
+        let Some(refused_at) = state.refused_at else { return };
+        if served.is_none_or(|sent| sent <= refused_at) {
+            return;
+        }
+        state.refused_at = None;
+        let asked = state.asked_until;
+        state.closed_until = asked;
+        state.sync_until = asked;
+        state.prompt_until = asked;
+        drop(state);
+        self.opened.notify_waiters();
     }
 
-    /// Takes in what came of a send to `path`: a refusal for the rate limit, an
-    /// answer, or nothing from the homeserver at all.
-    pub(crate) fn note<T>(&self, path: &str, result: &Result<T, crate::HttpError>) {
+    /// Takes in what came of a send to `path` at `sent`: a refusal for the rate
+    /// limit, an answer, or nothing from the homeserver at all.
+    pub(crate) fn note<T>(&self, path: &str, sent: Instant, result: &Result<T, crate::HttpError>) {
         match result {
-            Ok(_) => self.answered(),
+            Ok(_) => self.answered(Some(sent)),
             Err(error) => {
                 let Some(api_error) = error.as_client_api_error() else { return };
                 let status = api_error.status_code.as_u16();
@@ -326,7 +397,7 @@ impl Gate {
                         self.refused(asked);
                     }
                 } else {
-                    self.answered();
+                    self.answered(None);
                 }
             }
         }
@@ -356,26 +427,61 @@ mod tests {
 
     #[test]
     fn refusals_without_a_time_double_the_pause_until_an_answer() {
+        const MESSAGES: &str = "/_matrix/client/v3/rooms/%21r/messages";
         let gate = Gate::default();
         for i in 0..8 {
             let before = Instant::now();
             // The last pause is over.
             gate.state.lock().unwrap().closed_until = None;
+            gate.state.lock().unwrap().sync_until = None;
             gate.refused(None);
             // Refused together with it.
             gate.refused(None);
-            let wait = gate.closed_until("POST", SYNC).unwrap() - before;
+            let closed = gate.closed_until("GET", MESSAGES).unwrap();
+            let wait = closed - before;
             let base = FIRST_PAUSE.saturating_mul(1 << i).min(LONGEST_PAUSE);
             assert!(wait >= base && wait <= base.mul_f64(1.21), "{i}: {wait:?}");
+            // The syncs ask sooner, for the first two minutes or so.
+            let sync = gate.closed_until("POST", SYNC).unwrap();
+            if base <= LONGEST_SYNC_PAUSE || i >= SYNC_STREAK as usize {
+                assert_eq!(sync, closed, "{i}");
+            } else {
+                assert!(sync - before >= LONGEST_SYNC_PAUSE, "{i}");
+                assert!(sync - before <= LONGEST_SYNC_PAUSE.mul_f64(1.21), "{i}");
+            }
             // A message waits a few seconds at the most.
             let wait = gate.closed_until("PUT", SEND).unwrap() - before;
             assert!(wait <= LONGEST_PROMPT_PAUSE.mul_f64(1.21), "{i}: {wait:?}");
         }
-        gate.answered();
-        gate.state.lock().unwrap().closed_until = None;
+        gate.answered(Some(Instant::now()));
+        assert!(gate.closed_until("GET", MESSAGES).is_none(), "open again at once");
         let before = Instant::now();
         gate.refused(None);
         assert!(gate.closed_until("POST", SYNC).unwrap() - before <= FIRST_PAUSE.mul_f64(1.21));
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_a_request_sent_after_the_refusal_opens_the_gate_for_all() {
+        let gate = Arc::new(Gate::default());
+        let before = Instant::now();
+        gate.refused(None);
+        // A long poll answered only now, and one the homeserver failed on.
+        gate.answered(Some(before));
+        gate.answered(None);
+        assert!(gate.closed_until("POST", SYNC).is_some());
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.pass("POST", SYNC).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+        gate.answered(Some(Instant::now()));
+        tokio::time::timeout(Duration::from_millis(500), waiting).await.unwrap().unwrap();
+        assert!(before.elapsed() < FIRST_PAUSE);
+        // A time the homeserver named is kept to.
+        gate.refused(Some(Duration::from_secs(30)));
+        gate.answered(Some(Instant::now()));
+        assert!(gate.closed_until("POST", SYNC).unwrap() - before >= Duration::from_secs(30));
     }
 
     #[test]

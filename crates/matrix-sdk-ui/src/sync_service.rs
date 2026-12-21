@@ -78,6 +78,14 @@ const ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION: u32 = 3;
 const RESTART_BACKOFF_START: Duration = Duration::from_millis(500);
 
 /// Changed for Dirac: the longest wait before a sync that keeps failing is
+/// restarted, for the first [`RESTARTS_SOON`] failures: the homeserver may
+/// only be busy, and the syncs are to be back soon after.
+const RESTART_BACKOFF_SOON: Duration = Duration::from_secs(8);
+
+/// Changed for Dirac: see [`RESTART_BACKOFF_SOON`]; some two minutes.
+const RESTARTS_SOON: u32 = 16;
+
+/// Changed for Dirac: the longest wait before a sync that keeps failing is
 /// restarted.
 const RESTART_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -166,7 +174,9 @@ impl Restarts {
         match self.failures {
             0 | 1 => Duration::ZERO,
             n => {
-                RESTART_BACKOFF_START.saturating_mul(1 << (n - 2).min(16)).min(RESTART_BACKOFF_MAX)
+                let longest =
+                    if n <= RESTARTS_SOON { RESTART_BACKOFF_SOON } else { RESTART_BACKOFF_MAX };
+                RESTART_BACKOFF_START.saturating_mul(1 << (n - 2).min(16)).min(longest)
             }
         }
     }
@@ -327,6 +337,16 @@ impl SyncTaskSupervisor {
                 // in the Error case.
                 match client.fetch_server_versions(Some(request_config)).await {
                     Ok(_) => break,
+                    // Changed for Dirac: whatever refuses the check can be
+                    // reached: the syncs go on asking through refusals, and
+                    // are back as soon as one of them is answered.
+                    Err(error)
+                        if error.as_client_api_error().is_some_and(|error| {
+                            matches!(error.status_code.as_u16(), 429 | 502..=504 | 520..=524)
+                        }) =>
+                    {
+                        break;
+                    }
                     Err(error) => {
                         if error.is_unanswered() {
                             client.http_client().renew_connections();
@@ -1278,12 +1298,13 @@ mod restarts_tests {
         let mut restarts = Restarts::default();
         let mut delays = Vec::new();
 
-        for _ in 0..10 {
+        for _ in 0..18 {
             restarts.ended(&ROOM_LIST, true, true);
             delays.push(restarts.delay().as_millis());
         }
 
-        assert_eq!(delays, [0, 500, 1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+        assert_eq!(delays[..8], [0, 500, 1000, 2000, 4000, 8000, 8000, 8000]);
+        assert_eq!(delays[14..], [8000, 8000, 30000, 30000]);
 
         // Many more failures stay at the longest wait.
         for _ in 0..100 {

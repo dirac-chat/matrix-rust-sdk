@@ -97,7 +97,8 @@ impl HttpClient {
         // Changed for Dirac: nothing goes to a homeserver that limits the
         // rate until its pause is over (`gate`).
         let gate = super::gate::gate_for(request.uri());
-        let path = request.uri().path().to_owned();
+        let uri = request.uri().clone();
+        let path = uri.path().to_owned();
         if let Some(gate) = &gate {
             gate.pass(request.method().as_str(), &path).await;
         }
@@ -148,9 +149,26 @@ impl HttpClient {
         let response = match timeout {
             Some(limit) => matrix_sdk_common::timeout::timeout(send, limit)
                 .await
-                .map_err(|_| HttpError::Transport(crate::error::REQUEST_TIMED_OUT.to_owned()))??,
-            None => send.await?,
+                .map_err(|_| HttpError::Transport(crate::error::REQUEST_TIMED_OUT.to_owned()))
+                .flatten(),
+            None => send.await,
         };
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                // What the syncs wait for: whether anything answers at all.
+                if error.is_lost_connection()
+                    && (config.refusal_patience.is_some() || path.ends_with("/client/versions"))
+                    && answers_unreadably(&uri).await
+                {
+                    self.note_heard();
+                } else {
+                    self.note_not_sent(&error);
+                }
+                return Err(error);
+            }
+        };
+        self.note_heard();
 
         let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
         let status_code = response.status();
@@ -163,10 +181,43 @@ impl HttpClient {
 
         let checked = check_error(response);
         if let Some(gate) = &gate {
-            gate.note(&path, &checked);
+            gate.note(&path, before, &checked);
         }
         checked
     }
+}
+
+/// How long [`answers_unreadably`] waits.
+const UNREADABLE_WAIT: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: whether something answers where `uri` points. A browser
+/// tells a page nothing about an answer without the headers that let the page
+/// read it, and a proxy whose homeserver is down or busy leaves them out: the
+/// request then fails like one that found no connection. Asked in a way whose
+/// answer the page may not read, it succeeds if there is any.
+async fn answers_unreadably(uri: &http::Uri) -> bool {
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return false;
+    };
+    let ask = async {
+        let abort = web_sys::AbortController::new().ok()?;
+        let init = web_sys::RequestInit::new();
+        init.set_method("GET");
+        init.set_mode(web_sys::RequestMode::NoCors);
+        init.set_cache(web_sys::RequestCache::NoStore);
+        init.set_signal(Some(&abort.signal()));
+        let url = format!("{scheme}://{authority}/_matrix/client/versions");
+        let request = web_sys::Request::new_with_str_and_init(&url, &init).ok()?;
+        let global = js_sys::global();
+        let fetch: js_sys::Function =
+            js_sys::Reflect::get(&global, &JsValue::from_str("fetch")).ok()?.dyn_into().ok()?;
+        let promise: js_sys::Promise = fetch.call1(&global, &request).ok()?.dyn_into().ok()?;
+        let answered =
+            matrix_sdk_common::timeout::timeout(JsFuture::from(promise), UNREADABLE_WAIT).await;
+        abort.abort();
+        answered.ok()?.ok()
+    };
+    ask.await.is_some()
 }
 
 /// Changed for Dirac: sends the request with the browser's `fetch`, refusing

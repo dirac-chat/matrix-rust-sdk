@@ -219,7 +219,9 @@ impl HttpClient {
                     gate.pass(request.method().as_str(), request.uri().path()).await;
                     sends.waiting.store(false, Ordering::SeqCst);
                 }
+                let mut sent;
                 let response = loop {
+                    sent = ruma::time::Instant::now();
                     let mut renewals = self.connections.renewals.subscribe();
                     let client = self.client_for(&request);
                     let sending = send_request_inner(
@@ -231,7 +233,9 @@ impl HttpClient {
                         guard.clone(),
                     );
                     tokio::select! {
-                        response = sending => break response?,
+                        response = sending => {
+                            break response.inspect_err(|error| self.note_not_sent(error))?;
+                        }
                         Ok(()) = renewals.changed(), if again => {
                             debug!("The connections were renewed, sending the request again");
                         }
@@ -240,7 +244,7 @@ impl HttpClient {
                 self.note_heard();
                 let checked = check_error(response);
                 if let Some(gate) = &gate {
-                    gate.note(request.uri().path(), &checked);
+                    gate.note(request.uri().path(), sent, &checked);
                 }
                 checked
             }

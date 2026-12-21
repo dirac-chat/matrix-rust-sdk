@@ -52,6 +52,7 @@ use ruma::{
     OwnedRoomId, RoomId,
     api::{client::sync::sync_events::msc4186 as http, error::ErrorKind},
     assign,
+    time::Instant,
 };
 use tokio::{
     select,
@@ -82,8 +83,11 @@ use self::{
     health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN},
 };
 use crate::{
-    Client, HttpError, Result, client::SyncRenewed, config::RequestConfig, error::RetryKind,
-    http_client::refused_for_a_while,
+    Client, HttpError, Result,
+    client::SyncRenewed,
+    config::RequestConfig,
+    error::RetryKind,
+    http_client::{refusal, refused_for_a_while},
 };
 
 /// Changed for Dirac: how long a sync request the homeserver keeps refusing
@@ -149,6 +153,58 @@ fn worth_sending_again(error: &crate::Error) -> bool {
     !matches!(**error, HttpError::RefreshToken(_))
         && !refused_for_a_while(error)
         && matches!(error.retry_kind(), RetryKind::NetworkFailure | RetryKind::Transient { .. })
+}
+
+/// Changed for Dirac: how long the sync loop waits before it sends a request
+/// that failed again.
+#[derive(Clone, Copy, Debug, Default)]
+struct Wait {
+    until: Option<Instant>,
+    /// The homeserver asked for it.
+    asked: bool,
+}
+
+impl Wait {
+    fn new(wait: Duration, asked: bool) -> Self {
+        Self { until: Some(Instant::now() + wait), asked }
+    }
+
+    /// Something changed that may help: not waited for any longer, unless the
+    /// homeserver asked for it.
+    fn cut_short(&mut self) {
+        if !self.asked {
+            self.until = None;
+        }
+    }
+
+    /// Waits until the request may be sent. Another sync of this client that
+    /// is answered meanwhile shows that this one may be too: the syncs come
+    /// back together.
+    async fn over(self, client: &Client) {
+        if let Some(left) =
+            self.until.and_then(|until| until.checked_duration_since(Instant::now()))
+        {
+            if self.asked {
+                sleep(left).await;
+            } else {
+                select! {
+                    () = sleep(left) => {}
+                    () = client.next_sync_response() => {}
+                }
+            }
+        }
+        // Waited for here as well, where the time does not count as the
+        // homeserver's, and the request is made up after it.
+        crate::wait_for_homeserver("POST", &sync_url(client)).await;
+    }
+}
+
+/// Changed for Dirac: where the client's sync requests go, for the
+/// homeserver's rate limit gate.
+fn sync_url(client: &Client) -> url::Url {
+    let mut url = client.homeserver();
+    url.set_path("/sync");
+    url
 }
 
 /// The Sliding Sync instance.
@@ -745,19 +801,26 @@ impl SlidingSync {
                 margin.min(self.inner.network_timeout)
             };
             let wait = self.inner.health.sent(poll, margin, first);
-            RequestConfig::default().timeout(wait).retry_limit(1).renewed_by_caller()
+            // One refused for a while is sent again by the loop as well, to
+            // be answered at once instead of as the long poll it was.
+            RequestConfig::default()
+                .timeout(wait)
+                .retry_limit(1)
+                .renewed_by_caller()
+                .patient_with_refusals(Duration::ZERO)
         } else {
-            RequestConfig::default().timeout(whole).retry_limit(3)
+            // Changed for Dirac: a homeserver that refuses the sync for a
+            // while (overloaded, limiting the rate) is reachable.
+            RequestConfig::default()
+                .timeout(whole)
+                .retry_limit(3)
+                .patient_with_refusals(SYNC_REFUSAL_PATIENCE)
         };
 
         Ok((
             // The request itself.
             request,
-            // Changed for Dirac: a homeserver that refuses the sync for a
-            // while (overloaded, limiting the rate) is reachable: the sync
-            // goes on asking rather than end, which would tell the user the
-            // connection was lost.
-            request_config.patient_with_refusals(SYNC_REFUSAL_PATIENCE),
+            request_config,
             position_guard,
         ))
     }
@@ -1086,8 +1149,8 @@ impl SlidingSync {
             let _ = continuous;
 
             let mut ongoing = false;
-            // How long the next request waits after a failed one.
-            let mut wait = Duration::ZERO;
+            // Until when the next request waits after a failed one.
+            let mut wait = Wait::default();
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1113,9 +1176,7 @@ impl SlidingSync {
 
                 let update_summary = {
                     let mut iteration = pin!(async {
-                        if !wait.is_zero() {
-                            sleep(wait).await;
-                        }
+                        wait.over(&self.inner.client).await;
                         self.sync_iteration(driver, handling).await
                     });
                     let mut left_connection =
@@ -1188,13 +1249,13 @@ impl SlidingSync {
                     Some(None) => {
                         ongoing = false;
                         if left {
-                            wait = Duration::ZERO;
+                            wait.cut_short();
                         }
                         continue;
                     }
 
                     Some(Some(update_summary)) => {
-                        wait = Duration::ZERO;
+                        wait = Wait::default();
                         match update_summary {
                             Ok(updates) => {
                                 ongoing = !move_on;
@@ -1223,6 +1284,19 @@ impl SlidingSync {
 
                                 // Changed for Dirac: a request that got no answer,
                                 // or whose connection failed, is sent again.
+                                // One refused is sent again for as long as it
+                                // takes: whatever refuses it can be reached, and
+                                // the loop, its position with it, goes on.
+                                if let crate::Error::Http(http_error) = &error
+                                    && let Some((status, asked)) = refusal(http_error)
+                                {
+                                    let after = self.inner.health.refused(status, asked);
+                                    warn!(status, ?after, "A sync request was refused, sending it again");
+                                    ongoing = false;
+                                    wait = Wait::new(after, asked.is_some());
+                                    continue;
+                                }
+
                                 let failure = SyncFailure::of(&error);
                                 let again = worth_sending_again(&error);
                                 let next = self.inner.health.failed(failure, again);
@@ -1234,7 +1308,7 @@ impl SlidingSync {
                                 if let AfterFailure::Again(after) = next {
                                     warn!(?error, ?after, "A sync request failed, sending it again");
                                     ongoing = false;
-                                    wait = after;
+                                    wait = Wait::new(after, false);
                                     continue;
                                 }
 

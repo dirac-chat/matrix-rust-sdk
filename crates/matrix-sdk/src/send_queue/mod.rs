@@ -192,7 +192,6 @@ use crate::{
     Client, Media, Room, SessionChange, TransmissionProgress,
     client::WeakClient,
     config::RequestConfig,
-    error::RetryKind,
     room::{WeakRoom, edit::EditedContent},
 };
 
@@ -1442,11 +1441,9 @@ impl RoomSendQueue {
                         crate::Error::Http(ref http_err) => {
                             // All transient errors are recoverable.
                             // Changed for Dirac: also those of a request this
-                            // one needed first.
-                            matches!(
-                                http_err.retry_kind_of_cause(),
-                                RetryKind::Transient { .. } | RetryKind::NetworkFailure
-                            )
+                            // one needed first, and everything else that is
+                            // not Matrix's own refusal.
+                            http_err.may_pass()
                         }
 
                         // `ConcurrentRequestFailed` typically happens because
