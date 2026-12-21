@@ -98,7 +98,11 @@ impl HttpClient {
         // rate until its pause is over (`gate`).
         let gate = super::gate::gate_for(request.uri());
         if let Some(gate) = &gate {
-            gate.pass(super::gate::is_priority(request.uri().path())).await;
+            gate.pass(
+                super::gate::is_priority(request.uri().path()),
+                super::gate::is_essential(request.method().as_str(), request.uri().path()),
+            )
+            .await;
         }
 
         let before = ruma::time::Instant::now();

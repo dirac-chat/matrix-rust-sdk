@@ -2,16 +2,25 @@
 //! Changed for Dirac: one rate limit gate per homeserver, shared by every
 //! request of every client of this process that goes to it.
 //!
-//! A homeserver, or the proxy in front of it, that answers a request with
-//! 429 (whatever its error code: one proxy answers `M_UNKNOWN`, "Server is
-//! unavailable", to every client while the homeserver behind it is slow) or
-//! 503 limits the client, not the request: every other request sent before
-//! the limit ends is refused too, and counts against the client. So once one
-//! request is refused that way, nothing more goes to that homeserver until
-//! the time it asked for has passed (`retry_after_ms` or `Retry-After`), or,
-//! when it named none, a pause that doubles with each refusal in a row from
-//! [`FIRST_PAUSE`] up to [`LONGEST_PAUSE`]. A little random time is added, so
-//! that clients refused together do not all come back in the same moment.
+//! A homeserver, or the proxy in front of it, that answers a request with 503,
+//! or with a 429 that is not Matrix's own `M_LIMIT_EXCEEDED` (one proxy
+//! answers `M_UNKNOWN`, "Server is unavailable", to every client while the
+//! homeserver behind it is slow), limits the client, not the request: every
+//! other request sent before the limit ends is refused too, and counts
+//! against the client. So once one request is refused that way, nothing more
+//! goes to that homeserver until the time it asked for has passed
+//! (`retry_after_ms` or `Retry-After`), or, when it named none, a pause that
+//! doubles with each refusal in a row from [`FIRST_PAUSE`] up to
+//! [`LONGEST_PAUSE`]. A little random time is added, so that clients refused
+//! together do not all come back in the same moment.
+//!
+//! `M_LIMIT_EXCEEDED` is the homeserver's own limit, which it keeps for each
+//! kind of request (Synapse's messages, receipts, presence, ...): it pauses
+//! only the optional requests (reads that are not [`is_priority`]), so that a
+//! limited read of someone's presence never holds a message, a receipt, the
+//! beats that keep the account online, or the syncs. The request refused
+//! waits as asked all the same, with its own retries.
+//!
 //! Requests wait at the gate rather than fail; each request's own retries
 //! wait there too. When it opens, what keys and messages depend on (the
 //! syncs, key queries, claims and uploads, to-device messages, the key
@@ -55,10 +64,19 @@ pub(crate) fn is_priority(path: &str) -> bool {
         || path.contains("/login")
 }
 
+/// Whether a request is one no optional refusal holds: what keys and the
+/// syncs depend on ([`is_priority`]), and every write (a message, a receipt,
+/// a read marker, account data).
+pub(crate) fn is_essential(method: &str, path: &str) -> bool {
+    is_priority(path) || !method.eq_ignore_ascii_case("GET")
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Until when nothing is sent.
     closed_until: Option<Instant>,
+    /// Until when no optional request is sent (`M_LIMIT_EXCEEDED`).
+    optional_until: Option<Instant>,
     /// Refusals in a row, with no request answered otherwise in between.
     streak: u32,
 }
@@ -90,26 +108,43 @@ fn gate_for_url(url: &url::Url) -> Option<Arc<Gate>> {
 /// Until when requests to the homeserver of `homeserver` (its base URL) wait
 /// for a rate limit, if they do now.
 pub fn refused_until(homeserver: &url::Url) -> Option<Instant> {
-    gate_for_url(homeserver)?.closed_until()
+    gate_for_url(homeserver)?.closed_until(true)
 }
 
-/// For a request sent to `url` outside the SDK's client: waits until the
-/// homeserver's gate is open.
-pub async fn wait_for_homeserver(url: &url::Url) {
+/// For a request sent to `url` outside the SDK's client with `method`: waits
+/// until the homeserver's gate is open for it.
+pub async fn wait_for_homeserver(method: &str, url: &url::Url) {
     if let Some(gate) = gate_for_url(url) {
-        gate.pass(is_priority(url.path())).await;
+        gate.pass(is_priority(url.path()), is_essential(method, url.path())).await;
     }
 }
 
 /// For a request sent to `url` outside the SDK's client: the homeserver
-/// answered with `status`, asking to wait `retry_after` if it said.
-pub fn homeserver_answered(url: &url::Url, status: u16, retry_after: Option<Duration>) {
+/// answered with `status` and `body`, asking to wait `retry_after` if it
+/// said.
+pub fn homeserver_answered(
+    url: &url::Url,
+    status: u16,
+    body: &[u8],
+    retry_after: Option<Duration>,
+) {
     let Some(gate) = gate_for_url(url) else { return };
-    if matches!(status, 429 | 503) {
-        gate.refused(retry_after);
-    } else {
-        gate.answered();
+    match status {
+        503 => gate.refused(retry_after, true),
+        429 => gate.refused(retry_after, !limit_exceeded(body)),
+        _ => gate.answered(),
     }
+}
+
+/// Whether an answer's body is Matrix's `M_LIMIT_EXCEEDED`.
+fn limit_exceeded(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Body<'a> {
+        #[serde(borrow)]
+        errcode: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_slice::<Body<'_>>(body)
+        .is_ok_and(|body| body.errcode.as_deref() == Some("M_LIMIT_EXCEEDED"))
 }
 
 /// A random share of `wait`, at most [`JITTER_SHARE`] of it, from the same
@@ -124,24 +159,31 @@ fn jitter(wait: Duration) -> Duration {
 }
 
 impl Gate {
-    /// Until when nothing is sent, if that is still to come.
-    pub(crate) fn closed_until(&self) -> Option<Instant> {
-        self.state.lock().unwrap().closed_until.filter(|until| *until > Instant::now())
+    /// Until when nothing is sent, if that is still to come: nothing at all
+    /// for an `essential` request, nothing optional for another.
+    pub(crate) fn closed_until(&self, essential: bool) -> Option<Instant> {
+        let state = self.state.lock().unwrap();
+        let until = if essential {
+            state.closed_until
+        } else {
+            state.closed_until.max(state.optional_until)
+        };
+        until.filter(|until| *until > Instant::now())
     }
 
     /// How long a request sent now may wait here at the most: the pause
     /// left, and for one that is not a `priority` the random wait after it.
-    pub(crate) fn longest_wait(&self, priority: bool) -> Option<Duration> {
-        let left = self.closed_until()?.saturating_duration_since(Instant::now());
+    pub(crate) fn longest_wait(&self, priority: bool, essential: bool) -> Option<Duration> {
+        let left = self.closed_until(essential)?.saturating_duration_since(Instant::now());
         Some(if priority { left } else { left + BEHIND_PRIORITY })
     }
 
     /// Waits until the gate is open; a request that is not a `priority`
     /// that had to wait waits a little longer, at random, so that the
     /// priorities go first.
-    pub(crate) async fn pass(&self, priority: bool) {
+    pub(crate) async fn pass(&self, priority: bool, essential: bool) {
         let mut waited = false;
-        while let Some(until) = self.closed_until() {
+        while let Some(until) = self.closed_until(essential) {
             let left = until.saturating_duration_since(Instant::now());
             tracing::debug!(?left, "waiting for the homeserver's rate limit");
             matrix_sdk_common::sleep::sleep(left).await;
@@ -154,8 +196,9 @@ impl Gate {
     }
 
     /// The homeserver refused a request for a while (429, 503), asking to wait
-    /// `asked` if it said.
-    pub(crate) fn refused(&self, asked: Option<Duration>) {
+    /// `asked` if it said: every request if `everything`, else only the
+    /// optional ones (`M_LIMIT_EXCEEDED`).
+    pub(crate) fn refused(&self, asked: Option<Duration>, everything: bool) {
         let mut state = self.state.lock().unwrap();
         state.streak = state.streak.saturating_add(1);
         let wait = match asked {
@@ -163,13 +206,15 @@ impl Gate {
             None => FIRST_PAUSE.saturating_mul(1 << (state.streak - 1).min(16)).min(LONGEST_PAUSE),
         };
         let until = Instant::now() + wait + jitter(wait);
-        if state.closed_until.is_none_or(|closed| closed < until) {
+        let closed = if everything { &mut state.closed_until } else { &mut state.optional_until };
+        if closed.is_none_or(|closed| closed < until) {
+            *closed = Some(until);
             tracing::warn!(
                 ?wait,
+                everything,
                 streak = state.streak,
-                "the homeserver limits the rate: pausing every request to it"
+                "the homeserver limits the rate: pausing requests to it"
             );
-            state.closed_until = Some(until);
         }
     }
 
@@ -185,12 +230,17 @@ impl Gate {
             Ok(_) => self.answered(),
             Err(error) => {
                 let Some(api_error) = error.as_client_api_error() else { return };
-                if matches!(api_error.status_code.as_u16(), 429 | 503) {
+                let status = api_error.status_code.as_u16();
+                if matches!(status, 429 | 503) {
                     let asked = match error.retry_kind() {
                         crate::error::RetryKind::Transient { retry_after } => retry_after,
                         _ => None,
                     };
-                    self.refused(asked);
+                    let limit = matches!(
+                        error.client_api_error_kind(),
+                        Some(ruma::api::error::ErrorKind::LimitExceeded(_))
+                    );
+                    self.refused(asked, status == 503 || !limit);
                 } else {
                     self.answered();
                 }
@@ -206,10 +256,10 @@ mod tests {
     #[test]
     fn a_refusal_closes_the_gate_for_the_time_asked_and_a_little_more() {
         let gate = Gate::default();
-        assert!(gate.closed_until().is_none());
+        assert!(gate.closed_until(true).is_none());
         let before = Instant::now();
-        gate.refused(Some(Duration::from_secs(10)));
-        let until = gate.closed_until().unwrap();
+        gate.refused(Some(Duration::from_secs(10)), true);
+        let until = gate.closed_until(true).unwrap();
         let wait = until - before;
         assert!(wait >= Duration::from_secs(10), "{wait:?}");
         assert!(wait <= Duration::from_secs(12) + Duration::from_millis(50), "{wait:?}");
@@ -222,8 +272,8 @@ mod tests {
             .map(|_| {
                 let before = Instant::now();
                 gate.state.lock().unwrap().closed_until = None;
-                gate.refused(None);
-                gate.closed_until().unwrap() - before
+                gate.refused(None, true);
+                gate.closed_until(true).unwrap() - before
             })
             .collect();
         for (i, wait) in waits.iter().enumerate() {
@@ -233,17 +283,32 @@ mod tests {
         gate.answered();
         gate.state.lock().unwrap().closed_until = None;
         let before = Instant::now();
-        gate.refused(None);
-        assert!(gate.closed_until().unwrap() - before <= FIRST_PAUSE.mul_f64(1.21));
+        gate.refused(None, true);
+        assert!(gate.closed_until(true).unwrap() - before <= FIRST_PAUSE.mul_f64(1.21));
     }
 
     #[test]
     fn a_shorter_refusal_never_shortens_a_longer_one() {
         let gate = Gate::default();
-        gate.refused(Some(Duration::from_secs(30)));
-        let long = gate.closed_until().unwrap();
-        gate.refused(Some(Duration::from_secs(1)));
-        assert_eq!(gate.closed_until().unwrap(), long);
+        gate.refused(Some(Duration::from_secs(30)), true);
+        let long = gate.closed_until(true).unwrap();
+        gate.refused(Some(Duration::from_secs(1)), true);
+        assert_eq!(gate.closed_until(true).unwrap(), long);
+    }
+
+    #[test]
+    fn the_homeservers_own_limit_holds_only_optional_requests() {
+        let gate = Gate::default();
+        gate.refused(Some(Duration::from_secs(30)), false);
+        assert!(gate.closed_until(true).is_none(), "a message or a sync goes");
+        assert!(gate.closed_until(false).is_some(), "a read of presence waits");
+        assert!(is_essential("PUT", "/_matrix/client/v3/rooms/x/send/m.room.message/t"));
+        assert!(is_essential("POST", "/_matrix/client/v3/rooms/x/read_markers"));
+        assert!(is_essential("GET", "/_matrix/client/v3/sync"));
+        assert!(!is_essential("GET", "/_matrix/client/v3/presence/u/status"));
+        assert!(limit_exceeded(br#"{"errcode":"M_LIMIT_EXCEEDED","error":"Slow down"}"#));
+        assert!(!limit_exceeded(br#"{"errcode":"M_UNKNOWN","error":"Server is unavailable"}"#));
+        assert!(!limit_exceeded(b"<html>busy</html>"));
     }
 
     #[test]
@@ -254,7 +319,7 @@ mod tests {
         assert!(Arc::ptr_eq(&gate_for(&a).unwrap(), &gate_for(&b).unwrap()));
         assert!(!Arc::ptr_eq(&gate_for(&a).unwrap(), &gate_for(&c).unwrap()));
         let url = url::Url::parse("https://example.org:8448/").unwrap();
-        gate_for(&c).unwrap().refused(Some(Duration::from_secs(5)));
+        gate_for(&c).unwrap().refused(Some(Duration::from_secs(5)), true);
         assert!(refused_until(&url).is_some());
     }
 }
