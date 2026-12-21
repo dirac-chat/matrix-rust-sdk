@@ -5967,7 +5967,18 @@ impl Room {
         event_id: OwnedEventId,
         opts: RelationsOptions,
     ) -> Result<Relations> {
-        opts.send(self, event_id).await
+        opts.send(self, event_id, None).await
+    }
+
+    /// Changed for Dirac: [`Room::relations`], asked for as `config` says
+    /// rather than as the client's requests are.
+    pub async fn relations_with_config(
+        &self,
+        event_id: OwnedEventId,
+        opts: RelationsOptions,
+        config: RequestConfig,
+    ) -> Result<Relations> {
+        opts.send(self, event_id, Some(config)).await
     }
 
     /// Subscribe to a given thread in this room.

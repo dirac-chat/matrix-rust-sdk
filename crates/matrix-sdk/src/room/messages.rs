@@ -35,7 +35,7 @@ use ruma::{
 };
 
 use super::Room;
-use crate::Result;
+use crate::{Result, config::RequestConfig};
 
 /// Changed for Dirac: the most events one `/messages` request asks for,
 /// whatever its caller wants: a larger page keeps a homeserver at work long
@@ -80,7 +80,7 @@ pub struct MessagesOptions {
 
     /// Changed for Dirac: how the request is sent, if not as the client's
     /// requests are.
-    pub request_config: Option<crate::config::RequestConfig>,
+    pub request_config: Option<RequestConfig>,
 }
 
 impl MessagesOptions {
@@ -299,14 +299,19 @@ pub struct RelationsOptions {
 impl RelationsOptions {
     /// Converts this options object into a request, according to the filled
     /// parameters, and returns a canonicalized response.
-    pub(super) async fn send(self, room: &Room, event: OwnedEventId) -> Result<Relations> {
+    pub(super) async fn send(
+        self,
+        room: &Room,
+        event: OwnedEventId,
+        config: Option<RequestConfig>,
+    ) -> Result<Relations> {
         // Dirac: the relations' redaction targets are kept before they are
         // returned, so before a caller filters them (pinned events keep
         // only some).
         let replay = self.replay(room, &event).await;
         let intent = room.begin_redaction_capture("relations", replay).await?;
         let mut targets = std::collections::BTreeSet::new();
-        let fetched = self.fetch(room, event, &mut targets).await;
+        let fetched = self.fetch(room, event, config, &mut targets).await;
         room.finish_redaction_capture(intent, targets).await?;
         fetched
     }
@@ -358,6 +363,7 @@ impl RelationsOptions {
         self,
         room: &Room,
         event: OwnedEventId,
+        config: Option<RequestConfig>,
         targets: &mut std::collections::BTreeSet<OwnedEventId>,
     ) -> Result<Relations> {
         macro_rules! fill_params {
@@ -381,7 +387,7 @@ impl RelationsOptions {
                     room.room_id().to_owned(),
                     event,
                 ));
-                let response = room.client.send(request).await?;
+                let response = room.client.send(request).with_request_config(config).await?;
                 (response.chunk, response.prev_batch, response.next_batch, response.recursion_depth)
             }
 
@@ -392,7 +398,7 @@ impl RelationsOptions {
                         event,
                         relation_type,
                     ));
-                let response = room.client.send(request).await?;
+                let response = room.client.send(request).with_request_config(config).await?;
                 (response.chunk, response.prev_batch, response.next_batch, response.recursion_depth)
             }
 
@@ -405,7 +411,7 @@ impl RelationsOptions {
                         timeline_event_type,
                     )
                 );
-                let response = room.client.send(request).await?;
+                let response = room.client.send(request).with_request_config(config).await?;
                 (response.chunk, response.prev_batch, response.next_batch, response.recursion_depth)
             }
         };
