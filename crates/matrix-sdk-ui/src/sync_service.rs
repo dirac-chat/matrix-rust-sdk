@@ -1096,8 +1096,10 @@ impl TerminationReport {
         }
     }
 
-    /// Changed for Dirac: whether the termination is due to an error the
-    /// homeserver answered a sync request with (a 5xx status).
+    /// Changed for Dirac: whether the termination is due to an error of the
+    /// homeserver's own while it answered a sync request (500). A homeserver
+    /// that is busy, or a proxy that cannot reach it (502, 503, 504), says
+    /// nothing about the position: a new one would only make it work more.
     fn is_server_error(&self) -> bool {
         let (Some(Error::RoomList(room_list_service::Error::SlidingSync(error)))
         | Some(Error::EncryptionSync(encryption_sync_service::Error::SlidingSync(error)))) =
@@ -1106,7 +1108,7 @@ impl TerminationReport {
             return false;
         };
 
-        error.as_client_api_error().is_some_and(|error| error.status_code.is_server_error())
+        error.as_client_api_error().is_some_and(|error| error.status_code.as_u16() == 500)
     }
 
     /// Check whether the termination is due to an unknown access token without
