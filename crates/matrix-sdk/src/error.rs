@@ -211,7 +211,7 @@ impl HttpError {
     /// What a proxy answers (a page that is no Matrix answer, whatever its
     /// status), a busy or failing homeserver, a lost connection and a missing
     /// answer say nothing about the request itself.
-    pub(crate) fn may_pass(&self) -> bool {
+    pub fn may_pass(&self) -> bool {
         match self {
             HttpError::Cached(error) => error.may_pass(),
             HttpError::RefreshToken(RefreshTokenError::MatrixAuth(error))
