@@ -1441,8 +1441,10 @@ impl RoomSendQueue {
                     let is_recoverable = match err {
                         crate::Error::Http(ref http_err) => {
                             // All transient errors are recoverable.
+                            // Changed for Dirac: also those of a request this
+                            // one needed first.
                             matches!(
-                                http_err.retry_kind(),
+                                http_err.retry_kind_of_cause(),
                                 RetryKind::Transient { .. } | RetryKind::NetworkFailure
                             )
                         }

@@ -206,6 +206,17 @@ impl HttpError {
         }
     }
 
+    /// Added for Dirac: as [`HttpError::retry_kind`], but for a request that
+    /// needed another one first (the supported versions) which failed, by that
+    /// one's error: a homeserver that rate limits it is not a reason to give up
+    /// on a queued message.
+    pub(crate) fn retry_kind_of_cause(&self) -> RetryKind {
+        match self {
+            HttpError::Cached(error) => error.retry_kind_of_cause(),
+            error => error.retry_kind(),
+        }
+    }
+
     /// Changed for Dirac: whether the request ended because no answer came in
     /// time, rather than with an answer or a failure of the connection.
     pub fn is_unanswered(&self) -> bool {
@@ -983,6 +994,32 @@ mod tests {
         HttpError::RefreshToken(RefreshTokenError::MatrixAuth(std::sync::Arc::new(HttpError::Api(
             Box::new(FromHttpResponseError::Server(api_error)),
         ))))
+    }
+
+    /// Added for Dirac.
+    #[test]
+    fn test_retry_kind_of_a_failed_cached_request() {
+        let cached = |error| HttpError::Cached(std::sync::Arc::new(error));
+        assert_matches!(
+            cached(refresh_failure(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"errcode": "M_LIMIT_EXCEEDED", "error": "Too many requests", "retry_after_ms": 2000}"#,
+            ))
+            .retry_kind_of_cause(),
+            RetryKind::Transient { retry_after: Some(delay) } => {
+                assert_eq!(delay, Duration::from_secs(2));
+            }
+        );
+        assert_matches!(
+            cached(HttpError::Transport(super::REQUEST_TIMED_OUT.to_owned()))
+                .retry_kind_of_cause(),
+            RetryKind::NetworkFailure
+        );
+        assert_matches!(
+            cached(HttpError::RefreshToken(RefreshTokenError::RefreshTokenRequired))
+                .retry_kind_of_cause(),
+            RetryKind::Permanent
+        );
     }
 
     #[test]
