@@ -261,9 +261,12 @@ impl HttpError {
     }
 
     /// Changed for Dirac: whether the request ended because no answer came in
-    /// time, rather than with an answer or a failure of the connection.
+    /// time, rather than with an answer or a failure of the connection. One
+    /// that was not connected in time never reached the homeserver.
     pub fn is_unanswered(&self) -> bool {
         match self {
+            #[cfg(not(target_family = "wasm"))]
+            HttpError::Reqwest(error) if error.is_connect() => false,
             HttpError::Reqwest(error) => error.is_timeout(),
             HttpError::Transport(error) => error == REQUEST_TIMED_OUT,
             _ => false,
