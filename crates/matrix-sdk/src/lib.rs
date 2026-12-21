@@ -26,6 +26,9 @@ pub use bytes;
 #[cfg(not(target_family = "wasm"))]
 pub use http_client::HttpSettings;
 /// Changed for Dirac: see `http_client::gate`.
+#[cfg(any(test, feature = "testing"))]
+pub use http_client::gate::forget_homeserver;
+/// Changed for Dirac: see `http_client::gate`.
 pub use http_client::gate::{
     homeserver_answered, refused_until as homeserver_refused_until, wait_for_homeserver,
 };

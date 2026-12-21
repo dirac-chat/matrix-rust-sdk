@@ -97,12 +97,9 @@ impl HttpClient {
         // Changed for Dirac: nothing goes to a homeserver that limits the
         // rate until its pause is over (`gate`).
         let gate = super::gate::gate_for(request.uri());
+        let path = request.uri().path().to_owned();
         if let Some(gate) = &gate {
-            gate.pass(
-                super::gate::is_priority(request.uri().path()),
-                super::gate::is_essential(request.method().as_str(), request.uri().path()),
-            )
-            .await;
+            gate.pass(request.method().as_str(), &path).await;
         }
 
         let before = ruma::time::Instant::now();
@@ -166,7 +163,7 @@ impl HttpClient {
 
         let checked = check_error(response);
         if let Some(gate) = &gate {
-            gate.note(&checked);
+            gate.note(&path, &checked);
         }
         checked
     }

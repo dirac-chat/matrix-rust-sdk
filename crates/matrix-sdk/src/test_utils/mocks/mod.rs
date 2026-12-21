@@ -198,6 +198,8 @@ impl MatrixMockServer {
     /// Create a new [`wiremock`] server specialized for Matrix usage.
     pub async fn new() -> Self {
         let server = MockServer::start().await;
+        // Changed for Dirac: mock servers share addresses, one after another.
+        crate::forget_homeserver(&server.uri());
         let keys: Arc<Mutex<Keys>> = Default::default();
         Self {
             server,

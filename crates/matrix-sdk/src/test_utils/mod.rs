@@ -41,6 +41,8 @@ pub fn test_client_builder(homeserver_url: Option<String>) -> ClientBuilder {
     let homeserver = homeserver_url
         .map(|url| Url::try_from(url.as_str()).unwrap())
         .unwrap_or_else(|| Url::try_from("http://localhost:1234").unwrap());
+    // Changed for Dirac: mock servers share addresses, one after another.
+    crate::forget_homeserver(homeserver.as_str());
     Client::builder().homeserver_url(homeserver).server_versions([MatrixVersion::V1_0])
 }
 

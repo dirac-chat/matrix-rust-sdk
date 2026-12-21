@@ -216,11 +216,7 @@ impl HttpClient {
                 let gate = super::gate::gate_for(request.uri());
                 if let Some(gate) = &gate {
                     sends.waiting.store(true, Ordering::SeqCst);
-                    gate.pass(
-                        super::gate::is_priority(request.uri().path()),
-                        super::gate::is_essential(request.method().as_str(), request.uri().path()),
-                    )
-                    .await;
+                    gate.pass(request.method().as_str(), request.uri().path()).await;
                     sends.waiting.store(false, Ordering::SeqCst);
                 }
                 let response = loop {
@@ -244,7 +240,7 @@ impl HttpClient {
                 self.note_heard();
                 let checked = check_error(response);
                 if let Some(gate) = &gate {
-                    gate.note(&checked);
+                    gate.note(request.uri().path(), &checked);
                 }
                 checked
             }
@@ -279,13 +275,7 @@ impl HttpClient {
                 if let Some(patience) = &patience
                     && super::refused_for_a_while(err)
                     && let Some(gated) = super::gate::gate_for(request.uri()).and_then(|gate| {
-                        gate.longest_wait(
-                            super::gate::is_priority(request.uri().path()),
-                            super::gate::is_essential(
-                                request.method().as_str(),
-                                request.uri().path(),
-                            ),
-                        )
+                        gate.longest_wait(request.method().as_str(), request.uri().path())
                     })
                 {
                     return super::within_patience(
