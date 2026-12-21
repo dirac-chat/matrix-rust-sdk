@@ -59,7 +59,7 @@ const LONGEST_ASKED: Duration = Duration::from_secs(10 * 60);
 const JITTER_SHARE: f64 = 0.2;
 
 /// How long, at most, a request that is not a priority ([`is_priority`])
-/// waits after the gate opens, at random.
+/// waits after the gate opens, at random; never longer than it waited there.
 const BEHIND_PRIORITY: Duration = Duration::from_secs(3);
 
 /// Whether a request to `path` goes first when the gate opens: what the
@@ -233,22 +233,22 @@ impl Gate {
     /// left, and for one that does not go first the random wait after it.
     pub(crate) fn longest_wait(&self, method: &str, path: &str) -> Option<Duration> {
         let left = self.closed_until(method, path)?.saturating_duration_since(Instant::now());
-        Some(if goes_first(path) { left } else { left + BEHIND_PRIORITY })
+        Some(if goes_first(path) { left } else { left + left.min(BEHIND_PRIORITY) })
     }
 
     /// Waits until the gate is open for the request; one that had to wait
     /// and does not go first waits a little longer, at random.
     pub(crate) async fn pass(&self, method: &str, path: &str) {
-        let mut waited = false;
+        let mut waited = Duration::ZERO;
         while let Some(until) = self.closed_until(method, path) {
             let left = until.saturating_duration_since(Instant::now());
             tracing::debug!(?left, "waiting for the homeserver's rate limit");
             matrix_sdk_common::sleep::sleep(left).await;
-            waited = true;
+            waited += left;
         }
-        if waited && !goes_first(path) {
-            matrix_sdk_common::sleep::sleep(jitter(BEHIND_PRIORITY).mul_f64(1.0 / JITTER_SHARE))
-                .await;
+        if !waited.is_zero() && !goes_first(path) {
+            let behind = waited.min(BEHIND_PRIORITY);
+            matrix_sdk_common::sleep::sleep(jitter(behind).mul_f64(1.0 / JITTER_SHARE)).await;
         }
     }
 
@@ -387,6 +387,17 @@ mod tests {
         gate.refused(None);
         assert_eq!(gate.closed_until("PUT", SEND).unwrap(), long);
         assert_eq!(gate.closed_until("POST", SYNC).unwrap(), long);
+    }
+
+    #[tokio::test]
+    async fn a_short_pause_holds_nothing_long() {
+        let gate = Gate::default();
+        let before = Instant::now();
+        gate.refused(Some(Duration::from_millis(200)));
+        assert!(gate.longest_wait("GET", PRESENCE).unwrap() <= Duration::from_millis(480));
+        gate.pass("GET", PRESENCE).await;
+        assert!(before.elapsed() >= Duration::from_millis(200));
+        assert!(before.elapsed() < Duration::from_millis(1_500), "{:?}", before.elapsed());
     }
 
     #[test]
