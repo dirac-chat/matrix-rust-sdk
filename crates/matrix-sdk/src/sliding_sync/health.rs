@@ -23,10 +23,12 @@ use crate::{Error, HttpError};
 pub(super) const ANSWER_MARGIN: Duration =
     Duration::from_secs(if cfg!(target_family = "wasm") { 20 } else { 10 });
 
-/// The same for an answer asked for at once. Short, so that a connection
-/// that works again is found soon; once none came it grows by half, and
-/// every third time by more, for a homeserver that became slow.
-pub(super) const PROOF_MARGIN: Duration = Duration::from_secs(8);
+/// The same for an answer asked for at once. Not short: a homeserver goes on
+/// with a request whose connection was closed, and one given up too soon would
+/// run there beside the next. A connection that died is found by its pings, or
+/// left when the device's network changes. Once no answer came it grows by
+/// half.
+pub(super) const PROOF_MARGIN: Duration = Duration::from_secs(30);
 
 /// See [`ANSWER_MARGIN`].
 const LATENCY_MARGIN: u32 = 2;
@@ -60,6 +62,10 @@ const FAILURES_MAX: u32 = 3;
 /// The wait before a request is sent again after its first failure; doubled
 /// for the next.
 const FAILURE_WAIT: Duration = Duration::from_millis(500);
+
+/// The wait before a request that got no answer is sent again, doubled for the
+/// next: the homeserver may still be at work on the one given up.
+const UNANSWERED_WAIT: Duration = Duration::from_secs(4);
 
 /// The longest wait after a refusal that named no time: whoever refuses can
 /// be reached, and may answer the next one.
@@ -173,6 +179,8 @@ struct Inner {
     /// Requests in a row that got no answer, and that failed otherwise.
     unanswered: u32,
     failures: u32,
+    /// When the last request that got no answer was given up.
+    given_up: Option<Instant>,
     /// Refusals in a row, with no answer in between.
     refusals: u32,
     /// How long the homeserver lately took for an answer it was asked for at
@@ -214,6 +222,12 @@ impl Inner {
     }
 }
 
+/// Whether `status` is a proxy's word that the homeserver did not answer it in
+/// time, rather than that it takes no request.
+pub(super) fn gave_up_waiting(status: u16) -> bool {
+    matches!(status, 504 | 524)
+}
+
 /// Keeps a loop's [`SyncHealth`], and plans its requests by it.
 #[derive(Debug)]
 pub(super) struct Health(StdMutex<Inner>);
@@ -224,6 +238,7 @@ impl Health {
             health: SyncHealth::default(),
             unanswered: 0,
             failures: 0,
+            given_up: None,
             refusals: 0,
             latency: Duration::ZERO,
             prove: false,
@@ -245,6 +260,15 @@ impl Health {
         inner.health.since = Some(Instant::now());
         inner.health.due = None;
         inner.prove = true;
+    }
+
+    /// How long a loop that starts waits before its first request, when the
+    /// one before it ended with a request that got no answer.
+    pub(super) fn before_start(&self) -> Duration {
+        self.0.lock().unwrap().given_up.map_or(Duration::ZERO, |at| {
+            (UNANSWERED_WAIT * UNANSWERED_MAX)
+                .saturating_sub(Instant::now().saturating_duration_since(at))
+        })
     }
 
     /// Asks that the next request be answered at once.
@@ -350,6 +374,7 @@ impl Health {
         }
         inner.prove = false;
         inner.unanswered = 0;
+        inner.given_up = None;
         inner.failures = 0;
         inner.refusals = 0;
         inner.health = SyncHealth {
@@ -396,6 +421,11 @@ impl Health {
         let longest =
             if inner.refusals < REFUSALS_LONG { REFUSAL_WAIT_MAX } else { REFUSAL_WAIT_LONG };
         asked.map(|asked| asked.min(REFUSAL_ASKED_MAX)).unwrap_or_else(|| {
+            // The proxy stopped waiting; the homeserver may still be at work on
+            // the request.
+            if gave_up_waiting(status) {
+                return longest;
+            }
             FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest)
         })
     }
@@ -412,13 +442,14 @@ impl Health {
             // Overdue from now on, until an answer comes.
             inner.health.due = Some(inner.health.due.map_or(now, |due| due.min(now)));
             inner.unanswered = inner.unanswered.saturating_add(1);
+            inner.given_up = Some(now);
             // A count that goes on when the loop runs again keeps the wait
             // long, for a homeserver that needs it; it ends the loop at
             // every so many.
             return if inner.unanswered % UNANSWERED_MAX == 0 {
                 AfterFailure::End
             } else {
-                AfterFailure::Again(Duration::ZERO)
+                AfterFailure::Again(UNANSWERED_WAIT * (inner.unanswered % UNANSWERED_MAX))
             };
         }
         if !again {
@@ -453,7 +484,7 @@ mod tests {
 
     use super::{
         ANSWER_MARGIN, AfterFailure, Health, KNOWN_MARGIN_MAX, PROOF_MARGIN, SHORTEST_POLL, Sent,
-        SyncFailure, SyncPhase,
+        SyncFailure, SyncPhase, UNANSWERED_WAIT,
     };
 
     const POLL: Duration = Duration::from_secs(30);
@@ -473,7 +504,10 @@ mod tests {
     fn what_got_no_answer_is_overdue_until_one_comes() {
         let health = Health::new();
         health.sent(POLL, ANSWER_MARGIN, false);
-        assert_eq!(health.failed(SyncFailure::NoAnswer, true), AfterFailure::Again(Duration::ZERO));
+        assert_eq!(
+            health.failed(SyncFailure::NoAnswer, true),
+            AfterFailure::Again(UNANSWERED_WAIT)
+        );
         std::thread::sleep(Duration::from_millis(5));
         assert!(health.get().overdue(Instant::now()).is_some());
         // Sent again, to be answered at once, with more time than before.
@@ -483,7 +517,10 @@ mod tests {
             PROOF_MARGIN + PROOF_MARGIN / 2
         );
         assert!(health.get().overdue(Instant::now()).is_some());
-        assert_eq!(health.failed(SyncFailure::NoAnswer, true), AfterFailure::Again(Duration::ZERO));
+        assert_eq!(
+            health.failed(SyncFailure::NoAnswer, true),
+            AfterFailure::Again(UNANSWERED_WAIT * 2)
+        );
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         assert_eq!(health.failed(SyncFailure::NoAnswer, true), AfterFailure::End);
         // The answer.
@@ -564,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn a_homeserver_known_to_be_fast_is_asked_again_soon() {
+    fn a_homeserver_known_to_be_fast_is_not_waited_for_ever_longer() {
         let health = Health::new();
         health.0.lock().unwrap().latency = Duration::from_millis(200);
         let mut waits = Vec::new();
@@ -573,7 +610,7 @@ mod tests {
             health.failed(SyncFailure::NoAnswer, true);
         }
         let most = KNOWN_MARGIN_MAX.as_secs();
-        assert_eq!(waits, [8, 12, most, 12, 12, most]);
+        assert_eq!(waits, [most; 6]);
     }
 
     #[test]

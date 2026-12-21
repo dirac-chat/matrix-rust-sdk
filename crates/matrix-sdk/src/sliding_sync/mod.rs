@@ -80,7 +80,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, AfterFailure, Health, PROOF_MARGIN, gave_up_waiting},
 };
 use crate::{
     Client, HttpError, Result,
@@ -1150,7 +1150,7 @@ impl SlidingSync {
 
             let mut ongoing = false;
             // Until when the next request waits after a failed one.
-            let mut wait = Wait::default();
+            let mut wait = Wait::new(self.inner.health.before_start(), false);
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1293,7 +1293,10 @@ impl SlidingSync {
                                     let after = self.inner.health.refused(status, asked);
                                     warn!(status, ?after, "A sync request was refused, sending it again");
                                     ongoing = false;
-                                    wait = Wait::new(after, asked.is_some());
+                                    // Another sync's answer does not say that
+                                    // the homeserver is done with this one.
+                                    let kept = asked.is_some() || gave_up_waiting(status);
+                                    wait = Wait::new(after, kept);
                                     continue;
                                 }
 
