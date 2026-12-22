@@ -425,6 +425,47 @@ mod tests {
         assert!(!room.members_usable_since(room.members_moment()), "lost the unsaved mark");
     }
 
+    /// A sync that skipped events and could not be saved comes again, with
+    /// the same timeline: what it skipped is still missing, though the client
+    /// has seen the event the timeline ends with.
+    #[async_test]
+    async fn test_a_gap_whose_sync_was_not_saved_still_marks_the_members() {
+        let store = Arc::new(MemoryStore::new());
+        let client = client_on(store.clone()).await;
+        let timeline = |event_id: &str| {
+            let mut room = http::response::Room::new();
+            room.limited = true;
+            room.timeline.push(
+                Raw::new(&json!({
+                    "type": "m.room.message", "event_id": event_id, "sender": "@bob:localhost",
+                    "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "x" },
+                }))
+                .unwrap()
+                .cast_unchecked(),
+            );
+            response(room)
+        };
+        let process = async |response: &http::Response| {
+            let guard = client.state_store_lock().lock().await;
+            client.process_sliding_sync(response, &RequestedRequiredStates::default(), &guard).await
+        };
+        process(&timeline("$before")).await.unwrap();
+        let room = client.get_room(hall()).unwrap();
+        room.mark_members_synced();
+
+        store.fail_next_save();
+        process(&timeline("$after")).await.unwrap_err();
+        // Someone loads the members meanwhile, or not: the gap is told again.
+        room.mark_members_synced();
+        process(&timeline("$after")).await.unwrap();
+        assert!(!room.are_members_synced(), "the members missed are forgotten");
+
+        // Saved once, the same timeline skips nothing.
+        room.mark_members_synced();
+        process(&timeline("$after")).await.unwrap();
+        assert!(room.are_members_synced());
+    }
+
     #[async_test]
     async fn test_a_list_cannot_confirm_a_concurrent_join_it_omits() {
         use ruma::api::client::membership::get_member_events::v3 as members;

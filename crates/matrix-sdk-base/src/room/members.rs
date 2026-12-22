@@ -105,9 +105,13 @@ impl Room {
     /// who left before then included, even when a later change marked it
     /// incomplete while it was on its way: it is enough for a message the
     /// user sent at `since`, and not for one sent after that change.
+    ///
+    /// Not so where that change was a sync that skipped events, or brought a
+    /// leave in its timeline only: someone the list has may have left, and
+    /// only a list asked for after it tells.
     pub fn members_usable_since(&self, since: u64) -> bool {
-        self.are_members_synced()
-            || self.members_list_asked_at.load(std::sync::atomic::Ordering::SeqCst) > since
+        let asked_at = self.members_list_asked_at.load(std::sync::atomic::Ordering::SeqCst);
+        self.are_members_synced() || asked_at > since.max(self.members_gap_at())
     }
 
     /// Changed for Dirac: notes that a member list asked for at `moment` was

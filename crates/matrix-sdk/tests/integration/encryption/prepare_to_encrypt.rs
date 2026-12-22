@@ -1134,6 +1134,17 @@ fn membership(room_id: &RoomId, user: &UserId, event_id: &str, membership: &str)
     })
 }
 
+/// A sliding sync response that says only how many members the room has: the
+/// member list is behind then, and nobody is known to have left.
+fn members_counted(
+    room_id: &RoomId,
+    joined: u32,
+) -> ruma::api::client::sync::sync_events::msc4186::Response {
+    let mut response = shown_only_in_the_timeline(room_id, &[], false);
+    response.rooms.get_mut(room_id).unwrap().joined_count = Some(joined.into());
+    response
+}
+
 /// How many times the room's member list was asked for.
 async fn member_requests(server: &MatrixMockServer) -> usize {
     server
@@ -1322,14 +1333,183 @@ async fn test_old_member_events_of_a_widened_timeline_do_not_decide_the_key() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
-/// Changed for Dirac: a message in a room whose member list is overtaken by
-/// a gap in the timeline each time it is asked for, without end, goes out
-/// through the send queue: a list asked for after the send's check began is
-/// enough for it, one is asked for, and Bob, who left before it was sent,
-/// gets no key. Before, the send gave up after its tries, the queue started
-/// over, and the message never went.
+/// Changed for Dirac: Bob leaves after the member list a send goes by came,
+/// and before the key is shared. `shown` is what the sync brings of it.
+async fn leaves_during_the_key_query(
+    shown: impl Fn(&RoomId) -> ruma::api::client::sync::sync_events::msc4186::Response,
+) {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    shares.lock().unwrap().clear();
+    let before = shown_only_in_the_timeline(
+        room_id,
+        &[json!({
+            "type": "m.room.message", "event_id": "$before", "sender": bob_id,
+            "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "bye" },
+        })],
+        false,
+    );
+    alice.process_sliding_sync_test_helper(&before, &Default::default()).await.unwrap();
+
+    // The list is loaded for the send, with Bob, and then the devices are
+    // asked for.
+    let asked_before = member_requests(&server).await;
+    let everyone = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$b", "join"),
+        membership(room_id, &carl_id, "$c", "join"),
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(everyone))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    let without_bob = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$bob-left", "leave"),
+        membership(room_id, &carl_id, "$c", "join"),
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(without_bob))
+        .with_priority(2)
+        .mount(server.server())
+        .await;
+    room.mark_members_missing();
+    alice
+        .olm_machine_for_testing()
+        .await
+        .as_ref()
+        .unwrap()
+        .mark_all_tracked_users_as_dirty()
+        .await
+        .unwrap();
+    let left = Arc::new(Mutex::new(false));
+    let _query = server
+        .mock_keys_query_calling({
+            let (alice, left, shown) = (alice.clone(), left.clone(), shown(room_id));
+            let runtime = tokio::runtime::Handle::current();
+            move || {
+                if std::mem::replace(&mut *left.lock().unwrap(), true) {
+                    return;
+                }
+                let (alice, shown, runtime) = (alice.clone(), shown.clone(), runtime.clone());
+                std::thread::spawn(move || {
+                    runtime.block_on(async {
+                        alice
+                            .process_sliding_sync_test_helper(&shown, &Default::default())
+                            .await
+                            .unwrap();
+                    });
+                })
+                .join()
+                .unwrap();
+            }
+        })
+        .await;
+
+    room.send(RoomMessageEventContent::text_plain("without Bob"))
+        .await
+        .expect("the message should be sent");
+    assert!(*left.lock().unwrap(), "the devices were asked for");
+    assert!(shared_with(&shares, &carl_id), "Carl gets the key: {:?}", shares.lock().unwrap());
+    assert!(!shared_with(&shares, bob_id), "Bob gets no key: {:?}", shares.lock().unwrap());
+    assert_eq!(member_requests(&server).await - asked_before, 2, "a list from after he left");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Changed for Dirac: a sync that skipped events after the member list was
+/// asked for may have skipped a leave: the list is no list to share a key by,
+/// also for a message sent before. Before, it was enough for that message, and
+/// Bob got the key.
 #[async_test]
-async fn test_a_message_is_sent_while_gaps_overtake_every_member_list() {
+async fn test_a_member_who_leaves_in_a_gap_during_a_send_gets_no_key() {
+    leaves_during_the_key_query(|room_id| shown_only_in_the_timeline(room_id, &[], true)).await;
+}
+
+/// Changed for Dirac: the same for a leave that comes in the timeline without
+/// the room's state, as some homeservers send it.
+#[async_test]
+async fn test_a_member_whose_leave_is_only_shown_during_a_send_gets_no_key() {
+    leaves_during_the_key_query(|room_id| {
+        let left = membership(room_id, user_id!("@bob:localhost"), "$bob-left", "leave");
+        shown_only_in_the_timeline(room_id, &[left], false)
+    })
+    .await;
+}
+
+/// Changed for Dirac: while every member list is overtaken by a gap, nobody
+/// can tell who is still in the room: nothing goes out, and nobody gets a key.
+/// The error leaves the message in the send queue, and once a list is not
+/// overtaken it goes.
+#[async_test]
+async fn test_a_message_waits_while_gaps_overtake_every_member_list() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    shares.lock().unwrap().clear();
+    let chunk = json!({ "chunk": [
+        membership(room_id, alice_id, "$a", "join"),
+        membership(room_id, bob_id, "$b", "leave"),
+    ]});
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(chunk).set_delay(Duration::from_millis(500)),
+        )
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+    let gap = shown_only_in_the_timeline(room_id, &[], true);
+    alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+    let asked_before = member_requests(&server).await;
+    let gaps = tokio::spawn({
+        let alice = alice.clone();
+        async move {
+            loop {
+                alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    });
+
+    let error = room.send(RoomMessageEventContent::text_plain("who is here")).await.unwrap_err();
+    assert!(matches!(error, matrix_sdk::Error::RoomKeyRecipientsUnsettled), "{error:?}");
+    let asked = member_requests(&server).await - asked_before;
+    assert!(asked <= 4, "{asked} member lists for one try");
+    assert!(shares.lock().unwrap().is_empty(), "{:?}", shares.lock().unwrap());
+    assert!(messages.lock().unwrap().is_empty());
+
+    gaps.abort();
+    let _ = gaps.await;
+    room.send(RoomMessageEventContent::text_plain("still here"))
+        .await
+        .expect("the message should be sent");
+    assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Changed for Dirac: a message in a room whose member list is marked behind
+/// each time it is asked for, without end, by a changed count of its members,
+/// goes out through the send queue: a list asked for after the send's check
+/// began is enough for it, one is asked for, and Bob, who left before it was
+/// sent, gets no key. Before, the send gave up after its tries, the queue
+/// started over, and the message never went.
+#[async_test]
+async fn test_a_message_is_sent_while_changes_overtake_every_member_list() {
     use matrix_sdk::send_queue::RoomSendQueueUpdate;
 
     let server = MatrixMockServer::new().await;
@@ -1354,16 +1534,19 @@ async fn test_a_message_is_sent_while_gaps_overtake_every_member_list() {
         .mount(server.server())
         .await;
 
-    // Bob leaves in a gap, and gaps never stop coming.
+    // Bob leaves in a gap, and the count never stops changing.
     let gap = shown_only_in_the_timeline(room_id, &[], true);
     alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
     let asked_before = member_requests(&server).await;
-    let gaps = tokio::spawn({
+    let changes = tokio::spawn({
         let alice = alice.clone();
-        let gap = gap.clone();
         async move {
-            loop {
-                alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+            for count in (2..4).cycle() {
+                let counted = members_counted(room_id, count);
+                alice
+                    .process_sliding_sync_test_helper(&counted, &Default::default())
+                    .await
+                    .unwrap();
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
@@ -1381,17 +1564,18 @@ async fn test_a_message_is_sent_while_gaps_overtake_every_member_list() {
         }
     })
     .await
-    .expect("the message should be sent while the gaps go on");
-    gaps.abort();
+    .expect("the message should be sent while the changes go on");
+    changes.abort();
 
-    assert!(!room.are_members_synced(), "the gaps went on");
+    assert!(!room.are_members_synced(), "the changes went on");
     assert_eq!(member_requests(&server).await - asked_before, 1, "one list for the message");
     assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
 /// Changed for Dirac: a member list asked for after a message's check began,
-/// which a gap overtook on its way, is enough for the message: it goes out
+/// which a changed count of the members overtook on its way, is enough for the
+/// message: it goes out
 /// with no second request, so that a second one that fails cannot stop it.
 /// Before, the second request was made, and its failure failed the message.
 #[async_test]
@@ -1439,7 +1623,8 @@ async fn test_a_failed_request_after_a_usable_member_list_does_not_stop_a_messag
         tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("hello")).await })
     };
     until(|| *held.lock().unwrap()).await;
-    alice.process_sliding_sync_test_helper(&gap, &Default::default()).await.unwrap();
+    let counted = members_counted(room_id, 3);
+    alice.process_sliding_sync_test_helper(&counted, &Default::default()).await.unwrap();
     send.await.unwrap().expect("the message should be sent");
 
     assert_eq!(member_requests(&server).await - asked_before, 1);

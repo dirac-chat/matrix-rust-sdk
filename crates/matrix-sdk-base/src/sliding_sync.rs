@@ -19,7 +19,7 @@
 use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
 use matrix_sdk_common::timer;
 use ruma::{
-    OwnedRoomId, api::client::sync::sync_events::msc4186 as http,
+    OwnedEventId, OwnedRoomId, api::client::sync::sync_events::msc4186 as http,
     events::receipt::SyncReceiptEvent, serde::Raw,
 };
 use tokio::sync::MutexGuard;
@@ -308,6 +308,18 @@ impl BaseClient {
             || stored(&room_updates),
         )
         .await?;
+        // Changed for Dirac: now that all of it is saved, the next timelines
+        // go on from these, see `Room::last_synced_among`.
+        for (room_id, room_response) in rooms {
+            let newest = room_response
+                .timeline
+                .iter()
+                .rev()
+                .find_map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten());
+            if let (Some(newest), Some(room)) = (newest, self.state_store.room(room_id)) {
+                room.note_synced_to(newest);
+            }
+        }
         // Changed for Dirac: a room back after a forget is saved; its
         // tombstone may go.
         self.state_store.save_unsaved_tombstones().await?;

@@ -293,13 +293,19 @@ pub async fn update_any_room(
     }
 
     // Changed for Dirac: a limited timeline that has the last event synced
-    // before skipped nothing, so no membership was missed either.
+    // before skipped nothing, so no membership was missed either. What comes
+    // after that event is new; before it are events synced earlier.
     let timeline_ids: Vec<_> = room_response
         .timeline
         .iter()
-        .filter_map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
+        .map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
         .collect();
-    let skipped_events = !room.sync_timeline_goes_on(&timeline_ids) && room_response.limited;
+    let last_synced = room.last_synced_among(&timeline_ids);
+    let skipped_events = room_response.limited && last_synced.is_none();
+    let new_from = last_synced.map_or(0, |last| last + 1);
+    if skipped_events || memberships_only_in_timeline(room_response, new_from).any(is_departure) {
+        room.note_members_gap();
+    }
 
     properties(context, room_id, room_response, &mut room_info, is_new_room, skipped_events);
 
@@ -597,7 +603,7 @@ fn properties(
         || room_response
             .invited_count
             .is_some_and(|count| u64::from(count) != room_info.invited_members_count());
-    if counts_changed || membership_only_in_timeline(room_response) {
+    if counts_changed || memberships_only_in_timeline(room_response, 0).next().is_some() {
         room_info.mark_members_missing();
     }
 
@@ -657,10 +663,20 @@ impl State {
     }
 }
 
-/// Changed for Dirac: whether the response's timeline has a membership event
-/// that its required state does not have, for the same user. State is only
-/// taken from the required state, so the stored member is then behind.
-fn membership_only_in_timeline(room_response: &http::response::Room) -> bool {
+/// Changed for Dirac: whether a membership is one of a user who gets no room
+/// key any more.
+fn is_departure(membership: Option<String>) -> bool {
+    !matches!(membership.as_deref(), Some("join" | "invite"))
+}
+
+/// Changed for Dirac: the membership events the response's timeline has, from
+/// its event `from` on, that its required state does not have for the same
+/// user. State is only taken from the required state, so the stored member is
+/// then behind.
+fn memberships_only_in_timeline(
+    room_response: &http::response::Room,
+    from: usize,
+) -> impl Iterator<Item = Option<String>> + '_ {
     use std::collections::BTreeSet as Set;
 
     #[derive(serde::Deserialize)]
@@ -669,6 +685,11 @@ fn membership_only_in_timeline(room_response: &http::response::Room) -> bool {
         event_type: String,
         state_key: Option<String>,
         event_id: Option<String>,
+        content: Option<Content>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Content {
+        membership: Option<String>,
     }
     let parse = |json: &str| serde_json::from_str::<Event>(json).ok();
     let in_state: Set<(String, Option<String>)> = room_response
@@ -681,8 +702,13 @@ fn membership_only_in_timeline(room_response: &http::response::Room) -> bool {
     room_response
         .timeline
         .iter()
-        .filter_map(|raw| parse(raw.json().get()))
+        .skip(from)
+        .filter_map(move |raw| parse(raw.json().get()))
         .filter(|event| event.event_type == "m.room.member")
-        .filter_map(|event| event.state_key.map(|key| (key, event.event_id)))
-        .any(|member| !in_state.contains(&member))
+        .filter_map(|event| {
+            let membership = event.content.and_then(|content| content.membership);
+            event.state_key.map(|key| ((key, event.event_id), membership))
+        })
+        .filter(move |(member, _)| !in_state.contains(member))
+        .map(|(_, membership)| membership)
 }

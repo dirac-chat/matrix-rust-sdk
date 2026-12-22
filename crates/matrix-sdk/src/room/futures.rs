@@ -1220,6 +1220,9 @@ pub(crate) struct RoomSnapshot {
     state_epoch: u64,
     recipients_epoch: u64,
     members_usable: bool,
+    /// See `Room::members_gap_at()`: a list loaded after a gap ends the doubt
+    /// about the members, not about what was decided before it.
+    members_gap_at: u64,
     policy: String,
 }
 
@@ -1237,6 +1240,7 @@ impl RoomSnapshot {
             state_epoch: room.state_epoch(),
             recipients_epoch: olm.recipients_epoch(),
             members_usable: room.members_usable_since(since),
+            members_gap_at: room.members_gap_at(),
             policy: format!(
                 "{:?} {:?}",
                 room.history_visibility_or_default(),

@@ -309,9 +309,18 @@ pub struct MemoryStore {
     /// How many times some of the reads were called, for tests.
     #[cfg(any(test, feature = "testing"))]
     calls: std::sync::Mutex<BTreeMap<&'static str, usize>>,
+    /// Whether the next `save_changes` fails, for tests.
+    #[cfg(any(test, feature = "testing"))]
+    fail_next_save: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
+    /// Changed for Dirac: the next `save_changes` fails and saves nothing.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn fail_next_save(&self) {
+        self.fail_next_save.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Create a new empty MemoryStore
     pub fn new() -> Self {
         Self::default()
@@ -568,6 +577,11 @@ impl StateStore for MemoryStore {
 
     #[instrument(skip(self, changes))]
     async fn save_changes(&self, changes: &StateChanges) -> Result<()> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.fail_next_save.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Backend("made to fail".into()));
+        }
+
         let now = Instant::now();
 
         let mut inner = self.inner.write().unwrap();

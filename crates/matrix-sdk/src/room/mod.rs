@@ -3722,6 +3722,7 @@ impl Room {
                 self.state_epoch(),
                 olm.recipients_epoch(),
                 self.members_usable_since(since),
+                self.members_gap_at(),
                 format!(
                     "{:?} {:?}",
                     self.history_visibility_or_default(),
@@ -3749,7 +3750,8 @@ impl Room {
                     room_state_changed = current.0 != collected.0,
                     recipient_devices_changed = current.1 != collected.1,
                     member_list_completeness_changed = current.2 != collected.2,
-                    room_policy_changed = current.3 != collected.3,
+                    member_gap = current.3 != collected.3,
+                    room_policy_changed = current.4 != collected.4,
                     "The room changed while its key was being shared, dropping the rest"
                 );
                 olm.discard_room_key(self.room_id()).await?;

@@ -141,8 +141,15 @@ pub struct Room {
     /// is whole (`RoomInfo::take_outside_completion`). Zero until one is.
     pub(super) members_complete_as_of: Arc<AtomicU64>,
 
-    /// Changed for Dirac: the last event of the newest timeline a sync brought
-    /// in this session. A later timeline that has it skipped nothing.
+    /// Changed for Dirac: when a sync last showed that someone may have left
+    /// whom the stored members still have: it skipped events, or brought a
+    /// leave in the timeline only. No member list asked for before is good
+    /// enough for a room key, also not for a message sent before (see
+    /// `Room::members_usable_since`). Zero until one does.
+    pub(super) members_gap_at: Arc<AtomicU64>,
+
+    /// Changed for Dirac: the last event of the newest timeline of this
+    /// session that was saved. A later timeline that has it skipped nothing.
     last_synced_event: Arc<StdMutex<Option<OwnedEventId>>>,
 }
 
@@ -200,22 +207,41 @@ impl Room {
             sticky_events: Default::default(),
             members_marked_at: Default::default(),
             members_complete_as_of: Default::default(),
+            members_gap_at: Default::default(),
             last_synced_event: Default::default(),
         }
     }
 
-    /// Changed for Dirac: takes in the event IDs of a sync's timeline, oldest
-    /// first. Returns whether it goes on from the sync timelines before it: it
-    /// has the event the last one ended with, so nothing was skipped, also
-    /// where the homeserver calls it limited (it does when a subscription asks
-    /// for more events of a room whose newest are already here).
-    pub(crate) fn sync_timeline_goes_on(&self, event_ids: &[OwnedEventId]) -> bool {
-        let mut last = self.last_synced_event.lock().unwrap();
-        let goes_on = last.as_ref().is_some_and(|last| event_ids.contains(last));
-        if let Some(newest) = event_ids.last() {
-            *last = Some(newest.clone());
-        }
-        goes_on
+    /// Changed for Dirac: where among the events of a sync's timeline, oldest
+    /// first, the one is that the last saved timeline ended with. With it the
+    /// timeline goes on from there and nothing was skipped, also where the
+    /// homeserver calls it limited (it does when a subscription asks for more
+    /// events of a room whose newest are already here).
+    pub(crate) fn last_synced_among(&self, event_ids: &[Option<OwnedEventId>]) -> Option<usize> {
+        let last = self.last_synced_event.lock().unwrap();
+        let last = last.as_ref()?;
+        event_ids.iter().rposition(|event_id| event_id.as_ref() == Some(last))
+    }
+
+    /// Changed for Dirac: takes in the last event of a sync's timeline, once
+    /// all the sync brought is saved. Not before: the homeserver gives a sync
+    /// that could not be saved again, and what it skipped is still missing.
+    pub(crate) fn note_synced_to(&self, event_id: OwnedEventId) {
+        *self.last_synced_event.lock().unwrap() = Some(event_id);
+    }
+
+    /// Changed for Dirac: see `Room::members_gap_at`. Takes effect at once,
+    /// whether or not the sync that shows it can be saved.
+    pub(crate) fn note_members_gap(&self) {
+        self.members_gap_at.fetch_max(RoomInfo::encryption_moment(), Ordering::SeqCst);
+        self.mark_members_missing();
+    }
+
+    /// Changed for Dirac: the moment of the newest sync that skipped events of
+    /// the room or brought a leave in its timeline only. What was decided of
+    /// who gets a room key holds only while it stays the same.
+    pub fn members_gap_at(&self) -> u64 {
+        self.members_gap_at.load(Ordering::SeqCst)
     }
 
     /// Remember when a list landed on the clock used by sliding sync.
