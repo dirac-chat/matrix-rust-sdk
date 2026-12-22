@@ -105,7 +105,7 @@ impl HttpClient {
         if let Some(gate) = &gate {
             sends.waiting.send_replace(true);
             let method = request.method().as_str();
-            let waited = gate.pass(&self.limits, method, &path, config.longest_wait).await;
+            let waited = gate.pass(&self.limits, method, &path, config.waits_until).await;
             sends.waiting.send_replace(false);
             let waited = waited.map_err(HttpError::held_back)?;
             // What the guard admitted was decided before the wait.

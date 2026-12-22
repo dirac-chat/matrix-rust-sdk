@@ -1387,10 +1387,11 @@ impl Room {
     /// outside of the shared request, which a message may wait for.
     pub(crate) async fn request_members(&self) -> Result<()> {
         let (config, first_sent) = (Self::members_request_config(), Instant::now());
+        let until = first_sent + LONGEST_LOCKED_WAIT;
         let http_client = self.client.http_client();
         let mut failures = 0;
         loop {
-            let Err(error) = self.request_members_for(None).await else { return Ok(()) };
+            let Err(error) = self.request_members_for(None, until).await else { return Ok(()) };
             if !http_client.wait_out(&error, &config, &mut failures, first_sent).await {
                 return Err(error);
             }
@@ -1407,10 +1408,11 @@ impl Room {
     /// that began at `check.0` with `check.1` requests left: a list it can go
     /// by ends the loading, also one the members were marked missing while
     /// it was on its way, so that a failed request after it does not stop the
-    /// check.
+    /// check. Waits no longer than `until` ([`RequestConfig::waits_until`]).
     async fn request_members_for(
         &self,
         check: Option<(u64, &std::sync::atomic::AtomicU32)>,
+        until: Instant,
     ) -> Result<()> {
         self.client
             .locks()
@@ -1453,9 +1455,7 @@ impl Room {
                     let response = self
                         .client
                         .send(request.clone())
-                        .with_request_config(
-                            Self::members_request_config().longest_wait(LONGEST_LOCKED_WAIT),
-                        )
+                        .with_request_config(Self::members_request_config().waits_until(until))
                         .await?;
 
                     // That's a large `Future`. Let's `Box::pin` to reduce its size
@@ -2038,7 +2038,7 @@ impl Room {
             .disable_retry()
             .uncached()
             .timeout(Duration::from_secs(30))
-            .longest_wait(DEADLINE);
+            .waits_until(Instant::now() + DEADLINE);
         let decided = self.client.http_client().deciding();
         let send = self.client.send(request).with_request_config(config);
         let answer = match timeout(send.into_future(), DEADLINE).await {
@@ -2287,12 +2287,12 @@ impl Room {
     pub(crate) async fn load_members_for_check(
         &self,
         since: u64,
-        budget: &std::sync::atomic::AtomicU32,
+        budget: &futures::CheckBudget,
     ) -> Result<()> {
         if !self.are_events_visible() || self.members_usable_since(since) {
             return Ok(());
         }
-        self.request_members_for(Some((since, budget))).await?;
+        self.request_members_for(Some((since, &budget.lists)), budget.waits_until).await?;
         self.update_active_service_members().await?;
         Ok(())
     }
@@ -3739,7 +3739,8 @@ impl Room {
         // One at a time with a preparation or a send, which then finds the
         // devices known.
         let _ready = self.client.room_encryption_ready_lock(self.room_id()).await;
-        self.query_keys_for_untracked_or_dirty_users().await
+        let until = Instant::now() + LONGEST_LOCKED_WAIT;
+        self.query_keys_for_untracked_or_dirty_users(until).await
     }
 
     /// Share a room key with users in the given room.
@@ -3752,9 +3753,11 @@ impl Room {
     /// Changed for Dirac: the caller holds the room's lock in
     /// `ClientLocks::room_encryption_ready_locks` (or is a test), in place
     /// of the deduplicating handler that let a caller take another's result.
+    /// Its requests wait no longer than `until`
+    /// ([`RequestConfig::waits_until`]).
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all, fields(room_id = ?self.room_id()))]
-    async fn preshare_room_key(&self, since: u64) -> Result<()> {
+    async fn preshare_room_key(&self, since: u64, until: Instant) -> Result<()> {
         self.ensure_room_joined()?;
 
         // Take and release the lock on the store, if needs be.
@@ -3772,10 +3775,10 @@ impl Room {
             // keeps their one-time keys.
             let members = self.client.base_client().room_key_recipients(&self.inner).await?;
             let members = members.iter().map(Deref::deref);
-            self.client.claim_one_time_keys_if_missing(members).await?;
+            self.client.claim_one_time_keys_if_missing(members, until).await?;
         };
 
-        let response = self.share_room_key(since).await;
+        let response = self.share_room_key(since, until).await;
 
         // If one of the responses failed invalidate the group session
         // as using it would end up in undecryptable messages.
@@ -3809,7 +3812,7 @@ impl Room {
     /// Changed for Dirac: `since` is when the check that shares it began
     /// (`Room::members_moment`): the key goes by a member list that is
     /// complete or was asked for after that (`Room::members_usable_since`).
-    async fn share_room_key(&self, since: u64) -> Result<()> {
+    async fn share_room_key(&self, since: u64, until: Instant) -> Result<()> {
         /// How often a packet is handed over that could not go because it had
         /// to wait first.
         const KEY_PACKET_REFUSED_AT_MOST: usize = 5;
@@ -3858,7 +3861,7 @@ impl Room {
 
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
-        let config = self.client.request_config().longest_wait(LONGEST_LOCKED_WAIT);
+        let config = self.client.request_config().waits_until(until);
         for request in requests {
             let first_sent = Instant::now();
             let (mut refused, mut failures, mut refreshed) = (0, 0, false);
@@ -3912,7 +3915,13 @@ impl Room {
                     _ => {
                         failures += 1;
                         let http_client = self.client.http_client();
-                        http_client.wait_to_send_again(&error, &config, failures, first_sent).await
+                        match http_client.wait_before_again(&error, &config, failures, first_sent) {
+                            Some(wait) if config.gives_back(wait) => {
+                                return Err(error.given_back(wait).into());
+                            }
+                            Some(wait) => http_client.pause(wait).await,
+                            None => false,
+                        }
                     }
                 };
                 if !again {
@@ -4022,7 +4031,7 @@ impl Room {
     /// Run /keys/query requests for all the non-tracked users, and for users
     /// with an out-of-date device list.
     #[cfg(feature = "e2e-encryption")]
-    async fn query_keys_for_untracked_or_dirty_users(&self) -> Result<()> {
+    async fn query_keys_for_untracked_or_dirty_users(&self, until: Instant) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().expect("Olm machine wasn't started");
 
@@ -4065,7 +4074,7 @@ impl Room {
         if request.device_keys.is_empty() {
             return Ok(());
         }
-        let config = self.client.request_config().longest_wait(LONGEST_LOCKED_WAIT);
+        let config = self.client.request_config().waits_until(until);
         let result = self.client.keys_query_with(&req_id, request.device_keys, config).await;
         if result.is_ok() {
             std::mem::forget(in_flight);
@@ -6920,7 +6929,7 @@ mod tests {
         room.mark_members_synced();
 
         // Step 1, preshare the room keys.
-        room.preshare_room_key(0).await.unwrap();
+        room.preshare_room_key(0, Instant::now()).await.unwrap();
 
         // Step 2, force lock invalidation by pretending another client obtained
         // the lock.

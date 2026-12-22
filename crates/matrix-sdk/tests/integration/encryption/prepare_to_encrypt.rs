@@ -1836,7 +1836,7 @@ async fn test_a_message_held_by_a_refusal_is_encrypted_again_when_it_goes() {
 /// Changed for Dirac: when the homeserver asks for a long wait before a
 /// request that a room's check needs (its members, their devices, one-time
 /// keys, the room key's own packet), the wait is not spent under the lock that
-/// every other check of the room needs.
+/// every other check of the room needs. No other check sends it before.
 #[async_test]
 async fn test_a_long_wait_the_homeserver_asks_for_does_not_hold_the_room() {
     let room_id = room_id!("!hall:localhost");
@@ -1851,22 +1851,21 @@ async fn test_a_long_wait_the_homeserver_asks_for_does_not_hold_the_room() {
         let (alice, _bob, room) =
             encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], RequestConfig::new())
                 .await;
-        let shares = record_shares(&server, Default::default()).await;
+        record_shares(&server, Default::default()).await;
         // The devices are asked for again by the send's check.
         let machine = alice.olm_machine_for_testing().await;
         machine.as_ref().unwrap().mark_all_tracked_users_as_dirty().await.unwrap();
         drop(machine);
-        let refused = Arc::new(Mutex::new(false));
+        let refused = Arc::new(Mutex::new(0));
         let noted = refused.clone();
         Mock::given(method(verb))
             .and(path_regex(path))
             .respond_with(move |_: &Request| {
-                *noted.lock().unwrap() = true;
+                *noted.lock().unwrap() += 1;
                 ResponseTemplate::new(429).set_body_json(json!({
                     "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 100_000,
                 }))
             })
-            .up_to_n_times(1)
             .with_priority(1)
             .mount(server.server())
             .await;
@@ -1875,16 +1874,16 @@ async fn test_a_long_wait_the_homeserver_asks_for_does_not_hold_the_room() {
             let room = room.clone();
             tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("hi")).await })
         };
-        until(|| *refused.lock().unwrap()).await;
-        let ready = tokio::time::timeout(Duration::from_secs(30), room.prepare_to_encrypt()).await;
-        let ready = ready.unwrap_or_else(|_| panic!("{path}: the room is held"));
-        if verb == "GET" {
-            // The limit on member lists holds every one of them.
-            ready.expect_err("no list yet");
-        } else {
-            assert!(ready.expect("the room should get ready"), "{path}");
-            assert!(shared_with(&shares, bob_id), "{path}");
+        until(|| *refused.lock().unwrap() > 0).await;
+        for _ in 0..3 {
+            let ready = room.prepare_to_encrypt();
+            let ready = tokio::time::timeout(Duration::from_secs(30), ready).await;
+            let ready = ready.unwrap_or_else(|_| panic!("{path}: the room is held"));
+            let error = ready.expect_err("not before the homeserver takes it");
+            let left = error.asked_to_wait().expect("it says until when");
+            assert!(left > Duration::from_secs(90), "{path}: {left:?}");
         }
+        assert_eq!(*refused.lock().unwrap(), 1, "{path}: asked again");
         assert!(!sending.is_finished(), "{path}: the message waits as asked");
         sending.abort();
     }
@@ -1930,6 +1929,36 @@ async fn test_a_room_key_refused_for_long_leaves_the_wait_to_the_send_queue() {
         .collect();
     assert_eq!(packets.len(), 2);
     assert_eq!(packets[0], packets[1], "the same key, to the same devices");
+}
+
+/// Changed for Dirac: a room key's packet refused again and again, each time
+/// for a few seconds, does not hold the room for longer than one refused once
+/// for long.
+#[async_test]
+async fn test_a_room_key_refused_again_and_again_does_not_hold_the_room() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (_alice, _bob, room) =
+        encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], RequestConfig::new())
+            .await;
+    let refused = Arc::new(Mutex::new(0));
+    let noted = refused.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/sendToDevice/m\.room\.encrypted/"))
+        .respond_with(move |_: &Request| {
+            *noted.lock().unwrap() += 1;
+            ResponseTemplate::new(429).set_body_json(json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 4_000,
+            }))
+        })
+        .mount(server.server())
+        .await;
+    let started = std::time::Instant::now();
+    let ready = tokio::time::timeout(Duration::from_secs(20), room.prepare_to_encrypt()).await;
+    ready.expect("the room is held").expect_err("the key did not go");
+    assert!(started.elapsed() < Duration::from_secs(11), "{:?}", started.elapsed());
+    assert_eq!(*refused.lock().unwrap(), 3, "it was sent again meanwhile, as asked");
 }
 
 /// Changed for Dirac: a message sent directly waits as long as the homeserver

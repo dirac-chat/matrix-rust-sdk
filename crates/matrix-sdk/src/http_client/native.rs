@@ -157,7 +157,15 @@ impl HttpClient {
                         // The first send is not a retry.
                         let retries = patience.other_failures.fetch_add(1, Ordering::SeqCst) + 1;
                         (retries < patience.retry_limit)
-                            .then(|| retry_after.or(backon_suggested_timeout))
+                            .then(|| match retry_after {
+                                Some(_) => super::within_patience(
+                                    patience.patience,
+                                    patience.first_sent,
+                                    retry_after,
+                                    None,
+                                ),
+                                None => backon_suggested_timeout,
+                            })
                             .flatten()
                     }
                     RetryKind::NetworkFailure => {
@@ -221,7 +229,7 @@ impl HttpClient {
                         sends.waiting.send_replace(true);
                         let (method, path) = (request.method().as_str(), request.uri().path());
                         let waited =
-                            gate.pass(&self.limits, method, path, config.longest_wait).await;
+                            gate.pass(&self.limits, method, path, config.waits_until).await;
                         sends.waiting.send_replace(false);
                         let waited = waited.map_err(HttpError::held_back)?;
                         // What the guard admitted was decided before the wait.
@@ -274,6 +282,8 @@ impl HttpClient {
             other_failures: &other_failures,
         });
 
+        // Changed for Dirac: see `RequestConfig::waits_until`.
+        let given_back = std::sync::OnceLock::new();
         let answered = send_request
             .retry(make_backoff(&config))
             .adjust(|err, backon_suggested_timeout| {
@@ -301,7 +311,7 @@ impl HttpClient {
                     }
                     _ => Some(wait),
                 }
-                .filter(|wait| config.longest_wait.is_none_or(|longest| *wait <= longest))
+                .filter(|wait| !config.gives_back(*wait) || given_back.set(*wait).is_err())
             })
             .notify(|error, duration| {
                 sends.waiting.send_replace(true);
@@ -311,7 +321,10 @@ impl HttpClient {
         if patience.is_some() && answered.is_ok() {
             self.note_patient_send(false);
         }
-        answered
+        answered.map_err(|error| match given_back.into_inner() {
+            Some(wait) => error.given_back(wait),
+            None => error,
+        })
     }
 }
 

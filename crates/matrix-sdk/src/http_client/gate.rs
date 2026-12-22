@@ -327,14 +327,14 @@ impl Gate {
 
     /// Waits until the gate is open for the request; one that had to wait
     /// and does not go first waits a little longer, at random. Says whether
-    /// it had to wait. Once it would wait for more than `longest` in all, it
+    /// it had to wait. Once it would wait for longer than until `longest`, it
     /// does not, and fails with the pause left.
     pub(super) async fn pass(
         &self,
         limits: &Limits,
         method: &str,
         path: &str,
-        longest: Option<Duration>,
+        longest: Option<Instant>,
     ) -> Result<bool, Duration> {
         let from = Instant::now();
         let mut waited = false;
@@ -345,7 +345,7 @@ impl Gate {
             let opened = self.opened.notified();
             if let Some(until) = self.holds(limits, method, path) {
                 let left = until.saturating_duration_since(Instant::now());
-                if longest.is_some_and(|longest| from.elapsed() + left > longest) {
+                if longest.is_some_and(|longest| until > longest) {
                     return Err(left);
                 }
                 tracing::debug!(?left, "waiting for the homeserver's rate limit");
@@ -602,14 +602,15 @@ mod tests {
         let limits = Limits::default();
         gate.refused(Some(seconds(30)));
         let before = Instant::now();
-        let wait = gate.pass(&limits, "GET", MESSAGES, Some(seconds(10))).await.unwrap_err();
+        let longest = Some(Instant::now() + seconds(10));
+        let wait = gate.pass(&limits, "GET", MESSAGES, longest).await.unwrap_err();
         assert!(wait > seconds(29) && before.elapsed() < seconds(1), "{wait:?}");
         // Also one that grows while it is waited for.
         let gate = Arc::new(Gate::default());
         gate.refused(Some(seconds(1)));
         let waiting = tokio::spawn({
             let gate = gate.clone();
-            async move { gate.pass(&Limits::default(), "GET", MESSAGES, Some(seconds(10))).await }
+            async move { gate.pass(&Limits::default(), "GET", MESSAGES, longest).await }
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         gate.refused(Some(seconds(30)));

@@ -1347,10 +1347,11 @@ impl Client {
     ) -> Result<()> {
         let users: Vec<_> = users.collect();
         let (config, first_sent) = (self.request_config(), ruma::time::Instant::now());
+        let until = first_sent + LONGEST_LOCKED_WAIT;
         let mut failures = 0;
         loop {
-            let Err(error) = self.claim_one_time_keys_if_missing(users.iter().copied()).await
-            else {
+            let users = users.iter().copied();
+            let Err(error) = self.claim_one_time_keys_if_missing(users, until).await else {
                 return Ok(());
             };
             if !self.http_client().wait_out(&error, &config, &mut failures, first_sent).await {
@@ -1363,14 +1364,16 @@ impl Client {
     /// must be made anew, without being asked for a user's; whether any were
     /// claimed.
     pub(crate) async fn claim_missing_one_time_keys(&self) -> Result<bool> {
-        self.claim_one_time_keys_if_missing(iter::empty()).await
+        let until = ruma::time::Instant::now() + LONGEST_LOCKED_WAIT;
+        self.claim_one_time_keys_if_missing(iter::empty(), until).await
     }
 
-    /// Changed for Dirac: [`Self::claim_one_time_keys`], which gives back a
-    /// long wait ([`HttpError::given_back`]); whether any were claimed.
+    /// Changed for Dirac: [`Self::claim_one_time_keys`], which waits no longer
+    /// than `until` ([`RequestConfig::waits_until`]); whether any were claimed.
     pub(crate) async fn claim_one_time_keys_if_missing(
         &self,
         users: impl Iterator<Item = &UserId>,
+        until: ruma::time::Instant,
     ) -> Result<bool> {
         let _lock = self.locks().key_claim_lock.lock().await;
 
@@ -1384,7 +1387,7 @@ impl Client {
             .get_missing_sessions(users)
             .await?;
         let Some((request_id, request)) = missing else { return Ok(false) };
-        let config = self.request_config().longest_wait(LONGEST_LOCKED_WAIT);
+        let config = self.request_config().waits_until(until);
         let response = self.send(request).with_request_config(config).await?;
         self.mark_request_as_sent(&request_id, &response).await?;
 

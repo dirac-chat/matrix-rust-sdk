@@ -20,6 +20,7 @@ use std::{
 };
 
 use matrix_sdk_common::debug::DebugStructExt;
+use ruma::time::Instant;
 
 use crate::http_client::DEFAULT_REQUEST_TIMEOUT;
 
@@ -62,8 +63,8 @@ pub struct RequestConfig {
     pub(crate) renewed_by_caller: bool,
     /// Changed for Dirac: see [`RequestConfig::again_when_silent()`].
     pub(crate) again_when_silent: bool,
-    /// Changed for Dirac: see [`RequestConfig::longest_wait()`].
-    pub(crate) longest_wait: Option<Duration>,
+    /// Changed for Dirac: see [`RequestConfig::waits_until()`].
+    pub(crate) waits_until: Option<Instant>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -83,9 +84,10 @@ impl Debug for RequestConfig {
             costly,
             renewed_by_caller,
             again_when_silent,
-            longest_wait,
+            waits_until,
         } = self;
 
+        let waits = waits_until.map(|until| until.saturating_duration_since(Instant::now()));
         let mut res = fmt.debug_struct("RequestConfig");
         res.field("timeout", timeout)
             .maybe_field("read_timeout", read_timeout)
@@ -93,7 +95,7 @@ impl Debug for RequestConfig {
             .maybe_field("max_retry_time", retry_timeout)
             .maybe_field("max_concurrent_requests", max_concurrent_requests)
             .maybe_field("refusal_patience", refusal_patience)
-            .maybe_field("longest_wait", longest_wait);
+            .maybe_field("waits", &waits);
 
         if *force_auth {
             res.field("force_auth", &true);
@@ -143,7 +145,7 @@ impl Default for RequestConfig {
             costly: false,
             renewed_by_caller: false,
             again_when_silent: false,
-            longest_wait: None,
+            waits_until: None,
         }
     }
 }
@@ -241,16 +243,22 @@ impl RequestConfig {
         self
     }
 
-    /// Changed for Dirac: a wait longer than this before the request is sent,
-    /// or sent again, is not waited out: the request fails with it
-    /// ([`HttpError::given_back`]). For one whose sender holds what others
-    /// wait for.
+    /// Changed for Dirac: a wait before the request is sent, or sent again,
+    /// that would last longer than until then is not waited out: the request
+    /// fails with it ([`HttpError::HeldBack`]). For one whose sender holds
+    /// what others wait for.
     ///
-    /// [`HttpError::given_back`]: crate::HttpError::given_back
+    /// [`HttpError::HeldBack`]: crate::HttpError::HeldBack
     #[must_use]
-    pub(crate) fn longest_wait(mut self, wait: Duration) -> Self {
-        self.longest_wait = Some(wait);
+    pub(crate) fn waits_until(mut self, until: Instant) -> Self {
+        self.waits_until = Some(until);
         self
+    }
+
+    /// Changed for Dirac: whether `wait` lasts longer than
+    /// [`Self::waits_until()`].
+    pub(crate) fn gives_back(&self, wait: Duration) -> bool {
+        self.waits_until.is_some_and(|until| Instant::now() + wait > until)
     }
 
     /// This is a convince method to disable the retries of a request. Setting

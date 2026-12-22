@@ -538,11 +538,18 @@ where
     let config = request_config.unwrap_or_else(|| room.client.request_config());
 
     let first_sent = Instant::now();
+    let mut waits_until = None;
     let (mut held, mut unsent, mut failures, mut refreshed) =
         (0, Unsent::new(&room.client, &config), 0, false);
     loop {
-        let prepared =
-            prepare_message_like_event(room, event_type, content.clone(), local_media).await;
+        let prepared = prepare_message_like_event(
+            room,
+            event_type,
+            content.clone(),
+            local_media,
+            &mut waits_until,
+        )
+        .await;
         let PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard } =
             match prepared {
                 Ok(prepared) => prepared,
@@ -600,12 +607,16 @@ where
 
 /// The steps shared by every way of sending a message-like event: check that
 /// the room is joined, and encrypt the content if the room is encrypted.
-#[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut, clippy::unused_async))]
+#[cfg_attr(
+    not(feature = "e2e-encryption"),
+    allow(unused_mut, unused_variables, clippy::unused_async)
+)]
 async fn prepare_message_like_event<'a>(
     room: &Room,
     mut event_type: &'a str,
     mut content: Raw<AnyMessageLikeEventContent>,
     local_media: LocalMediaStatus,
+    waits_until: &mut Option<Instant>,
 ) -> Result<PreparedMessageLikeEvent<'a>> {
     room.ensure_room_joined()?;
 
@@ -682,16 +693,16 @@ async fn prepare_message_like_event<'a>(
             // between.
             let _store = room.client.encryption().spin_lock_store(Some(60000)).await?;
             let mut attempts = 0;
-            // Changed for Dirac: one budget of member list requests for all
-            // the checks of this attempt, see `MEMBER_LISTS_PER_ATTEMPT`.
-            let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
+            // Changed for Dirac: one budget for all the checks of this
+            // attempt.
+            let budget = CheckBudget::new(waits_until);
             let (result, readiness, decided) = loop {
                 attempts += 1;
                 let decided = room.client.http_client().deciding();
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
-                let readiness = match ensure_ready_locked(room, &lists).await {
+                let readiness = match ensure_ready_locked(room, &budget).await {
                     Ok(Some(readiness)) => readiness,
                     Ok(None) | Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => {
                         continue;
@@ -1118,6 +1129,30 @@ impl<'a> IntoFuture for SendStateEvent<'a> {
 #[cfg(feature = "e2e-encryption")]
 const MEMBER_LISTS_PER_ATTEMPT: u32 = 4;
 
+/// Changed for Dirac: what the checks of a room under one hold of its lock
+/// may still spend.
+#[cfg(feature = "e2e-encryption")]
+pub(crate) struct CheckBudget {
+    /// The member list requests left, see [`MEMBER_LISTS_PER_ATTEMPT`].
+    pub(crate) lists: std::sync::atomic::AtomicU32,
+    /// Until when they wait for the homeserver
+    /// ([`RequestConfig::waits_until`]).
+    pub(crate) waits_until: Instant,
+}
+
+#[cfg(feature = "e2e-encryption")]
+impl CheckBudget {
+    /// `waits_until` is what whoever sends keeps from one hold of the lock to
+    /// the next: all of them together wait no longer than the first may.
+    fn new(waits_until: &mut Option<Instant>) -> Self {
+        let first = || Instant::now() + crate::http_client::LONGEST_LOCKED_WAIT;
+        Self {
+            lists: MEMBER_LISTS_PER_ATTEMPT.into(),
+            waits_until: *waits_until.get_or_insert_with(first),
+        }
+    }
+}
+
 /// Ensures the room is ready for encrypted events to be sent.
 ///
 /// Changed for Dirac: also used by verification requests, see
@@ -1129,9 +1164,11 @@ const MEMBER_LISTS_PER_ATTEMPT: u32 = 4;
 pub(crate) async fn ensure_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
     let (config, first_sent) = (room.client.request_config(), Instant::now());
     let http_client = room.client.http_client();
-    let mut failures = 0;
+    let (mut failures, mut waits_until) = (0, None);
     loop {
-        let Err(error) = check_room_encryption_ready(room, message).await else { return Ok(()) };
+        let Err(error) = check_room_encryption_ready(room, message, &mut waits_until).await else {
+            return Ok(());
+        };
         if !message || !http_client.wait_out(&error, &config, &mut failures, first_sent).await {
             return Err(error);
         }
@@ -1139,7 +1176,11 @@ pub(crate) async fn ensure_room_encryption_ready(room: &Room, message: bool) -> 
 }
 
 #[cfg(feature = "e2e-encryption")]
-async fn check_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
+async fn check_room_encryption_ready(
+    room: &Room,
+    message: bool,
+    waits_until: &mut Option<Instant>,
+) -> Result<()> {
     // Changed for Dirac: a preparation waits while the room's last member
     // lists came back behind, before the room's lock that a message needs.
     if !message {
@@ -1149,9 +1190,9 @@ async fn check_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
-    let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
+    let budget = CheckBudget::new(waits_until);
     for _ in 0..3 {
-        if ensure_ready_locked(room, &lists).await?.is_some() {
+        if ensure_ready_locked(room, &budget).await?.is_some() {
             return Ok(());
         }
         // A newer room or device state superseded the share. Collect the
@@ -1178,7 +1219,7 @@ async fn check_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
 /// Changed for Dirac: a member list asked for after the check began is
 /// enough for it, also when the members were marked missing while it was on
 /// its way (see `Room::members_usable_since()`): the first such list ends the
-/// loading, the requests come out of `lists`, shared by the checks of one
+/// loading, the requests come out of `budget`, shared by the checks of one
 /// attempt, and none waits for the room's lists that came back behind before
 /// (see `Room::sync_members()`). A kept result went by a list asked for
 /// before the next check began: it is kept only if that list was complete,
@@ -1186,7 +1227,7 @@ async fn check_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
 #[cfg(feature = "e2e-encryption")]
 pub(crate) async fn ensure_ready_locked(
     room: &Room,
-    lists: &std::sync::atomic::AtomicU32,
+    budget: &CheckBudget,
 ) -> Result<Option<Readiness>> {
     // Another process may have changed the crypto store: taking its lock
     // builds the Olm machine again then, which no kept result was made with.
@@ -1210,7 +1251,7 @@ pub(crate) async fn ensure_ready_locked(
         if room.members_usable_since(since) {
             break;
         }
-        room.load_members_for_check(since, lists).await?;
+        room.load_members_for_check(since, budget).await?;
     }
     if !room.members_usable_since(since) {
         return Err(crate::Error::RoomKeyRecipientsUnsettled);
@@ -1221,7 +1262,7 @@ pub(crate) async fn ensure_ready_locked(
     // came during the query, or the homeserver did not answer for them).
     let mut up_to_date = false;
     for _ in 0..3 {
-        room.query_keys_for_untracked_or_dirty_users().await?;
+        room.query_keys_for_untracked_or_dirty_users(budget.waits_until).await?;
         if room.recipients_not_up_to_date().await?.is_empty() {
             up_to_date = true;
             break;
@@ -1235,12 +1276,12 @@ pub(crate) async fn ensure_ready_locked(
     let before = RoomSnapshot::take(room, olm, since).await;
 
     let share = async {
-        room.preshare_room_key(since).await?;
+        room.preshare_room_key(since, budget.waits_until).await?;
         // A device that had no Olm session gets one more try (a key query may
         // have brought it only now); one that still has none is told the key
         // is withheld, as upstream does.
         if olm.usable_room_key(room.room_id()).await.is_none() {
-            room.preshare_room_key(since).await?;
+            room.preshare_room_key(since, budget.waits_until).await?;
         }
         Ok(())
     };

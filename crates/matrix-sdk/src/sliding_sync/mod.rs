@@ -1176,7 +1176,8 @@ impl SlidingSync {
                 let poll = next.timeout.unwrap_or_default();
                 let wait = self.inner.health.sent(poll, ANSWER_MARGIN, false);
                 slot.needed_for(wait);
-                let request_config = request_config.timeout(wait).longest_wait(Duration::ZERO);
+                let now = ruma::time::Instant::now();
+                let request_config = request_config.timeout(wait).waits_until(now);
                 select! {
                     biased;
                     response = client.send(next).with_request_config(request_config) => {

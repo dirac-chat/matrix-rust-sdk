@@ -109,9 +109,10 @@ pub enum HttpError {
     #[error("the access token was refreshed; the request was not sent again")]
     RefreshedNotReplayed,
 
-    /// Changed for Dirac: not sent: the homeserver takes no such request for
-    /// longer than its sender waits ([`crate::config::RequestConfig`]'s
-    /// `longest_wait`). Has the refusal it would get, with the wait left.
+    /// Changed for Dirac: not sent, or not again: the homeserver takes no such
+    /// request for longer than its sender waits
+    /// ([`crate::config::RequestConfig`]'s `waits_until`). Has the refusal it
+    /// would get, with the wait left.
     #[error("not sent: {0}")]
     HeldBack(Box<RumaApiError>),
 
@@ -229,6 +230,16 @@ impl HttpError {
         Self::HeldBack(Box::new(UiaaResponse::MatrixError(refusal)))
     }
 
+    /// Changed for Dirac: this error, or [`Self::HeldBack`] with the `wait`
+    /// before the next try where that is the homeserver's trouble and not the
+    /// connection's.
+    pub(crate) fn given_back(self, wait: Duration) -> Self {
+        match self.retry_kind() {
+            RetryKind::Transient { .. } => Self::held_back(wait),
+            _ => self,
+        }
+    }
+
     /// Added for Dirac: how long the homeserver asked to wait when it refused
     /// the request, or one that it needed first, if it said.
     pub fn asked_to_wait(&self) -> Option<Duration> {
@@ -239,12 +250,6 @@ impl HttpError {
             RetryKind::Transient { retry_after } => retry_after,
             _ => None,
         }
-    }
-
-    /// Changed for Dirac: the wait that a request sent under the lock of a
-    /// room's check gave back ([`crate::http_client::LONGEST_LOCKED_WAIT`]).
-    pub(crate) fn given_back(&self) -> Option<Duration> {
-        self.asked_to_wait().filter(|wait| *wait > crate::http_client::LONGEST_LOCKED_WAIT)
     }
 
     /// Added for Dirac: whether what was queued may still go through although

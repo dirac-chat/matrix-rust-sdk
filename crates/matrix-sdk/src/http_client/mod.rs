@@ -343,10 +343,10 @@ impl Sends {
 /// took 3 to 40 seconds to answer, each receipt went out four times).
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
-/// Changed for Dirac: the longest wait, before a request is sent or sent
-/// again, that is waited out while others wait for what its sender holds: the
-/// lock of a room's check, the crypto store's lease. A longer one is given
-/// back ([`HttpError::given_back`]), and waited out without them.
+/// Changed for Dirac: how long requests are waited to be sent, or sent again,
+/// in all while others wait for what their sender holds: the lock of a room's
+/// check, the crypto store's lease. A wait that would last longer is given
+/// back ([`HttpError::HeldBack`]), and waited out without them.
 pub(crate) const LONGEST_LOCKED_WAIT: Duration = Duration::from_secs(10);
 
 /// Changed for Dirac: connections are not left again before this has passed:
@@ -491,6 +491,24 @@ impl HttpClient {
         failures: usize,
         first_sent: ruma::time::Instant,
     ) -> bool {
+        match self.wait_before_again(error, config, failures, first_sent) {
+            Some(wait) => {
+                warn!("Error {error:?} received, will prepare it again in {wait:?}");
+                self.pause(wait).await
+            }
+            None => false,
+        }
+    }
+
+    /// Changed for Dirac: the wait of [`Self::wait_to_send_again`], if there
+    /// is to be one.
+    pub(crate) fn wait_before_again(
+        &self,
+        error: &HttpError,
+        config: &RequestConfig,
+        failures: usize,
+        first_sent: ruma::time::Instant,
+    ) -> Option<Duration> {
         const ALL_RETRIES: Duration = Duration::from_secs(15 * 60);
 
         // One held back was not sent at all.
@@ -500,7 +518,7 @@ impl HttpClient {
                 && (cfg!(target_family = "wasm")
                     || config.retry_limit.is_some_and(|limit| failures >= limit))
         {
-            return false;
+            return None;
         }
         let backoff = Duration::from_millis(500)
             .saturating_mul(1 << (failures - 1).min(16))
@@ -508,14 +526,14 @@ impl HttpClient {
         let wait = match error.retry_kind() {
             crate::error::RetryKind::Transient { retry_after } => retry_after.unwrap_or(backoff),
             crate::error::RetryKind::NetworkFailure if config.retry_limit.is_some() => backoff,
-            _ => return false,
+            _ => return None,
         };
-        if first_sent.elapsed() + wait > ALL_RETRIES
-            || config.longest_wait.is_some_and(|longest| wait > longest)
-        {
-            return false;
-        }
-        warn!("Error {error:?} received, will prepare it again in {wait:?}");
+        (first_sent.elapsed() + wait <= ALL_RETRIES).then_some(wait)
+    }
+
+    /// Changed for Dirac: waits for `wait`, or says at once that the requests
+    /// end ([`Self::end_requests`]).
+    pub(crate) async fn pause(&self, wait: Duration) -> bool {
         let waiting = watch::Sender::new(true);
         tokio::select! {
             () = matrix_sdk_common::sleep::sleep(wait) => true,
@@ -524,9 +542,10 @@ impl HttpClient {
     }
 
     /// Changed for Dirac: [`Self::wait_to_send_again`] for what a request sent
-    /// under a lock gave back ([`HttpError::given_back`]), now that its sender
+    /// under a lock gave back ([`HttpError::HeldBack`]), now that its sender
     /// holds the lock no more. Any other failure stands: the transport sent
-    /// that request again as often as it is to be.
+    /// that request again as often as it is to be. Never sooner than after so
+    /// many failures without being asked to wait.
     pub(crate) async fn wait_out(
         &self,
         error: &crate::Error,
@@ -534,12 +553,16 @@ impl HttpClient {
         failures: &mut usize,
         first_sent: ruma::time::Instant,
     ) -> bool {
-        let crate::Error::Http(error) = error else { return false };
-        if error.given_back().is_none() {
-            return false;
-        }
+        let held = match error {
+            crate::Error::Http(error) if matches!(**error, HttpError::HeldBack(_)) => error,
+            _ => return false,
+        };
         *failures += 1;
-        self.wait_to_send_again(error, config, *failures, first_sent).await
+        let backoff = Duration::from_millis(500) * (1 << (*failures - 1).min(7));
+        match self.wait_before_again(held, config, *failures, first_sent) {
+            Some(wait) => self.pause(wait.max(backoff)).await,
+            None => false,
+        }
     }
 
     /// Changed for Dirac: the refusals of requests sent with patience with
@@ -1730,8 +1753,8 @@ mod tests {
         arrivals.recv().await.unwrap();
 
         let started = std::time::Instant::now();
-        let at_once = Some(once.longest_wait(Duration::ZERO));
-        let held = client.send_raw(get(format!("{base}/sync")), at_once).await;
+        let at_once = || Some(once.waits_until(ruma::time::Instant::now()));
+        let held = client.send_raw(get(format!("{base}/sync")), at_once()).await;
         let held = held.unwrap_err();
         assert!(matches!(held, crate::HttpError::HeldBack(_)), "{held:?}");
         assert!(super::refused_for_a_while(&held) && held.may_pass(), "as if refused");
@@ -1740,7 +1763,7 @@ mod tests {
         assert!(arrivals.try_recv().is_err(), "nothing was sent");
         client.admitted("GET", &format!("{base}/sync").parse().unwrap()).await;
         assert!(started.elapsed() > Duration::from_secs(1));
-        client.send_raw(get(format!("{base}/sync")), at_once).await.unwrap();
+        client.send_raw(get(format!("{base}/sync")), at_once()).await.unwrap();
     }
 
     #[async_test]
