@@ -2354,7 +2354,8 @@ async fn test_failing_redaction_lets_messages_pass() {
 
     mock.mock_room_state_encryption().plain().mount().await;
     let failure = json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" });
-    mock.mock_room_redact().respond_with_code_and_json(500, failure).up_to_n_times(2).mount().await;
+    // Twice, each time with three quick tries.
+    mock.mock_room_redact().respond_with_code_and_json(500, failure).up_to_n_times(6).mount().await;
     mock.mock_room_redact().ok(event_id!("$gone")).mock_once().mount().await;
     mock.mock_room_send().ok(event_id!("$sent")).mount().await;
 
