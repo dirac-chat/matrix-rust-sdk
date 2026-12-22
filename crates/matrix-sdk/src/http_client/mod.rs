@@ -113,22 +113,49 @@ impl Drop for DispatchTicket {
 /// device that slept), and what other devices did meanwhile is not known.
 const DECISION_HOLDS: Duration = Duration::from_secs(5);
 
-/// Changed for Dirac: when it was decided how something is sent to a room, by
-/// the clock on the wall: the monotonic one stands still while the device
-/// sleeps.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Decided(ruma::time::SystemTime);
+/// Changed for Dirac: how far the clock on the wall may get ahead of the
+/// monotonic one while something is decided: more, and the device slept, or
+/// its clock was set.
+const CLOCKS_AGREE: Duration = Duration::from_secs(1);
+
+/// Changed for Dirac: when it was decided how something is sent to a room.
+/// The time it holds for ([`DECISION_HOLDS`]) counts from the answer it goes
+/// by, so that a homeserver far away can be asked at all; but it is made
+/// before the question is sent, and holds only if the device did not sleep
+/// and the connections were not renewed since then: an answer may have been
+/// on its way all the while.
+#[derive(Clone, Debug)]
+pub(crate) struct Decided {
+    /// By the clock on the wall: the monotonic one stands still while the
+    /// device sleeps, on most systems.
+    asked: ruma::time::SystemTime,
+    asked_monotonic: ruma::time::Instant,
+    answered: ruma::time::SystemTime,
+    renewals: tokio::sync::watch::Receiver<Renewals>,
+    /// The renewals there were when it was asked.
+    renewed: u64,
+}
 
 impl Decided {
-    pub(crate) fn now() -> Self {
-        Self(ruma::time::SystemTime::now())
+    /// The answer it goes by came now.
+    pub(crate) fn answered(mut self) -> Self {
+        self.answered = ruma::time::SystemTime::now();
+        self
+    }
+
+    /// Whether the question was sent less than `within` ago. Not once the
+    /// clock was set back.
+    pub(crate) fn asked_within(&self, within: Duration) -> bool {
+        ruma::time::SystemTime::now().duration_since(self.asked).is_ok_and(|since| since < within)
     }
 
     /// Whether that may still be gone by. Not once the clock was set back.
-    pub(crate) fn holds(self) -> bool {
-        ruma::time::SystemTime::now()
-            .duration_since(self.0)
-            .is_ok_and(|since| since < DECISION_HOLDS)
+    pub(crate) fn holds(&self) -> bool {
+        let now = ruma::time::SystemTime::now();
+        let awake = self.asked_monotonic.elapsed() + CLOCKS_AGREE;
+        now.duration_since(self.answered).is_ok_and(|since| since < DECISION_HOLDS)
+            && now.duration_since(self.asked).is_ok_and(|since| since < awake)
+            && self.renewals.borrow().all == self.renewed
     }
 }
 
@@ -605,6 +632,21 @@ impl HttpClient {
             renewals.moved += u64::from(moved);
         });
         true
+    }
+
+    /// Changed for Dirac: a decision how something is sent, made from what is
+    /// asked from now on ([`Decided::answered`]).
+    pub(crate) fn deciding(&self) -> Decided {
+        let now = ruma::time::SystemTime::now();
+        let renewals = self.renewals();
+        let renewed = renewals.borrow().all;
+        Decided {
+            asked: now,
+            asked_monotonic: ruma::time::Instant::now(),
+            answered: now,
+            renewals,
+            renewed,
+        }
     }
 
     /// Changed for Dirac: changes each time the connections are renewed.
@@ -1310,13 +1352,32 @@ mod tests {
 
     #[test]
     fn what_was_decided_holds_for_seconds() {
-        use ruma::time::SystemTime;
-
         use super::{DECISION_HOLDS, Decided};
-        assert!(Decided::now().holds());
-        assert!(!Decided(SystemTime::now() - DECISION_HOLDS).holds());
+        let client = renewable();
+        let now = client.deciding();
+        assert!(now.holds());
+        assert!(!Decided { answered: now.answered - DECISION_HOLDS, ..now.clone() }.holds());
         // A clock set back says nothing about how long it was.
-        assert!(!Decided(SystemTime::now() + Duration::from_secs(60)).holds());
+        let later = now.answered + Duration::from_secs(60);
+        assert!(!Decided { answered: later, ..now.clone() }.holds());
+        assert!(!Decided { asked: later, ..now.clone() }.holds());
+
+        // A homeserver far away took its time.
+        let long = Duration::from_secs(20);
+        let far = Decided {
+            asked: now.asked - long,
+            asked_monotonic: now.asked_monotonic - long,
+            ..now.clone()
+        };
+        assert!(far.clone().answered().holds());
+        assert!(far.asked_within(2 * long) && !far.asked_within(long));
+        // The device slept meanwhile: the answer may be from before that.
+        let slept = Decided { asked: now.asked - long, ..now.clone() };
+        assert!(!slept.answered().holds());
+        // So may it be when the connections were renewed.
+        client.renew_connections(false);
+        assert!(!now.answered().holds());
+        assert!(client.deciding().holds());
     }
 
     #[test]

@@ -1628,9 +1628,9 @@ impl RoomSendQueue {
                     #[cfg(feature = "e2e-encryption")]
                     room.client().load_or_fetch_max_upload_size().await?;
                     #[cfg(feature = "e2e-encryption")]
-                    let media_source = if room.encryption_state_for_sending().await?
-                        != crate::room::SendingEncryption::ConfirmedPlain
-                    {
+                    let (state, decided) = room.decide_sending_encryption().await?;
+                    #[cfg(feature = "e2e-encryption")]
+                    let media_source = if state != crate::room::SendingEncryption::ConfirmedPlain {
                         trace!("upload will be encrypted (encrypted room)");
 
                         let mut cursor = std::io::Cursor::new(data);
@@ -1660,7 +1660,7 @@ impl RoomSendQueue {
                             .client()
                             .media()
                             .upload(&mime, data, Some(request_config))
-                            .with_dispatch_guard(Some(room.plain_dispatch_guard()));
+                            .with_dispatch_guard(Some(room.plain_dispatch_guard(decided)));
                         if let Some(progress) = progress {
                             req = req.with_send_progress_observable(progress);
                         }

@@ -55,7 +55,7 @@ use tracing::{Instrument, Span, info, trace};
 
 use super::Room;
 #[cfg(feature = "e2e-encryption")]
-use crate::http_client::{Decided, DispatchTicket};
+use crate::http_client::DispatchTicket;
 use crate::{
     HttpError, HttpResult, Result, TransmissionProgress,
     attachment::AttachmentConfig,
@@ -578,7 +578,9 @@ async fn prepare_message_like_event<'a>(
     // Changed for Dirac: decided for this event alone (see
     // `Room::encryption_state_for_sending`).
     #[cfg(feature = "e2e-encryption")]
-    if room.encryption_state_for_sending().await? != super::SendingEncryption::ConfirmedPlain {
+    let (state, plain_decided) = room.decide_sending_encryption().await?;
+    #[cfg(feature = "e2e-encryption")]
+    if state != super::SendingEncryption::ConfirmedPlain {
         Span::current().record("is_room_encrypted", true);
         // Reactions are currently famously not encrypted, skip encrypting
         // them until they are.
@@ -634,8 +636,9 @@ async fn prepare_message_like_event<'a>(
             // Changed for Dirac: one budget of member list requests for all
             // the checks of this attempt, see `MEMBER_LISTS_PER_ATTEMPT`.
             let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
-            let (result, readiness) = loop {
+            let (result, readiness, decided) = loop {
                 attempts += 1;
+                let decided = room.client.http_client().deciding();
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
@@ -666,7 +669,7 @@ async fn prepare_message_like_event<'a>(
                 if let Some(result) = encrypted
                     && readiness.still_holds_after_encrypting(room, olm).await
                 {
-                    break (result, readiness);
+                    break (result, readiness, decided.answered());
                 }
                 if attempts >= 3 {
                     return Err(crate::Error::RoomKeyRecipientsUnsettled);
@@ -679,7 +682,7 @@ async fn prepare_message_like_event<'a>(
             content = result.content.cast();
             encryption_info = Some(result.encryption_info);
             event_type = "m.room.encrypted";
-            let (room, decided) = (room.clone(), Decided::now());
+            let room = room.clone();
             guard = Some(Arc::new(move || {
                 (decided.holds() && readiness.holds_now(&room)).then(DispatchTicket::uncounted)
             }));
@@ -688,7 +691,7 @@ async fn prepare_message_like_event<'a>(
         Span::current().record("is_room_encrypted", false);
         trace!("Sending plaintext event because the room is NOT encrypted.");
         plain = true;
-        guard = Some(room.plain_dispatch_guard());
+        guard = Some(room.plain_dispatch_guard(plain_decided));
     }
 
     Ok(PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard })
