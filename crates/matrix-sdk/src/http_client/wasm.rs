@@ -197,21 +197,24 @@ impl HttpClient {
         let lost = ruma::time::Instant::now();
         matrix_sdk_common::executor::spawn(async move {
             let path = "/_matrix/client/versions";
-            if let Some(gate) = super::gate::gate_for(&uri) {
-                gate.pass(&client.limits, "GET", path).await;
-            }
-            // Not once a request was answered meanwhile.
-            if client.probe.stands(begun) {
-                let answers = answers_unreadably(&uri).await;
-                if !client.probe.stands(begun) {
-                    // Outdated.
-                } else if answers {
-                    client.note_heard();
-                } else if client.unreachable.get().is_none() {
-                    client.unreachable.set(Some(lost));
+            let mut asking = Some((begun, lost));
+            while let Some((begun, lost)) = asking {
+                if let Some(gate) = super::gate::gate_for(&uri) {
+                    gate.pass(&client.limits, "GET", path).await;
                 }
+                // Not once a request was answered meanwhile.
+                if client.probe.stands(begun) {
+                    let answers = answers_unreadably(&uri).await;
+                    if !client.probe.stands(begun) {
+                        // Outdated.
+                    } else if answers {
+                        client.note_heard();
+                    } else if client.unreachable.get().is_none() {
+                        client.unreachable.set(Some(lost));
+                    }
+                }
+                asking = client.probe.end(begun);
             }
-            client.probe.end();
         });
     }
 }

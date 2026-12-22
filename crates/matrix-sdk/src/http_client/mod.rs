@@ -269,15 +269,22 @@ struct Probe {
     under_way: AtomicBool,
     /// Counts the answers to requests.
     answers: AtomicU64,
+    /// The last connection lost while it was asked: the answers there were by
+    /// then, and when.
+    lost: std::sync::Mutex<Option<(u64, ruma::time::Instant)>>,
 }
 
 #[cfg(any(test, target_family = "wasm"))]
 impl Probe {
-    /// Begins to ask, unless that is under way. Gives what [`Self::stands`]
-    /// goes by.
+    /// Begins to ask for a connection lost now, unless that is under way.
+    /// Gives what [`Self::stands`] goes by.
     fn begin(&self) -> Option<u64> {
-        let first = !self.under_way.swap(true, Ordering::SeqCst);
-        first.then(|| self.answers.load(Ordering::SeqCst))
+        let answers = self.answers.load(Ordering::SeqCst);
+        if self.under_way.swap(true, Ordering::SeqCst) {
+            *self.lost.lock().unwrap() = Some((answers, ruma::time::Instant::now()));
+            return None;
+        }
+        Some(answers)
     }
 
     /// Whether no request was answered since `begun`: what asking found says
@@ -286,9 +293,16 @@ impl Probe {
         self.answers.load(Ordering::SeqCst) == begun
     }
 
-    /// To be called by who began it, and only then.
-    fn end(&self) {
-        self.under_way.store(false, Ordering::SeqCst);
+    /// To be called by who began it at `begun`, and only then. Gives what to
+    /// go on with, if what was found was outdated by an answer, and another
+    /// connection was lost after that with no answer since.
+    fn end(&self, begun: u64) -> Option<(u64, ruma::time::Instant)> {
+        let lost = self.lost.lock().unwrap().take();
+        let again = lost.filter(|(answers, _)| !self.stands(begun) && self.stands(*answers));
+        if again.is_none() {
+            self.under_way.store(false, Ordering::SeqCst);
+        }
+        again
     }
 }
 
@@ -1392,9 +1406,20 @@ mod tests {
         client.note_heard();
         assert!(!client.probe.stands(begun));
         assert_eq!(client.probe.begin(), None);
-        client.probe.end();
+        // It was lost after the answer: asked about again, by the one who
+        // asked so far.
+        let (begun, _) = client.probe.end(begun).unwrap();
+        assert_eq!(client.probe.begin(), None);
+        assert!(client.probe.stands(begun));
+        // What was found then is so for all that was lost meanwhile.
+        assert!(client.probe.end(begun).is_none());
         let begun = client.probe.begin().unwrap();
         assert!(client.probe.stands(begun));
+        // Nor is one asked about again that was lost before an answer.
+        assert_eq!(client.probe.begin(), None);
+        client.note_heard();
+        assert!(client.probe.end(begun).is_none());
+        assert!(client.probe.begin().is_some());
     }
 
     #[test]
