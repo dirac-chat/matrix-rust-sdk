@@ -653,6 +653,89 @@ async fn test_deletions_are_read_to_the_last_page_and_go_on_after_an_error() {
     assert!(!event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
 }
 
+/// The times of deletions are not their order in the room: where the
+/// homeserver says where the events held end, pages are read up to there.
+#[async_test]
+async fn test_a_page_of_old_deletions_is_not_the_last() {
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    // Far later than the deletions below.
+    let held = scene.f.text_msg("held").event_id(event_id!("$held")).server_ts(1_000_000_000);
+    scene.sync(&client, None, vec![scene.reply("$1"), held.into_raw_sync()]).await;
+    scene.sync(&client, Some("gap"), vec![scene.message("$m")]).await;
+    mock_context(&scene, "$held", "held").await;
+    mock_deletions(&scene, "gap", Some("held"), &["$unknown"], Some("more")).await;
+    // Its end is where they were to be read to.
+    mock_deletions(&scene, "more", Some("held"), &["$1"], Some("held")).await;
+    assert!(event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
+    assert!(is_deleted(&client, "$1").await);
+}
+
+/// A homeserver that fails to say where the events held before end is asked
+/// again, and only one that goes on failing is done without it.
+#[async_test]
+async fn test_a_passing_error_does_not_cost_the_end_of_the_deletions() {
+    for passes in [true, false] {
+        let scene = Scene::new().await;
+        let client = scene.client().await;
+        let event_cache = client.event_cache().unwrap();
+        scene.sync(&client, None, vec![scene.reply("$1"), scene.reply("$2")]).await;
+        scene.sync(&client, Some("gap"), vec![scene.message("$m")]).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/context/"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(if passes { 7 } else { 8 })
+            .expect(if passes { 7 } else { 8 })
+            .mount(scene.server.server())
+            .await;
+        let mut reached = None;
+        for _ in 0..7 {
+            event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap_err();
+        }
+        if passes {
+            mock_context(&scene, "$2", "held").await;
+        }
+        mock_deletions(&scene, "gap", passes.then_some("held"), &["$1"], None).await;
+        assert!(event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
+        assert!(is_deleted(&client, "$1").await);
+        // Nothing was asked for but with the end, where there was one.
+        let asked = scene.server.server().received_requests().await.unwrap();
+        let pages: Vec<_> =
+            asked.iter().filter(|asked| asked.url.path().ends_with("/messages")).collect();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].url.query_pairs().any(|(name, _)| name == "to"), passes);
+    }
+}
+
+/// Pages that lead back to one read before end the reading, once, and the
+/// gap stays for the app started again.
+#[async_test]
+async fn test_pages_of_deletions_in_a_circle_are_not_read_for_ever() {
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    scene.sync(&client, None, vec![scene.reply("$1"), scene.reply("$2")]).await;
+    scene.sync(&client, Some("gap"), vec![scene.message("$m")]).await;
+    mock_context(&scene, "$2", "held").await;
+    // Each once.
+    mock_deletions(&scene, "gap", Some("held"), &["$1"], Some("one")).await;
+    mock_deletions(&scene, "one", Some("held"), &[], Some("two")).await;
+    mock_deletions(&scene, "two", Some("held"), &[], Some("one")).await;
+    let mut reached = None;
+    let reading = event_cache.read_skipped_deletions(room_id(), &mut reached);
+    let read = matrix_sdk::timeout::timeout(reading, std::time::Duration::from_secs(20)).await;
+    assert!(read.expect("no end").unwrap());
+    assert!(is_deleted(&client, "$1").await);
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
+
+    scene.server.server().verify().await;
+    scene.server.server().reset().await;
+    mock_context(&scene, "$2", "held").await;
+    mock_deletions(&scene, "gap", Some("held"), &[], None).await;
+    assert!(event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
+}
+
 /// A homeserver answers a subscription that asks for more events of a room
 /// than the list did with a limited timeline. If it has the newest event held,
 /// nothing was skipped: neither the threads nor the deletions are asked for.

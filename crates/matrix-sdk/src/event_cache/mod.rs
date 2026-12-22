@@ -382,10 +382,29 @@ impl fmt::Debug for EventCacheDropHandles {
 pub struct DeletionsReached {
     /// The token of the gap it reads back from.
     gap: String,
-    /// Where the events held before it end, if the homeserver said.
-    until: Option<String>,
-    /// The token of the page to read next.
-    from: String,
+    step: DeletionsStep,
+}
+
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug)]
+enum DeletionsStep {
+    /// Where the events held before the gap end is to be asked; how often the
+    /// homeserver failed at it.
+    Boundary { failures: u32 },
+    /// The pages are read.
+    Pages {
+        /// Where the events held before end, if the homeserver said.
+        until: Option<String>,
+        /// The token of the page to read next.
+        from: String,
+        /// The tokens of the pages read.
+        passed: HashSet<String>,
+    },
+    /// Every page is read, which is still to be recorded.
+    Read,
+    /// The homeserver's tokens lead in a circle: the gap stays, and is not
+    /// read again by this client.
+    Circle,
 }
 
 /// An event cache, providing lots of useful functionality for clients.
@@ -777,11 +796,11 @@ impl EventCache {
     /// until the room's own gap is filled whole: a thread's relations do not
     /// hold deletions, and a deleted reply would stay readable.
     ///
-    /// Page by page to the last, with a pause after each as long as the
-    /// homeserver took for it.
+    /// Page by page to where the events held before end, with a pause after
+    /// each as long as the homeserver took for it.
     ///
     /// Returns whether it read any. After an error, called again with the same
-    /// `reached`, it goes on from the page that failed.
+    /// `reached`, it goes on from what failed.
     #[cfg(feature = "e2e-encryption")]
     pub async fn read_skipped_deletions(
         &self,
@@ -791,6 +810,9 @@ impl EventCache {
         const PAGE: u32 = 100;
         /// How far the clocks of two homeservers may be apart, in ms.
         const CLOCKS: u64 = 60 * 60 * 1000;
+        /// How often a homeserver that fails is asked where the events held
+        /// before end.
+        const BOUNDARY_TRIES: u32 = 8;
 
         let client = self.inner.client()?;
         let Some(room) = client.get_room(room_id) else { return Ok(false) };
@@ -803,32 +825,44 @@ impl EventCache {
                 *reached = None;
                 return Ok(read);
             };
+            if reached.as_ref().is_none_or(|reached| reached.gap != token) {
+                let step = DeletionsStep::Boundary { failures: 0 };
+                *reached = Some(DeletionsReached { gap: token.clone(), step });
+            }
+            let Some(DeletionsReached { step, .. }) = reached else { continue };
 
-            let (until, from) = match reached.take().filter(|reached| reached.gap == token) {
-                Some(reached) => (reached.until, reached.from),
-                // Where the events held before end. A homeserver that does not
-                // say it has the time of the events tell. Without `true` it
-                // would give every member of the room as well.
-                None => {
-                    let context =
-                        room.event_with_context(&held.event_id, true, 0u32.into(), None);
-                    match context.await {
-                        Ok(context) => (context.next_batch_token, token.clone()),
-                        Err(error) if error.as_client_api_error().is_some() => {
-                            debug!(event_id = %held.event_id, %error, "no context of a held event");
-                            (None, token.clone())
+            if let DeletionsStep::Boundary { failures } = step {
+                // Without `true` it would give every member of the room as well.
+                let context = room.event_with_context(&held.event_id, true, 0u32.into(), None);
+                let until = match context.await {
+                    Ok(context) => context.next_batch_token,
+                    Err(error) => {
+                        let status =
+                            error.as_client_api_error().map(|error| error.status_code.as_u16());
+                        let given_up = match status {
+                            // Not reached, or refused for a while.
+                            None | Some(429) => false,
+                            Some(500..) => {
+                                *failures += 1;
+                                *failures >= BOUNDARY_TRIES
+                            }
+                            Some(_) => true,
+                        };
+                        if !given_up {
+                            return Err(pagination_error(error));
                         }
-                        Err(error) => return Err(pagination_error(error)),
+                        debug!(event_id = %held.event_id, %error, "no context of a held event");
+                        None
                     }
-                }
-            };
-            let mut next = Some(from);
-            while let Some(from) = next.take() {
-                *reached = Some(DeletionsReached {
-                    gap: token.clone(),
-                    until: until.clone(),
-                    from: from.clone(),
-                });
+                };
+                *step = DeletionsStep::Pages {
+                    until,
+                    from: token.clone(),
+                    passed: HashSet::new(),
+                };
+            }
+
+            while let DeletionsStep::Pages { until, from, passed } = step {
                 let mut options = MessagesOptions::backward();
                 options.from = Some(from.clone());
                 options.to = until.clone();
@@ -847,23 +881,39 @@ impl EventCache {
                 self.apply_known_redactions(room_id, &deleted).await?;
                 read = true;
 
-                let before_held = !page.chunk.is_empty()
+                // Only where the homeserver does not say where the events held
+                // before end do the times tell: they are not the room's order.
+                let before_held = until.is_none()
+                    && !page.chunk.is_empty()
                     && page.chunk.iter().all(|event| {
                         event.timestamp().is_some_and(|ts| {
                             u64::from(ts.get()) + CLOCKS < u64::from(held.ts.get())
                         })
                     });
                 // The same place again: there is nothing before it.
-                next = page.end.filter(|end| !before_held && *end != from);
-                if next.is_some() {
-                    sleep(took).await;
+                let next = page
+                    .end
+                    .filter(|end| !before_held && end != from && Some(end) != until.as_ref());
+                let Some(next) = next else {
+                    *step = DeletionsStep::Read;
+                    break;
+                };
+                passed.insert(std::mem::replace(from, next));
+                if passed.contains(&*from) {
+                    tracing::warn!(%room_id, "the homeserver's pages of deletions lead in a circle");
+                    *step = DeletionsStep::Circle;
+                    break;
                 }
+                sleep(took).await;
             }
-            *reached = None;
+            if matches!(step, DeletionsStep::Circle) {
+                return Ok(read);
+            }
 
             let (room_cache, _drop_handles) = self.room(room_id).await?;
             let _state = room_cache.state().write().await?;
             if thread_gaps::record_deletions_read(&weak_room, &token).await? {
+                *reached = None;
                 return Ok(read);
             }
         }
@@ -1535,9 +1585,40 @@ mod tests {
     use tokio::time::sleep;
 
     use super::{EventCacheError, RoomEventCacheGenericUpdate};
+    #[cfg(feature = "e2e-encryption")]
+    use super::{
+        DeletionsReached, DeletionsStep,
+        thread_gaps::{self, Held},
+    };
     use crate::test_utils::{
         assert_event_matches_msg, client::MockClientBuilder, logged_in_client,
     };
+
+    /// Deletions that were all read, but could not be recorded as read, are
+    /// recorded without another request.
+    #[cfg(all(feature = "e2e-encryption", not(target_family = "wasm")))]
+    #[async_test]
+    async fn test_deletions_read_are_recorded_without_reading_them_again() {
+        use crate::{room::WeakRoom, test_utils::mocks::MatrixMockServer};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let cache = client.event_cache().expect("an event cache");
+        let room = server.sync_joined_room(&client, room_id!("!hall:example.org")).await;
+        let weak = WeakRoom::new(cache.inner.client.clone(), room.room_id().to_owned());
+        let held = Held {
+            event_id: event_id!("$held").to_owned(),
+            ts: ruma::MilliSecondsSinceUnixEpoch(1u32.into()),
+        };
+        thread_gaps::record(&weak, "gap", Some(held)).await.unwrap();
+
+        // Any request fails here.
+        let mut reached =
+            Some(DeletionsReached { gap: "gap".to_owned(), step: DeletionsStep::Read });
+        assert!(!cache.read_skipped_deletions(room.room_id(), &mut reached).await.unwrap());
+        assert!(reached.is_none());
+        assert!(thread_gaps::load(&weak).await.unwrap().deletions_after.is_none());
+    }
 
     #[cfg(not(target_family = "wasm"))]
     #[async_test]
