@@ -43,6 +43,7 @@ use matrix_sdk::{
     Client, SyncHealth,
     config::RequestConfig,
     executor::{JoinHandle, spawn},
+    ruma::time::Instant,
     sleep::sleep,
 };
 use thiserror::Error;
@@ -65,6 +66,28 @@ const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_millis(500);
 /// Changed for Dirac: the longest wait between two checks; it doubles from
 /// [`OFFLINE_MODE_SLEEP_TIME`].
 const OFFLINE_MODE_SLEEP_MAX: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: the longest wait between two checks once they have gone
+/// on for as long as the first of each pair. A homeserver or a network that is
+/// away for that long is mostly away for much longer, and each check costs a
+/// phone or a laptop its radio. Whoever comes back to the app, or to a
+/// network, has it asked at once, and as often as at first
+/// ([`Client::renew_sync`]).
+const OFFLINE_MODE_SLEEP_LATER: [(Duration, Duration); 2] = [
+    (Duration::from_secs(60), Duration::from_secs(10)),
+    (Duration::from_secs(10 * 60), Duration::from_secs(30)),
+];
+
+/// Changed for Dirac: how long to wait before the next check, `waited` after
+/// the one before (if there was one), with the checks going on for `since`.
+fn offline_mode_sleep(since: Duration, waited: Option<Duration>) -> Duration {
+    let most = OFFLINE_MODE_SLEEP_LATER
+        .iter()
+        .rev()
+        .find(|(after, _)| since >= *after)
+        .map_or(OFFLINE_MODE_SLEEP_MAX, |(_, most)| *most);
+    waited.map_or(OFFLINE_MODE_SLEEP_TIME, |waited| (waited * 2).min(most))
+}
 
 /// Changed for Dirac: how long every other check waits for its answer.
 const OFFLINE_MODE_SHORT_CHECK: Duration = Duration::from_secs(10);
@@ -295,7 +318,8 @@ impl SyncTaskSupervisor {
 
         let wait_to_be_online = || async {
             let mut patient = false;
-            let mut wait = OFFLINE_MODE_SLEEP_TIME;
+            let started = Instant::now();
+            let mut waited = None;
             loop {
                 // Encountering network failures when sending a request which
                 // has with no retry limit set in the `RequestConfig` are
@@ -351,8 +375,9 @@ impl SyncTaskSupervisor {
                         if error.is_unanswered() {
                             client.http_client().renew_connections(false);
                         }
+                        let wait = offline_mode_sleep(started.elapsed(), waited);
                         sleep(wait).await;
-                        wait = (wait * 2).min(OFFLINE_MODE_SLEEP_MAX);
+                        waited = Some(wait);
                     }
                 }
             }
@@ -1384,6 +1409,45 @@ mod restarts_tests {
         for _ in 0..5 {
             restarts.ended(&ROOM_LIST, true, true);
             assert!(!restarts.must_leave_encryption_position());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::offline_mode_sleep;
+
+    /// Changed for Dirac: how often a homeserver that is away is asked if it
+    /// is back, each check failing at once, and when the last one was.
+    fn checks(away: Duration) -> (usize, Duration) {
+        let (mut at, mut asked, mut waited) = (Duration::ZERO, 0, None);
+        loop {
+            asked += 1;
+            let wait = offline_mode_sleep(at, waited);
+            if at + wait > away {
+                return (asked, at + wait - away);
+            }
+            at += wait;
+            waited = Some(wait);
+        }
+    }
+
+    // Changed for Dirac: a homeserver away for an hour was asked 722 times.
+    #[test]
+    fn test_a_homeserver_that_stays_away_is_asked_less_often() {
+        let minutes = |minutes: u64| Duration::from_secs(60 * minutes);
+        let (first, _) = checks(minutes(1));
+        assert!((14..=16).contains(&first), "{first} in the first minute");
+        let (hour, _) = checks(minutes(60));
+        assert!(hour <= 175, "{hour} in an hour");
+        // How late the return is seen, at most.
+        for (away, late) in [(minutes(1), 5), (minutes(9), 10), (minutes(60), 30)] {
+            for second in 0..60 {
+                let (_, seen) = checks(away + Duration::from_secs(second) - minutes(1));
+                assert!(seen <= Duration::from_secs(late), "{away:?} {second}: {seen:?}");
+            }
         }
     }
 }
