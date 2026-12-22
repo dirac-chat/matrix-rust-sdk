@@ -699,7 +699,7 @@ async fn prepare_message_like_event<'a>(
             let mut attempts = 0;
             // Changed for Dirac: one budget for all the checks of this
             // attempt.
-            let budget = CheckBudget::new(waits_until);
+            let budget = CheckBudget::new(room, waits_until);
             let (result, readiness, decided) = loop {
                 attempts += 1;
                 let decided = room.client.http_client().deciding();
@@ -1137,6 +1137,9 @@ const MEMBER_LISTS_PER_ATTEMPT: u32 = 4;
 /// may still spend.
 #[cfg(feature = "e2e-encryption")]
 pub(crate) struct CheckBudget {
+    /// When the first of them began ([`Room::members_moment`]): a member list
+    /// asked for since is enough for all of them, unless a gap came after it.
+    pub(crate) since: u64,
     /// The member list requests left, see [`MEMBER_LISTS_PER_ATTEMPT`].
     pub(crate) lists: std::sync::atomic::AtomicU32,
     /// Until when they wait for the homeserver
@@ -1148,9 +1151,10 @@ pub(crate) struct CheckBudget {
 impl CheckBudget {
     /// `waits_until` is what whoever sends keeps from one hold of the lock to
     /// the next: all of them together wait no longer than the first may.
-    fn new(waits_until: &mut Option<Instant>) -> Self {
+    fn new(room: &Room, waits_until: &mut Option<Instant>) -> Self {
         let first = || Instant::now() + crate::http_client::LONGEST_LOCKED_WAIT;
         Self {
+            since: room.members_moment(),
             lists: MEMBER_LISTS_PER_ATTEMPT.into(),
             waits_until: *waits_until.get_or_insert_with(first),
         }
@@ -1195,7 +1199,7 @@ async fn check_room_encryption_ready(
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
-    let budget = CheckBudget::new(waits_until);
+    let budget = CheckBudget::new(room, waits_until);
     for _ in 0..3 {
         if ensure_ready_locked(room, &budget).await?.is_some() {
             return Ok(());
@@ -1221,10 +1225,10 @@ async fn check_room_encryption_ready(
 /// it went by changed while it ran, every user the key goes to is tracked
 /// and up to date, and the key reached every device it was meant for.
 ///
-/// Changed for Dirac: a member list asked for after the check began is
-/// enough for it, also when the members were marked missing while it was on
-/// its way (see `Room::members_usable_since()`): the first such list ends the
-/// loading, the requests come out of `budget`, shared by the checks of one
+/// Changed for Dirac: a member list asked for after the first check of an
+/// attempt began is enough for all of them, also when the members were marked
+/// missing since (see `Room::members_usable_since()`): the first such list ends
+/// the loading, the requests come out of `budget`, shared by the checks of one
 /// attempt, and none waits for the room's lists that came back behind before
 /// (see `Room::sync_members()`). A kept result went by a list asked for
 /// before the next check began: it is kept only if that list was complete,
@@ -1249,11 +1253,11 @@ pub(crate) async fn ensure_ready_locked(
         room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
     }
 
-    // A member list asked for before the check began, and not complete, is
+    // A member list asked for before the checks began, and not complete, is
     // no list to share a key by. The second load is for a first one that
     // went with a request already on its way, perhaps from before an absence,
     // or that was not taken in.
-    let since = room.members_moment();
+    let since = budget.since;
     for _ in 0..2 {
         if room.members_known_since(since) {
             break;

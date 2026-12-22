@@ -1597,6 +1597,55 @@ async fn test_a_member_whose_leave_only_the_count_tells_during_a_send_gets_no_ke
     leaves_during_the_key_query(shown, 2).await;
 }
 
+/// Changed for Dirac: Bob leaves while the key is being shared, and the count
+/// tells that somebody else came, which leaves the list to be loaded again.
+/// Not for this message: its check runs again for the leave, by the list it
+/// asked for.
+#[async_test]
+async fn test_a_check_that_runs_again_asks_for_no_other_member_list() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let carl_id = user_id!("@carlg:example.org");
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id, carl_id]).await;
+    let _carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let shares = record_shares_slowly(&server, HELD_BACK).await;
+    let messages = record_messages(&server).await;
+    // A leave in the timeline is new only after an event synced before.
+    let mut before = shown_only_in_the_timeline(
+        room_id,
+        &[json!({
+            "type": "m.room.message", "event_id": "$before", "sender": bob_id,
+            "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "bye" },
+        })],
+        false,
+    );
+    before.rooms.get_mut(room_id).unwrap().joined_count = Some(3_u32.into());
+    alice.process_sliding_sync_test_helper(&before, &Default::default()).await.unwrap();
+    room.mark_members_missing();
+    let asked_before = member_requests(&server).await;
+
+    let send = {
+        let room = room.clone();
+        tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("the plan")).await })
+    };
+    first_share(&shares).await;
+    assert!(shared_with(&shares, bob_id), "Bob is there: {:?}", shares.lock().unwrap());
+    let left = membership(room_id, bob_id, "$bob-left", "leave");
+    let mut shown = shown_only_in_the_timeline(room_id, &[left], false);
+    shown.rooms.get_mut(room_id).unwrap().joined_count = Some(4_u32.into());
+    let (states, sent_at) = (Default::default(), Some(alice.own_membership_ticket()));
+    alice.process_sliding_sync_sent_at_test_helper(&shown, &states, sent_at).await.unwrap();
+    assert!(!room.are_members_synced(), "the list is behind");
+
+    send.await.unwrap().expect("the message should be sent");
+    shares.lock().unwrap().remove(0);
+    assert!(shared_with(&shares, carl_id), "Carl gets the new key: {:?}", shares.lock().unwrap());
+    assert!(!shared_with(&shares, bob_id), "Bob does not: {:?}", shares.lock().unwrap());
+    assert_eq!(member_requests(&server).await - asked_before, 1);
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
 /// Changed for Dirac: while every member list is overtaken by a gap, nobody
 /// can tell who is still in the room: nothing goes out, and nobody gets a key.
 /// The error leaves the message in the send queue, and once a list is not
