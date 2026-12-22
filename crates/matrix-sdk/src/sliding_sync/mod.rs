@@ -4293,6 +4293,57 @@ mod tests {
         assert_eq!(leaving.network(), super::Network { changes: 2, lost: false });
     }
 
+    // Changed for Dirac: a costly request under way is sent again once for a
+    // loss of the network, whatever else is told of it until the network is
+    // back, and the return.
+    #[async_test]
+    async fn test_a_costly_request_is_sent_again_once_for_a_loss_of_the_network() {
+        let server = MockServer::start().await;
+        let make = || Some(Default::default());
+        let client = crate::test_utils::test_client_builder(Some(server.uri()))
+            .renew_http_clients_with(make)
+            .build()
+            .await
+            .unwrap();
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount(&server)
+            .await;
+        let asked = async |times: usize| {
+            for _ in 0..200 {
+                if server.received_requests().await.unwrap().len() == times {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Any more would come at once.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(server.received_requests().await.unwrap().len(), times);
+        };
+        let request = ::http::Request::get(format!("{}/messages", server.uri()))
+            .body(bytes::Bytes::new())
+            .unwrap();
+        let config = crate::config::RequestConfig::default().retry_limit(3).costly();
+        let http_client = client.http_client().clone();
+        let asking = spawn(async move { http_client.send_raw(request, Some(config)).await });
+        asked(1).await;
+        // The connections are not left twice within five seconds.
+        let later = || tokio::time::sleep(Duration::from_millis(5_100));
+        client.leave_lost_network();
+        asked(2).await;
+        later().await;
+        client.leave_lost_network();
+        asked(2).await;
+        later().await;
+        client.renew_sync();
+        asked(2).await;
+        // The next change is another.
+        later().await;
+        client.renew_sync();
+        asked(3).await;
+        asking.abort();
+    }
+
     // Changed for Dirac: the wait before syncs that failed are started again
     // ends when someone comes back to the app, as when the network changed.
     #[async_test]

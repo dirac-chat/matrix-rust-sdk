@@ -646,9 +646,13 @@ impl HttpClient {
     /// networks. Once for all that notice it within [`RENEWAL_INTERVAL`], and
     /// once more if the device moved after a mere silence: the connections
     /// made for that are gone as well. Does nothing in a browser, whose
-    /// connections are not the page's.
+    /// connections are not the page's. Says whether it did.
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
-    pub fn renew_connections(&self, moved: bool) {
+    pub fn renew_connections(&self, moved: bool) -> bool {
+        #[cfg(target_family = "wasm")]
+        {
+            false
+        }
         #[cfg(not(target_family = "wasm"))]
         {
             let mut heard = self.connections.heard.lock().unwrap();
@@ -656,9 +660,7 @@ impl HttpClient {
                 // A clock set back says nothing about how long it was.
                 (for_move || !moved) && at.elapsed().is_ok_and(|since| since < RENEWAL_INTERVAL)
             });
-            if !recent {
-                self.renew(&mut heard, moved);
-            }
+            !recent && self.renew(&mut heard, moved)
         }
     }
 

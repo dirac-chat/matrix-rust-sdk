@@ -438,6 +438,10 @@ pub(crate) struct SyncRenewed {
     /// Whether the caller asked last because the device lost its network
     /// ([`Client::leave_lost_network`]).
     pub(crate) lost: bool,
+    /// Whether what was under way when the network went was sent again then:
+    /// a loss, whatever is told of it until the network is back, and the
+    /// return are one change.
+    pub(crate) left: bool,
 }
 
 pub(crate) struct ClientInner {
@@ -4821,10 +4825,12 @@ impl Client {
     }
 
     fn renew_sync_after_change(&self, lost: bool) {
-        self.inner.http_client.renew_connections(true);
         self.inner.sync_renewed.send_modify(|renewed| {
+            let moved = !renewed.left;
+            let left = self.inner.http_client.renew_connections(moved);
             renewed.asked += 1;
             renewed.lost = lost;
+            renewed.left = lost && (renewed.left || left);
         });
     }
 

@@ -347,7 +347,12 @@ impl Inner {
     fn hold_after(&mut self, event: Event) {
         let first = |hold: &Hold| hold.0[Kept::PastNetworkChange as usize];
         let before = first(&self.hold);
-        self.hold = self.hold.after(event, self.first_sooner != Sooner::No);
+        let sooner = match self.first_sooner {
+            Sooner::Yes => true,
+            Sooner::WhenBack => !self.network.lost,
+            Sooner::No => false,
+        };
+        self.hold = self.hold.after(event, sooner);
         let ended = first(&self.hold) != before;
         self.first_sooner = match self.first_sooner {
             Sooner::Yes if ended && self.network.lost => Sooner::WhenBack,
@@ -1089,8 +1094,8 @@ mod tests {
             left(health.hold())
         };
         assert_eq!(ran(1, true), 15_000);
-        // One sent without a network, which nothing ended: it reached nobody.
-        assert_eq!(ran(2, true), 15_000);
+        // The device slept, and is still without a network.
+        assert_eq!(ran(2, true), 100_000);
         assert_eq!(ran(3, false), 15_000);
         // That was the one change: the homeserver may be at work on the next.
         assert_eq!(ran(4, true), 100_000);
