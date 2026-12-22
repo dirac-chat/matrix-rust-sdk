@@ -81,7 +81,7 @@ const UNANSWERED_WAIT_MAX: Duration = Duration::from_secs(60);
 const FIRST_ANSWER_WAIT: Duration = Duration::from_secs(240);
 
 /// When such an answer counts as overdue for whoever shows how the homeserver
-/// fares; the request goes on.
+/// fares, past the time the homeserver was asked to wait; the request goes on.
 const FIRST_ANSWER_DUE: Duration = Duration::from_secs(5);
 
 /// The longest wait after such a request failed: twice the last wait, up to
@@ -638,7 +638,7 @@ impl Health {
         let patient = first && inner.continuous;
         let wait = if patient { FIRST_ANSWER_WAIT } else { poll.saturating_add(margin) };
         let now = Instant::now();
-        let due = now + if patient { FIRST_ANSWER_DUE } else { wait };
+        let due = now + if patient { poll.saturating_add(FIRST_ANSWER_DUE) } else { wait };
         // While no answer comes, what was due stays due.
         let due = match inner.health.due {
             Some(before) if poll.is_zero() && inner.health.phase == SyncPhase::Waiting => {
@@ -802,8 +802,8 @@ mod tests {
     use ruma::time::Instant;
 
     use super::{
-        ANSWER_MARGIN, AfterFailure, Event, FIRST_ANSWER_WAIT, Health, Hold, KNOWN_MARGIN_MAX,
-        Kept, Network, PROOF_MARGIN, SHORTEST_POLL, Sent, SyncFailure, SyncPhase,
+        ANSWER_MARGIN, AfterFailure, Event, FIRST_ANSWER_DUE, FIRST_ANSWER_WAIT, Health, Hold,
+        KNOWN_MARGIN_MAX, Kept, Network, PROOF_MARGIN, SHORTEST_POLL, Sent, SyncFailure, SyncPhase,
     };
 
     const POLL: Duration = Duration::from_secs(30);
@@ -1145,6 +1145,20 @@ mod tests {
         health.sent(POLL, PROOF_MARGIN, true);
         health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(20);
         assert_eq!(restarted(&health, 0), 20_000);
+    }
+
+    #[test]
+    fn a_first_answer_is_not_overdue_while_the_homeserver_may_wait_with_it() {
+        let overdue = |poll: Duration, after: Duration| {
+            let health = alone();
+            health.started(true, Network::default());
+            health.sent(poll, PROOF_MARGIN, true);
+            health.get().overdue(Instant::now() + after).is_some()
+        };
+        let past = FIRST_ANSWER_DUE + Duration::from_secs(1);
+        assert!(overdue(Duration::ZERO, past));
+        assert!(!overdue(POLL, POLL));
+        assert!(overdue(POLL, POLL + past));
     }
 
     #[test]
