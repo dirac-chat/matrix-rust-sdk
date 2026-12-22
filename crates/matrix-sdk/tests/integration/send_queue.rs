@@ -15,7 +15,7 @@ use matrix_sdk::{
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     room::reply::Reply,
     send_queue::{
-        AbstractProgress, LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueError,
+        AbstractProgress, GIVEN_UP, LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueError,
         RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle, SendQueueUpdate,
     },
     store::RoomLoadSettings,
@@ -27,8 +27,8 @@ use matrix_sdk::{
 use matrix_sdk_base::{
     media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
     store::{
-        DependentQueuedRequestKind, DynStateStore, IntoStateStore as _, SentMediaInfo,
-        SentRequestKey, SerializableEventContent, StateStore as _,
+        ChildTransactionId, DependentQueuedRequestKind, DynStateStore, IntoStateStore as _,
+        SentMediaInfo, SentRequestKey, SerializableEventContent, StateStore as _,
     },
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
@@ -2177,7 +2177,7 @@ async fn test_abort_if_wedged_or_queued_leaves_what_waits_for_a_sign_in() {
 }
 
 // Added for Dirac: a message and a file given up before the queue starts stay
-// in it, failed for the reason given, also what waited for a new sign-in; each
+// in it, failed for their age, also what waited for a new sign-in; each
 // goes only once it is retried.
 #[async_test]
 async fn test_give_up_keeps_what_was_queued_until_it_is_retried() {
@@ -2198,15 +2198,14 @@ async fn test_give_up_keeps_what_was_queued_until_it_is_retried() {
         .await
         .unwrap();
 
-    let reason = || QueueWedgeError::GenericApiError { msg: "too old".to_owned() };
     for handle in [&text, &file] {
-        assert!(handle.give_up(reason()).await.unwrap());
+        assert!(handle.give_up().await.unwrap());
     }
     let (echoes, _) = q.subscribe().await.unwrap();
     assert_eq!(echoes.len(), 2);
     for echo in &echoes {
         assert_let!(LocalEchoContent::Event { send_error: Some(error), .. } = &echo.content);
-        assert_matches!(error, QueueWedgeError::GenericApiError { msg } if msg == "too old");
+        assert_matches!(error, QueueWedgeError::GenericApiError { msg } if msg == GIVEN_UP);
     }
 
     mock.mock_upload().ok(mxc_uri!("mxc://b.c/old")).expect(1).mount().await;
@@ -5972,6 +5971,223 @@ async fn test_attachment_promoted_once_after_restart_in_sqlite() {
         .unwrap()
         .into_state_store();
     check_attachment_promotion_after_restart(store, StoppedBefore::DependentRemoved).await;
+}
+
+/// Added for Dirac: a client on these stores.
+async fn client_on(
+    mock: &MatrixMockServer,
+    store: &Arc<DynStateStore>,
+    media_store: &Arc<MemoryMediaStore>,
+) -> Client {
+    mock.client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .state_store(store.clone())
+                    .media_store(media_store.clone()),
+            )
+        })
+        .build()
+        .await
+}
+
+/// Added for Dirac: the transaction IDs and contents of the events sent.
+async fn events_sent(mock: &MatrixMockServer) -> Vec<(String, serde_json::Value)> {
+    let requests = mock.server().received_requests().await.unwrap();
+    requests
+        .iter()
+        .filter(|request| request.url.path().contains("/send/"))
+        .map(|request| {
+            let txn = request.url.path_segments().unwrap().next_back().unwrap();
+            (txn.to_owned(), request.body_json().unwrap())
+        })
+        .collect()
+}
+
+/// Added for Dirac: starts the queue, and expects it to send nothing and to
+/// keep one message, given up on. Returns its echo.
+async fn check_kept_as_given_up(mock: &MatrixMockServer, client: &Client) -> LocalEcho {
+    client.send_queue().set_enabled(true).await;
+    client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(events_sent(mock).await, [], "sent by itself");
+    let mut echoes = client.send_queue().local_echoes().await.unwrap();
+    let mut echoes = echoes.pop_first().unwrap().1;
+    assert_eq!(echoes.len(), 1);
+    let echo = echoes.remove(0);
+    assert_let!(LocalEchoContent::Event { send_error: Some(error), .. } = &echo.content);
+    assert_matches!(error, QueueWedgeError::GenericApiError { msg } if msg == GIVEN_UP);
+    echo
+}
+
+/// Added for Dirac: how a message that was given up on goes again.
+#[derive(Clone, Copy, PartialEq)]
+enum SentAgainBy {
+    Retry,
+    Edit,
+}
+
+/// Added for Dirac: a message that was edited while it was being sent, when
+/// the client stopped, is given up on. It stays so, also over a restart, and
+/// once the user sends it again it goes as first written, then its edits: the
+/// first attempt may have arrived.
+async fn check_given_up_with_a_waiting_edit(store: Arc<DynStateStore>, by: SentAgainBy) {
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    let original = EventFactory::new()
+        .text_msg("first")
+        .event_id(event_id!("$first"))
+        .sender(client.user_id().unwrap())
+        .room(room_id)
+        .into_event();
+    mock.mock_room_event().ok(original).mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$first")).mount().await;
+
+    client.send_queue().set_enabled(false).await;
+    let message = RoomMessageEventContent::text_plain("first");
+    let handle = room.send_queue().send(message.into()).await.unwrap();
+    let txn = store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id.clone();
+    let edited = |body: &str| {
+        AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(body))
+    };
+    store
+        .save_dependent_queued_request(
+            room_id,
+            &txn,
+            ChildTransactionId::new(),
+            MilliSecondsSinceUnixEpoch::now(),
+            DependentQueuedRequestKind::EditEvent {
+                new_content: SerializableEventContent::new(&edited("second")).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(handle.give_up().await.unwrap());
+    check_kept_as_given_up(&mock, &client).await;
+    drop((handle, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    let echo = check_kept_as_given_up(&mock, &client).await;
+    assert_let!(LocalEchoContent::Event { serialized_event, send_handle, .. } = echo.content);
+    assert_let!(
+        AnyMessageLikeEventContent::RoomMessage(shown) = serialized_event.deserialize().unwrap()
+    );
+    assert_eq!(shown.body(), "second");
+    let last = match by {
+        SentAgainBy::Retry => {
+            send_handle.unwedge().await.unwrap();
+            "second"
+        }
+        SentAgainBy::Edit => {
+            assert!(send_handle.edit(edited("third")).await.unwrap());
+            "third"
+        }
+    };
+    sleep(Duration::from_secs(1)).await;
+    let sent = events_sent(&mock).await;
+    assert_eq!(sent.len(), 2);
+    assert_eq!((sent[0].0.as_str(), &sent[0].1["body"]), (txn.as_str(), &json!("first")));
+    assert_eq!(sent[1].1["m.relates_to"]["event_id"], "$first");
+    assert_eq!(sent[1].1["m.new_content"]["body"], last);
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+}
+
+/// Added for Dirac: an attachment whose upload had just ended when the client
+/// stopped is given up on. It stays so, also over a restart, and goes with the
+/// uploaded file once it is retried.
+async fn check_given_up_after_its_upload(store: Arc<DynStateStore>, stopped: StoppedBefore) {
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$media")).mount().await;
+
+    client.send_queue().set_enabled(false).await;
+    let config = AttachmentConfig::new();
+    let file = b"hello world".to_vec();
+    let handle =
+        room.send_queue().send_attachment("old.txt", mime::TEXT_PLAIN, file, config).await.unwrap();
+    let upload = store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id.clone();
+    let queued = store.load_dependent_queued_requests(room_id).await.unwrap().remove(0);
+    sleep(Duration::from_millis(100)).await;
+    let ended = SentMediaInfo {
+        file: MediaSource::Plain(owned_mxc_uri!("mxc://sdk.rs/uploaded")),
+        thumbnail: None,
+        #[cfg(feature = "unstable-msc4274")]
+        accumulated: Vec::new(),
+    };
+    store
+        .mark_dependent_queued_requests_as_ready(room_id, &upload, SentRequestKey::Media(ended))
+        .await
+        .unwrap();
+    if stopped != StoppedBefore::UploadRemoved {
+        assert!(store.remove_send_queue_request(room_id, &upload).await.unwrap());
+    }
+
+    assert!(handle.give_up().await.unwrap());
+    // Still as old as the attachment, now that it is a request of its own.
+    let requests = store.load_send_queue_requests(room_id).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(*requests[0].transaction_id, *queued.own_transaction_id);
+    assert_eq!(requests[0].created_at, queued.created_at);
+    check_kept_as_given_up(&mock, &client).await;
+    drop((handle, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    let echo = check_kept_as_given_up(&mock, &client).await;
+    assert_let!(LocalEchoContent::Event { send_handle, .. } = echo.content);
+    send_handle.unwedge().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let sent = events_sent(&mock).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, queued.own_transaction_id.as_str());
+    assert_eq!(sent[0].1["url"], "mxc://sdk.rs/uploaded");
+    assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
+}
+
+#[async_test]
+async fn test_given_up_with_a_waiting_edit_in_memory() {
+    for by in [SentAgainBy::Retry, SentAgainBy::Edit] {
+        let store = MemoryStore::new().into_state_store();
+        check_given_up_with_a_waiting_edit(store, by).await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_given_up_with_a_waiting_edit_in_sqlite() {
+    for by in [SentAgainBy::Retry, SentAgainBy::Edit] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = matrix_sdk_sqlite::SqliteStateStore::open(dir.path(), None).await.unwrap();
+        check_given_up_with_a_waiting_edit(store.into_state_store(), by).await;
+    }
+}
+
+#[async_test]
+async fn test_given_up_after_its_upload_in_memory() {
+    for stopped in [StoppedBefore::UploadRemoved, StoppedBefore::Promotion] {
+        let store = MemoryStore::new().into_state_store();
+        check_given_up_after_its_upload(store, stopped).await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[async_test]
+async fn test_given_up_after_its_upload_in_sqlite() {
+    for stopped in [StoppedBefore::UploadRemoved, StoppedBefore::Promotion] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = matrix_sdk_sqlite::SqliteStateStore::open(dir.path(), None).await.unwrap();
+        check_given_up_after_its_upload(store.into_state_store(), stopped).await;
+    }
 }
 
 #[async_test]

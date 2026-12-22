@@ -863,6 +863,7 @@ impl QueueStorage {
         &self,
         client: &Client,
         event_txn: OwnedTransactionId,
+        created_at: MilliSecondsSinceUnixEpoch,
         parent_key: SentRequestKey,
         mut local_echo: RoomMessageEventContent,
         file_upload_txn: OwnedTransactionId,
@@ -904,7 +905,8 @@ impl QueueStorage {
             .save_send_queue_request(
                 &self.room_id,
                 event_txn,
-                MilliSecondsSinceUnixEpoch::now(),
+                // Changed for Dirac: since when the user waits for it.
+                created_at,
                 QueuedRequestKind::Event {
                     content: new_content,
                     #[cfg(feature = "unstable-msc4354")]
@@ -927,6 +929,7 @@ impl QueueStorage {
         &self,
         client: &Client,
         event_txn: OwnedTransactionId,
+        created_at: MilliSecondsSinceUnixEpoch,
         parent_key: SentRequestKey,
         mut local_echo: RoomMessageEventContent,
         item_infos: Vec<FinishGalleryItemInfo>,
@@ -990,7 +993,8 @@ impl QueueStorage {
             .save_send_queue_request(
                 &self.room_id,
                 event_txn,
-                MilliSecondsSinceUnixEpoch::now(),
+                // Changed for Dirac: since when the user waits for it.
+                created_at,
                 QueuedRequestKind::Event {
                     content: new_content,
                     #[cfg(feature = "unstable-msc4354")]

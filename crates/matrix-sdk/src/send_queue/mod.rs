@@ -2567,12 +2567,12 @@ impl QueueStorage {
     }
 
     /// Added for Dirac: marks those of these requests that are queued as
-    /// wedged, whatever they were, unless one is being sent. Says whether any
-    /// was marked.
+    /// given up on, whatever they were, unless one is being sent. What only
+    /// waits to be queued, as the upload before it is over, is queued first.
+    /// Says whether any was marked.
     async fn give_up(
         &self,
         transaction_ids: &[&TransactionId],
-        reason: QueueWedgeError,
     ) -> Result<bool, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref());
@@ -2581,6 +2581,15 @@ impl QueueStorage {
         }
         let client = guard.client()?;
         let store = client.state_store();
+        self.apply_dependents(
+            &client,
+            being_sent,
+            Some(transaction_ids),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await?;
+        let reason = QueueWedgeError::GenericApiError { msg: GIVEN_UP.to_owned() };
         let mut marked = false;
         for request in store.load_send_queue_requests(&self.room_id).await? {
             if transaction_ids.contains(&&*request.transaction_id) {
@@ -2758,11 +2767,12 @@ impl QueueStorage {
 
         // Only an event the user composed has content to replace: a redaction
         // or a reaction has nothing to put the new content into.
-        if !store.load_send_queue_requests(&self.room_id).await?.iter().any(|request| {
+        let requests = store.load_send_queue_requests(&self.room_id).await?;
+        let Some(request) = requests.iter().find(|request| {
             request.transaction_id == transaction_id && is_own_event_request(request)
-        }) {
+        }) else {
             return Ok(false);
-        }
+        };
 
         // Changed for Dirac: an event with an edit waiting for it may have
         // reached the homeserver already (see
@@ -2792,6 +2802,10 @@ impl QueueStorage {
                     DependentQueuedRequestKind::EditEvent { new_content: serializable },
                 )
                 .await?;
+            // An edit by the user sends what failed again.
+            if request.error.as_ref().is_some_and(was_given_up) {
+                store.update_send_queue_request_status(&self.room_id, transaction_id, None).await?;
+            }
 
             return Ok(true);
         }
@@ -3591,7 +3605,8 @@ impl QueueStorage {
                     let parent_transaction_id = &dependent_request.parent_transaction_id;
 
                     // Changed for Dirac: only when its last attempt was refused
-                    // (it is wedged). An attempt that failed otherwise, or that
+                    // (it is wedged, and not because it was given up on or held
+                    // back here). An attempt that failed otherwise, or that
                     // a stop of the client cut short, may have reached the
                     // homeserver, which answers a new attempt with the same
                     // transaction ID with the event as first sent: the edit
@@ -3604,7 +3619,10 @@ impl QueueStorage {
                         .iter()
                         .any(|request| {
                             request.transaction_id == *parent_transaction_id
-                                && request.error.is_some()
+                                && request.error.as_ref().is_some_and(|error| {
+                                    !was_given_up(error)
+                                        && !matches!(error, QueueWedgeError::EncryptionHeld { .. })
+                                })
                         });
                     if !refused {
                         return Ok(false);
@@ -3744,6 +3762,7 @@ impl QueueStorage {
                 self.handle_dependent_finish_upload(
                     client,
                     dependent_request.own_transaction_id.into(),
+                    dependent_request.created_at,
                     parent_key,
                     *local_echo,
                     file_upload,
@@ -3763,6 +3782,7 @@ impl QueueStorage {
                 self.handle_dependent_finish_gallery_upload(
                     client,
                     dependent_request.own_transaction_id.into(),
+                    dependent_request.created_at,
                     parent_key,
                     *local_echo,
                     item_infos,
@@ -3783,14 +3803,30 @@ impl QueueStorage {
         promoted_edits: &mut Vec<PromotedEdit>,
     ) -> Result<(), RoomSendQueueError> {
         let guard = self.store.lock().await;
-
         let client = guard.client()?;
+        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref());
+        Ok(self.apply_dependents(&client, being_sent, None, new_updates, promoted_edits).await?)
+    }
+
+    /// Changed for Dirac: applies the dependent requests that can be; with
+    /// `only`, those of these whose parent was sent. To be called with the
+    /// store lock held.
+    async fn apply_dependents(
+        &self,
+        client: &Client,
+        being_sent: Option<&TransactionId>,
+        only: Option<&[&TransactionId]>,
+        new_updates: &mut Vec<RoomSendQueueUpdate>,
+        promoted_edits: &mut Vec<PromotedEdit>,
+    ) -> Result<(), RoomSendQueueStorageError> {
         let store = client.state_store();
 
-        let dependent_requests = store
-            .load_dependent_queued_requests(&self.room_id)
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+        let mut dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
+        if let Some(only) = only {
+            dependent_requests.retain(|dependent| {
+                dependent.parent_key.is_some() && only.contains(&&*dependent.own_transaction_id)
+            });
+        }
 
         let num_initial_dependent_requests = dependent_requests.len();
         if num_initial_dependent_requests == 0 {
@@ -3808,8 +3844,7 @@ impl QueueStorage {
             {
                 store
                     .remove_dependent_queued_request(&self.room_id, &original.own_transaction_id)
-                    .await
-                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                    .await?;
             }
         }
 
@@ -3825,24 +3860,17 @@ impl QueueStorage {
         // dependent request proves that its parent was sent: the parent's row
         // is removed now, or it would be sent again (and an upload would no
         // longer find its file, which the dependent request moved).
-        let mut queued_requests = store
-            .load_send_queue_requests(&self.room_id)
-            .await
-            .map_err(RoomSendQueueStorageError::StateStoreError)?;
-        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.clone());
+        let mut queued_requests = store.load_send_queue_requests(&self.room_id).await?;
         for dependent in &canonicalized_dependent_requests {
             let parent = &dependent.parent_transaction_id;
             if dependent.parent_key.is_none()
-                || being_sent.as_ref() == Some(parent)
+                || being_sent == Some(&**parent)
                 || !queued_requests.iter().any(|request| request.transaction_id == *parent)
             {
                 continue;
             }
             warn!(txn_id = %parent, "removing a request that was sent before the client stopped");
-            store
-                .remove_send_queue_request(&self.room_id, parent)
-                .await
-                .map_err(RoomSendQueueStorageError::StateStoreError)?;
+            store.remove_send_queue_request(&self.room_id, parent).await?;
             self.thumbnail_file_sizes.lock().remove(parent);
             queued_requests.retain(|request| request.transaction_id != *parent);
         }
@@ -3857,26 +3885,20 @@ impl QueueStorage {
 
             if queued_requests.iter().any(|request| *request.transaction_id == *dependent_id) {
                 debug!(txn_id = ?dependent_id, "dependent request already promoted, removing it");
-                store
-                    .remove_dependent_queued_request(&self.room_id, &dependent_id)
-                    .await
-                    .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                store.remove_dependent_queued_request(&self.room_id, &dependent_id).await?;
                 num_dependent_requests -= 1;
                 continue;
             }
 
             match self
-                .try_apply_single_dependent_request(&client, dependent, new_updates, promoted_edits)
+                .try_apply_single_dependent_request(client, dependent, new_updates, promoted_edits)
                 .await
             {
                 Ok(should_remove) => {
                     if should_remove {
                         // The dependent request has been successfully applied,
                         // forget about it.
-                        store
-                            .remove_dependent_queued_request(&self.room_id, &dependent_id)
-                            .await
-                            .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                        store.remove_dependent_queued_request(&self.room_id, &dependent_id).await?;
 
                         num_dependent_requests -= 1;
                     }
@@ -4360,22 +4382,20 @@ impl SendHandle {
     }
 
     /// Added for Dirac: keeps the request in the queue as one that failed for
-    /// good with `reason`, also one that waits for something: it goes again
-    /// only once it is retried ([`Self::unwedge`]). Not one being sent. For
-    /// whoever looks through the queue before it starts; tells no observer.
+    /// good because of its age ([`GIVEN_UP`]), also one that waits for
+    /// something: it goes again only once it is retried ([`Self::unwedge`]) or
+    /// edited. Not one being sent. For whoever looks through the queue before
+    /// it starts; tells no observer.
     ///
     /// Returns whether it was kept so.
-    pub async fn give_up(
-        &self,
-        reason: QueueWedgeError,
-    ) -> Result<bool, RoomSendQueueStorageError> {
+    pub async fn give_up(&self) -> Result<bool, RoomSendQueueStorageError> {
         // Of a file, only the request whose turn it is has a row.
         let mut transaction_ids = vec![&*self.transaction_id];
         for handles in &self.media_handles {
             transaction_ids.push(&handles.upload_file_txn);
             transaction_ids.extend(handles.upload_thumbnail_txn.as_deref());
         }
-        self.room.inner.queue.give_up(&transaction_ids, reason).await
+        self.room.inner.queue.give_up(&transaction_ids).await
     }
 
     async fn abort_given_up(&self, queued: bool) -> Result<bool, RoomSendQueueStorageError> {
@@ -4749,6 +4769,15 @@ fn is_own_event_request(request: &QueuedRequest) -> bool {
     request.as_event().is_some_and(|content| {
         TimelineEventType::from(content.raw().1) != TimelineEventType::Reaction
     })
+}
+
+/// Added for Dirac: what the queue keeps as the error of a request that was
+/// given up on as too old ([`SendHandle::give_up`]). Unlike a refusal, it says
+/// nothing about whether an earlier attempt reached the homeserver.
+pub const GIVEN_UP: &str = "not sent within seven days";
+
+fn was_given_up(error: &QueueWedgeError) -> bool {
+    matches!(error, QueueWedgeError::GenericApiError { msg } if msg == GIVEN_UP)
 }
 
 /// From a given source of [`DependentQueuedRequest`], return only the most
