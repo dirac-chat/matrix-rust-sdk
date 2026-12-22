@@ -214,7 +214,7 @@ impl HttpClient {
     /// is open for it. Gives the time it is sent, for [`Self::answered`].
     pub async fn admitted(&self, method: &str, url: &url::Url) -> Instant {
         if let Some(gate) = gate_for_url(url) {
-            gate.pass(&self.limits, method, url.path()).await;
+            let _ = gate.pass(&self.limits, method, url.path(), None).await;
         }
         Instant::now()
     }
@@ -327,8 +327,15 @@ impl Gate {
 
     /// Waits until the gate is open for the request; one that had to wait
     /// and does not go first waits a little longer, at random. Says whether
-    /// it had to wait.
-    pub(super) async fn pass(&self, limits: &Limits, method: &str, path: &str) -> bool {
+    /// it had to wait. Once it would wait for more than `longest` in all, it
+    /// does not, and fails with the pause left.
+    pub(super) async fn pass(
+        &self,
+        limits: &Limits,
+        method: &str,
+        path: &str,
+        longest: Option<Duration>,
+    ) -> Result<bool, Duration> {
         let from = Instant::now();
         let mut waited = false;
         // Whether the random wait after this opening is still to come.
@@ -338,6 +345,9 @@ impl Gate {
             let opened = self.opened.notified();
             if let Some(until) = self.holds(limits, method, path) {
                 let left = until.saturating_duration_since(Instant::now());
+                if longest.is_some_and(|longest| from.elapsed() + left > longest) {
+                    return Err(left);
+                }
                 tracing::debug!(?left, "waiting for the homeserver's rate limit");
                 tokio::select! {
                     () = matrix_sdk_common::sleep::sleep(left) => {}
@@ -350,7 +360,7 @@ impl Gate {
                 let behind = Instant::now().saturating_duration_since(from).min(BEHIND_FIRST);
                 matrix_sdk_common::sleep::sleep(behind.mul_f64(random_share())).await;
             } else {
-                return waited;
+                return Ok(waited);
             }
         }
     }
@@ -546,15 +556,16 @@ mod tests {
         assert_eq!(gate.state.lock().unwrap().streak, 1, "nor is the next pause shorter");
         let waiting = tokio::spawn({
             let gate = gate.clone();
-            async move { gate.pass(&Limits::default(), "POST", SYNC).await }
+            async move { gate.pass(&Limits::default(), "POST", SYNC, None).await }
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waiting.is_finished());
         gate.note(&limits, SYNC, Instant::now(), 200, None, b"{}");
         let waited = tokio::time::timeout(Duration::from_millis(500), waiting).await;
-        assert!(waited.unwrap().unwrap(), "it says that it waited");
+        assert!(waited.unwrap().unwrap().unwrap(), "it says that it waited");
         assert!(before.elapsed() < FIRST_PAUSE);
-        assert!(!gate.pass(&limits, "POST", SYNC).await, "and that the next did not");
+        let waited = gate.pass(&limits, "POST", SYNC, None).await.unwrap();
+        assert!(!waited, "and that the next did not");
         // A time the homeserver named is kept to.
         gate.refused(Some(seconds(30)));
         gate.served(Instant::now());
@@ -580,9 +591,30 @@ mod tests {
         gate.refused(Some(Duration::from_millis(200)));
         let longest = gate.longest_wait(&limits, "GET", PRESENCE).unwrap();
         assert!(longest <= Duration::from_millis(480));
-        gate.pass(&limits, "GET", PRESENCE).await;
+        gate.pass(&limits, "GET", PRESENCE, None).await.unwrap();
         assert!(before.elapsed() >= Duration::from_millis(200));
         assert!(before.elapsed() < Duration::from_millis(1_500), "{:?}", before.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_longer_wait_than_is_waited_is_given_back() {
+        let gate = Arc::new(Gate::default());
+        let limits = Limits::default();
+        gate.refused(Some(seconds(30)));
+        let before = Instant::now();
+        let wait = gate.pass(&limits, "GET", MESSAGES, Some(seconds(10))).await.unwrap_err();
+        assert!(wait > seconds(29) && before.elapsed() < seconds(1), "{wait:?}");
+        // Also one that grows while it is waited for.
+        let gate = Arc::new(Gate::default());
+        gate.refused(Some(seconds(1)));
+        let waiting = tokio::spawn({
+            let gate = gate.clone();
+            async move { gate.pass(&Limits::default(), "GET", MESSAGES, Some(seconds(10))).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        gate.refused(Some(seconds(30)));
+        let given_back = tokio::time::timeout(seconds(5), waiting).await.unwrap().unwrap();
+        assert!(given_back.unwrap_err() > seconds(20));
     }
 
     #[tokio::test]
@@ -591,7 +623,7 @@ mod tests {
         gate.refused(Some(seconds(1)));
         let waiting = Vec::from_iter((0..50).map(|_| {
             let gate = gate.clone();
-            tokio::spawn(async move { gate.pass(&Limits::default(), "GET", MESSAGES).await })
+            tokio::spawn(async move { gate.pass(&Limits::default(), "GET", MESSAGES, None).await })
         }));
         let gone = || waiting.iter().filter(|waiting| waiting.is_finished()).count();
         while gone() == 0 {

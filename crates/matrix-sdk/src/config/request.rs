@@ -62,6 +62,8 @@ pub struct RequestConfig {
     pub(crate) renewed_by_caller: bool,
     /// Changed for Dirac: see [`RequestConfig::again_when_silent()`].
     pub(crate) again_when_silent: bool,
+    /// Changed for Dirac: see [`RequestConfig::longest_wait()`].
+    pub(crate) longest_wait: Option<Duration>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -81,6 +83,7 @@ impl Debug for RequestConfig {
             costly,
             renewed_by_caller,
             again_when_silent,
+            longest_wait,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -89,7 +92,8 @@ impl Debug for RequestConfig {
             .maybe_field("retry_limit", retry_limit)
             .maybe_field("max_retry_time", retry_timeout)
             .maybe_field("max_concurrent_requests", max_concurrent_requests)
-            .maybe_field("refusal_patience", refusal_patience);
+            .maybe_field("refusal_patience", refusal_patience)
+            .maybe_field("longest_wait", longest_wait);
 
         if *force_auth {
             res.field("force_auth", &true);
@@ -139,6 +143,7 @@ impl Default for RequestConfig {
             costly: false,
             renewed_by_caller: false,
             again_when_silent: false,
+            longest_wait: None,
         }
     }
 }
@@ -233,6 +238,18 @@ impl RequestConfig {
     #[must_use]
     pub(crate) fn again_when_silent(mut self) -> Self {
         self.again_when_silent = true;
+        self
+    }
+
+    /// Changed for Dirac: a wait longer than this before the request is sent,
+    /// or sent again, is not waited out: the request fails with it
+    /// ([`HttpError::given_back`]). For one whose sender holds what others
+    /// wait for.
+    ///
+    /// [`HttpError::given_back`]: crate::HttpError::given_back
+    #[must_use]
+    pub(crate) fn longest_wait(mut self, wait: Duration) -> Self {
+        self.longest_wait = Some(wait);
         self
     }
 

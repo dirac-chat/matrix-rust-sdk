@@ -1817,3 +1817,136 @@ async fn test_a_message_held_by_a_refusal_is_encrypted_again_when_it_goes() {
     room.send(RoomMessageEventContent::text_plain("last")).await.unwrap();
     assert_eq!(server.server().received_requests().await.unwrap().len(), before + 1);
 }
+
+/// Changed for Dirac: when the homeserver asks for a long wait before a
+/// request that a room's check needs (its members, their devices, one-time
+/// keys, the room key's own packet), the wait is not spent under the lock that
+/// every other check of the room needs.
+#[async_test]
+async fn test_a_long_wait_the_homeserver_asks_for_does_not_hold_the_room() {
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    for (verb, path) in [
+        ("GET", r"/members$"),
+        ("POST", r"/keys/query$"),
+        ("POST", r"/keys/claim$"),
+        ("PUT", r"/sendToDevice/m\.room\.encrypted/"),
+    ] {
+        let server = MatrixMockServer::new().await;
+        let (alice, _bob, room) =
+            encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], RequestConfig::new())
+                .await;
+        let shares = record_shares(&server, Default::default()).await;
+        // The devices are asked for again by the send's check.
+        let machine = alice.olm_machine_for_testing().await;
+        machine.as_ref().unwrap().mark_all_tracked_users_as_dirty().await.unwrap();
+        drop(machine);
+        let refused = Arc::new(Mutex::new(false));
+        let noted = refused.clone();
+        Mock::given(method(verb))
+            .and(path_regex(path))
+            .respond_with(move |_: &Request| {
+                *noted.lock().unwrap() = true;
+                ResponseTemplate::new(429).set_body_json(json!({
+                    "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 600_000,
+                }))
+            })
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+
+        let sending = {
+            let room = room.clone();
+            tokio::spawn(async move { room.send(RoomMessageEventContent::text_plain("hi")).await })
+        };
+        until(|| *refused.lock().unwrap()).await;
+        let ready = tokio::time::timeout(Duration::from_secs(30), room.prepare_to_encrypt()).await;
+        let ready = ready.unwrap_or_else(|_| panic!("{path}: the room is held"));
+        if verb == "GET" {
+            // The limit on member lists holds every one of them.
+            ready.expect_err("no list yet");
+        } else {
+            assert!(ready.expect("the room should get ready"), "{path}");
+            assert!(shared_with(&shares, bob_id), "{path}");
+        }
+        assert!(!sending.is_finished(), "{path}: the message waits as asked");
+        sending.abort();
+    }
+}
+
+/// Changed for Dirac: a room key's packet that the homeserver refuses for long
+/// stops the send queue, which keeps the wait it asked for. The next check
+/// sends the same packet: a new key would have to go to every device again.
+#[async_test]
+async fn test_a_room_key_refused_for_long_leaves_the_wait_to_the_send_queue() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) =
+        encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], RequestConfig::new())
+            .await;
+    record_shares(&server, Default::default()).await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/sendToDevice/m\.room\.encrypted/"))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "600"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server.server())
+        .await;
+
+    alice.send_queue().set_enabled(true).await;
+    let queue = room.send_queue();
+    queue.send(RoomMessageEventContent::text_plain("hi").into()).await.unwrap();
+    until(|| !queue.is_enabled()).await;
+    let asked = queue.asked_to_wait();
+    assert!(asked > Duration::from_secs(500), "the queue knows of the wait: {asked:?}");
+
+    matrix_sdk::forget_homeserver(&server.uri());
+    assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+    let packets: Vec<_> = server
+        .server()
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|request| request.url.path().contains("/sendToDevice/m.room.encrypted/"))
+        .map(|request| (request.url.path().to_owned(), request.body))
+        .collect();
+    assert_eq!(packets.len(), 2);
+    assert_eq!(packets[0], packets[1], "the same key, to the same devices");
+}
+
+/// Changed for Dirac: a message sent directly waits as long as the homeserver
+/// asked its room's check to, and then goes, as does a member list asked for
+/// by itself.
+#[async_test]
+async fn test_a_message_goes_after_the_long_wait_its_check_was_asked_for() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (_alice, _bob, room) =
+        encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], RequestConfig::new())
+            .await;
+    record_shares(&server, Default::default()).await;
+    let messages = record_messages(&server).await;
+    for path in [r"/members$", r"/keys/claim$"] {
+        Mock::given(path_regex(path))
+            .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 11_000,
+            })))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+    }
+    let started = std::time::Instant::now();
+    // The second one shares the first one's request.
+    let (first, second) = tokio::join!(room.sync_members(), room.sync_members());
+    first.expect("the members come after the wait");
+    second.expect("for everyone who asked");
+    assert!(started.elapsed() >= Duration::from_secs(11));
+    room.send(RoomMessageEventContent::text_plain("hi")).await.expect("the message should go");
+    assert!(started.elapsed() >= Duration::from_secs(22));
+    assert_eq!(messages.lock().unwrap().len(), 1);
+}

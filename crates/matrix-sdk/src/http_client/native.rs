@@ -220,8 +220,10 @@ impl HttpClient {
                     if let Some(gate) = &gate {
                         sends.waiting.send_replace(true);
                         let (method, path) = (request.method().as_str(), request.uri().path());
-                        let waited = gate.pass(&self.limits, method, path).await;
+                        let waited =
+                            gate.pass(&self.limits, method, path, config.longest_wait).await;
                         sends.waiting.send_replace(false);
+                        let waited = waited.map_err(HttpError::held_back)?;
                         // What the guard admitted was decided before the wait.
                         if waited && guarded {
                             return Err(HttpError::DispatchRefused);
@@ -299,6 +301,7 @@ impl HttpClient {
                     }
                     _ => Some(wait),
                 }
+                .filter(|wait| config.longest_wait.is_none_or(|longest| *wait <= longest))
             })
             .notify(|error, duration| {
                 sends.waiting.send_replace(true);

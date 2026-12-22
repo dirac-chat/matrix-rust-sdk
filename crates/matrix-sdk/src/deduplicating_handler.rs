@@ -35,6 +35,9 @@ enum QueryState {
     Success,
     /// The query has completed with an `Err` result.
     Failure,
+    /// Changed for Dirac: the homeserver refused it, and asked to wait this
+    /// long.
+    Refused(std::time::Duration),
 }
 
 type DeduplicatedRequestMap<Key> = Mutex<BTreeMap<Key, Arc<Mutex<QueryState>>>>;
@@ -90,6 +93,8 @@ impl<Key: Clone + Ord + std::hash::Hash> DeduplicatingHandler<Key> {
                     Err(Error::ConcurrentRequestFailed)
                 }
 
+                QueryState::Refused(wait) => Err(crate::HttpError::held_back(wait).into()),
+
                 QueryState::Cancelled => {
                     // If we could take a hold onto the mutex without it being
                     // in the success or failure state, then the query hasn't
@@ -134,7 +139,7 @@ impl<Key: Clone + Ord + std::hash::Hash> DeduplicatingHandler<Key> {
 
             Err(err) => {
                 // Propagate the error state to other callers.
-                *result = QueryState::Failure;
+                *result = err.asked_to_wait().map_or(QueryState::Failure, QueryState::Refused);
 
                 // Remove the request from the in-flights set.
                 self.inflight.lock().await.remove(&key);

@@ -185,6 +185,7 @@ use crate::{
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
+    http_client::LONGEST_LOCKED_WAIT,
     live_locations_observer::LiveLocationsObserver,
     media::{Media, MediaFormat, MediaRequestParameters},
     notification_settings::{IsEncrypted, IsOneToOne, RoomNotificationMode},
@@ -1382,8 +1383,24 @@ impl Room {
         fetched
     }
 
+    /// Changed for Dirac: a long wait the homeserver asks for is waited out
+    /// outside of the shared request, which a message may wait for.
     pub(crate) async fn request_members(&self) -> Result<()> {
-        self.request_members_for(None).await
+        let (config, first_sent) = (Self::members_request_config(), Instant::now());
+        let http_client = self.client.http_client();
+        let mut failures = 0;
+        loop {
+            let Err(error) = self.request_members_for(None).await else { return Ok(()) };
+            if !http_client.wait_out(&error, &config, &mut failures, first_sent).await {
+                return Err(error);
+            }
+        }
+    }
+
+    fn members_request_config() -> RequestConfig {
+        // In some cases it can take longer than 30s to load:
+        // https://github.com/element-hq/synapse/issues/16872
+        RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3).costly()
     }
 
     /// Changed for Dirac: [`Room::request_members`], for a check of the room
@@ -1437,12 +1454,7 @@ impl Room {
                         .client
                         .send(request.clone())
                         .with_request_config(
-                            // In some cases it can take longer than 30s to load:
-                            // https://github.com/element-hq/synapse/issues/16872
-                            RequestConfig::new()
-                                .timeout(Duration::from_secs(60))
-                                .retry_limit(3)
-                                .costly(),
+                            Self::members_request_config().longest_wait(LONGEST_LOCKED_WAIT),
                         )
                         .await?;
 
@@ -3716,14 +3728,23 @@ impl Room {
             // v1.9.3 claimed them: an invited user who does not get the key
             // keeps their one-time keys.
             let members = self.client.base_client().room_key_recipients(&self.inner).await?;
-            self.client.claim_one_time_keys(members.iter().map(Deref::deref)).await?;
+            let members = members.iter().map(Deref::deref);
+            self.client.claim_one_time_keys_if_missing(members).await?;
         };
 
         let response = self.share_room_key(since).await;
 
         // If one of the responses failed invalidate the group session
         // as using it would end up in undecryptable messages.
+        //
+        // Changed for Dirac: not while the homeserver only asks to wait. Its
+        // packets stay with the key, which encrypts nothing before all of
+        // them went, and the next share goes on with those left; a new key
+        // would have to go to every device again.
         if let Err(r) = response {
+            if r.asked_to_wait().is_some() {
+                return Err(r);
+            }
             let machine = self.client.olm_machine().await;
             if let Some(machine) = machine.as_ref() {
                 machine.discard_room_key(self.room_id()).await?;
@@ -3794,7 +3815,7 @@ impl Room {
 
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
-        let config = self.client.request_config();
+        let config = self.client.request_config().longest_wait(LONGEST_LOCKED_WAIT);
         for request in requests {
             let first_sent = Instant::now();
             let (mut refused, mut failures, mut refreshed) = (0, 0, false);
@@ -4007,7 +4028,8 @@ impl Room {
         if request.device_keys.is_empty() {
             return Ok(());
         }
-        let result = self.client.keys_query(&req_id, request.device_keys).await;
+        let config = self.client.request_config().longest_wait(LONGEST_LOCKED_WAIT);
+        let result = self.client.keys_query_with(&req_id, request.device_keys, config).await;
         if result.is_ok() {
             std::mem::forget(in_flight);
         }

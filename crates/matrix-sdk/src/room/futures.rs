@@ -509,8 +509,23 @@ where
     let first_sent = Instant::now();
     let (mut held, mut unsent, mut failures, mut refreshed) = (0, Unsent::default(), 0, false);
     loop {
+        let prepared =
+            prepare_message_like_event(room, event_type, content.clone(), local_media).await;
         let PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard } =
-            prepare_message_like_event(room, event_type, content.clone(), local_media).await?;
+            match prepared {
+                Ok(prepared) => prepared,
+                // A wait its check gave back, now that the room's lock is free.
+                // The send queue keeps the event, and the wait.
+                Err(error) => {
+                    let http_client = room.client.http_client();
+                    if !held_briefly
+                        && http_client.wait_out(&error, &config, &mut failures, first_sent).await
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
         let config = if plain {
             room.check_plain_dispatch()?;
             config.no_replay()
@@ -1073,9 +1088,24 @@ const MEMBER_LISTS_PER_ATTEMPT: u32 = 4;
 ///
 /// Changed for Dirac: also used by verification requests, see
 /// `VerificationRequest::send_unless_ended()`, and by the preparation for a
-/// message, which is not one (`message`, see `ensure_ready_locked()`).
+/// message, which is not one (`message`, see `ensure_ready_locked()`). A long
+/// wait the homeserver asks for is waited out without the room's lock; a
+/// preparation fails with it, the message sees to the rest.
 #[cfg(feature = "e2e-encryption")]
 pub(crate) async fn ensure_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
+    let (config, first_sent) = (room.client.request_config(), Instant::now());
+    let http_client = room.client.http_client();
+    let mut failures = 0;
+    loop {
+        let Err(error) = check_room_encryption_ready(room, message).await else { return Ok(()) };
+        if !message || !http_client.wait_out(&error, &config, &mut failures, first_sent).await {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(feature = "e2e-encryption")]
+async fn check_room_encryption_ready(room: &Room, message: bool) -> Result<()> {
     // Changed for Dirac: a preparation waits while the room's last member
     // lists came back behind, before the room's lock that a message needs.
     if !message {

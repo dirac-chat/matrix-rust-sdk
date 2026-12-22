@@ -104,8 +104,10 @@ impl HttpClient {
         let path = uri.path().to_owned();
         if let Some(gate) = &gate {
             sends.waiting.send_replace(true);
-            let waited = gate.pass(&self.limits, request.method().as_str(), &path).await;
+            let method = request.method().as_str();
+            let waited = gate.pass(&self.limits, method, &path, config.longest_wait).await;
             sends.waiting.send_replace(false);
+            let waited = waited.map_err(HttpError::held_back)?;
             // What the guard admitted was decided before the wait.
             if waited && guard.is_some() {
                 return Err(HttpError::DispatchRefused);
@@ -200,7 +202,7 @@ impl HttpClient {
             let mut asking = Some((begun, lost));
             while let Some((begun, lost)) = asking {
                 if let Some(gate) = super::gate::gate_for(&uri) {
-                    gate.pass(&client.limits, "GET", path).await;
+                    let _ = gate.pass(&client.limits, "GET", path, None).await;
                 }
                 // Not once a request was answered meanwhile.
                 if client.probe.stands(begun) {

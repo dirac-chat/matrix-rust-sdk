@@ -125,6 +125,7 @@ use crate::{
     client::{ClientInner, WeakClient},
     cross_process_lock::CrossProcessLockGuard,
     error::HttpResult,
+    http_client::LONGEST_LOCKED_WAIT,
 };
 
 pub mod backups;
@@ -1204,9 +1205,19 @@ impl Client {
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     ) -> Result<get_keys::v3::Response> {
+        self.keys_query_with(request_id, device_keys, self.request_config()).await
+    }
+
+    /// Changed for Dirac: [`Self::keys_query`], with `config`.
+    pub(crate) async fn keys_query_with(
+        &self,
+        request_id: &TransactionId,
+        device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
+        config: RequestConfig,
+    ) -> Result<get_keys::v3::Response> {
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
-        let response = self.send(request).await?;
+        let response = self.send(request).with_request_config(config).await?;
 
         let serves_own =
             self.user_id().is_some_and(|user_id| response.master_keys.contains_key(user_id));
@@ -1320,11 +1331,25 @@ impl Client {
     /// # Arguments
     ///
     /// * `users` - The list of user/device pairs that we should claim keys for.
+    ///
+    /// Changed for Dirac: a long wait the homeserver asks for is waited out
+    /// without the lock that every claim needs.
     pub(crate) async fn claim_one_time_keys(
         &self,
         users: impl Iterator<Item = &UserId>,
     ) -> Result<()> {
-        self.claim_one_time_keys_if_missing(users).await.map(drop)
+        let users: Vec<_> = users.collect();
+        let (config, first_sent) = (self.request_config(), ruma::time::Instant::now());
+        let mut failures = 0;
+        loop {
+            let Err(error) = self.claim_one_time_keys_if_missing(users.iter().copied()).await
+            else {
+                return Ok(());
+            };
+            if !self.http_client().wait_out(&error, &config, &mut failures, first_sent).await {
+                return Err(error);
+            }
+        }
     }
 
     /// Changed for Dirac: [`Self::claim_one_time_keys`] for the sessions that
@@ -1334,7 +1359,9 @@ impl Client {
         self.claim_one_time_keys_if_missing(iter::empty()).await
     }
 
-    async fn claim_one_time_keys_if_missing(
+    /// Changed for Dirac: [`Self::claim_one_time_keys`], which gives back a
+    /// long wait ([`HttpError::given_back`]); whether any were claimed.
+    pub(crate) async fn claim_one_time_keys_if_missing(
         &self,
         users: impl Iterator<Item = &UserId>,
     ) -> Result<bool> {
@@ -1350,7 +1377,8 @@ impl Client {
             .get_missing_sessions(users)
             .await?;
         let Some((request_id, request)) = missing else { return Ok(false) };
-        let response = self.send(request).await?;
+        let config = self.request_config().longest_wait(LONGEST_LOCKED_WAIT);
+        let response = self.send(request).with_request_config(config).await?;
         self.mark_request_as_sent(&request_id, &response).await?;
 
         Ok(true)
@@ -1581,7 +1609,7 @@ impl Client {
     pub(crate) async fn send_outgoing_requests(&self) -> Result<()> {
         // This is needed because sometimes we need to automatically claim some
         // one-time keys to unwedge an existing Olm session.
-        if let Err(e) = self.claim_one_time_keys(iter::empty()).await {
+        if let Err(e) = self.claim_missing_one_time_keys().await {
             warn!("Error while claiming one-time keys {:?}", e);
         }
 
