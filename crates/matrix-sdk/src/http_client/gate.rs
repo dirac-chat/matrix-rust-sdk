@@ -24,7 +24,9 @@
 //! ([`Limits`]): a limited read of someone's presence never holds a message,
 //! the syncs or another account. The request refused waits as asked all the
 //! same, with its own retries. A refusal of media, which often another server
-//! than the homeserver answers, holds only media in the same way.
+//! than the homeserver answers, holds only media in the same way, downloads
+//! and uploads each on their own: an upload sent too soon is a whole file
+//! sent for nothing.
 //!
 //! Requests wait at the gate rather than fail; each request's own retries
 //! wait there too. When it opens, what messages, keys and the syncs depend on
@@ -53,8 +55,9 @@ const SYNC_STREAK: u32 = 7;
 /// request finds that it is back: one a minute is no load.
 const LONGEST_ASKED: Duration = Duration::from_secs(60);
 
-/// The same for a limit on one kind of request ([`Limits`]).
-const LONGEST_LIMITED: Duration = Duration::from_secs(10 * 60);
+/// The same for a limit on one kind of request ([`Limits`]), and for the
+/// retries of the request refused.
+pub(crate) const LONGEST_LIMITED: Duration = Duration::from_secs(10 * 60);
 
 /// The most random time added to a pause, as a share of it.
 const JITTER_SHARE: f64 = 0.2;
@@ -111,15 +114,19 @@ fn goes_first(path: &str) -> bool {
     Class::of(path) != Class::Rest || path.contains("/room_keys/")
 }
 
-fn is_media(path: &str) -> bool {
+pub(super) fn is_media(path: &str) -> bool {
     path.contains("/media/")
 }
 
-/// The kind of request a read of `path` is, as a homeserver limits them: its
-/// path without the IDs in it.
+fn is_upload(path: &str) -> bool {
+    is_media(path) && path.contains("/upload")
+}
+
+/// The kind of request one to `path` is, as a homeserver limits them: its path
+/// without the IDs in it.
 fn kind(path: &str) -> String {
     if is_media(path) {
-        return "media".to_owned();
+        return if is_upload(path) { "upload" } else { "media" }.to_owned();
     }
     path.split('/')
         .filter(|part| {
@@ -131,7 +138,7 @@ fn kind(path: &str) -> String {
         .join("/")
 }
 
-/// Until when an account sends no optional request of a [`kind`].
+/// Until when an account sends no optional request, or no file, of a [`kind`].
 #[derive(Debug, Default)]
 pub(super) struct Limits(Mutex<HashMap<String, Instant>>);
 
@@ -146,9 +153,10 @@ impl Limits {
     }
 
     /// Until when a request with `method` to `path` is held: a read that
-    /// does not go first. Never a write (a message, a receipt, account data).
+    /// does not go first, or an upload. Never another write (a message, a
+    /// receipt, account data).
     fn until(&self, method: &str, path: &str) -> Option<Instant> {
-        let optional = method.eq_ignore_ascii_case("GET") && !goes_first(path);
+        let optional = method.eq_ignore_ascii_case("GET") && !goes_first(path) || is_upload(path);
         optional.then(|| self.0.lock().unwrap().get(&kind(path)).copied()).flatten()
     }
 }
@@ -629,6 +637,13 @@ mod tests {
         for class in CLASSES {
             assert!(gate.closed_until(class).is_none(), "{class:?}");
         }
+        // Nor does one of a download hold an upload, which is held by its own.
+        let upload = "/_matrix/media/v3/upload";
+        assert!(gate.holds(&limits, "POST", upload).is_none());
+        gate.note(&limits, upload, Instant::now(), 503, Some(b"90"), b"");
+        let until = gate.holds(&limits, "POST", upload).expect("not a second time");
+        assert!(until.saturating_duration_since(Instant::now()) >= seconds(89));
+        assert!(gate.closed_until(Class::Prompt).is_none());
         // A refusal of anything else holds media as well.
         gate.note(&limits, PRESENCE, Instant::now(), 503, None, b"");
         assert!(gate.holds(&Limits::default(), "GET", MEDIA).is_some());

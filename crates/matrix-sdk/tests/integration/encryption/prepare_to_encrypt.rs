@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk::{Client, Room, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{Client, Room, config::RequestConfig, test_utils::mocks::MatrixMockServer};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedDeviceId, OwnedUserId, RoomId, UserId, device_id,
@@ -1445,4 +1445,112 @@ async fn test_a_failed_request_after_a_usable_member_list_does_not_stop_a_messag
     assert_eq!(member_requests(&server).await - asked_before, 1);
     assert!(!shared_with(&shares, bob_id), "no key for Bob, who left");
     assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Answers each event sent to the room with the next of `answers`, with an
+/// event ID after these, and returns the path and body of each.
+async fn answer_messages(
+    server: &MatrixMockServer,
+    answers: Vec<ResponseTemplate>,
+) -> Arc<Mutex<Vec<(String, Value)>>> {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let recorded = sent.clone();
+    let answers = Mutex::new(answers.into_iter());
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/.*/rooms/.*/send/.*"))
+        .respond_with(move |request: &Request| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((request.url.path().to_owned(), request.body_json().unwrap()));
+            answers.lock().unwrap().next().unwrap_or_else(|| {
+                ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$message" }))
+            })
+        })
+        .mount(server.server())
+        .await;
+    sent
+}
+
+/// Changed for Dirac: an encrypted message that failed and goes again is
+/// encrypted again first, under the same transaction ID: someone who left the
+/// room meanwhile does not get to read it.
+#[async_test]
+async fn test_a_message_sent_again_is_encrypted_with_a_key_that_is_valid_then() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    record_shares(&server, Default::default()).await;
+    let sent = answer_messages(
+        &server,
+        vec![
+            ResponseTemplate::new(500)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" }))
+                .set_delay(Duration::from_secs(1)),
+        ],
+    )
+    .await;
+
+    let sending = tokio::spawn(async move {
+        room.send(RoomMessageEventContent::text_plain("secret"))
+            .with_request_config(RequestConfig::new().retry_limit(3))
+            .await
+    });
+    until(|| !sent.lock().unwrap().is_empty()).await;
+    let f = EventFactory::new().room(room_id);
+    server
+        .sync_room(
+            &alice,
+            JoinedRoomBuilder::new(room_id)
+                .add_state_event(f.member(bob_id).membership(MembershipState::Leave)),
+        )
+        .await;
+    sending.await.unwrap().unwrap();
+
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].0, sent[1].0, "the transaction ID is the same");
+    assert_ne!(sent[0].1["session_id"], sent[1].1["session_id"], "Bob has this key");
+}
+
+/// Changed for Dirac: an encrypted message that was made ready, and then has
+/// to wait until the homeserver takes messages again, is made ready again
+/// when it goes, under the same transaction ID.
+#[async_test]
+async fn test_a_message_held_by_a_refusal_is_encrypted_again_when_it_goes() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (_alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let shares = record_shares(&server, Default::default()).await;
+    let sent = answer_messages(
+        &server,
+        vec![ResponseTemplate::new(503).insert_header("Retry-After", "3")],
+    )
+    .await;
+    // The key is shared, and the homeserver has enough.
+    room.send(RoomMessageEventContent::text_plain("first")).await.unwrap_err();
+    assert_eq!(shares.lock().unwrap().len(), 1);
+    let session = sent.lock().unwrap()[0].1["session_id"].clone();
+
+    let sending = tokio::spawn({
+        let room = room.clone();
+        async move { room.send(RoomMessageEventContent::text_plain("secret")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(sent.lock().unwrap().len(), 1, "it waits");
+    room.discard_room_key().await.unwrap();
+    sending.await.unwrap().unwrap();
+
+    {
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_ne!(sent[1].1["session_id"], session, "this key is not used anymore");
+    }
+
+    // One that waits for nothing asks for nothing more than itself.
+    let before = server.server().received_requests().await.unwrap().len();
+    room.send(RoomMessageEventContent::text_plain("last")).await.unwrap();
+    assert_eq!(server.server().received_requests().await.unwrap().len(), before + 1);
 }

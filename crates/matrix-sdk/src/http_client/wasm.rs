@@ -165,13 +165,11 @@ impl HttpClient {
         let response = match response {
             Ok(response) => response,
             Err(error) => {
-                // What the syncs wait for: whether anything answers at all.
-                if error.is_lost_connection()
-                    && (path.ends_with("/sync") || path.ends_with("/client/versions"))
-                {
-                    self.probe(&uri);
-                } else {
-                    self.note_not_sent(&error);
+                // A browser fails any answer the page may not read like a lost
+                // connection: whether anything answers is asked first. Media
+                // often comes from another server, and says nothing of it.
+                if error.is_lost_connection() && !super::gate::is_media(&path) {
+                    self.ask_if_anything_answers(&uri);
                 }
                 return Err(error);
             }
@@ -193,10 +191,8 @@ impl HttpClient {
     /// Changed for Dirac: asks beside the request to `uri` that lost its
     /// connection whether anything answers there ([`answers_unreadably`]), and
     /// notes it. Once at a time for all that ask.
-    fn probe(&self, uri: &http::Uri) {
-        if self.probing.swap(true, Ordering::SeqCst) {
-            return;
-        }
+    fn ask_if_anything_answers(&self, uri: &http::Uri) {
+        let Some(begun) = self.probe.begin() else { return };
         let (client, uri) = (self.clone(), uri.clone());
         let lost = ruma::time::Instant::now();
         matrix_sdk_common::executor::spawn(async move {
@@ -204,14 +200,18 @@ impl HttpClient {
             if let Some(gate) = super::gate::gate_for(&uri) {
                 gate.pass(&client.limits, "GET", path).await;
             }
-            if answers_unreadably(&uri).await {
-                client.note_heard();
-            } else if client.probing.swap(false, Ordering::SeqCst)
-                && client.unreachable.get().is_none()
-            {
-                // Nothing was heard meanwhile.
-                client.unreachable.set(Some(lost));
+            // Not once a request was answered meanwhile.
+            if client.probe.stands(begun) {
+                let answers = answers_unreadably(&uri).await;
+                if !client.probe.stands(begun) {
+                    // Outdated.
+                } else if answers {
+                    client.note_heard();
+                } else if client.unreachable.get().is_none() {
+                    client.unreachable.set(Some(lost));
+                }
             }
+            client.probe.end();
         });
     }
 }

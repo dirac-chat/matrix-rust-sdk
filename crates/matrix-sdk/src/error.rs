@@ -95,8 +95,9 @@ pub enum HttpError {
     RefreshToken(RefreshTokenError),
 
     /// Changed for Dirac: not sent: right before it would have been handed
-    /// to the transport, its dispatch guard refused it (see
-    /// [`crate::http_client::DispatchGuard`]).
+    /// to the transport, its dispatch guard refused it, or it had waited for
+    /// the rate limit (see [`crate::http_client::DispatchGuard`]). Or its
+    /// connection was left for a new one before an answer came.
     #[error("not sent: what allowed it no longer holds")]
     DispatchRefused,
 
@@ -288,10 +289,13 @@ impl HttpError {
     }
 
     /// Changed for Dirac: whether no connection could be made: nothing of the
-    /// request reached the homeserver.
-    #[cfg(not(target_family = "wasm"))]
+    /// request reached the homeserver. A browser does not tell.
     pub(crate) fn is_not_connected(&self) -> bool {
-        matches!(self, HttpError::Reqwest(error) if error.is_connect())
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            HttpError::Reqwest(error) => error.is_connect(),
+            _ => false,
+        }
     }
 
     /// If this is a server error, returns whether it matches the expected
@@ -359,12 +363,17 @@ impl RetryKind {
     /// This method should be used for errors where the server explicitly tells
     /// us how long we must wait before we retry the request again.
     pub(crate) fn from_retry_after(retry_after: Option<&RetryAfter>) -> Self {
-        let retry_after = retry_after.and_then(|retry_after| match retry_after {
-            RetryAfter::Delay(d) => Some(*d),
-            // `duration_since` fails if the date is already in the past, in which case we
-            // fall back to the regular backoff.
-            RetryAfter::DateTime(time) => time.duration_since(SystemTime::now()).ok(),
-        });
+        let retry_after = retry_after
+            .and_then(|retry_after| match retry_after {
+                RetryAfter::Delay(d) => Some(*d),
+                // `duration_since` fails if the date is already in the past, in which case we
+                // fall back to the regular backoff.
+                RetryAfter::DateTime(time) => time.duration_since(SystemTime::now()).ok(),
+            })
+            // Changed for Dirac: to wait for no time at all is no answer to
+            // how long, and nothing waits for hours in silence.
+            .filter(|asked| !asked.is_zero())
+            .map(|asked| asked.min(crate::http_client::gate::LONGEST_LIMITED));
 
         Self::Transient { retry_after }
     }
@@ -1230,6 +1239,21 @@ mod tests {
         assert_matches!(
             RetryKind::from_retry_after(Some(&RetryAfter::DateTime(a_minute_ago))),
             RetryKind::Transient { retry_after: None }
+        );
+
+        // So does no wait at all, or the request would go again at once.
+        assert_matches!(
+            RetryKind::from_retry_after(Some(&RetryAfter::Delay(Duration::ZERO))),
+            RetryKind::Transient { retry_after: None }
+        );
+
+        // And nobody waits for days.
+        let days = Duration::from_secs(3 * 24 * 60 * 60);
+        assert_matches!(
+            RetryKind::from_retry_after(Some(&RetryAfter::Delay(days))),
+            RetryKind::Transient { retry_after: Some(delay) } => {
+                assert_eq!(delay, Duration::from_secs(10 * 60));
+            }
         );
     }
 

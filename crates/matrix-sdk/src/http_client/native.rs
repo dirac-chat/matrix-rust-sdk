@@ -208,9 +208,8 @@ impl HttpClient {
                 // not one to be sent once (`RequestConfig::no_replay`).
                 let (send_progress, guard) = (send_progress, guard);
                 let guarded = guard.is_some();
-                let again = !guarded
-                    && !config.renewed_by_caller
-                    && !config.no_replay
+                let again = !config.renewed_by_caller
+                    && (guarded || !config.no_replay)
                     && super::sent_again_when_renewed(request.method(), request.uri().path());
                 let gate = super::gate::gate_for(request.uri());
                 let mut renewals = self.connections.renewals.subscribe();
@@ -249,6 +248,10 @@ impl HttpClient {
                             // has unless that is gone.
                             now.moved != moved || !config.costly && now.all != all
                         }), if again => {
+                            // Prepared anew first, see `DispatchGuard`.
+                            if guarded {
+                                return Err(HttpError::DispatchRefused);
+                            }
                             debug!("The connections were renewed, sending the request again");
                         }
                     }
@@ -258,6 +261,7 @@ impl HttpClient {
             }
         };
 
+        let guarded = guard.is_some();
         let has_retry_limit = config.retry_limit.is_some();
         let first_sent = ruma::time::Instant::now();
         let other_failures = std::sync::atomic::AtomicUsize::new(0);
@@ -275,8 +279,9 @@ impl HttpClient {
                 if patience.is_some() && super::refused_for_a_while(err) {
                     self.note_patient_send(true);
                 }
-                // Changed for Dirac: see `HttpClient::end_requests`.
-                if self.requests_end() && !sends.is_refresh {
+                // Changed for Dirac: see `HttpClient::end_requests`, and
+                // `DispatchGuard`.
+                if self.requests_end() && !sends.is_refresh || guarded {
                     return None;
                 }
                 // Changed for Dirac: see `RequestConfig::costly`.

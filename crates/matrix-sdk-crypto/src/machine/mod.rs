@@ -828,6 +828,13 @@ impl OlmMachine {
         (session.shared() && !session.invalidated()).then(|| session.session_id().to_owned())
     }
 
+    /// Changed for Dirac: whether `session_id`, with which an event was just
+    /// encrypted, is still the room's key and was not invalidated. Looks at
+    /// memory alone, for a check right before the event is sent.
+    pub fn is_room_key_current(&self, room_id: &RoomId, session_id: &str) -> bool {
+        self.inner.group_session_manager.is_current(room_id, session_id)
+    }
+
     /// Changed for Dirac: [`OlmMachine::shared_room_key`], if its last share
     /// also reached every device it was meant for.
     pub async fn usable_room_key(&self, room_id: &RoomId) -> Option<String> {

@@ -1604,7 +1604,11 @@ impl RoomSendQueue {
                     })?;
 
                     // Changed for Dirac: decided for this upload alone (see
-                    // `Room::encryption_state_for_sending`).
+                    // `Room::encryption_state_for_sending`). What the upload
+                    // needs to know first is asked for before that: the
+                    // decision would be old after it.
+                    #[cfg(feature = "e2e-encryption")]
+                    room.client().load_or_fetch_max_upload_size().await?;
                     #[cfg(feature = "e2e-encryption")]
                     let media_source = if room.encryption_state_for_sending().await?
                         != crate::room::SendingEncryption::ConfirmedPlain

@@ -37,7 +37,7 @@ use ruma::api::{
     path_builder,
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
-use tracing::{Instrument, debug, error, field::debug, trace};
+use tracing::{Instrument, debug, error, field::debug, trace, warn};
 
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
 
@@ -56,7 +56,10 @@ pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// body is handed to the transport, whether it may still go; `None` refuses
 /// it with [`HttpError::DispatchRefused`], and the ticket it returns is held
 /// until the request ended (see
-/// [`crate::client::futures::SendRequest::with_dispatch_guard`]).
+/// [`crate::client::futures::SendRequest::with_dispatch_guard`]). The
+/// transport hands such a request over once: one that had to wait for the
+/// rate limit, that failed, or whose connection was renewed goes back to
+/// whoever prepared it.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) type DispatchGuard = Arc<dyn Fn() -> Option<DispatchTicket> + Send + Sync>;
 /// Changed for Dirac: see the other definition; the web runs on one thread.
@@ -75,6 +78,11 @@ type TicketEnd = Box<dyn FnOnce() + Send>;
 type TicketEnd = Box<dyn FnOnce()>;
 
 impl DispatchTicket {
+    /// For a request whose hand-over nothing waits for.
+    pub(crate) fn uncounted() -> Self {
+        Self(None)
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn new(end: impl FnOnce() + Send + 'static) -> Self {
         Self(Some(Box::new(end)))
@@ -91,6 +99,32 @@ impl Drop for DispatchTicket {
         if let Some(end) = self.0.take() {
             end();
         }
+    }
+}
+
+/// Changed for Dirac: how long what was found out before something is sent to
+/// a room (that it is not encrypted, who gets the key) is gone by without
+/// asking again. Between that and the hand-over nothing is waited for, as a
+/// rule: more time passes when something was (a request needed first, a
+/// device that slept), and what other devices did meanwhile is not known.
+const DECISION_HOLDS: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: when it was decided how something is sent to a room, by
+/// the clock on the wall: the monotonic one stands still while the device
+/// sleeps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Decided(ruma::time::SystemTime);
+
+impl Decided {
+    pub(crate) fn now() -> Self {
+        Self(ruma::time::SystemTime::now())
+    }
+
+    /// Whether that may still be gone by. Not once the clock was set back.
+    pub(crate) fn holds(self) -> bool {
+        ruma::time::SystemTime::now()
+            .duration_since(self.0)
+            .is_ok_and(|since| since < DECISION_HOLDS)
     }
 }
 
@@ -139,8 +173,8 @@ pub struct HttpClient {
     limits: Arc<gate::Limits>,
     /// Changed for Dirac: whether it is being asked if anything answers
     /// (`wasm::answers_unreadably`).
-    #[cfg(target_family = "wasm")]
-    probing: Arc<AtomicBool>,
+    #[cfg(any(test, target_family = "wasm"))]
+    probe: Arc<Probe>,
 }
 
 /// Changed for Dirac: makes the clients anew, with no connection open yet: the
@@ -180,9 +214,10 @@ struct Connections {
     /// can be sent again are ([`sent_again_when_renewed`]). Never in a
     /// browser.
     renewals: tokio::sync::watch::Sender<Renewals>,
-    /// When the clients were last made anew, by the clock on the wall.
+    /// When the clients were last made anew, by the clock on the wall, and
+    /// whether because the device moved ([`Renewals::moved`]).
     #[cfg(not(target_family = "wasm"))]
-    renewed: std::sync::Mutex<Option<std::time::SystemTime>>,
+    renewed: std::sync::Mutex<Option<(std::time::SystemTime, bool)>>,
 }
 
 /// Changed for Dirac: how often the connections were renewed.
@@ -193,6 +228,37 @@ pub(crate) struct Renewals {
     /// Because the device slept or its network changed: the connections there
     /// were are gone, and with them the answers that were to come.
     moved: u64,
+}
+
+/// Changed for Dirac: one question at a time whether anything answers, for
+/// all requests that lost their connection meanwhile.
+#[cfg(any(test, target_family = "wasm"))]
+#[derive(Debug, Default)]
+struct Probe {
+    under_way: AtomicBool,
+    /// Counts the answers to requests.
+    answers: AtomicU64,
+}
+
+#[cfg(any(test, target_family = "wasm"))]
+impl Probe {
+    /// Begins to ask, unless that is under way. Gives what [`Self::stands`]
+    /// goes by.
+    fn begin(&self) -> Option<u64> {
+        let first = !self.under_way.swap(true, Ordering::SeqCst);
+        first.then(|| self.answers.load(Ordering::SeqCst))
+    }
+
+    /// Whether no request was answered since `begun`: what asking found says
+    /// nothing anymore otherwise.
+    fn stands(&self, begun: u64) -> bool {
+        self.answers.load(Ordering::SeqCst) == begun
+    }
+
+    /// To be called by who began it, and only then.
+    fn end(&self) {
+        self.under_way.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Changed for Dirac: what [`HttpClient::end_requests`] goes by for a request.
@@ -281,8 +347,8 @@ impl HttpClient {
             unreachable: SharedObservable::new(None),
             ending: Default::default(),
             limits: Default::default(),
-            #[cfg(target_family = "wasm")]
-            probing: Default::default(),
+            #[cfg(any(test, target_family = "wasm"))]
+            probe: Default::default(),
         }
     }
 
@@ -333,6 +399,45 @@ impl HttpClient {
         }
     }
 
+    /// Changed for Dirac: whether a request with a [`DispatchGuard`], sent
+    /// with `config`, first at `first_sent`, and failed `failures` times,
+    /// last with `error`, is to be prepared and sent again: as often as the
+    /// transport sends another one again, and after the same wait, which this
+    /// waits out. A browser's requests are sent once.
+    pub(crate) async fn wait_to_send_again(
+        &self,
+        error: &HttpError,
+        config: &RequestConfig,
+        failures: usize,
+        first_sent: ruma::time::Instant,
+    ) -> bool {
+        const ALL_RETRIES: Duration = Duration::from_secs(15 * 60);
+
+        if cfg!(target_family = "wasm")
+            || self.requests_end()
+            || config.retry_limit.is_some_and(|limit| failures >= limit)
+        {
+            return false;
+        }
+        let backoff = Duration::from_millis(500)
+            .saturating_mul(1 << (failures - 1).min(16))
+            .min(config.max_retry_time.unwrap_or(Duration::from_secs(60)));
+        let wait = match error.retry_kind() {
+            crate::error::RetryKind::Transient { retry_after } => retry_after.unwrap_or(backoff),
+            crate::error::RetryKind::NetworkFailure if config.retry_limit.is_some() => backoff,
+            _ => return false,
+        };
+        if first_sent.elapsed() + wait > ALL_RETRIES {
+            return false;
+        }
+        warn!("Error {error:?} received, will prepare it again in {wait:?}");
+        let waiting = AtomicBool::new(true);
+        tokio::select! {
+            () = matrix_sdk_common::sleep::sleep(wait) => true,
+            () = self.cut_off(&waiting) => false,
+        }
+    }
+
     /// Changed for Dirac: the refusals of requests sent with patience with
     /// refusals ([`RequestConfig::patient_with_refusals`], the sync's) since
     /// the last such request the homeserver answered; `None` once one is.
@@ -353,6 +458,7 @@ impl HttpClient {
 
     /// Changed for Dirac: notes that a request failed with `error` before
     /// any answer came ([`Self::unreachable_since`]).
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn note_not_sent(&self, error: &HttpError) {
         if error.is_lost_connection() && self.unreachable.get().is_none() {
             self.unreachable.set(Some(ruma::time::Instant::now()));
@@ -433,16 +539,18 @@ impl HttpClient {
 
     /// Changed for Dirac: [`Self::renew_if_silent`] whatever was heard: a
     /// request got no answer, or, when `moved`, the device slept or changed
-    /// networks. Once for all that notice it within [`RENEWAL_INTERVAL`]. Does
-    /// nothing in a browser, whose connections are not the page's.
+    /// networks. Once for all that notice it within [`RENEWAL_INTERVAL`], and
+    /// once more if the device moved after a mere silence: the connections
+    /// made for that are gone as well. Does nothing in a browser, whose
+    /// connections are not the page's.
     #[cfg_attr(target_family = "wasm", allow(unused_variables))]
     pub fn renew_connections(&self, moved: bool) {
         #[cfg(not(target_family = "wasm"))]
         {
             let mut heard = self.connections.heard.lock().unwrap();
-            let recent = self.connections.renewed.lock().unwrap().is_some_and(|at| {
+            let recent = self.connections.renewed.lock().unwrap().is_some_and(|(at, for_move)| {
                 // A clock set back says nothing about how long it was.
-                at.elapsed().is_ok_and(|since| since < RENEWAL_INTERVAL)
+                (for_move || !moved) && at.elapsed().is_ok_and(|since| since < RENEWAL_INTERVAL)
             });
             if !recent {
                 self.renew(&mut heard, moved);
@@ -458,7 +566,7 @@ impl HttpClient {
         *self.connections.clients.write().unwrap() = clients;
         let now = std::time::SystemTime::now();
         *heard = now;
-        *self.connections.renewed.lock().unwrap() = Some(now);
+        *self.connections.renewed.lock().unwrap() = Some((now, moved));
         self.connections.renewals.send_modify(|renewals| {
             renewals.all += 1;
             renewals.moved += u64::from(moved);
@@ -474,8 +582,8 @@ impl HttpClient {
     /// Changed for Dirac: a request was answered.
     fn note_heard(&self) {
         self.unreachable.set_if_not_eq(None);
-        #[cfg(target_family = "wasm")]
-        self.probing.store(false, Ordering::SeqCst);
+        #[cfg(any(test, target_family = "wasm"))]
+        self.probe.answers.fetch_add(1, Ordering::SeqCst);
         #[cfg(not(target_family = "wasm"))]
         {
             *self.connections.heard.lock().unwrap() = std::time::SystemTime::now();
@@ -1120,9 +1228,49 @@ mod tests {
         assert!(!renewals.has_changed().unwrap());
 
         let ago = std::time::SystemTime::now() - super::RENEWAL_INTERVAL;
-        *client.connections.renewed.lock().unwrap() = Some(ago);
+        *client.connections.renewed.lock().unwrap() = Some((ago, false));
         client.renew_connections(false);
         assert_eq!(made.load(Ordering::SeqCst), 2);
+
+        // The device moved right after: these are gone as well, and what is
+        // costly to send twice is told.
+        renewals.mark_unchanged();
+        let moved = renewals.borrow().moved;
+        client.renew_connections(true);
+        assert_eq!(made.load(Ordering::SeqCst), 3);
+        assert_eq!(renewals.borrow().moved, moved + 1);
+        // Which is noticed once as well.
+        client.renew_connections(true);
+        client.renew_connections(false);
+        assert_eq!(made.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn what_was_decided_holds_for_seconds() {
+        use ruma::time::SystemTime;
+
+        use super::{DECISION_HOLDS, Decided};
+        assert!(Decided::now().holds());
+        assert!(!Decided(SystemTime::now() - DECISION_HOLDS).holds());
+        // A clock set back says nothing about how long it was.
+        assert!(!Decided(SystemTime::now() + Duration::from_secs(60)).holds());
+    }
+
+    #[test]
+    fn whether_anything_answers_is_asked_once_and_an_answer_meanwhile_settles_it() {
+        let client = renewable();
+        let begun = client.probe.begin().unwrap();
+        // Others that lose their connection meanwhile do not ask, and leave
+        // the one under way alone.
+        assert_eq!(client.clone().probe.begin(), None);
+        assert_eq!(client.probe.begin(), None);
+        assert!(client.probe.stands(begun));
+        client.note_heard();
+        assert!(!client.probe.stands(begun));
+        assert_eq!(client.probe.begin(), None);
+        client.probe.end();
+        let begun = client.probe.begin().unwrap();
+        assert!(client.probe.stands(begun));
     }
 
     #[test]

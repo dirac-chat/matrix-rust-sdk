@@ -19,11 +19,13 @@
 
 #[cfg(feature = "experimental-encrypted-state-events")]
 use std::borrow::Borrow;
-use std::{future::IntoFuture, time::Duration};
+use std::{fmt::Debug, future::IntoFuture, sync::Arc, time::Duration};
 
 use eyeball::SharedObservable;
+#[cfg(feature = "e2e-encryption")]
+use futures_util::FutureExt as _;
 use matrix_sdk_base::{deserialized_responses::EncryptionInfo, store::LocalMediaStatus};
-use matrix_sdk_common::boxed_into_future;
+use matrix_sdk_common::{SendOutsideWasm, SyncOutsideWasm, boxed_into_future};
 use mime::Mime;
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::MessageLikeEventType;
@@ -35,20 +37,31 @@ use ruma::events::{MessageLikeUnsigned, SyncMessageLikeEvent};
 use ruma::events::{StateEventContent, StateEventType};
 use ruma::{
     OwnedTransactionId, TransactionId,
-    api::client::{
-        delayed_events::send_delayed_event, message::send_message_event, state::send_state_event,
+    api::{
+        OutgoingRequest,
+        client::{
+            delayed_events::send_delayed_event, message::send_message_event,
+            state::send_state_event,
+        },
+        error::FromHttpResponseError,
+        path_builder::PathBuilder,
     },
     assign,
     events::{AnyMessageLikeEventContent, AnyStateEventContent, MessageLikeEventContent},
     serde::Raw,
+    time::Instant,
 };
 use tracing::{Instrument, Span, info, trace};
 
 use super::Room;
+#[cfg(feature = "e2e-encryption")]
+use crate::http_client::{Decided, DispatchTicket};
 use crate::{
-    Result, TransmissionProgress,
+    HttpError, HttpResult, Result, TransmissionProgress,
     attachment::AttachmentConfig,
+    client::futures::SendRequest,
     config::RequestConfig,
+    http_client::{DispatchGuard, SupportedAuthScheme, SupportedPathBuilder},
     utils::{IntoRawMessageLikeEventContent, IntoRawStateEventContent},
 };
 
@@ -286,26 +299,26 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
-            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain } =
-                prepare_message_like_event(room, event_type, content, transaction_id, local_media)
-                    .await?;
-            let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
-
-            let request = send_message_event::v3::Request::new_raw(
-                room.room_id().to_owned(),
-                txn_id,
-                event_type.into(),
+            let (response, encryption_info) = prepare_and_send(
+                room,
+                event_type,
                 content,
-            );
-            #[cfg(feature = "unstable-msc4354")]
-            let request = assign!(request, { sticky_duration_ms: sticky_duration });
-
-            let response = room
-                .client
-                .send(request)
-                .with_request_config(request_config)
-                .with_dispatch_guard(guard)
-                .await?;
+                transaction_id,
+                request_config,
+                local_media,
+                |txn_id, event_type, content| {
+                    let request = send_message_event::v3::Request::new_raw(
+                        room.room_id().to_owned(),
+                        txn_id,
+                        event_type.into(),
+                        content,
+                    );
+                    #[cfg(feature = "unstable-msc4354")]
+                    let request = assign!(request, { sticky_duration_ms: sticky_duration });
+                    Ok(request)
+                },
+            )
+            .await?;
 
             Span::current().record("event_id", tracing::field::debug(&response.event_id));
             info!("Sent event in room");
@@ -363,28 +376,28 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
         } = self;
 
         let fut = async move {
-            let PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info: _, plain } =
-                prepare_message_like_event(room, event_type, content, transaction_id, local_media)
-                    .await?;
-            let (request_config, guard) = plain_dispatch(room, plain, request_config)?;
-
-            let request = send_delayed_event::msc4140::Request::new_raw(
-                event_type.into(),
-                room.room_id().to_owned(),
-                txn_id,
-                delay,
-                None,
-                content.cast(),
-            )?;
-            #[cfg(feature = "unstable-msc4354")]
-            let request = assign!(request, { sticky_duration_ms: sticky_duration });
-
-            let response = room
-                .client
-                .send(request)
-                .with_request_config(request_config)
-                .with_dispatch_guard(guard)
-                .await?;
+            let (response, _) = prepare_and_send(
+                room,
+                event_type,
+                content,
+                transaction_id,
+                request_config,
+                local_media,
+                |txn_id, event_type, content| {
+                    let request = send_delayed_event::msc4140::Request::new_raw(
+                        event_type.into(),
+                        room.room_id().to_owned(),
+                        txn_id,
+                        delay,
+                        None,
+                        content.cast(),
+                    )?;
+                    #[cfg(feature = "unstable-msc4354")]
+                    let request = assign!(request, { sticky_duration_ms: sticky_duration });
+                    Ok(request)
+                },
+            )
+            .await?;
 
             info!(delay_id = response.delay_id, "Scheduled delayed event in room");
 
@@ -397,53 +410,106 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
 
 /// A message-like event that is ready to be handed to the homeserver.
 struct PreparedMessageLikeEvent<'a> {
-    txn_id: OwnedTransactionId,
     /// The type to send, `m.room.encrypted` if the content was encrypted.
     event_type: &'a str,
     content: Raw<AnyMessageLikeEventContent>,
     /// The encryption info, if the content was encrypted.
     encryption_info: Option<EncryptionInfo>,
     /// Changed for Dirac: whether it goes in plaintext because the room is
-    /// not encrypted (see [`plain_dispatch`]).
+    /// not encrypted.
     plain: bool,
+    /// Changed for Dirac: checked by the transport right before the event
+    /// goes: whether it may still go in plaintext, or whether what it was
+    /// encrypted by still holds. None for what goes as it was given.
+    guard: Option<DispatchGuard>,
 }
 
-/// Changed for Dirac: right before a message-like event goes in plaintext to
-/// a room that is not encrypted, checks once more that nothing forbids it
-/// now (see [`Room::check_plain_dispatch`]), and sends it once: never again
-/// after a transient error or a token refresh, since the room may turn
-/// encryption on meanwhile; the caller decides again before it tries again.
-fn plain_dispatch(
+/// Changed for Dirac: how often an event is prepared because it could not go
+/// as prepared before.
+const PREPARED_AT_MOST: usize = 5;
+
+/// Changed for Dirac: prepares a message-like event and sends the request
+/// `request` makes of it. What goes was decided, and encrypted with a key that
+/// is valid, at the moment it is handed to the transport: an event that had to
+/// wait on the way there (for the rate limit, while the device slept), and one
+/// that is to be sent again (after a failure, a token refresh, over new
+/// connections), is prepared anew, from the same content and under the same
+/// transaction ID. In plaintext it is not sent again after a failure: whoever
+/// sends it decides that.
+async fn prepare_and_send<'a, R, T>(
     room: &Room,
-    plain: bool,
+    event_type: &'a str,
+    content: Raw<AnyMessageLikeEventContent>,
+    transaction_id: Option<OwnedTransactionId>,
     request_config: Option<RequestConfig>,
-) -> Result<(Option<RequestConfig>, Option<crate::http_client::DispatchGuard>)> {
-    if !plain {
-        return Ok((request_config, None));
+    local_media: LocalMediaStatus,
+    request: impl Fn(OwnedTransactionId, &str, Raw<AnyMessageLikeEventContent>) -> Result<R>,
+) -> Result<(T, Option<EncryptionInfo>)>
+where
+    R: OutgoingRequest + Clone + Debug,
+    R::Authentication: SupportedAuthScheme,
+    R::PathBuilder: SupportedPathBuilder,
+    for<'b> <R::PathBuilder as PathBuilder>::Input<'b>: SendOutsideWasm + SyncOutsideWasm,
+    HttpError: From<FromHttpResponseError<R::EndpointError>>,
+    SendRequest<R>: IntoFuture<Output = HttpResult<T>>,
+{
+    let txn_id = transaction_id.unwrap_or_else(TransactionId::new);
+    Span::current().record("transaction_id", tracing::field::debug(&txn_id));
+    let config = request_config.unwrap_or_else(|| room.client.request_config());
+
+    let first_sent = Instant::now();
+    let (mut held, mut failures, mut refreshed) = (0, 0, false);
+    loop {
+        let PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard } =
+            prepare_message_like_event(room, event_type, content.clone(), local_media).await?;
+        let config = if plain {
+            room.check_plain_dispatch()?;
+            config.no_replay()
+        } else {
+            config
+        };
+        let guarded = guard.is_some();
+        let sent = room
+            .client
+            .send(request(txn_id.clone(), event_type, content)?)
+            .with_request_config(config)
+            .with_dispatch_guard(guard)
+            .await;
+        let error = match sent {
+            Ok(response) => return Ok((response, encryption_info)),
+            Err(error) => error,
+        };
+        let again = match &error {
+            HttpError::DispatchRefused => {
+                held += 1;
+                held < PREPARED_AT_MOST
+            }
+            HttpError::RefreshedNotReplayed => !std::mem::replace(&mut refreshed, true),
+            // The transport sends any other again itself.
+            _ if plain || !guarded => false,
+            _ => {
+                failures += 1;
+                let http_client = room.client.http_client();
+                http_client.wait_to_send_again(&error, &config, failures, first_sent).await
+            }
+        };
+        if !again {
+            return Err(error.into());
+        }
+        trace!(%error, "Preparing the event again");
     }
-    room.check_plain_dispatch()?;
-    Ok((
-        Some(request_config.unwrap_or_else(|| room.client.request_config()).no_replay()),
-        // Checked once more by the transport, right before the body goes.
-        Some(room.plain_dispatch_guard()),
-    ))
 }
 
 /// The steps shared by every way of sending a message-like event: check that
-/// the room is joined, pick a transaction ID, and encrypt the content if the
-/// room is encrypted.
+/// the room is joined, and encrypt the content if the room is encrypted.
 #[cfg_attr(not(feature = "e2e-encryption"), allow(unused_mut, clippy::unused_async))]
 async fn prepare_message_like_event<'a>(
     room: &Room,
     mut event_type: &'a str,
     mut content: Raw<AnyMessageLikeEventContent>,
-    transaction_id: Option<OwnedTransactionId>,
     local_media: LocalMediaStatus,
 ) -> Result<PreparedMessageLikeEvent<'a>> {
     room.ensure_room_joined()?;
-
-    let txn_id = transaction_id.unwrap_or_else(TransactionId::new);
-    Span::current().record("transaction_id", tracing::field::debug(&txn_id));
 
     #[cfg(not(feature = "e2e-encryption"))]
     trace!("Sending plaintext event to room because we don't have encryption support.");
@@ -457,6 +523,8 @@ async fn prepare_message_like_event<'a>(
     let plain = false;
     #[cfg(feature = "e2e-encryption")]
     let mut plain = false;
+    #[allow(unused_mut)]
+    let mut guard: Option<DispatchGuard> = None;
 
     // Changed for Dirac: decided for this event alone (see
     // `Room::encryption_state_for_sending`).
@@ -517,7 +585,7 @@ async fn prepare_message_like_event<'a>(
             // Changed for Dirac: one budget of member list requests for all
             // the checks of this attempt, see `MEMBER_LISTS_PER_ATTEMPT`.
             let lists = std::sync::atomic::AtomicU32::new(MEMBER_LISTS_PER_ATTEMPT);
-            let result = loop {
+            let (result, readiness) = loop {
                 attempts += 1;
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
@@ -549,7 +617,7 @@ async fn prepare_message_like_event<'a>(
                 if let Some(result) = encrypted
                     && readiness.still_holds_after_encrypting(room, olm).await
                 {
-                    break result;
+                    break (result, readiness);
                 }
                 if attempts >= 3 {
                     return Err(crate::Error::RoomKeyRecipientsUnsettled);
@@ -562,14 +630,19 @@ async fn prepare_message_like_event<'a>(
             content = result.content.cast();
             encryption_info = Some(result.encryption_info);
             event_type = "m.room.encrypted";
+            let (room, decided) = (room.clone(), Decided::now());
+            guard = Some(Arc::new(move || {
+                (decided.holds() && readiness.holds_now(&room)).then(DispatchTicket::uncounted)
+            }));
         }
     } else {
         Span::current().record("is_room_encrypted", false);
         trace!("Sending plaintext event because the room is NOT encrypted.");
         plain = true;
+        guard = Some(room.plain_dispatch_guard());
     }
 
-    Ok(PreparedMessageLikeEvent { txn_id, event_type, content, encryption_info, plain })
+    Ok(PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard })
 }
 
 /// Future returned by [`Room::send_attachment`].
@@ -1105,6 +1178,12 @@ pub(crate) struct RoomSnapshot {
 impl RoomSnapshot {
     async fn take(room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine, since: u64) -> Self {
         let _saves = room.client.base_client().state_store_lock().lock().await;
+        Self::now(room, olm, since)
+    }
+
+    /// The same as memory has it at the moment, perhaps in the middle of a
+    /// save.
+    fn now(room: &Room, olm: &matrix_sdk_base::crypto::OlmMachine, since: u64) -> Self {
         RoomSnapshot {
             state_epoch: room.state_epoch(),
             recipients_epoch: olm.recipients_epoch(),
@@ -1174,6 +1253,18 @@ impl Readiness {
         let current = olm.unrevoked_room_key(room.room_id()).await;
         current.as_deref() == Some(session_id)
             && RoomSnapshot::take(room, olm, self.since).await == self.snapshot
+    }
+
+    /// [`Readiness::still_holds_after_encrypting`] as memory tells it, for the
+    /// check right before the event is handed to the transport.
+    fn holds_now(&self, room: &Room) -> bool {
+        let Some(olm) = room.client.olm_machine().now_or_never() else { return false };
+        olm.as_ref().is_some_and(|olm| self.olm.same_machine(olm))
+            && self
+                .session_id
+                .as_deref()
+                .is_some_and(|session_id| self.olm.is_room_key_current(room.room_id(), session_id))
+            && RoomSnapshot::now(room, &self.olm, self.since) == self.snapshot
     }
 }
 

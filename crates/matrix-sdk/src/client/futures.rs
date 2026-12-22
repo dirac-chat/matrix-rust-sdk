@@ -64,9 +64,10 @@ impl<R> SendRequest<R> {
 
     /// Changed for Dirac: checks `guard` right before the request's body is
     /// handed to the transport, after every wait that precedes it (the
-    /// homeserver's versions, the upload limit, the client's concurrency
-    /// limit, a token refresh), and again before any retry: the request
-    /// fails with [`HttpError::DispatchRefused`] when it refuses.
+    /// homeserver's versions, the client's concurrency limit): the request
+    /// fails with [`HttpError::DispatchRefused`] when it refuses. It is sent
+    /// once: also when it waited for the homeserver's rate limit, or its
+    /// connection was renewed, it fails with that, to be prepared anew.
     pub(crate) fn with_dispatch_guard(mut self, guard: Option<DispatchGuard>) -> Self {
         self.guard = guard;
         self
@@ -227,16 +228,15 @@ where
                 && let RetryRequest::Yes = handle_unknown_token_error(e, &client).await?
                 && replay
             {
-                // Changed for Dirac: a request sent once is not sent again,
-                // see `RequestConfig::no_replay()`. One whose dispatch its
-                // caller decides (it has a dispatch guard) hears that it can
-                // be decided and sent anew; any other gets its error back.
+                // Changed for Dirac: one whose dispatch its caller decides (it
+                // has a dispatch guard) hears that it can be decided and sent
+                // anew. Any other request sent once is not sent again, see
+                // `RequestConfig::no_replay()`, and gets its error back.
+                if guard.is_some() {
+                    return Err(HttpError::RefreshedNotReplayed);
+                }
                 if config.is_some_and(|config| config.no_replay) {
-                    return if guard.is_some() {
-                        Err(HttpError::RefreshedNotReplayed)
-                    } else {
-                        res
-                    };
+                    return res;
                 }
                 return Box::pin(client.send_inner(request, config, send_progress, guard)).await;
             }

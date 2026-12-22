@@ -1767,10 +1767,15 @@ impl Room {
     /// Changed for Dirac: [`Room::check_plain_dispatch`] as a dispatch guard,
     /// checked by the transport right before plaintext is handed to it,
     /// after every wait that precedes that (see
-    /// [`crate::client::futures::SendRequest::with_dispatch_guard`]).
+    /// [`crate::client::futures::SendRequest::with_dispatch_guard`]). To be
+    /// made right after the decision: it admits nothing once that is old.
     pub(crate) fn plain_dispatch_guard(&self) -> crate::http_client::DispatchGuard {
         let room = self.clone();
+        let decided = crate::http_client::Decided::now();
         Arc::new(move || {
+            if !decided.holds() {
+                return None;
+            }
             room.ensure_room_joined().ok()?;
             let predecessors = room.known_predecessors();
             let seen = room.seen_encrypted_with(&predecessors);
@@ -4141,6 +4146,8 @@ impl Room {
         #[cfg(feature = "e2e-encryption")]
         let (media_source, thumbnail) = 'uploaded: {
             let mut thumbnail = thumbnail;
+            // Asked for before the decision, which would be old after it.
+            self.client.load_or_fetch_max_upload_size().await?;
             if !self.encryption_state_for_sending().await?.is_encrypted() {
                 let plain_config =
                     request_config.unwrap_or_else(|| self.client.request_config()).no_replay();
@@ -8093,6 +8100,46 @@ mod tests {
             "{uploaded:?}"
         );
         assert_eq!(requests_to(&server, "media/v3/upload").await, 0, "the plaintext file went up");
+    }
+
+    // Changed for Dirac: whether a file goes in plaintext is decided after the
+    // homeserver said how large it may be, not before that wait, and what was
+    // decided is not gone by for long.
+    #[async_test]
+    async fn test_an_upload_is_decided_after_its_waits_and_for_seconds_only() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"media.*/config"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "m.upload.size": 1_000_000 })),
+            )
+            .mount(server.server())
+            .await;
+        server.mock_upload().ok(ruma::mxc_uri!("mxc://b.c/plain")).mount().await;
+        server.mock_room_send().ok(ruma::event_id!("$file")).mount().await;
+        room.send_attachment(
+            "note.txt",
+            &mime::TEXT_PLAIN,
+            b"meet at the north gate".to_vec(),
+            AttachmentConfig::new(),
+        )
+        .await
+        .unwrap();
+        let requests = server.server().received_requests().await.unwrap();
+        let place = |part: &str| {
+            requests.iter().position(|request| request.url.path().contains(part)).expect(part)
+        };
+        assert!(place("/config") < place("state/m.room.encryption"));
+        assert!(place("state/m.room.encryption") < place("media/v3/upload"));
+
+        let guard = room.plain_dispatch_guard();
+        assert!(guard().is_some());
+        tokio::time::sleep(Duration::from_millis(5_100)).await;
+        assert!(guard().is_none(), "decided too long ago");
     }
 
     // Changed for Dirac: a room whose predecessor's tombstone names it, or

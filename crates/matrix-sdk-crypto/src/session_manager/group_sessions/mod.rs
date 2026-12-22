@@ -124,7 +124,6 @@ impl GroupSessionCache {
     ///
     /// - `room_id` - The id of the room for which we should get the outbound
     ///   group session.
-    #[cfg(test)]
     fn get(&self, room_id: &RoomId) -> Option<OutboundGroupSession> {
         self.sessions.read().get(room_id).cloned()
     }
@@ -163,6 +162,14 @@ impl GroupSessionManager {
     /// the cache or the store.
     pub(crate) async fn outbound_session(&self, room_id: &RoomId) -> Option<OutboundGroupSession> {
         self.sessions.get_or_load(room_id).await
+    }
+
+    /// Changed for Dirac: whether `session_id` is the room's current outbound
+    /// group session, as the cache has it, and was not invalidated.
+    pub(crate) fn is_current(&self, room_id: &RoomId, session_id: &str) -> bool {
+        self.sessions
+            .get(room_id)
+            .is_some_and(|session| session.session_id() == session_id && !session.invalidated())
     }
 
     pub async fn invalidate_group_session(&self, room_id: &RoomId) -> StoreResult<bool> {

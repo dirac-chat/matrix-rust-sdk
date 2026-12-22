@@ -1673,3 +1673,42 @@ async fn test_oauth_refresh_sends_nothing_once_the_gate_is_closed() {
     assert_eq!(session_changes.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(client.session_tokens(), Some(mock_prev_session_tokens_with_refresh()));
 }
+
+/// Changed for Dirac: a message in plaintext whose access token had to be
+/// renewed goes once that is done, under the same transaction ID, and after
+/// asking again whether the room is still not encrypted.
+#[async_test]
+async fn test_a_plaintext_message_is_decided_again_after_the_token_refresh() {
+    let server = MatrixMockServer::new().await;
+    let (client, _) = refreshing_client(&server).await;
+    let room = server.sync_joined_room(&client, ruma::room_id!("!a:b.c")).await;
+    server.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .ok_with_access_token(TestAuthToken::AccessAlt1)
+        .expect(1)
+        .mount()
+        .await;
+    server.mock_room_send().error_unknown_token(true).mock_once().mount().await;
+    server
+        .mock_room_send()
+        .expect_access_token(TestAuthToken::AccessAlt1)
+        .ok(ruma::event_id!("$sent"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let content = serde_json::json!({ "msgtype": "m.text", "body": "hello" });
+    let sent = room.send_raw("m.room.message", content).await.unwrap();
+    assert_eq!(sent.response.event_id, "$sent");
+
+    let requests = server.server().received_requests().await.unwrap();
+    let paths = |part: &str| -> Vec<_> {
+        let paths = requests.iter().map(|request| request.url.path().to_owned());
+        paths.filter(|path| path.contains(part)).collect()
+    };
+    let sends = paths("/send/");
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0], sends[1]);
+    assert_eq!(paths("/state/m.room.encryption").len(), 2);
+}
