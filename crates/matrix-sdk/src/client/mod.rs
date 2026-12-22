@@ -379,6 +379,11 @@ pub(crate) struct ClientLocks {
     pub(crate) members_request_waits:
         StdMutex<BTreeMap<OwnedRoomId, crate::room::MembersRequestWait>>,
 
+    /// Changed for Dirac: until when the homeserver asked to wait when it
+    /// refused to say whether a room is encrypted, see
+    /// `Room::encryption_question_wait`.
+    pub(crate) encryption_questions_refused: StdMutex<BTreeMap<OwnedRoomId, Instant>>,
+
     /// Handler to ensure that only one encryption state request is running at a
     /// time, given a room.
     pub(crate) encryption_state_deduplicated_handler: DeduplicatingHandler<OwnedRoomId>,

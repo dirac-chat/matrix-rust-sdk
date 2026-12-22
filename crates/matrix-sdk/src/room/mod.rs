@@ -1662,6 +1662,7 @@ impl Room {
                 }
                 Err(error) => {
                     warn!(room_id = %self.room_id(), %error, "could not ask whether the room is encrypted");
+                    self.note_encryption_question(error.asked_to_wait());
                     return Err(Error::EncryptionHeld(crate::EncryptionHold::Checking));
                 }
             }
@@ -1976,6 +1977,32 @@ impl Room {
         }
     }
 
+    /// Changed for Dirac: the homeserver was asked whether the room is
+    /// encrypted, and refused, asking to wait for `asked`, if it did.
+    fn note_encryption_question(&self, asked: Option<Duration>) {
+        let mut refused = self.client.locks().encryption_questions_refused.lock().unwrap();
+        match asked {
+            Some(asked) => {
+                refused.insert(self.room_id().to_owned(), Instant::now() + asked);
+            }
+            None => {
+                refused.remove(self.room_id());
+            }
+        }
+    }
+
+    /// Changed for Dirac: what is left of the wait the homeserver asked for
+    /// when it was last asked whether this room is encrypted, and refused.
+    /// What is held for that ([`EncryptionHold::Checking`]) needs no other try
+    /// before.
+    ///
+    /// [`EncryptionHold::Checking`]: crate::EncryptionHold::Checking
+    pub fn encryption_question_wait(&self) -> Option<Duration> {
+        let refused = self.client.locks().encryption_questions_refused.lock().unwrap();
+        let left = refused.get(self.room_id())?.saturating_duration_since(Instant::now());
+        Some(left).filter(|left| !left.is_zero())
+    }
+
     /// Changed for Dirac: asks the homeserver for the room's
     /// `m.room.encryption` event with the empty state key, now: never from a
     /// cache, never one question for two decisions, sent once. Says whether
@@ -1995,8 +2022,11 @@ impl Room {
             "".to_owned(),
         );
         let asked_at = matrix_sdk_base::RoomInfo::encryption_moment();
-        let config =
-            RequestConfig::new().disable_retry().uncached().timeout(Duration::from_secs(30));
+        let config = RequestConfig::new()
+            .disable_retry()
+            .uncached()
+            .timeout(Duration::from_secs(30))
+            .longest_wait(DEADLINE);
         let decided = self.client.http_client().deciding();
         let send = self.client.send(request).with_request_config(config);
         let answer = match timeout(send.into_future(), DEADLINE).await {
@@ -2033,6 +2063,7 @@ impl Room {
             }
             Err(err) => return Err(err.into()),
         };
+        self.note_encryption_question(None);
         let found = content.is_some();
         if found {
             // Required at once, before anything else can read the room.
@@ -7960,6 +7991,41 @@ mod tests {
         // Settled: the next send asks once and goes.
         room.encryption_state_for_sending().await.unwrap();
         assert_eq!(encryption_reads(&server).await, 3);
+    }
+
+    // Changed for Dirac: a homeserver that refuses to say whether the room is
+    // encrypted, and says for how long, is not asked before: the send queue
+    // keeps the wait.
+    #[async_test]
+    async fn test_the_wait_asked_for_a_question_about_encryption_is_kept() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state/m\.room\.encryption"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 90_000,
+            })))
+            .up_to_n_times(1)
+            .mount(server.server())
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        client.send_queue().set_enabled(true).await;
+        let queue = room.send_queue();
+        let content = ruma::events::room::message::RoomMessageEventContent::text_plain("hi");
+        queue.send(content.into()).await.unwrap();
+        for _ in 0..1_000 {
+            if !queue.is_enabled() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let asked = queue.asked_to_wait();
+        assert!(asked > Duration::from_secs(80), "the queue knows of the wait: {asked:?}");
+        assert!(room.encryption_question_wait().unwrap() > Duration::from_secs(80));
+        assert_eq!(encryption_reads(&server).await, 1);
+        room.encryption_state_for_sending().await.unwrap();
+        assert_eq!(room.encryption_question_wait(), None, "answered");
     }
 
     // Changed for Dirac: each thing sent is decided with its own question;

@@ -190,10 +190,9 @@ use tracing::{debug, error, info, instrument, trace, warn};
 #[cfg(feature = "unstable-msc4354")]
 use crate::utils::sticky_duration_ms;
 use crate::{
-    Client, HttpError, Media, Room, SessionChange, TransmissionProgress,
+    Client, Media, Room, SessionChange, TransmissionProgress,
     client::WeakClient,
     config::RequestConfig,
-    error::RetryKind,
     room::{WeakRoom, edit::EditedContent},
 };
 
@@ -1467,8 +1466,13 @@ impl RoomSendQueue {
                     };
 
                     if is_recoverable {
-                        *queue.asked_until.lock() =
-                            asked_by(&err).map(|asked| Instant::now() + asked);
+                        let asked = match err {
+                            crate::Error::EncryptionHeld(crate::EncryptionHold::Checking) => {
+                                room.encryption_question_wait()
+                            }
+                            _ => err.asked_to_wait(),
+                        };
+                        *queue.asked_until.lock() = asked.map(|asked| Instant::now() + asked);
                         // Changed for Dirac: a reaction, a deletion or a vote
                         // lets the messages behind it go first from now on. A
                         // homeserver that failed at it, rather than one that
@@ -2070,21 +2074,6 @@ fn acts_on(kind: &QueuedRequestKind) -> Option<OwnedEventId> {
             .map(|relation| relation.event_id)
         }
         QueuedRequestKind::MediaUpload { .. } => None,
-    }
-}
-
-/// Added for Dirac: how long the homeserver asked to wait when it refused a
-/// request with `error`, if it said.
-fn asked_by(error: &crate::Error) -> Option<Duration> {
-    let crate::Error::Http(error) = error else { return None };
-    let mut error = &**error;
-    // Of a request this one needed first.
-    while let HttpError::Cached(first) = error {
-        error = first;
-    }
-    match error.retry_kind() {
-        RetryKind::Transient { retry_after } => retry_after,
-        _ => None,
     }
 }
 
