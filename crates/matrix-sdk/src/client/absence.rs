@@ -24,10 +24,17 @@ const NEWS_WAIT: Duration = Duration::from_secs(3);
 
 /// Since when the sync has not told of the rooms (see [`RoomInfo`]'s
 /// `encryption_moment`), if it has not of all, and of which it has.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Absence {
     since: Option<u64>,
     told: HashSet<OwnedRoomId>,
+    news_wait: Duration,
+}
+
+impl Default for Absence {
+    fn default() -> Self {
+        Self { since: None, told: HashSet::new(), news_wait: NEWS_WAIT }
+    }
 }
 
 impl Absence {
@@ -89,10 +96,16 @@ impl Client {
     /// since, a message there waits a moment for it, and then asks for the
     /// room's member list, before a room key is made or used.
     pub fn was_away(&self) {
-        self.inner.absence.send_replace(Absence {
-            since: Some(RoomInfo::encryption_moment()),
-            told: HashSet::new(),
+        self.inner.absence.send_modify(|absence| {
+            absence.since = Some(RoomInfo::encryption_moment());
+            absence.told.clear();
         });
+    }
+
+    /// How long to wait for the sync to tell of a room after an absence.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_news_wait_for_testing(&self, news_wait: Duration) {
+        self.inner.absence.send_modify(|absence| absence.news_wait = news_wait);
     }
 
     /// The answer to a sliding sync request has been handled.
@@ -102,7 +115,8 @@ impl Client {
                 return false;
             }
             if asked.all_rooms(&told.counts) {
-                *absence = Absence::default();
+                absence.since = None;
+                absence.told.clear();
             } else {
                 absence.told.extend(asked.subscribed.into_iter().chain(told.rooms));
             }
@@ -112,20 +126,28 @@ impl Client {
 }
 
 impl Room {
-    /// Since when the complete member list stored may lack who left, if so.
+    /// Since when the members stored may lack who left, if so.
     fn untold_since(&self, absence: &Absence) -> Option<u64> {
-        absence
-            .of(self.room_id())
-            .filter(|since| self.are_members_synced() && !self.members_list_asked_since(*since))
+        absence.of(self.room_id()).filter(|since| !self.members_list_asked_since(*since))
+    }
+
+    /// Added for Dirac: whether the members stored lack nobody's leave that
+    /// this client could know of: they can be gone by for something that began
+    /// at `since` (`Room::members_usable_since()`), and the sync told of the
+    /// room, or the list was asked for, since the last absence.
+    pub fn members_known_since(&self, since: u64) -> bool {
+        self.members_usable_since(since)
+            && self.untold_since(&self.client.inner.absence.borrow()).is_none()
     }
 
     /// Added for Dirac: waits a moment, after an absence of this client
     /// ([`Client::was_away`]), for the sync to tell of the room. False where
-    /// it did not and the complete member list stored cannot be gone by.
+    /// it did not and the members stored cannot be gone by.
     pub async fn told_after_absence(&self) -> bool {
         let mut absence = self.client.inner.absence.subscribe();
+        let news_wait = absence.borrow().news_wait;
         let told = absence.wait_for(|absence| self.untold_since(absence).is_none());
-        timeout(told, NEWS_WAIT).await.is_ok()
+        timeout(told, news_wait).await.is_ok()
     }
 
     /// Added for Dirac: waits until the member list stored can be gone by
@@ -133,7 +155,7 @@ impl Room {
     /// of the room since, or else the list was asked for since. Does nothing
     /// where the list is not complete: it is asked for anyway.
     pub(crate) async fn catch_up_after_absence(&self) -> crate::Result<()> {
-        if self.told_after_absence().await {
+        if !self.are_members_synced() || self.told_after_absence().await {
             return Ok(());
         }
         tracing::info!(room_id = ?self.room_id(), "The sync does not answer, asking for the members");

@@ -1463,9 +1463,11 @@ async fn test_old_member_events_of_a_widened_timeline_do_not_decide_the_key() {
 }
 
 /// Changed for Dirac: Bob leaves after the member list a send goes by came,
-/// and before the key is shared. `shown` is what the sync brings of it.
+/// and before the key is shared. `shown` is what the sync brings of it, `lists`
+/// how many member lists the send asks for.
 async fn leaves_during_the_key_query(
     shown: impl Fn(&RoomId) -> ruma::api::client::sync::sync_events::msc4186::Response,
+    lists: usize,
 ) {
     let server = MatrixMockServer::new().await;
     let room_id = room_id!("!hall:localhost");
@@ -1536,8 +1538,11 @@ async fn leaves_during_the_key_query(
                 let (alice, shown, runtime) = (alice.clone(), shown.clone(), runtime.clone());
                 std::thread::spawn(move || {
                     runtime.block_on(async {
+                        // Asked for after the list came.
+                        let sent_at = Some(alice.own_membership_ticket());
+                        let states = Default::default();
                         alice
-                            .process_sliding_sync_test_helper(&shown, &Default::default())
+                            .process_sliding_sync_sent_at_test_helper(&shown, &states, sent_at)
                             .await
                             .unwrap();
                     });
@@ -1554,7 +1559,7 @@ async fn leaves_during_the_key_query(
     assert!(*left.lock().unwrap(), "the devices were asked for");
     assert!(shared_with(&shares, &carl_id), "Carl gets the key: {:?}", shares.lock().unwrap());
     assert!(!shared_with(&shares, bob_id), "Bob gets no key: {:?}", shares.lock().unwrap());
-    assert_eq!(member_requests(&server).await - asked_before, 2, "a list from after he left");
+    assert_eq!(member_requests(&server).await - asked_before, lists);
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
@@ -1564,31 +1569,32 @@ async fn leaves_during_the_key_query(
 /// Bob got the key.
 #[async_test]
 async fn test_a_member_who_leaves_in_a_gap_during_a_send_gets_no_key() {
-    leaves_during_the_key_query(|room_id| shown_only_in_the_timeline(room_id, &[], true)).await;
+    leaves_during_the_key_query(|room_id| shown_only_in_the_timeline(room_id, &[], true), 2).await;
 }
 
 /// Changed for Dirac: the same for a leave that comes in the timeline without
-/// the room's state, as some homeservers send it.
+/// the room's state, as some homeservers send it. It says who left: that needs
+/// no other list.
 #[async_test]
 async fn test_a_member_whose_leave_is_only_shown_during_a_send_gets_no_key() {
-    leaves_during_the_key_query(|room_id| {
+    let shown = |room_id: &RoomId| {
         let left = membership(room_id, user_id!("@bob:localhost"), "$bob-left", "leave");
         shown_only_in_the_timeline(room_id, &[left], false)
-    })
-    .await;
+    };
+    leaves_during_the_key_query(shown, 1).await;
 }
 
 /// Changed for Dirac: the same for a member count that falls while no leave
 /// says why: whoever left, the list from before still has them.
 #[async_test]
 async fn test_a_member_whose_leave_only_the_count_tells_during_a_send_gets_no_key() {
-    leaves_during_the_key_query(|room_id| {
+    let shown = |room_id: &RoomId| {
         let mut fewer = members_counted(room_id, 2);
         // Counted at three before that.
         fewer.pos = "fewer".to_owned();
         fewer
-    })
-    .await;
+    };
+    leaves_during_the_key_query(shown, 2).await;
 }
 
 /// Changed for Dirac: while every member list is overtaken by a gap, nobody
@@ -2048,6 +2054,10 @@ async fn test_a_message_goes_after_the_long_wait_its_check_was_asked_for() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
+/// Longer than any test here runs, however busy the machine: a wait for the
+/// sync that ends by itself is not taken for one that it ended.
+const LONG: Duration = Duration::from_secs(600);
+
 /// Added for Dirac: Alice was away from a room whose key Bob and Carl have
 /// and whose member list is complete, and Carl was removed meanwhile.
 struct Away {
@@ -2060,6 +2070,8 @@ struct Away {
     sync: SlidingSync,
     /// How often the member list was asked for before.
     lists: usize,
+    /// What the member list says of Carl, and how long it takes.
+    members: Arc<Mutex<(&'static str, Duration)>>,
 }
 
 const HALL: &str = "!hall:localhost";
@@ -2072,14 +2084,14 @@ impl Away {
         let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
         let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
         let carl_id = carl.user_id().unwrap().to_owned();
-        let members = Arc::new(Mutex::new("join"));
+        let members = Arc::new(Mutex::new(("join", Duration::ZERO)));
         Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
             .respond_with({
                 let (members, carl_id) = (members.clone(), carl_id.clone());
                 move |_: &Request| {
-                    let carl = *members.lock().unwrap();
-                    ResponseTemplate::new(200).set_body_json(json!({ "chunk": [
+                    let (carl, takes) = *members.lock().unwrap();
+                    ResponseTemplate::new(200).set_delay(takes).set_body_json(json!({ "chunk": [
                         membership(room_id, alice_id, "$a", "join"),
                         membership(room_id, bob_id, "$b", "join"),
                         membership(room_id, &carl_id, &format!("$carl-{carl}"), carl),
@@ -2095,14 +2107,15 @@ impl Away {
         assert!(shared_with(&shares, &carl_id));
         assert!(room.are_members_synced());
         shares.lock().unwrap().clear();
-        *members.lock().unwrap() = "leave";
+        members.lock().unwrap().0 = "leave";
 
         let list = SlidingSyncList::builder("all")
             .sync_mode(SlidingSyncMode::new_selective().range(0..=19));
         let sync = alice.sliding_sync("rooms").unwrap().add_list(list).build().await.unwrap();
         let lists = member_requests(&server).await;
+        alice.set_news_wait_for_testing(LONG);
         alice.was_away();
-        Self { server, alice, room, carl_id, shares, messages, sync, lists }
+        Self { server, alice, room, carl_id, shares, messages, sync, lists, members }
     }
 
     /// What the sync says of Carl, who was removed.
@@ -2185,7 +2198,7 @@ async fn test_after_an_absence_without_news_the_key_is_used_on() {
     let away = Away::new().await;
     away.sync(Duration::ZERO, 20, json!({})).await;
     let took = away.send().await;
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < LONG, "{took:?}");
     assert_eq!(away.sent(), 1);
     assert!(away.shares.lock().unwrap().is_empty());
     assert_eq!(away.lists_asked().await, 0);
@@ -2198,7 +2211,7 @@ async fn test_after_an_absence_an_answer_without_the_room_does_not_count() {
     let away = Away::new().await;
     let sending = async {
         let took = away.send().await;
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < LONG, "{took:?}");
     };
     let syncing = async {
         away.sync(Duration::ZERO, 21, json!({})).await;
@@ -2216,6 +2229,7 @@ async fn test_after_an_absence_an_answer_without_the_room_does_not_count() {
 #[async_test]
 async fn test_after_an_absence_an_answer_from_before_does_not_count() {
     let away = Away::new().await;
+    away.alice.set_news_wait_for_testing(Duration::from_secs(3));
     let sending = async {
         tokio::time::sleep(Duration::from_millis(300)).await;
         away.alice.was_away();
@@ -2232,14 +2246,36 @@ async fn test_after_an_absence_an_answer_from_before_does_not_count() {
 #[async_test]
 async fn test_after_an_absence_without_a_sync_the_member_list_is_asked_for() {
     let away = Away::new().await;
+    away.alice.set_news_wait_for_testing(Duration::from_secs(3));
     let took = away.send().await;
     assert!(took >= Duration::from_secs(3), "{took:?}");
     away.check_new_key();
     assert_eq!(away.lists_asked().await, 1);
+    away.alice.set_news_wait_for_testing(LONG);
     let took = away.send().await;
-    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert!(took < LONG, "{took:?}");
     assert_eq!(away.sent(), 2);
     assert_eq!(away.lists_asked().await, 1);
+}
+
+/// Added for Dirac: a member list asked for before the absence and still on
+/// its way does not count either: another is asked for.
+#[async_test]
+async fn test_after_an_absence_a_list_asked_for_before_does_not_count() {
+    let away = Away::new().await;
+    away.alice.set_news_wait_for_testing(Duration::from_secs(3));
+    *away.members.lock().unwrap() = ("join", Duration::from_secs(1));
+    away.room.mark_members_missing();
+    let loading = async { away.room.sync_members().await.unwrap() };
+    let sending = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        *away.members.lock().unwrap() = ("leave", Duration::ZERO);
+        away.alice.was_away();
+        away.send().await;
+    };
+    tokio::join!(loading, sending);
+    away.check_new_key();
+    assert_eq!(away.lists_asked().await, 2);
 }
 
 /// Added for Dirac: a message in a room that is not encrypted waits for

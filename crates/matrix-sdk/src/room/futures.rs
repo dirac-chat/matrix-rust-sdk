@@ -1242,7 +1242,8 @@ pub(crate) async fn ensure_ready_locked(
 
     let kept = room.client.locks().room_key_stamps.lock().unwrap().get(room.room_id()).cloned();
     if let Some(kept) = kept {
-        if kept.holds(room, olm).await {
+        // Not one that went by a list from before an absence.
+        if kept.holds(room, olm).await && room.members_known_since(kept.since) {
             return Ok(Some(kept));
         }
         room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
@@ -1250,15 +1251,16 @@ pub(crate) async fn ensure_ready_locked(
 
     // A member list asked for before the check began, and not complete, is
     // no list to share a key by. The second load is for a first one that
-    // went with a request already on its way, or that was not taken in.
+    // went with a request already on its way, perhaps from before an absence,
+    // or that was not taken in.
     let since = room.members_moment();
     for _ in 0..2 {
-        if room.members_usable_since(since) {
+        if room.members_known_since(since) {
             break;
         }
         room.load_members_for_check(since, &budget.lists, budget.waits_until).await?;
     }
-    if !room.members_usable_since(since) {
+    if !room.members_known_since(since) {
         return Err(crate::Error::RoomKeyRecipientsUnsettled);
     }
 

@@ -311,12 +311,25 @@ impl Client {
         response: &http::Response,
         requested_required_states: &RequestedRequiredStates,
     ) -> Result<SyncResponse> {
+        self.process_sliding_sync_sent_at_test_helper(response, requested_required_states, None)
+            .await
+    }
+
+    /// Added for Dirac: the same for an answer to a request sent at `sent_at`.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn process_sliding_sync_sent_at_test_helper(
+        &self,
+        response: &http::Response,
+        requested_required_states: &RequestedRequiredStates,
+        sent_at: Option<MembershipTicket>,
+    ) -> Result<SyncResponse> {
         let response = self
             .base_client()
-            .process_sliding_sync(
+            .process_sliding_sync_sent_at(
                 response,
                 requested_required_states,
                 &self.base_client().state_store_lock().lock().await,
+                sent_at,
             )
             .await?;
 

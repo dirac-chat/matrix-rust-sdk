@@ -2280,7 +2280,7 @@ impl Room {
 
     /// Changed for Dirac: loads the member list for a check of the room
     /// before a room key goes out, which began at `since`, until there is one
-    /// it can go by (see `Room::members_usable_since()`), with no more
+    /// it can go by (see `Room::members_known_since()`), with no more
     /// requests than `lists` has left, which wait no longer than `until`; it
     /// never waits for the room's lists that came back behind (see
     /// `MembersRequestWait`).
@@ -2291,7 +2291,7 @@ impl Room {
         lists: &std::sync::atomic::AtomicU32,
         until: Instant,
     ) -> Result<()> {
-        if !self.are_events_visible() || self.members_usable_since(since) {
+        if !self.are_events_visible() || self.members_known_since(since) {
             return Ok(());
         }
         self.request_members_for(Some((since, lists)), until).await?;
