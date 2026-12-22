@@ -4292,7 +4292,7 @@ mod tests {
     #[async_test]
     async fn test_a_sync_hears_that_the_network_is_gone() {
         let client = logged_in_client(None).await;
-        let health = super::Health::new();
+        let health = super::Health::new(Default::default(), true);
         let mut leaving = super::Leaving::new(&client);
         client.leave_lost_network();
         assert_eq!(leaving.next(&health).await, super::Event::NetworkChanged);

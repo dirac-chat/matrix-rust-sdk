@@ -572,6 +572,10 @@ pub(crate) struct ClientInner {
     /// store.
     pub(crate) sync_beat: event_listener::Event,
 
+    /// Changed for Dirac: whether the homeserver refuses the sliding sync that
+    /// brings the rooms.
+    pub(crate) rooms_sync_refused: Arc<std::sync::atomic::AtomicBool>,
+
     /// A central cache for events.
     pub(crate) event_cache: OnceCell<EventCache>,
 
@@ -724,6 +728,7 @@ impl ClientInner {
             respect_login_well_known,
             well_known_lookup_disabled: StdRwLock::new(well_known_lookup_disabled),
             sync_beat: event_listener::Event::new(),
+            rooms_sync_refused: Arc::default(),
             event_cache: OnceCell::new(),
             send_queue_data: send_queue,
             latest_events: OnceCell::new(),

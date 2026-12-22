@@ -15,7 +15,7 @@
 
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use assert_matches::assert_matches;
@@ -617,32 +617,48 @@ async fn requests_until(
 
 // Changed for Dirac: an overloaded proxy in front of the homeserver answers
 // 429 with `M_UNKNOWN` for a while. The syncs go on asking rather than end,
-// which told the user the connection was lost after a second of it.
+// which told the user the connection was lost after a second of it. Only the
+// one that brings the rooms does so at its pace, and the other follows as soon
+// as that got through.
 #[async_test]
 async fn test_sync_service_stays_running_while_the_homeserver_refuses_for_a_while() {
+    #[derive(Default)]
+    struct Seen {
+        rooms_refused: usize,
+        other_refused: usize,
+        rooms_answered: Option<Instant>,
+        other_answered: Option<Instant>,
+        pos: usize,
+    }
+
     let server = MatrixMockServer::new().await;
     let client = server.client_builder().build().await;
 
-    let refused = Arc::new(Mutex::new(0));
-    let pos = Arc::new(Mutex::new(0));
-    let (counted, answered) = (refused.clone(), pos.clone());
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let on_request = seen.clone();
     Mock::given(SlidingSyncMatcher)
         .respond_with(move |request: &Request| {
-            let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
-            // More refusals than the three sends each connection's request
-            // has, between the two.
-            let mut refused = counted.lock().unwrap();
-            if *refused < 8 {
-                *refused += 1;
+            let body: serde_json::Value = request.body_json().unwrap();
+            let rooms = body["conn_id"] == "room-list";
+            let mut seen = on_request.lock().unwrap();
+            // Everything is refused until the room list was more often than
+            // the three times a request may fail otherwise.
+            if seen.rooms_refused < 4 {
+                if rooms {
+                    seen.rooms_refused += 1;
+                } else {
+                    seen.other_refused += 1;
+                }
                 return ResponseTemplate::new(429).set_body_json(json!({
                     "errcode": "M_UNKNOWN",
                     "error": "Server is unavailable",
                 }));
             }
-            let mut pos = answered.lock().unwrap();
-            *pos += 1;
+            let answered = if rooms { &mut seen.rooms_answered } else { &mut seen.other_answered };
+            answered.get_or_insert_with(Instant::now);
+            seen.pos += 1;
             ResponseTemplate::new(200)
-                .set_body_json(json!({ "txn_id": partial_request.txn_id, "pos": pos.to_string() }))
+                .set_body_json(json!({ "txn_id": body["txn_id"], "pos": seen.pos.to_string() }))
                 .set_delay(Duration::from_millis(50))
         })
         .mount(&server)
@@ -654,14 +670,30 @@ async fn test_sync_service_stays_running_while_the_homeserver_refuses_for_a_whil
     assert_next_matches!(states, State::Running);
 
     // Both connections get through once the refusals stop.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while *pos.lock().unwrap() < 4 {
+    let (rooms, other) = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            {
+                let seen = seen.lock().unwrap();
+                if let (Some(rooms), Some(other)) = (seen.rooms_answered, seen.other_answered) {
+                    break (rooms, other);
+                }
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("the syncs got through");
-    assert_eq!(*refused.lock().unwrap(), 8);
+    assert!(
+        other.saturating_duration_since(rooms) < Duration::from_secs(1),
+        "the other sync came {:?} after the room list",
+        other.saturating_duration_since(rooms)
+    );
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.rooms_refused, 4);
+        // Twice if it was refused before the room list was.
+        assert!((1..=2).contains(&seen.other_refused), "{} refused", seen.other_refused);
+    }
 
     // And the state never left `Running`.
     assert_pending!(states);

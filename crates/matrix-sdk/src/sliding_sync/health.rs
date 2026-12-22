@@ -8,7 +8,13 @@
 //! none is given up at that time, and so that whoever shows the connection's
 //! state can tell "nothing new" from "nothing comes".
 
-use std::{sync::Mutex as StdMutex, time::Duration};
+use std::{
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use ruma::time::Instant;
 
@@ -104,6 +110,11 @@ const LIMIT_ASKED_MAX: Duration = crate::http_client::gate::LONGEST_LIMITED;
 /// down tends to name a fixed time, an hour for example, that says nothing of
 /// when it is back: nothing would arrive for as long.
 const REFUSAL_ASKED_MAX: Duration = Duration::from_secs(60);
+
+/// How long a sync that brings no rooms waits after a refusal while the one
+/// that brings them is refused as well: that one asks for both, and its answer
+/// ends this wait ([`Health::woken`]).
+const STAND_BACK_WAIT: Duration = Duration::from_secs(30);
 
 /// See [`REFUSAL_WAIT_LONG`].
 const REFUSALS_LONG: u32 = 18;
@@ -432,11 +443,18 @@ impl Inner {
 
 /// Keeps a loop's [`SyncHealth`], and plans its requests by it.
 #[derive(Debug)]
-pub(super) struct Health(StdMutex<Inner>);
+pub(super) struct Health {
+    inner: StdMutex<Inner>,
+    /// Whether the sync that brings the rooms is being refused.
+    rooms_refused: Arc<AtomicBool>,
+    /// Whether that is this one.
+    brings_rooms: bool,
+}
 
 impl Health {
-    pub(super) fn new() -> Self {
-        Self(StdMutex::new(Inner {
+    /// `rooms_refused` is shared by the client's syncs.
+    pub(super) fn new(rooms_refused: Arc<AtomicBool>, brings_rooms: bool) -> Self {
+        let inner = StdMutex::new(Inner {
             health: SyncHealth::default(),
             unanswered: 0,
             failures: 0,
@@ -452,17 +470,27 @@ impl Health {
             longest_poll: None,
             cuts: 0,
             sent: None,
-        }))
+        });
+        Self { inner, rooms_refused, brings_rooms }
+    }
+
+    /// Notes whether the sync that brings the rooms is being refused, if it is
+    /// this one.
+    fn note_rooms(&self, refused: bool) {
+        if self.brings_rooms {
+            self.rooms_refused.store(refused, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn get(&self) -> SyncHealth {
-        self.0.lock().unwrap().health
+        self.inner.lock().unwrap().health
     }
 
     /// The loop ended: what it waited for is not awaited anymore. How the
     /// homeserver fared stays, for when it runs again.
     pub(super) fn stopped(&self) {
-        let mut inner = self.0.lock().unwrap();
+        self.note_rooms(false);
+        let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         inner.health.phase = SyncPhase::Stopped;
         inner.health.since = Some(now);
@@ -483,7 +511,7 @@ impl Health {
     /// `network`: what is known of it now; it may have changed while no loop
     /// ran.
     pub(super) fn started(&self, continuous: bool, network: Network) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         inner.continuous = continuous;
         let before = std::mem::replace(&mut inner.network, network);
         let same = before.changes == network.changes;
@@ -493,7 +521,7 @@ impl Health {
     /// The loop leaves its connection for `event`, and gives up the request
     /// under way, if any.
     pub(super) fn left(&self, event: Event, network: Network) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         // The new connections may be heard of before the change itself.
         let before = std::mem::replace(&mut inner.network, network);
         let same = before.changes == network.changes;
@@ -506,12 +534,12 @@ impl Health {
 
     /// How long the next request waits.
     pub(super) fn hold(&self) -> Hold {
-        self.0.lock().unwrap().hold
+        self.inner.lock().unwrap().hold
     }
 
     /// The request under way never reached the homeserver.
     pub(super) fn never_sent(&self) {
-        self.0.lock().unwrap().sent = None;
+        self.inner.lock().unwrap().sent = None;
     }
 
     /// Whether the request under way is to be waited for even though another
@@ -519,7 +547,7 @@ impl Health {
     /// on beside the next. `network_changed` when its connection is likely
     /// gone.
     pub(super) fn must_finish(&self, network_changed: bool) -> bool {
-        let inner = self.0.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         inner.continuous
             && !network_changed
             && inner
@@ -529,37 +557,37 @@ impl Health {
 
     /// Another sync's answer ended the wait before the next request.
     pub(super) fn woken(&self) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         inner.woken = true;
         inner.hold_after(Event::NewConnection);
     }
 
     /// Asks that the next request be answered at once.
     pub(super) fn prove(&self) {
-        self.0.lock().unwrap().prove = true;
+        self.inner.lock().unwrap().prove = true;
     }
 
     /// Whether the request under way asks for an answer at once.
     pub(super) fn proving(&self) -> bool {
-        self.0.lock().unwrap().sent.is_some_and(|sent| sent.poll.is_zero())
+        self.inner.lock().unwrap().sent.is_some_and(|sent| sent.poll.is_zero())
     }
 
     /// Whether the loop waits before it asks again.
     pub(super) fn holding(&self) -> bool {
-        let inner = self.0.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         inner.sent.is_none() && inner.health.phase == SyncPhase::Waiting && inner.health.failed > 0
     }
 
     /// Whether the request under way is a long poll. One without a position
     /// is none: its answer is long in the making.
     pub(super) fn long_polling(&self) -> bool {
-        self.0.lock().unwrap().sent.is_some_and(|sent| !sent.first && !sent.poll.is_zero())
+        self.inner.lock().unwrap().sent.is_some_and(|sent| !sent.first && !sent.poll.is_zero())
     }
 
     /// How long the next request may ask the homeserver to wait, when it
     /// would be `poll`.
     pub(super) fn poll(&self, poll: Duration) -> Duration {
-        let inner = self.0.lock().unwrap();
+        let inner = self.inner.lock().unwrap();
         // A request given up for another over and over (a change of what is
         // asked for) would never tell whether the homeserver answers.
         let silent = inner
@@ -581,14 +609,14 @@ impl Health {
     /// not for the homeserver.
     #[cfg(target_family = "wasm")]
     pub(super) fn queued(&self) {
-        self.0.lock().unwrap().health.due = None;
+        self.inner.lock().unwrap().health.due = None;
     }
 
     /// A request goes out that asks the homeserver to wait for up to `poll`,
     /// with a `margin` on top; without a position when `first`. Gives how
     /// long its answer is waited for.
     pub(super) fn sent(&self, poll: Duration, margin: Duration, first: bool) -> Duration {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         let most = if first {
             FIRST_ANSWER_MARGIN_MAX
         } else if inner.latency.is_zero() {
@@ -630,7 +658,8 @@ impl Health {
 
     /// The homeserver answered; the answer is handled now.
     pub(super) fn answered(&self) {
-        let mut inner = self.0.lock().unwrap();
+        self.note_rooms(false);
+        let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         if let Some(Sent { at, poll, first }) = inner.sent.take() {
             let took = now.saturating_duration_since(at);
@@ -666,7 +695,7 @@ impl Health {
     /// The answer is handled. Until the next request goes out there is
     /// nothing to wait for.
     pub(super) fn handled(&self) {
-        let mut inner = self.0.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         // Not when the loop went on meanwhile, or stopped: it gave the
         // handling up.
         if inner.health.phase == SyncPhase::Handling {
@@ -681,7 +710,8 @@ impl Health {
     /// `asked`. The loop goes on however often that happens. Gives how long
     /// to wait before the request is sent again.
     pub(super) fn refused(&self, status: u16, asked: Option<Duration>) -> Hold {
-        let mut inner = self.0.lock().unwrap();
+        self.note_rooms(true);
+        let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         inner.health.failed = inner.health.failed.saturating_add(1);
         inner.health.failure = Some(SyncFailure::Status(status));
@@ -695,7 +725,11 @@ impl Health {
         inner.refusals = inner.refusals.saturating_add(1);
         let longest =
             if inner.refusals < REFUSALS_LONG { REFUSAL_WAIT_MAX } else { REFUSAL_WAIT_LONG };
-        let wait = FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest);
+        let mut wait = FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest);
+        // Not where an answer to the other would no longer end the wait.
+        if !self.brings_rooms && !inner.woken && self.rooms_refused.load(Ordering::Relaxed) {
+            wait = STAND_BACK_WAIT;
+        }
         // What was waited for before this request is over.
         inner.hold = Hold::default().and(inner.kept(), now + wait);
         // Never sooner for having been asked to wait a moment, or not at all.
@@ -712,7 +746,8 @@ impl Health {
 
     /// The request ended with `failure`, one worth sending again if `again`.
     pub(super) fn failed(&self, failure: SyncFailure, again: bool) -> AfterFailure {
-        let mut inner = self.0.lock().unwrap();
+        self.note_rooms(false);
+        let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         inner.health.failed = inner.health.failed.saturating_add(1);
         inner.health.failure = Some(failure);
@@ -762,7 +797,7 @@ impl Health {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
     use ruma::time::Instant;
 
@@ -772,6 +807,11 @@ mod tests {
     };
 
     const POLL: Duration = Duration::from_secs(30);
+
+    /// The health of a client's only sync.
+    fn alone() -> Health {
+        Health::new(Arc::default(), true)
+    }
 
     /// How long `hold` still lasts, to a tenth of a second.
     fn left(hold: Hold) -> u64 {
@@ -803,7 +843,7 @@ mod tests {
 
     #[test]
     fn a_request_is_waited_for_its_poll_and_a_margin() {
-        let health = Health::new();
+        let health = alone();
         assert_eq!(health.poll(POLL), POLL);
         assert_eq!(health.sent(POLL, ANSWER_MARGIN, false), POLL + ANSWER_MARGIN);
         assert_eq!(health.get().phase, SyncPhase::Waiting);
@@ -814,7 +854,7 @@ mod tests {
 
     #[test]
     fn what_got_no_answer_is_overdue_until_one_comes() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         health.sent(POLL, ANSWER_MARGIN, false);
         assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 5_000);
@@ -847,7 +887,7 @@ mod tests {
 
     #[test]
     fn other_failures_are_tried_again_a_few_times() {
-        let health = Health::new();
+        let health = alone();
         let mut waits = Vec::new();
         loop {
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
@@ -863,7 +903,7 @@ mod tests {
 
     #[test]
     fn a_refused_request_is_sent_again_for_as_long_as_it_takes() {
-        let health = Health::new();
+        let health = alone();
         let mut waits = Vec::new();
         for _ in 0..20 {
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
@@ -897,7 +937,7 @@ mod tests {
 
     #[test]
     fn another_syncs_answer_ends_the_wait_once_until_an_answer() {
-        let health = Health::new();
+        let health = alone();
         let refused = || {
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
             kept(health.refused(503, None))
@@ -916,12 +956,51 @@ mod tests {
     }
 
     #[test]
+    fn one_sync_asks_for_both_while_both_are_refused() {
+        let rooms_refused = Arc::default();
+        let rooms = Health::new(Arc::clone(&rooms_refused), true);
+        let other = Health::new(rooms_refused, false);
+        for health in [&rooms, &other] {
+            health.started(true, Network::default());
+        }
+        let refused = |health: &Health| {
+            health.sent(Duration::ZERO, PROOF_MARGIN, false);
+            health.refused(503, None)
+        };
+        // Refused by itself, it asks at the usual pace.
+        assert_eq!(left(refused(&other)), 500);
+        // The one that brings the rooms does so whatever happens to the other.
+        assert_eq!([(); 5].map(|()| left(refused(&rooms))), [500, 1_000, 2_000, 4_000, 8_000]);
+        // The other waits for its answer, and asks now and then.
+        let hold = refused(&other);
+        assert_eq!((left(hold), kept(hold)), (30_000, Kept::No));
+        rooms.sent(Duration::ZERO, PROOF_MARGIN, false);
+        rooms.answered();
+        other.woken();
+        assert!(other.hold().left().is_none());
+        // Still refused, it asks at its own pace, also when the first is
+        // refused again: that one's answer would not end its wait anymore.
+        assert_eq!(left(refused(&other)), 2_000);
+        refused(&rooms);
+        assert_eq!(left(refused(&other)), 4_000);
+        other.sent(Duration::ZERO, PROOF_MARGIN, false);
+        other.answered();
+        assert_eq!(left(refused(&other)), 30_000);
+        // Nor does it wait for one that does not run, or fails otherwise.
+        rooms.stopped();
+        assert_eq!(left(refused(&other)), 1_000);
+        refused(&rooms);
+        rooms.failed(SyncFailure::Connection, true);
+        assert_eq!(left(refused(&other)), 2_000);
+    }
+
+    #[test]
     fn a_first_request_the_homeserver_answered_is_not_under_way_anymore() {
         let after = |fail: &dyn Fn(&Health) -> u64| {
-            let health = Health::new();
+            let health = alone();
             health.started(true, Network::default());
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
             fail(&health)
         };
         for status in [429, 503] {
@@ -945,10 +1024,10 @@ mod tests {
     #[test]
     fn a_first_request_cut_off_after_seconds_may_be_under_way() {
         let after = |ran: Duration, failure: SyncFailure| {
-            let health = Health::new();
+            let health = alone();
             health.started(true, Network::default());
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= ran;
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= ran;
             held(health.failed(failure, true))
         };
         let seconds = Duration::from_secs;
@@ -963,8 +1042,8 @@ mod tests {
 
     #[test]
     fn a_slow_homeserver_gets_more_time() {
-        let health = Health::new();
-        health.0.lock().unwrap().latency = Duration::from_secs(12);
+        let health = alone();
+        health.inner.lock().unwrap().latency = Duration::from_secs(12);
         assert_eq!(health.sent(POLL, ANSWER_MARGIN, false), POLL + Duration::from_secs(24));
         // Not for good, once it is fast again.
         for _ in 0..5 {
@@ -979,9 +1058,9 @@ mod tests {
 
     #[test]
     fn the_first_answer_says_nothing_about_the_next() {
-        let health = Health::new();
+        let health = alone();
         health.sent(Duration::ZERO, PROOF_MARGIN, true);
-        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(12);
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(12);
         health.answered();
         health.handled();
         assert_eq!(health.sent(POLL, ANSWER_MARGIN, false), POLL + ANSWER_MARGIN);
@@ -989,8 +1068,8 @@ mod tests {
 
     #[test]
     fn a_homeserver_known_to_be_fast_is_not_waited_for_ever_longer() {
-        let health = Health::new();
-        health.0.lock().unwrap().latency = Duration::from_millis(200);
+        let health = alone();
+        health.inner.lock().unwrap().latency = Duration::from_millis(200);
         let mut waits = Vec::new();
         for _ in 0..6 {
             waits.push(health.sent(Duration::ZERO, PROOF_MARGIN, false).as_secs());
@@ -1002,7 +1081,7 @@ mod tests {
 
     #[test]
     fn only_a_request_that_waits_with_a_position_is_a_long_poll() {
-        let health = Health::new();
+        let health = alone();
         assert!(!health.long_polling(), "nothing is under way");
         health.sent(POLL, ANSWER_MARGIN, true);
         assert!(!health.long_polling(), "the first answer takes its time");
@@ -1016,11 +1095,11 @@ mod tests {
 
     #[test]
     fn a_connection_that_cuts_long_polls_gets_shorter_ones() {
-        let health = Health::new();
+        let health = alone();
         for _ in 0..2 {
             health.sent(POLL, ANSWER_MARGIN, false);
             let ago = Instant::now() - Duration::from_secs(20);
-            health.0.lock().unwrap().sent = Some(Sent { at: ago, poll: POLL, first: false });
+            health.inner.lock().unwrap().sent = Some(Sent { at: ago, poll: POLL, first: false });
             assert!(matches!(
                 health.failed(SyncFailure::Status(504), true),
                 AfterFailure::Again(_)
@@ -1036,24 +1115,24 @@ mod tests {
 
     #[test]
     fn a_request_given_up_over_and_over_is_asked_to_be_answered_at_once() {
-        let health = Health::new();
+        let health = alone();
         health.sent(POLL, ANSWER_MARGIN, false);
         health.answered();
         health.handled();
-        health.0.lock().unwrap().health.answered = Some(Instant::now() - POLL);
+        health.inner.lock().unwrap().health.answered = Some(Instant::now() - POLL);
         assert_eq!(health.poll(POLL), Duration::ZERO);
     }
 
     #[test]
     fn a_request_without_a_position_is_waited_for_and_then_left_alone_as_long() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         assert_eq!(health.sent(POLL, PROOF_MARGIN, true), FIRST_ANSWER_WAIT);
         assert!(health.must_finish(false));
         let mut holds = Vec::new();
         for _ in 0..3 {
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= FIRST_ANSWER_WAIT;
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= FIRST_ANSWER_WAIT;
             holds.push(held(health.failed(SyncFailure::NoAnswer, true)));
         }
         assert_eq!(holds, [240_000; 3]);
@@ -1064,18 +1143,18 @@ mod tests {
         assert_eq!(restarted(&health, 0), 0);
         // One given up because the loop ended is no less under way.
         health.sent(POLL, PROOF_MARGIN, true);
-        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(20);
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(20);
         assert_eq!(restarted(&health, 0), 20_000);
     }
 
     #[test]
     fn a_first_request_that_fails_soon_is_not_put_off_for_long() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         let mut holds = Vec::new();
         for _ in 0..6 {
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(10);
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(10);
             holds.push(left(health.refused(504, None)));
         }
         assert_eq!(holds, [10_000, 20_000, 40_000, 80_000, 120_000, 120_000]);
@@ -1083,13 +1162,13 @@ mod tests {
 
     #[test]
     fn a_network_that_went_and_came_back_changed_once() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         // What is waited for once a request that ran for 100 seconds is given
         // up for a change.
         let ran = |changes, lost| {
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
             health.left(Event::NetworkChanged, Network { changes, lost });
             left(health.hold())
         };
@@ -1117,26 +1196,26 @@ mod tests {
         };
         // Under way without a position: asked again soon, not at once.
         for (ran, waits) in [(5, 5_000), (100, 15_000)] {
-            let health = Health::new();
+            let health = alone();
             health.started(true, Network::default());
             health.sent(POLL, PROOF_MARGIN, true);
-            health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(ran);
+            health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(ran);
             assert!(health.must_finish(false));
             assert!(!health.must_finish(true));
             assert_eq!(after(&health, Event::NetworkChanged, 1), waits);
         }
         // Given up before the change.
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         health.sent(POLL, PROOF_MARGIN, true);
-        health.0.lock().unwrap().sent.as_mut().unwrap().at -= FIRST_ANSWER_WAIT;
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= FIRST_ANSWER_WAIT;
         assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 240_000);
         assert_eq!(after(&health, Event::Attended, 0), 240_000);
         assert_eq!(after(&health, Event::NetworkChanged, 1), 15_000);
         // Once: the homeserver may be at work on both, and is not asked a
         // third time at the next change.
         health.sent(POLL, PROOF_MARGIN, true);
-        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
         assert_eq!(after(&health, Event::NetworkChanged, 2), 100_000);
         assert_eq!(after(&health, Event::NetworkChanged, 3), 100_000);
         assert_eq!(restarted(&health, 4), 100_000);
@@ -1144,11 +1223,11 @@ mod tests {
         health.sent(POLL, PROOF_MARGIN, true);
         health.answered();
         health.sent(POLL, PROOF_MARGIN, true);
-        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
         assert_eq!(after(&health, Event::NetworkChanged, 5), 15_000);
         // With a position: at once.
         for event in [Event::NetworkChanged, Event::Attended] {
-            let health = Health::new();
+            let health = alone();
             health.started(true, Network::default());
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
             assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 5_000);
@@ -1163,7 +1242,7 @@ mod tests {
 
     #[test]
     fn a_time_asked_for_lasts_beyond_the_loop_and_lends_nothing_its_strictness() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         assert_eq!(left(health.refused(429, Some(Duration::from_secs(45)))), 45_000);
@@ -1194,7 +1273,7 @@ mod tests {
 
     #[test]
     fn a_change_of_the_network_while_no_loop_ran_counts_for_the_next() {
-        let health = Health::new();
+        let health = alone();
         health.started(true, Network::default());
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         health.failed(SyncFailure::NoAnswer, true);

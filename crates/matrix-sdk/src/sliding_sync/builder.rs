@@ -312,6 +312,11 @@ impl SlidingSyncBuilder {
             }
         };
 
+        // Changed for Dirac.
+        let health = super::health::Health::new(
+            Arc::clone(&client.inner.rooms_sync_refused),
+            !lists.is_empty(),
+        );
         let lists = AsyncRwLock::new(lists);
 
         Ok(SlidingSync::new(SlidingSyncInner {
@@ -336,7 +341,7 @@ impl SlidingSyncBuilder {
 
             poll_timeout: self.poll_timeout,
             network_timeout: self.network_timeout,
-            health: super::health::Health::new(),
+            health,
             carried: Default::default(),
         }))
     }
