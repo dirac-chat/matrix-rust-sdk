@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[cfg(feature = "unstable-msc4354")]
 use std::sync::OnceLock;
 use std::sync::{
-    Arc,
+    Arc, Mutex as StdMutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -140,6 +140,10 @@ pub struct Room {
     /// saved after it, with no mark newer than this, takes in that the list
     /// is whole (`RoomInfo::take_outside_completion`). Zero until one is.
     pub(super) members_complete_as_of: Arc<AtomicU64>,
+
+    /// Changed for Dirac: the last event of the newest timeline a sync brought
+    /// in this session. A later timeline that has it skipped nothing.
+    last_synced_event: Arc<StdMutex<Option<OwnedEventId>>>,
 }
 
 impl Room {
@@ -196,7 +200,22 @@ impl Room {
             sticky_events: Default::default(),
             members_marked_at: Default::default(),
             members_complete_as_of: Default::default(),
+            last_synced_event: Default::default(),
         }
+    }
+
+    /// Changed for Dirac: takes in the event IDs of a sync's timeline, oldest
+    /// first. Returns whether it goes on from the sync timelines before it: it
+    /// has the event the last one ended with, so nothing was skipped, also
+    /// where the homeserver calls it limited (it does when a subscription asks
+    /// for more events of a room whose newest are already here).
+    pub(crate) fn sync_timeline_goes_on(&self, event_ids: &[OwnedEventId]) -> bool {
+        let mut last = self.last_synced_event.lock().unwrap();
+        let goes_on = last.as_ref().is_some_and(|last| event_ids.contains(last));
+        if let Some(newest) = event_ids.last() {
+            *last = Some(newest.clone());
+        }
+        goes_on
     }
 
     /// Remember when a list landed on the clock used by sliding sync.

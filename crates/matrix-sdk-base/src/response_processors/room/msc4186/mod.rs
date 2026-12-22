@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use as_variant::as_variant;
 use matrix_sdk_common::timer;
 use ruma::{
-    JsOption, OwnedRoomId, RoomId, UserId,
+    JsOption, OwnedEventId, OwnedRoomId, RoomId, UserId,
     api::client::sync::sync_events::{
         msc4186 as http,
         v3::{InviteState, InvitedRoom, KnockState, KnockedRoom},
@@ -292,7 +292,16 @@ pub async fn update_any_room(
         .await?;
     }
 
-    properties(context, room_id, room_response, &mut room_info, is_new_room);
+    // Changed for Dirac: a limited timeline that has the last event synced
+    // before skipped nothing, so no membership was missed either.
+    let timeline_ids: Vec<_> = room_response
+        .timeline
+        .iter()
+        .filter_map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
+        .collect();
+    let skipped_events = !room.sync_timeline_goes_on(&timeline_ids) && room_response.limited;
+
+    properties(context, room_id, room_response, &mut room_info, is_new_room, skipped_events);
 
     let timeline = timeline::build(
         context,
@@ -563,6 +572,7 @@ fn properties(
     room_response: &http::response::Room,
     room_info: &mut RoomInfo,
     is_new_room: bool,
+    skipped_events: bool,
 ) {
     // Handle the room's avatar.
     //
@@ -615,7 +625,7 @@ fn properties(
 
     room_info.set_prev_batch(room_response.prev_batch.as_deref());
 
-    if room_response.limited {
+    if skipped_events {
         room_info.mark_members_missing();
     }
 

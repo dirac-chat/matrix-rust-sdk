@@ -532,11 +532,35 @@ impl RoomListService {
 
         self.listen_to_latest_events(room_ids).await;
 
-        self.sliding_sync.set_room_subscriptions(
-            room_ids,
-            Some(room_subscription_settings()),
-            cancel_in_flight_request,
-        )
+        // Changed for Dirac: while the sync runs with every room in its list,
+        // a room's member list is as good after subscribing to it as before.
+        // Marking it as missing had it loaded twice for each room opened.
+        if self.follows_all_rooms().await {
+            self.sliding_sync.set_subscriptions_of_followed_rooms(
+                room_ids,
+                Some(room_subscription_settings()),
+                cancel_in_flight_request,
+            );
+        } else {
+            self.sliding_sync.set_room_subscriptions(
+                room_ids,
+                Some(room_subscription_settings()),
+                cancel_in_flight_request,
+            );
+        }
+    }
+
+    /// Changed for Dirac: whether the sync runs and the list of all the rooms
+    /// has all of them, so that no change of any room is missed.
+    async fn follows_all_rooms(&self) -> bool {
+        matches!(self.state_machine.get(), State::Running)
+            && self
+                .sliding_sync
+                .on_list(ALL_ROOMS_LIST_NAME, |list| {
+                    ready(matches!(list.state(), SlidingSyncListLoadingState::FullyLoaded))
+                })
+                .await
+                .unwrap_or(false)
     }
 
     /// Changed for Dirac: add room subscriptions for `room_ids`, next to the

@@ -652,3 +652,31 @@ async fn test_deletions_are_read_to_the_last_page_and_go_on_after_an_error() {
     assert!(!is_deleted(&client, "$2").await);
     assert!(!event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
 }
+
+/// A homeserver answers a subscription that asks for more events of a room
+/// than the list did with a limited timeline. If it has the newest event held,
+/// nothing was skipped: neither the threads nor the deletions are asked for.
+#[async_test]
+async fn test_a_limited_sync_with_the_newest_event_held_skipped_nothing() {
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    let root_message = scene.f.text_msg("root").event_id(root()).into_raw_sync();
+    // What the list brought.
+    scene.sync(&client, None, vec![root_message.clone(), scene.reply("$1")]).await;
+    let open = Open::new(&client).await;
+    let gaps = open.gaps().await;
+
+    // The subscription's answer: those, with an older one and a newer one.
+    let events = vec![scene.message("$0"), root_message, scene.reply("$1"), scene.reply("$2")];
+    scene.sync(&client, Some("subscription"), events).await;
+    assert!(!event_cache.refresh_thread_summaries(room_id()).await.unwrap());
+    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert_eq!(open.gaps().await, gaps, "the thread has no other gap");
+    assert_eq!(summary(&client).await, known(2, "$2"));
+
+    // Without the newest one, something may have been.
+    scene.sync(&client, Some("gap"), vec![scene.message("$9")]).await;
+    scene.server.mock_room_threads().ok(vec![], None).mock_once().mount().await;
+    assert!(event_cache.refresh_thread_summaries(room_id()).await.unwrap());
+}

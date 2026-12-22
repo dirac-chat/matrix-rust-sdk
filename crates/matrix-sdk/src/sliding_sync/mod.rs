@@ -360,6 +360,7 @@ impl SlidingSync {
             &self.inner.client,
             room_ids,
             settings,
+            false,
         );
 
         if cancel_in_flight_request && subscriptions_have_changed {
@@ -405,6 +406,29 @@ impl SlidingSync {
         settings: Option<http::request::RoomSubscription>,
         cancel_in_flight_request: bool,
     ) {
+        self.set_subscriptions(room_ids, settings, cancel_in_flight_request, false);
+    }
+
+    /// Changed for Dirac: [`Self::set_room_subscriptions`] for rooms whose
+    /// changes this sync brings already, by a list that has every room. Their
+    /// members are not marked as missing: the lists that are there are as
+    /// good as before, and an answer that skipped anything marks them itself.
+    pub fn set_subscriptions_of_followed_rooms(
+        &self,
+        room_ids: &[&RoomId],
+        settings: Option<http::request::RoomSubscription>,
+        cancel_in_flight_request: bool,
+    ) {
+        self.set_subscriptions(room_ids, settings, cancel_in_flight_request, true);
+    }
+
+    fn set_subscriptions(
+        &self,
+        room_ids: &[&RoomId],
+        settings: Option<http::request::RoomSubscription>,
+        cancel_in_flight_request: bool,
+        followed: bool,
+    ) {
         let mut room_subscriptions = self.inner.room_subscriptions.write().unwrap();
 
         // Remove the subscriptions to the rooms that are not in `room_ids`
@@ -421,6 +445,7 @@ impl SlidingSync {
             &self.inner.client,
             room_ids,
             settings,
+            followed,
         );
 
         // The in-flight request must be cancelled as soon as the set of
@@ -453,6 +478,7 @@ impl SlidingSync {
             &self.inner.client,
             room_ids,
             settings,
+            false,
         );
 
         if cancel_in_flight_request
@@ -1498,11 +1524,15 @@ fn is_synapse_incompatible_token_error(error: &crate::Error) -> bool {
 /// up to the caller to decide whether this warrants cancelling the in-flight
 /// request: a caller can have other reasons to cancel it, e.g. having removed a
 /// subscription.
+///
+/// The members of a room subscribed anew are marked as missing, unless the
+/// rooms are `followed` ([`SlidingSync::set_subscriptions_of_followed_rooms`]).
 fn upsert_room_subscriptions(
     room_subscriptions: &mut BTreeMap<OwnedRoomId, http::request::RoomSubscription>,
     client: &Client,
     room_ids: &[&RoomId],
     settings: Option<http::request::RoomSubscription>,
+    followed: bool,
 ) -> bool {
     let settings = settings.unwrap_or_default();
     let mut subscriptions_have_changed = false;
@@ -1510,7 +1540,7 @@ fn upsert_room_subscriptions(
     for room_id in room_ids {
         match room_subscriptions.entry((*room_id).to_owned()) {
             Entry::Vacant(entry) => {
-                if let Some(room) = client.get_room(room_id) {
+                if !followed && let Some(room) = client.get_room(room_id) {
                     room.mark_members_missing();
                 }
 

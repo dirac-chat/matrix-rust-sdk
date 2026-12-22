@@ -1134,6 +1134,76 @@ mod tests {
         assert!(!client_room.are_members_synced(), "the count changed beside a new name");
     }
 
+    /// Changed for Dirac: a limited timeline says the member list fell behind
+    /// only if it skipped something: not if it has the last event synced
+    /// before, as the answer to a subscription that asks for more events of a
+    /// listed room does.
+    #[async_test]
+    async fn test_a_limited_timeline_that_skipped_nothing_keeps_the_members() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let alice = user_id!("@alice:e.uk");
+        let message = |event_id: &str| {
+            Raw::from_json_string(
+                json!({
+                    "type": "m.room.message", "event_id": event_id, "sender": alice,
+                    "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "x" },
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let limited = |event_ids: &[&str]| {
+            let mut room = http::response::Room::new();
+            room.limited = true;
+            room.timeline = event_ids.iter().map(|event_id| message(event_id)).collect();
+            room
+        };
+        let process = |room: http::response::Room| {
+            let client = &client;
+            async move {
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+            }
+        };
+
+        // The list's first answer: the newest event alone.
+        process(limited(&["$3"])).await;
+        let client_room = client.get_room(room_id).expect("No room found");
+        assert!(!client_room.are_members_synced(), "nothing is known of what came before");
+        client_room.mark_members_synced();
+
+        // The subscription's: the same event with those before it, then also
+        // with one after it.
+        process(limited(&["$1", "$2", "$3"])).await;
+        assert!(client_room.are_members_synced(), "nothing was skipped");
+        process(limited(&["$2", "$3", "$4"])).await;
+        assert!(client_room.are_members_synced(), "nothing was skipped before the new event");
+
+        // No event since the last one: what came between is not known.
+        process(limited(&["$8", "$9"])).await;
+        assert!(!client_room.are_members_synced(), "events were skipped");
+        client_room.mark_members_synced();
+
+        // Also not by a timeline that ends before the last event.
+        process(limited(&["$3", "$4"])).await;
+        assert!(!client_room.are_members_synced(), "older events prove nothing");
+
+        // A member event in such a timeline still counts.
+        process(limited(&["$9"])).await;
+        client_room.mark_members_synced();
+        let mut room = limited(&["$9"]);
+        room.timeline.push(make_membership_event(alice, MembershipState::Leave));
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "a membership came in the timeline only");
+    }
+
     /// Changed for Dirac: the account's own member event that a sync brings
     /// again, the one already stored, is no change of its membership: a member
     /// list asked for meanwhile is not refused for it.

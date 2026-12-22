@@ -672,7 +672,9 @@ impl RoomEventCacheInner {
             );
         }
 
-        Ok(new_gap)
+        // Changed for Dirac: the threads miss nothing where no event was
+        // skipped.
+        Ok(new_gap.filter(|gap| gap.skipped_events).map(|gap| gap.token))
     }
 }
 

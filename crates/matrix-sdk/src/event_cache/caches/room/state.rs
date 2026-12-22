@@ -73,6 +73,16 @@ use super::{
 use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
+/// Changed for Dirac: a gap a sync left in the room.
+pub(super) struct NewGap {
+    /// The previous-batch token to fill it from.
+    pub token: String,
+    /// Whether the sync may have skipped events newer than the ones held
+    /// before. Otherwise the gap is only in front of events there were
+    /// already.
+    pub skipped_events: bool,
+}
+
 pub struct RoomEventCacheState {
     /// Shared with detached context and page requests. Only advanced under
     /// the cache write lock, including when there are no published views.
@@ -860,14 +870,14 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     /// It may send room event cache updates to the given sender, if it
     /// generated any of those.
     ///
-    /// Returns `true` for the first part of the tuple if a new gap
-    /// (previous-batch token) has been inserted, `false` otherwise.
+    /// The first part of the tuple is the new gap (previous-batch token) that
+    /// has been inserted, if any.
     #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
     pub async fn handle_sync(
         &mut self,
         mut timeline: Timeline,
         read_receipt_event: &MaybeReceiptEventContent,
-    ) -> Result<(Option<String>, Vec<VectorDiff<Event>>), EventCacheError> {
+    ) -> Result<(Option<NewGap>, Vec<VectorDiff<Event>>), EventCacheError> {
         let mut prev_batch_token = timeline.prev_batch.take();
 
         // Nothing before this sync, neither in memory nor in the store: then
@@ -958,10 +968,23 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
         // Changed for Dirac: the threads that are not loaded learn of the gap
         // by this record, kept before the gap is stored. A room that held
-        // nothing has no thread that could miss anything.
+        // nothing has no thread that could miss anything, and neither has one
+        // whose newest event held is in this timeline: the gap is then only
+        // in front of events there were already. (A homeserver answers so to
+        // a subscription that asks for more events than the list did.) An own
+        // event proves nothing, as above.
+        let skipped_events = !self
+            .state
+            .room_linked_chunk
+            .revents()
+            .map(|(_, event)| event)
+            .find(|event| event.sender().is_some_and(|sender| sender != self.state.own_user_id))
+            .and_then(|held| held.event_id())
+            .is_some_and(|held| events.iter().any(|event| event.event_id() == Some(held)));
         if let Some(token) = &prev_batch_token
             && self.state.enabled_thread_support
             && !held_nothing
+            && skipped_events
         {
             // An own event may have been loaded from the send queue, ahead of
             // events still unknown: it does not say where the gap starts.
@@ -979,7 +1002,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 });
             thread_gaps::record(&self.state.weak_room, token, held).await?;
         }
-        let new_gap = prev_batch_token.clone();
+        let new_gap = prev_batch_token.clone().map(|token| NewGap { token, skipped_events });
 
         // If we've never waited for an initial previous-batch token, and we've
         // now inserted a gap, no need to wait for a previous-batch token later.

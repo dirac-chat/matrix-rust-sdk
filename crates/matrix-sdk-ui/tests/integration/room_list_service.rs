@@ -2188,7 +2188,7 @@ async fn test_room_not_found() -> Result<(), Error> {
 
 #[async_test]
 async fn test_room_subscription() -> Result<(), Error> {
-    let (_, server, room_list) = new_room_list_service().await?;
+    let (client, server, room_list) = new_room_list_service().await?;
 
     let sync = room_list.sync();
     let mut sync = pin!(sync);
@@ -2346,13 +2346,23 @@ async fn test_room_subscription() -> Result<(), Error> {
         },
         respond with = {
             "pos": "2",
-            "lists": {},
+            "lists": {
+                ALL_ROOMS: {
+                    "count": 3,
+                },
+            },
             "rooms": {},
         },
     };
 
+    // Changed for Dirac: the sync runs, with every room in the list, so a
+    // subscription tells nothing new of the members.
+    let room_1 = client.get_room(room_id_1).unwrap();
+    room_1.mark_members_synced();
+
     // Subscribe to an already subscribed room, plus a previously removed one.
     room_list.set_room_subscriptions(&[room_id_1, room_id_2]).await;
+    assert!(room_1.are_members_synced());
 
     sync_then_assert_request_and_fake_response! {
         [server, room_list, sync]
