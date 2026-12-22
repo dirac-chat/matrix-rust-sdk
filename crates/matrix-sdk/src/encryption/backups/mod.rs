@@ -80,6 +80,8 @@ use crate::{Client, Error, Room, encryption::BackupDownloadStrategy};
 pub struct CurrentBackup {
     /// The backup's version.
     pub version: String,
+    /// Its public key, see [`BackupToDelete::public_key`].
+    pub public_key: Option<String>,
     /// How many room keys it holds.
     pub count: u64,
     /// Whether the backup key this device holds opens it; `None` when this
@@ -746,9 +748,7 @@ impl Backups {
     /// This method will request info about the current backup from the
     /// homeserver and if a backup exists return `true`, otherwise `false`.
     pub async fn fetch_exists_on_server(&self) -> Result<bool, Error> {
-        let exists_on_server = self.get_current_version().await?.is_some();
-        self.client.inner.e2ee.backup_state.set_backup_exists_on_server(exists_on_server);
-        Ok(exists_on_server)
+        Ok(self.get_current_version().await?.is_some())
     }
 
     /// Does a backup exist on the server?
@@ -756,6 +756,9 @@ impl Backups {
     /// This method is identical to [`Self::fetch_exists_on_server`] except that
     /// we cache the latest answer in memory and only empty the cache if the
     /// local device adds or deletes a backup itself.
+    ///
+    /// Changed for Dirac: the latest answer to any question about the current
+    /// backup, not only to this one.
     ///
     /// Do not use this method if you need an accurate answer about whether a
     /// backup exists - instead use [`Self::fetch_exists_on_server`]. This
@@ -767,8 +770,8 @@ impl Backups {
             return Ok(cached_value);
         }
 
-        // Otherwise, delegate to fetch_exists_on_server. (It will update the
-        // cached value for us.)
+        // Otherwise, delegate to fetch_exists_on_server. (The answer updates
+        // the cached value for us.)
         self.fetch_exists_on_server().await
     }
 
@@ -895,6 +898,7 @@ impl Backups {
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
 
+        let public_key = BackupToDelete::of(&current).public_key;
         let info = current.algorithm.deserialize_as::<RoomKeyBackupInfo>().ok();
         let key = olm_machine.store().load_backup_keys().await?.decryption_key;
         let key_matches =
@@ -910,6 +914,7 @@ impl Backups {
 
         Ok(Some(CurrentBackup {
             version: current.version,
+            public_key,
             count: current.count.into(),
             key_matches,
             trusted,
@@ -932,12 +937,12 @@ impl Backups {
     #[instrument(skip_all)]
     pub async fn sign_current_with_identity(&self) -> Result<bool, Error> {
         let _guard = self.client.locks().backup_modify_lock.lock().await;
-        let Some(current) = self.get_current_version().await? else { return Ok(false) };
         let olm_machine = self.client.olm_machine().await;
         let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
         if !olm_machine.cross_signing_status().await.has_master {
             return Ok(false);
         }
+        let Some(current) = self.get_current_version().await? else { return Ok(false) };
         let Ok(mut info) = current.algorithm.deserialize_as::<RoomKeyBackupInfo>() else {
             return Ok(false);
         };
@@ -1697,16 +1702,14 @@ impl Backups {
     ) -> Result<Option<get_latest_backup_info::v3::Response>, Error> {
         let request = get_latest_backup_info::v3::Request::new();
 
-        match self.client.send(request).await {
-            Ok(r) => Ok(Some(r)),
-            Err(e) => {
-                if let Some(kind) = e.client_api_error_kind() {
-                    if kind == &ErrorKind::NotFound { Ok(None) } else { Err(e.into()) }
-                } else {
-                    Err(e.into())
-                }
-            }
-        }
+        let current = match self.client.send(request).await {
+            Ok(r) => Some(r),
+            Err(e) if e.client_api_error_kind() == Some(&ErrorKind::NotFound) => None,
+            Err(e) => return Err(e.into()),
+        };
+        // Changed for Dirac: every answer is kept for `exists_on_server()`.
+        self.client.inner.e2ee.backup_state.set_backup_exists_on_server(current.is_some());
+        Ok(current)
     }
 
     async fn delete_backup_from_server(&self, version: String) -> Result<(), Error> {
@@ -3061,6 +3064,25 @@ mod test {
         assert!(exists, "We should deduce that a backup exists on the server");
 
         // We check expectations here, confirming that only one call was made
+    }
+
+    // Changed for Dirac: another question about the backup answers this one.
+    #[async_test]
+    async fn test_an_answer_about_the_backup_fills_the_exists_on_server_cache() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let backups = client.encryption().backups();
+
+        {
+            let _scope = server.mock_room_keys_version().exists().expect(1).mount_as_scoped().await;
+            assert!(backups.deletion_plan().await.unwrap().is_some());
+            assert!(backups.exists_on_server().await.unwrap());
+        }
+
+        // The latest answer counts, as after another device deleted it.
+        server.mock_room_keys_version().none().expect(1).mount().await;
+        assert!(backups.deletion_plan().await.unwrap().is_none());
+        assert!(!backups.exists_on_server().await.unwrap());
     }
 
     #[async_test]
