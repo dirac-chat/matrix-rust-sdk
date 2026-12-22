@@ -80,7 +80,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Health, Hold, Kept, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, AfterFailure, Event, Health, Hold, Kept, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result,
@@ -169,20 +169,10 @@ fn worth_sending_again(error: &crate::Error) -> bool {
 struct Wait(Option<Hold>);
 
 impl Wait {
-    /// The connection was left for a new one, after a change of the device's
-    /// network if `network_changed`: not waited for any longer, unless that
-    /// says nothing about what is waited for.
-    fn cut_short(&mut self, network_changed: bool) {
-        let kept = self.0.map(|hold| hold.kept).unwrap_or_default();
-        if kept == Kept::No || network_changed && kept == Kept::UntilNetworkChange {
-            self.0 = None;
-        }
-    }
-
     /// Waits until the request may be sent. Another sync of this client that
     /// is answered meanwhile shows that a refused one may be too: the syncs
     /// come back together.
-    async fn over(self, client: &Client) {
+    async fn over(self, client: &Client, health: &Health) {
         if let Some((left, kept)) = self
             .0
             .and_then(|hold| Some((hold.until.checked_duration_since(Instant::now())?, hold.kept)))
@@ -190,7 +180,7 @@ impl Wait {
             if kept == Kept::No {
                 select! {
                     () = sleep(left) => {}
-                    () = client.next_sync_response() => {}
+                    () = client.next_sync_response() => health.woken(),
                 }
             } else {
                 sleep(left).await;
@@ -199,6 +189,68 @@ impl Wait {
         // Waited for here as well, where the time does not count as the
         // homeserver's, and the request is made up after it.
         client.http_client().admitted("POST", &sync_url(client)).await;
+    }
+}
+
+/// Changed for Dirac: tells a sync loop when to leave its connection.
+struct Leaving {
+    renewed: watch::Receiver<SyncRenewed>,
+    connections: watch::Receiver<Renewals>,
+    /// What is known of `renewed`.
+    before: SyncRenewed,
+}
+
+impl Leaving {
+    fn new(client: &Client) -> Self {
+        let mut renewed = client.inner.sync_renewed.subscribe();
+        let before = *renewed.borrow_and_update();
+        Self { renewed, connections: client.inner.http_client.renewals(), before }
+    }
+
+    /// How often the network changed so far.
+    fn network_changes(&self) -> u64 {
+        self.renewed.borrow().asked
+    }
+
+    /// Tells only of what comes from now on.
+    fn forget(&mut self) {
+        self.before = *self.renewed.borrow_and_update();
+        self.connections.mark_unchanged();
+    }
+
+    /// Resolves when the request under way must be sent again over a new
+    /// connection. After another request's silence, not when the one under way
+    /// already asks for an answer at once: cutting it short again and again
+    /// would keep a slow homeserver from ever answering. Once someone comes
+    /// back to the app, only when it is a long poll, or when the loop waits
+    /// before it asks again. Says what happened. Nothing is lost when it is
+    /// dropped and called again.
+    async fn next(&mut self, health: &Health) -> Event {
+        loop {
+            let (changed, new_connections) = select! {
+                biased;
+                changed = self.renewed.changed() => (changed, false),
+                // Renewed for another request, a push's for one.
+                changed = self.connections.changed() => (changed, true),
+            };
+            if changed.is_err() {
+                // The client is gone, and this loop with it.
+                std::future::pending::<()>().await;
+            }
+            let now = *self.renewed.borrow_and_update();
+            let before = std::mem::replace(&mut self.before, now);
+            if now.asked != before.asked {
+                return Event::NetworkChanged;
+            }
+            // A browser's page asks by itself for long polls to be left.
+            let polls = cfg!(not(target_family = "wasm")) && health.long_polling();
+            if now.attended != before.attended && (health.holding() || polls) {
+                return Event::Attended;
+            }
+            if (new_connections || now.silent != before.silent) && !health.proving() {
+                return Event::NewConnection;
+            }
+        }
     }
 }
 
@@ -1142,8 +1194,7 @@ impl SlidingSync {
         debug!("Starting sync stream");
 
         let mut internal_channel_receiver = self.inner.internal_channel.subscribe();
-        let mut renewed = self.inner.client.inner.sync_renewed.subscribe();
-        let mut connections = self.inner.client.inner.http_client.renewals();
+        let mut leaving = Leaving::new(&self.inner.client);
 
         stream! {
             let _running = Running(&self.inner.health);
@@ -1153,7 +1204,8 @@ impl SlidingSync {
 
             let mut ongoing = false;
             // Until when the next request waits after a failed one.
-            let mut wait = Wait(self.inner.health.started(continuous));
+            let mut wait =
+                Wait(self.inner.health.started(continuous, leaving.network_changes()));
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1176,16 +1228,16 @@ impl SlidingSync {
                 // still tell of the response.
                 let mut move_on = false;
                 let mut may_tell = true;
-                let mut left = false;
-                let mut network_changed = false;
+                let mut left: Option<Event> = None;
+                // What came before this is in the request, which is sent
+                // after it.
+                leaving.forget();
 
                 let update_summary = {
                     let mut iteration = pin!(async {
-                        wait.over(&self.inner.client).await;
+                        wait.over(&self.inner.client, &self.inner.health).await;
                         self.sync_iteration(driver, handling).await
                     });
-                    let mut left_connection =
-                        pin!(self.left_connection(&mut renewed, &mut connections));
 
                     loop {
                         select! {
@@ -1218,11 +1270,10 @@ impl SlidingSync {
                             // Changed for Dirac: the connection is to be left;
                             // the request under way is sent again over a new
                             // one, and answered at once.
-                            asked = &mut left_connection, if !left => {
+                            event = leaving.next(&self.inner.health) => {
                                 debug!("Sync stream: the connection was left, sending again");
                                 self.inner.health.prove();
-                                left = true;
-                                network_changed = asked;
+                                left = left.max(Some(event));
                                 move_on = true;
                             }
 
@@ -1245,7 +1296,7 @@ impl SlidingSync {
                         // waited for: it would go on beside the next.
                         if move_on
                             && !started.load(Ordering::SeqCst)
-                            && !self.inner.health.must_finish(network_changed)
+                            && !self.inner.health.must_finish(left == Some(Event::NetworkChanged))
                         {
                             break Some(None);
                         }
@@ -1259,8 +1310,9 @@ impl SlidingSync {
                     // Nothing was received: send the request again.
                     Some(None) => {
                         ongoing = false;
-                        if left {
-                            wait.cut_short(network_changed);
+                        if let Some(event) = left {
+                            let network_changes = leaving.network_changes();
+                            wait = Wait(self.inner.health.left(wait.0, event, network_changes));
                         }
                         continue;
                     }
@@ -1335,44 +1387,6 @@ impl SlidingSync {
             }
 
             debug!("Sync stream has exited.");
-        }
-    }
-
-    /// Changed for Dirac: resolves when the request under way must be sent
-    /// again over a new connection. After another request's silence, not when
-    /// the one under way already asks for an answer at once: cutting it short
-    /// again and again would keep a slow homeserver from ever answering. Once
-    /// someone comes back to the app, only when it is a long poll. Says
-    /// whether it was asked for: the device's network changed, or it slept.
-    async fn left_connection(
-        &self,
-        renewed: &mut watch::Receiver<SyncRenewed>,
-        connections: &mut watch::Receiver<Renewals>,
-    ) -> bool {
-        // What came before this is in the request, which is sent after it.
-        let mut before = *renewed.borrow_and_update();
-        connections.mark_unchanged();
-        let health = &self.inner.health;
-        loop {
-            let (changed, new_connections) = select! {
-                biased;
-                changed = renewed.changed() => (changed, false),
-                // Renewed for another request, a push's for one.
-                changed = connections.changed() => (changed, true),
-            };
-            if changed.is_err() {
-                // The client is gone, and this loop with it.
-                std::future::pending::<()>().await;
-            }
-            let now = *renewed.borrow_and_update();
-            let silent = new_connections || now.silent != before.silent;
-            if now.asked != before.asked
-                || silent && !health.proving()
-                || now.attended != before.attended && health.long_polling()
-            {
-                return now.asked != before.asked;
-            }
-            before = now;
         }
     }
 
@@ -3966,6 +3980,98 @@ mod tests {
         let before = polls.len() - 2;
         assert_eq!(polls[before..], ["0", "30000"]);
         Ok(())
+    }
+
+    // Changed for Dirac: a request without a position is not sent beside one
+    // the homeserver may be at work on, unless the network it went over is
+    // gone: its answer cannot come anymore.
+    #[async_test]
+    async fn test_a_first_request_is_left_only_when_the_network_changed() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client.sliding_sync("test")?.build().await?;
+        let silent = Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(60)))
+            .mount_as_scoped(&server)
+            .await;
+        let asked = async || {
+            let requests = server.received_requests().await.unwrap();
+            requests.iter().filter(|request| SlidingSyncMatcher.matches(request)).count()
+        };
+
+        let mut sync = Box::pin(sliding_sync.sync_continuously());
+        let waiting = tokio::time::timeout(Duration::from_secs(1), sync.next()).await;
+        assert!(waiting.is_err(), "nothing comes");
+        assert_eq!(asked().await, 1);
+        // Another request got no answer, and someone comes back to the app.
+        client.renew_sync_after_silence();
+        client.set_sync_attended(true);
+        let waiting = tokio::time::timeout(Duration::from_secs(1), sync.next()).await;
+        assert!(waiting.is_err(), "nothing comes");
+        assert_eq!(asked().await, 1, "it is not sent twice");
+        drop(silent);
+
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "pos": "0" })))
+            .mount(&server)
+            .await;
+        client.renew_sync();
+        let answer = tokio::time::timeout(Duration::from_secs(10), sync.next()).await;
+        assert_matches!(answer, Ok(Some(Ok(_))), "the lost request is left");
+        Ok(())
+    }
+
+    // Changed for Dirac: while the loop leaves a homeserver alone that did not
+    // answer, someone who comes back to the app does not wait for the end of
+    // that.
+    #[async_test]
+    async fn test_coming_back_to_the_app_ends_the_wait_after_a_silence() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client.sliding_sync("test")?.build().await?;
+        let answer = || ResponseTemplate::new(200).set_body_json(json!({ "pos": "0" }));
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(answer())
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // The proxy did not wait any longer for the homeserver.
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(504))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(SlidingSyncMatcher).respond_with(answer()).mount(&server).await;
+
+        let mut sync = Box::pin(sliding_sync.sync_continuously());
+        assert_matches!(sync.next().await, Some(Ok(_)));
+        let waiting = tokio::time::timeout(Duration::from_secs(2), sync.next()).await;
+        assert!(waiting.is_err(), "the homeserver is left alone for a while");
+        client.set_sync_attended(true);
+        // Refused once more: held again, for longer.
+        let waiting = tokio::time::timeout(Duration::from_secs(2), sync.next()).await;
+        assert!(waiting.is_err(), "the homeserver is left alone for longer");
+        client.set_sync_attended(false);
+        client.set_sync_attended(true);
+        let answer = tokio::time::timeout(Duration::from_secs(2), sync.next()).await;
+        assert_matches!(answer, Ok(Some(Ok(_))), "it is asked at once");
+        Ok(())
+    }
+
+    // Changed for Dirac: the wait before syncs that failed are started again
+    // ends when someone comes back to the app, as when the network changed.
+    #[async_test]
+    async fn test_coming_back_to_the_app_ends_the_wait_before_a_restart() {
+        let client = logged_in_client(None).await;
+        let mut waiting = Box::pin(client.next_sync_renewal());
+        client.renew_sync_after_silence();
+        client.set_sync_attended(false);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        client.set_sync_attended(true);
+        assert!(futures_util::poll!(waiting.as_mut()).is_ready());
+        let mut waiting = Box::pin(client.next_sync_renewal());
+        client.renew_sync();
+        assert!(futures_util::poll!(waiting.as_mut()).is_ready());
     }
 
     // Changed for Dirac: what waits for the next sync response hears it, and
