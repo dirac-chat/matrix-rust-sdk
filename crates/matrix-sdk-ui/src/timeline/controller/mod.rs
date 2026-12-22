@@ -552,11 +552,6 @@ impl<P: RoomDataProvider> TimelineController<P> {
         needs
     }
 
-    /// Is this timeline receiving events from sync (aka has a live focus)?
-    pub(super) fn is_live(&self) -> bool {
-        matches!(&*self.focus, TimelineFocusKind::Live { .. })
-    }
-
     /// Is this timeline focused on a thread?
     pub(super) fn is_threaded(&self) -> bool {
         self.focus.is_thread()

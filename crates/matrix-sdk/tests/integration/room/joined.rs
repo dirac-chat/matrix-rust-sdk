@@ -527,12 +527,12 @@ async fn test_send_single_receipt_with_unread_flag() {
         .await;
     assert!(room.is_marked_unread());
 
-    // An unthreaded receipt triggers a marked unread update.
+    // An unthreaded receipt leaves the unread flag to the caller.
     {
         let _guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .mock_once()
+            .never()
             .mount_as_scoped()
             .await;
 
@@ -541,7 +541,7 @@ async fn test_send_single_receipt_with_unread_flag() {
             .unwrap();
     }
 
-    // A threaded read receipt update doesn't trigger a marked unread update.
+    // So does a threaded one.
     room.send_single_receipt(ReceiptType::Read, ReceiptThread::Main, event_id).await.unwrap();
 }
 
@@ -658,7 +658,7 @@ async fn test_send_multiple_receipts_with_unread_flag() {
     server
         .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
         .ok()
-        .mock_once()
+        .never()
         .mount()
         .await;
 
@@ -669,7 +669,7 @@ async fn test_send_multiple_receipts_with_unread_flag() {
         .await;
     assert!(room.is_marked_unread());
 
-    // Sending receipts triggers a marked unread update.
+    // Sending receipts leaves the unread flag to the caller.
     room.send_multiple_receipts(Receipts::new().public_read_receipt(event_id.clone()))
         .await
         .unwrap();

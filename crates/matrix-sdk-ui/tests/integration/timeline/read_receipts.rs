@@ -1025,12 +1025,13 @@ async fn test_send_single_receipt_with_unread_flag() {
         .await
         .unwrap();
 
-    // Unchanged unthreaded receipts are not sent, but the unread flag is unset.
+    // Unchanged unthreaded receipts are not sent, and the unread flag is left to
+    // the caller.
     {
         let _guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .expect(3)
+            .never()
             .mount_as_scoped()
             .await;
 
@@ -1048,8 +1049,8 @@ async fn test_send_single_receipt_with_unread_flag() {
             .unwrap();
     }
 
-    // Unthreaded receipts on unknown events are set and the unread flag is
-    // unset.
+    // Unthreaded receipts on unknown events are set, and the unread flag is left
+    // to the caller.
     {
         let _guards = (
             server
@@ -1076,7 +1077,7 @@ async fn test_send_single_receipt_with_unread_flag() {
             server
                 .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
                 .ok()
-                .expect(3)
+                .never()
                 .mount_as_scoped()
                 .await,
         );
@@ -1095,8 +1096,7 @@ async fn test_send_single_receipt_with_unread_flag() {
             .unwrap();
     }
 
-    // Threaded receipt with unknown previous receipt is sent, but the unread
-    // flag is not unset.
+    // So is it by a threaded receipt with unknown previous receipt.
     {
         let _guard = server
             .mock_send_receipt(CreateReceiptType::Read)
@@ -1557,7 +1557,7 @@ async fn test_mark_as_read_with_unread_flag() {
         let _set_room_account_data_guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .expect(1)
+            .never()
             .mount_as_scoped()
             .await;
 
@@ -1565,7 +1565,7 @@ async fn test_mark_as_read_with_unread_flag() {
         // event,
         let has_sent = timeline.mark_as_read(CreateReceiptType::Read).await.unwrap();
 
-        // The receipt is sent and the unread flag was unset.
+        // The receipt is sent and the unread flag is left to the caller.
         assert!(has_sent);
     }
 
@@ -1590,7 +1590,7 @@ async fn test_mark_as_read_with_unread_flag() {
         let _set_room_account_data_guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .expect(1)
+            .never()
             .mount_as_scoped()
             .await;
 
@@ -1598,7 +1598,7 @@ async fn test_mark_as_read_with_unread_flag() {
         // event,
         let has_sent = timeline.mark_as_read(CreateReceiptType::Read).await.unwrap();
 
-        // The receipt is not sent but the unread flag was unset.
+        // The receipt is not sent and the unread flag is left to the caller.
         assert!(!has_sent);
     }
 }
@@ -1790,12 +1790,12 @@ async fn test_send_multiple_receipts_with_unread_flag() {
 
     let timeline = room.timeline().await.unwrap();
 
-    // Unchanged receipts are not sent, but the unread flag is unset.
+    // Unchanged receipts are not sent, and the unread flag is left to the caller.
     {
         let _guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .expect(1)
+            .never()
             .mount_as_scoped()
             .await;
 
@@ -1807,14 +1807,14 @@ async fn test_send_multiple_receipts_with_unread_flag() {
     }
 
     // Receipts with unknown previous receipts are always sent, and the unread
-    // flag is unset.
+    // flag is left to the caller.
     {
         let _read_markers_guard =
             server.mock_send_read_markers().ok().expect(1).mount_as_scoped().await;
         let _marked_unread_guard = server
             .mock_set_room_account_data(RoomAccountDataEventType::MarkedUnread)
             .ok()
-            .expect(1)
+            .never()
             .mount_as_scoped()
             .await;
 

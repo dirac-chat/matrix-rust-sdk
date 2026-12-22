@@ -3425,8 +3425,9 @@ impl Room {
 
     /// Send a request to set a single receipt.
     ///
-    /// If an unthreaded receipt is sent, this will also unset the unread flag
-    /// of the room if necessary.
+    /// Changed for Dirac: the unread flag of the room is left alone, also by an
+    /// unthreaded receipt. The caller unsets it, as only the caller knows
+    /// whether it was set before the read.
     ///
     /// # Arguments
     ///
@@ -3455,10 +3456,6 @@ impl Room {
             .locks
             .read_receipt_deduplicated_handler
             .run((request_key, event_id.clone()), async {
-                // We will unset the unread flag if we send an unthreaded
-                // receipt.
-                let is_unthreaded = thread == ReceiptThread::Unthreaded;
-
                 let mut request = create_receipt::v3::Request::new(
                     self.room_id().to_owned(),
                     receipt_type,
@@ -3469,10 +3466,6 @@ impl Room {
                 // Changed for Dirac: sent again while no answer comes.
                 self.client.send_until_answered(request, None).await?;
 
-                if is_unthreaded {
-                    self.set_unread_flag(false).await?;
-                }
-
                 Ok(())
             })
             .await
@@ -3480,7 +3473,8 @@ impl Room {
 
     /// Send a request to set multiple receipts at once.
     ///
-    /// This will also unset the unread flag of the room if necessary.
+    /// Changed for Dirac: the unread flag of the room is left alone, as by
+    /// [`Room::send_single_receipt`].
     ///
     /// # Arguments
     ///
@@ -3502,8 +3496,6 @@ impl Room {
 
         // Changed for Dirac: sent again while no answer comes.
         self.client.send_until_answered(request, None).await?;
-
-        self.set_unread_flag(false).await?;
 
         Ok(())
     }

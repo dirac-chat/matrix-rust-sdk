@@ -1031,8 +1031,8 @@ impl Timeline {
     /// the receipt points to an event in this timeline that is more recent than
     /// the current ones, to avoid unnecessary requests.
     ///
-    /// If an unthreaded receipt is sent, this will also unset the unread flag
-    /// of the room if necessary.
+    /// Changed for Dirac: the unread flag of the room is left to the caller, by
+    /// every way of marking as read here.
     ///
     /// The thread of the receipt is determined by the timeline instance's focus
     /// mode and `hide_threaded_events` flag.
@@ -1069,12 +1069,6 @@ impl Timeline {
             SendReceiptDecision::SendTo(event_id) => event_id,
             SendReceiptDecision::DoNotSend => {
                 trace!("not sending receipt, because it wouldn't move the real receipt forwards");
-
-                if thread == ReceiptThread::Unthreaded {
-                    // Unset the read marker.
-                    self.room().set_unread_flag(false).await?;
-                }
-
                 return Ok(false);
             }
         };
@@ -1089,8 +1083,6 @@ impl Timeline {
     /// This uses [`Room::send_multiple_receipts`] internally, but checks first
     /// if the receipts point to events in this timeline that are more recent
     /// than the current ones, to avoid unnecessary requests.
-    ///
-    /// This also unsets the unread marker of the room if necessary.
     #[instrument(skip(self))]
     pub async fn send_multiple_receipts(&self, mut receipts: Receipts) -> Result<()> {
         if let Some(fully_read) = &receipts.fully_read {
@@ -1145,8 +1137,6 @@ impl Timeline {
 
         if !receipts.is_empty() {
             room.send_multiple_receipts(receipts).await?;
-        } else {
-            room.set_unread_flag(false).await?;
         }
 
         Ok(())
@@ -1156,9 +1146,7 @@ impl Timeline {
     /// latest visible event.
     ///
     /// The latest visible event is determined from the timeline's focus kind
-    /// and whether or not it hides threaded events. If no latest event can be
-    /// determined and the timeline is live, the room's unread marker is unset
-    /// instead.
+    /// and whether or not it hides threaded events.
     ///
     /// # Arguments
     ///
@@ -1178,12 +1166,6 @@ impl Timeline {
             self.send_single_receipt_inner(receipt_type, event_id, true).await
         } else {
             trace!("can't mark room as read because there's no latest event id");
-
-            // For live timelines, unset the read marker in this case.
-            if self.controller.is_live() {
-                self.room().set_unread_flag(false).await?;
-            }
-
             Ok(false)
         }
     }
