@@ -122,6 +122,10 @@ pub struct Room {
     /// first send of a sliding sync position. Updated under the store lock.
     members_list_received_at: Arc<AtomicU64>,
 
+    /// Added for Dirac: the same of each member event read alone since that
+    /// list.
+    members_received_at: Arc<StdMutex<BTreeMap<String, u64>>>,
+
     /// The sticky events (MSC4354) of this room.
     ///
     /// Created on first use, so that rooms that never see a sticky
@@ -208,6 +212,7 @@ impl Room {
             room_member_updates_sender,
             members_list_asked_at: Default::default(),
             members_list_received_at: Default::default(),
+            members_received_at: Default::default(),
             #[cfg(feature = "unstable-msc4354")]
             sticky_events: Default::default(),
             members_marked_at: Default::default(),
@@ -266,13 +271,25 @@ impl Room {
     /// Remember when a list landed on the clock used by sliding sync.
     pub(crate) fn note_members_list_received(&self, at: crate::MembershipTicket) {
         self.members_list_received_at.store(at.0, Ordering::SeqCst);
+        self.members_received_at.lock().unwrap().clear();
     }
 
-    /// A retry uses the position's first send. An unknown send time is
-    /// treated as older than any list received in this session.
-    pub(crate) fn sync_crossed_list(&self, sent_at: Option<crate::MembershipTicket>) -> bool {
-        sent_at.unwrap_or(crate::MembershipTicket::EARLIEST).0
-            < self.members_list_received_at.load(Ordering::SeqCst)
+    /// The same for the member event of `user` read alone.
+    pub(crate) fn note_member_received(&self, user: &UserId, at: crate::MembershipTicket) {
+        self.members_received_at.lock().unwrap().insert(user.to_string(), at.0);
+    }
+
+    /// Whether a sync was sent before a list, or the member event of `user`
+    /// alone, was received. A retry uses the position's first send. An unknown
+    /// send time is treated as older than any received in this session.
+    pub(crate) fn sync_crossed_member(
+        &self,
+        user: &str,
+        sent_at: Option<crate::MembershipTicket>,
+    ) -> bool {
+        let list = self.members_list_received_at.load(Ordering::SeqCst);
+        let alone = self.members_received_at.lock().unwrap().get(user).copied();
+        sent_at.unwrap_or(crate::MembershipTicket::EARLIEST).0 < list.max(alone.unwrap_or(0))
     }
 
     /// Unlike a gap, a conflicting write can undo a change already in the

@@ -1219,10 +1219,10 @@ impl BaseClient {
                 None,
             )
             .await?;
-            // As a list: a sync sent before this may bring back what it says
-            // no longer.
+            // As a list, for this user: a sync sent before this may bring back
+            // what it says no longer.
             let received = self.state_store.own_memberships.lock().tick();
-            room.note_members_list_received(received);
+            room.note_member_received(user_id, received);
         }
         let user = BTreeSet::from([user_id.to_owned()]);
         let _ = room.room_member_updates_sender.send(RoomMembersUpdate::Partial(user));

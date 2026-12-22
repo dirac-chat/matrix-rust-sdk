@@ -488,12 +488,16 @@ mod tests {
     }
 
     fn other_join(user: &str) -> http::Response {
+        other_member(user, "join")
+    }
+
+    fn other_member(user: &str, membership: &str) -> http::Response {
         let mut entry = http::response::Room::new();
         entry.required_state.push(
             Raw::new(&json!({
                 "type": "m.room.member", "state_key": user, "sender": user,
-                "event_id": format!("$join-{user}"), "origin_server_ts": 1,
-                "content": { "membership": "join" },
+                "event_id": format!("${membership}-{user}"), "origin_server_ts": 1,
+                "content": { "membership": membership },
             }))
             .unwrap()
             .cast_unchecked(),
@@ -1477,9 +1481,15 @@ mod tests {
         assert!(room.get_member(ann).await.unwrap().is_none());
 
         let sent = client.own_membership_ticket();
-        assert!(!room.sync_crossed_list(Some(sent)));
+        room.note_members_list_asked(room.members_moment());
         assert!(take_in(hall(), ann, "join", "Sam").await);
-        assert!(room.sync_crossed_list(Some(sent)));
+        // That request brings news of others.
+        process_sent_at(&client, &other_join("@new:localhost"), sent).await;
+        assert!(room.members_usable_since(0));
+        // What it says of the member read alone may be older.
+        process_sent_at(&client, &other_member(ann.as_str(), "leave"), sent).await;
+        assert!(!room.members_usable_since(0));
+        assert!(take_in(hall(), ann, "join", "Sam").await);
         assert!(take_in(hall(), bob, "join", "Sam").await);
         assert!(shares_name().await);
         assert!(take_in(hall(), ann, "join", "Ann").await);

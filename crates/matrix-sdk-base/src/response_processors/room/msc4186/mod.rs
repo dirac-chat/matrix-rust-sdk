@@ -276,10 +276,11 @@ pub async fn update_any_room(
         leave_not_taken |= !leaves.is_empty();
     }
 
-    // A sync already in flight when /members landed may bring back a
-    // departed member, or undo a real rejoin. Invalidate before the store
-    // can expose that change, including for checks predating the list.
-    if room.sync_crossed_list(sent_at) && changes_recipients(&room, &mut raw_state_events).await? {
+    // A sync already in flight when /members, or one member's event, landed
+    // may bring back a departed member, or undo a real rejoin. Invalidate
+    // before the store can expose that change, including for checks predating
+    // the list.
+    if crossing_recipients(&room, &mut raw_state_events, sent_at).await? {
         room.invalidate_member_list();
     }
 
@@ -552,17 +553,21 @@ fn synced_membership(
     own.or(is_new_room.then_some(RoomState::Joined))
 }
 
-/// Compare only membership states that affect key sharing. A repeated
-/// join or a profile update needs no new list. Invites and joins differ
-/// because the room's history may be visible only to joined members.
-async fn changes_recipients(
+/// Whether a sync changes who gets keys against a list, or one member's event,
+/// that landed after it was sent. Compare only membership states that affect
+/// key sharing. A repeated join or a profile update needs no new list. Invites
+/// and joins differ because the room's history may be visible only to joined
+/// members.
+async fn crossing_recipients(
     room: &Room,
     events: &mut [RawStateEventWithKeys<AnySyncStateEvent>],
+    sent_at: Option<MembershipTicket>,
 ) -> Result<bool> {
     let mut incoming = BTreeMap::new();
     for raw in events {
         if raw.event_type != StateEventType::RoomMember
             || raw.state_key == room.own_user_id().as_str()
+            || !room.sync_crossed_member(&raw.state_key, sent_at)
         {
             continue;
         }
