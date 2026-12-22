@@ -377,6 +377,9 @@ impl RelationsOptions {
             };
         }
 
+        // Changed for Dirac: see `RequestConfig::costly`.
+        let config = config.unwrap_or_else(|| room.client.request_config()).costly();
+
         // This match to common out the different `Response` types into a single
         // one. It would've been nice that Ruma used the same response type for
         // all the responses, but it is likely doing so to guard against

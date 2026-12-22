@@ -662,7 +662,10 @@ impl Room {
     #[instrument(skip_all, fields(room_id = ?self.inner.room_id(), ?options))]
     pub async fn messages(&self, options: MessagesOptions) -> Result<Messages> {
         let room_id = self.inner.room_id();
-        let request_config = options.request_config;
+        // Changed for Dirac: see `RequestConfig::costly`. Whoever asks for
+        // history asks again when it fails.
+        let request_config =
+            options.request_config.unwrap_or_else(|| self.client.request_config()).costly();
         let request = options.into_request(room_id);
         // Dirac: the page's redaction targets are kept before it is
         // returned, so before anything filters it or advances a token.
@@ -1291,6 +1294,9 @@ impl Room {
         context_size: UInt,
         request_config: Option<RequestConfig>,
     ) -> Result<EventWithContextResponse> {
+        // Changed for Dirac: see `RequestConfig::costly`.
+        let request_config =
+            request_config.unwrap_or_else(|| self.client.request_config()).costly();
         let mut request =
             context::get_context::v3::Request::new(self.room_id().to_owned(), event_id.to_owned());
 
@@ -1433,7 +1439,10 @@ impl Room {
                         .with_request_config(
                             // In some cases it can take longer than 30s to load:
                             // https://github.com/element-hq/synapse/issues/16872
-                            RequestConfig::new().timeout(Duration::from_secs(60)).retry_limit(3),
+                            RequestConfig::new()
+                                .timeout(Duration::from_secs(60))
+                                .retry_limit(3)
+                                .costly(),
                         )
                         .await?;
 
@@ -8400,6 +8409,34 @@ mod tests {
             .await;
         room.event_with_context(event_id!("$hi"), true, ruma::uint!(10), None).await.unwrap();
         assert!(client.requires_room_encryption(room.room_id()));
+    }
+
+    // Changed for Dirac: history and member lists, which a homeserver may
+    // still be at work on after a gateway gave up on it, are asked for once,
+    // whatever retries the caller allows.
+    #[async_test]
+    async fn test_history_and_member_lists_are_not_asked_for_again_after_a_gateway_timeout() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        for path in ["/messages$", "/context/", "/relations/", "/members$"] {
+            Mock::given(method("GET"))
+                .and(path_regex(path))
+                .respond_with(ResponseTemplate::new(504))
+                .expect(1)
+                .mount(server.server())
+                .await;
+        }
+        let config = RequestConfig::new().retry_limit(3);
+        let event_id = event_id!("$hi");
+        let mut page = super::MessagesOptions::backward();
+        page.request_config = Some(config);
+        room.messages(page).await.unwrap_err();
+        room.event_with_context(event_id, true, ruma::uint!(0), Some(config)).await.unwrap_err();
+        room.relations_with_config(event_id.to_owned(), RelationsOptions::default(), config)
+            .await
+            .unwrap_err();
+        room.sync_members().await.unwrap_err();
     }
 
     // Changed for Dirac: the mark the store writes when it removes a room
