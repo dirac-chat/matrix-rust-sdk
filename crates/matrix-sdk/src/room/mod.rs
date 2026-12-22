@@ -4777,6 +4777,18 @@ impl Room {
         reason: Option<&str>,
         txn_id: Option<OwnedTransactionId>,
     ) -> HttpResult<redact_event::v3::Response> {
+        self.redact_with_config(event_id, reason, txn_id, None).await
+    }
+
+    /// Added for Dirac: [`Self::redact`] with a request configuration of the
+    /// caller's.
+    pub async fn redact_with_config(
+        &self,
+        event_id: &EventId,
+        reason: Option<&str>,
+        txn_id: Option<OwnedTransactionId>,
+        config: Option<RequestConfig>,
+    ) -> HttpResult<redact_event::v3::Response> {
         let txn_id = txn_id.unwrap_or_else(TransactionId::new);
         let observer = self.client.redaction_observer();
         if let Some(observer) = &observer
@@ -4792,7 +4804,7 @@ impl Room {
             { reason: reason.map(ToOwned::to_owned) }
         );
 
-        let response = self.client.send(request).await;
+        let response = self.client.send(request).with_request_config(config).await;
         if let Some(observer) = observer {
             let outcome = match &response {
                 Ok(_) => RedactionOutcome::Accepted,

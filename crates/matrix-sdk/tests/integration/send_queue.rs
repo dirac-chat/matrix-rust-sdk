@@ -47,7 +47,8 @@ use ruma::{
             NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
             UnstablePollStartContentBlock, UnstablePollStartEventContent,
         },
-        relation::Thread,
+        reaction::ReactionEventContent,
+        relation::{Annotation, Thread},
         room::{
             MediaSource,
             message::{
@@ -2099,6 +2100,24 @@ async fn test_unwedge_unrecoverable_errors() {
     assert_update!((global_watch, watch) => sent { txn=txn1, event_id=event_id!("$42") });
 }
 
+// Added for Dirac: a request parked for want of a valid login waits for the
+// next one, and the clean-up after a refusal leaves it.
+#[async_test]
+async fn test_abort_if_wedged_leaves_what_waits_for_a_sign_in() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let q = room.send_queue();
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().error_unknown_token(false).mount().await;
+
+    let handle = q.send(RoomMessageEventContent::text_plain("later").into()).await.unwrap();
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+    assert!(!handle.abort_if_wedged().await.unwrap());
+    assert_eq!(q.subscribe().await.unwrap().0.len(), 1);
+}
+
 // Added for Dirac: `abort_if_wedged` takes out a request parked after a
 // failure for good, and leaves one that is tried again since.
 #[async_test]
@@ -2318,6 +2337,68 @@ async fn test_duplicate_reaction_does_not_wedge_the_queue() {
     q.send(RoomMessageEventContent::text_plain("2").into()).await.unwrap();
     let (msg2_txn, _) = assert_update!((global_watch, watch) => local echo { body = "2" });
     assert_update!((global_watch, watch) => sent { txn = msg2_txn, event_id = event_id!("$2") });
+}
+
+/// A deletion the homeserver always fails at holds nothing back but what acts
+/// on the same event, and is tried again whenever the queue is started.
+#[async_test]
+async fn test_failing_redaction_lets_messages_pass() {
+    let mock = MatrixMockServer::new().await;
+
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+
+    let q = room.send_queue();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+
+    mock.mock_room_state_encryption().plain().mount().await;
+    let failure = json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" });
+    mock.mock_room_redact().respond_with_code_and_json(500, failure).up_to_n_times(2).mount().await;
+    mock.mock_room_redact().ok(event_id!("$gone")).mock_once().mount().await;
+    mock.mock_room_send().ok(event_id!("$sent")).mount().await;
+
+    q.set_enabled(false);
+    let deletion = q.redact(owned_event_id!("$1"), None).await.unwrap();
+    let deletion = deletion.transaction_id().to_owned();
+    let reaction = |id: &str| {
+        AnyMessageLikeEventContent::Reaction(ReactionEventContent::new(Annotation::new(
+            OwnedEventId::try_from(id).unwrap(),
+            "👍".to_owned(),
+        )))
+    };
+    let behind = q.send(reaction("$1")).await.unwrap().transaction_id().to_owned();
+    let message = q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
+    let message = message.transaction_id().to_owned();
+    let other = q.send(reaction("$2")).await.unwrap().transaction_id().to_owned();
+    q.set_enabled(true);
+
+    let mut next = async || loop {
+        let update = timeout(Duration::from_secs(5), watch.recv()).await.expect("in time").unwrap();
+        match update {
+            RoomSendQueueUpdate::SentEvent { transaction_id, .. } => return (transaction_id, true),
+            RoomSendQueueUpdate::SendError { transaction_id, is_recoverable, .. } => {
+                assert!(is_recoverable);
+                return (transaction_id, false);
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(next().await, (deletion.clone(), false));
+    assert_eq!(next().await, (message, true));
+    assert_eq!(next().await, (other, true));
+
+    // A message sent while the deletion waits goes at once.
+    assert!(q.is_enabled() && q.needs_restart());
+    let message = q.send(RoomMessageEventContent::text_plain("2").into()).await.unwrap();
+    assert_eq!(next().await, (message.transaction_id().to_owned(), true));
+
+    q.set_enabled(true);
+    assert_eq!(next().await, (deletion.clone(), false));
+    q.set_enabled(true);
+    assert_eq!(next().await, (deletion, true));
+    assert_eq!(next().await, (behind, true));
+    assert!(!q.needs_restart());
 }
 
 #[async_test]
