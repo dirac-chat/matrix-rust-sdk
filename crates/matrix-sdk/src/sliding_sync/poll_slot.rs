@@ -48,7 +48,8 @@ impl Drop for Lifetime {
 pub(super) struct PollSlot {
     _lifetime: Lifetime,
     revoked: AbortSignal,
-    pub(super) background: bool,
+    /// Others wait for the slot already: the poll is a short one.
+    pub(super) short: bool,
 }
 
 impl PollSlot {
@@ -57,8 +58,8 @@ impl PollSlot {
         let grant = acquire_poll_slot(origin, lifetime.0.signal()).await;
         let grant = grant.dyn_into::<Array>().ok()?;
         let revoked = grant.get(0).dyn_into::<AbortSignal>().ok()?;
-        let background = grant.get(1).as_bool().unwrap_or(false);
-        Some(Self { _lifetime: lifetime, revoked, background })
+        let short = grant.get(1).as_bool().unwrap_or(false);
+        Some(Self { _lifetime: lifetime, revoked, short })
     }
 
     pub(super) async fn revoked(&self) {

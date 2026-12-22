@@ -66,3 +66,175 @@ test("foreground handover leaves four admissions with or without Web Locks", () 
     hub.close();
   }
 });
+
+/** A hub with a list of what it sent, its requests all for one homeserver. */
+const hubOf = (active) => {
+  const sent = [];
+  const channel = {
+    postMessage: (message) => sent.push(message),
+    close: () => {},
+  };
+  const hub = new Hub(channel, active);
+  return {
+    hub,
+    request: (id, origin = "https://matrix.example.org") =>
+      hub.receive({ type: "request", id, origin, slot: id.split("-")[0] }),
+    release: (id) => hub.receive({ type: "release", id }),
+    grants: () =>
+      sent
+        .filter(({ type }) => type === "grant")
+        .map(({ id, background }) => `${id}${background ? " short" : ""}`),
+    revoked: () =>
+      sent.filter(({ type }) => type === "revoke").map(({ id }) => id),
+  };
+};
+
+test("a background poll nobody waits behind is a long one, left alone", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, release, grants, revoked } = hubOf("front");
+  try {
+    for (const id of ["front-room", "front-crypto", "back-room", "back-crypto"])
+      request(id);
+    // Not `short`: the account in the background asks as seldom as the shown.
+    assert.deepEqual(grants(), [
+      "front-room",
+      "front-crypto",
+      "back-room",
+      "back-crypto",
+    ]);
+    t.mock.timers.tick(29_000);
+    // One answered and asked again finds its own slot free.
+    release("back-room");
+    request("back-room2");
+    t.mock.timers.tick(29_000);
+    assert.equal(grants().at(-1), "back-room2");
+    assert.deepEqual(revoked(), []);
+  } finally {
+    hub.close();
+  }
+});
+
+test("a long background poll makes way once another waits, after its turn", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, release, grants, revoked } = hubOf("front");
+  try {
+    request("one-room");
+    t.mock.timers.tick(2_000);
+    request("one-crypto");
+    // The third connection waits no longer than for a poll of five seconds.
+    request("two-room");
+    assert.deepEqual(revoked(), []);
+    t.mock.timers.tick(2_999);
+    assert.deepEqual(revoked(), []);
+    t.mock.timers.tick(1);
+    assert.deepEqual(revoked(), ["one-room"]);
+    // It is asked once, and no other poll with it.
+    request("two-room");
+    t.mock.timers.tick(1_900);
+    assert.deepEqual(revoked(), ["one-room"]);
+    release("one-room");
+    assert.equal(grants().at(-1), "two-room");
+    // Nobody waits any more: the other one stays.
+    t.mock.timers.tick(20_000);
+    assert.deepEqual(revoked(), ["one-room"]);
+    // One that has had its turn makes way at once, the longest held first.
+    request("one-room2");
+    assert.deepEqual(revoked(), ["one-room", "one-crypto"]);
+    release("one-crypto");
+    assert.equal(grants().at(-1), "one-room2");
+  } finally {
+    hub.close();
+  }
+});
+
+test("where background accounts take turns, polls are short and none is cut", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, release, grants, revoked } = hubOf("front");
+  try {
+    request("one-room");
+    request("one-crypto");
+    request("two-room");
+    request("two-crypto");
+    t.mock.timers.tick(4_000);
+    // A worker repeats a request that waits.
+    request("two-room");
+    request("two-crypto");
+    t.mock.timers.tick(1_000);
+    assert.deepEqual(revoked(), ["one-room", "one-crypto"]);
+    // Each one that ends asks again behind those that wait, as before.
+    let turn = 0;
+    for (const [ended, next] of [
+      ["one-room", "one-room2"],
+      ["one-crypto", "one-crypto2"],
+      ["two-room", "two-room2"],
+      ["two-crypto", "two-crypto2"],
+    ]) {
+      release(ended);
+      request(next);
+      turn += 1;
+      if (turn % 2 === 0) t.mock.timers.tick(4_990);
+    }
+    assert.deepEqual(revoked(), ["one-room", "one-crypto"]);
+    assert.deepEqual(grants().slice(2), [
+      "two-room short",
+      "two-crypto short",
+      "one-room2 short",
+      "one-crypto2 short",
+    ]);
+  } finally {
+    hub.close();
+  }
+});
+
+test("a waiting poll of the shown account or another homeserver cuts none", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, grants, revoked } = hubOf("front");
+  try {
+    for (const id of ["back-room", "back-crypto", "front-room", "front-crypto"])
+      request(id);
+    request("front-third");
+    request("other-room", "https://other.example.org");
+    t.mock.timers.tick(5_000);
+    assert.deepEqual(revoked(), []);
+    assert.equal(grants().at(-1), "other-room");
+  } finally {
+    hub.close();
+  }
+});
+
+test("a poll that waited and gave up, and a closed hub, cut none", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, release, revoked } = hubOf("front");
+  request("one-room");
+  request("one-crypto");
+  request("two-room");
+  release("two-room");
+  t.mock.timers.tick(10_000);
+  assert.deepEqual(revoked(), []);
+  request("two-room2");
+  assert.deepEqual(revoked(), ["one-room"]);
+  hub.close();
+  t.mock.timers.tick(100_000);
+  assert.deepEqual(revoked(), ["one-room"]);
+});
+
+test("an account taken out of view makes way like any in the background", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const { hub, request, release, grants, revoked } = hubOf("one");
+  try {
+    request("one-room");
+    request("one-crypto");
+    hub.foreground("two", true);
+    request("two-room");
+    request("two-crypto");
+    assert.deepEqual(revoked(), []);
+    assert.deepEqual(grants().slice(2), ["two-room", "two-crypto"]);
+    t.mock.timers.tick(20_000);
+    request("three-room");
+    assert.deepEqual(revoked(), ["one-room"]);
+    release("one-room");
+    assert.equal(grants().at(-1), "three-room");
+  } finally {
+    hub.close();
+  }
+});

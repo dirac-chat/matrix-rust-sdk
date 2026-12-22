@@ -1127,7 +1127,8 @@ impl SlidingSync {
                     crate::HttpError::Transport("the browser poll scheduler stopped".to_owned())
                 })?;
                 let mut next = request.clone();
-                if slot.background {
+                if slot.short {
+                    // As long as a turn in poll_slot.js.
                     next.timeout = Some(Duration::from_secs(5));
                 }
                 let poll = next.timeout.unwrap_or_default();

@@ -5,6 +5,9 @@ const LEASE_MS = 65_000;
 const QUEUE_RETRY_MS = 1_000;
 const PROTOCOL_MAX_AGE_MS = 120_000;
 const SLOTS_PER_GROUP = 2;
+/** How long a background poll keeps its slot while others wait for one: the
+ * short polls (poll_slot.rs) last as long. */
+const TURN_MS = 5_000;
 
 let scheduler;
 
@@ -101,10 +104,7 @@ export class Hub {
       const others = background.filter((ticket) => ticket.slot !== prior);
       const demoted = background.filter((ticket) => ticket.slot === prior);
       for (const ticket of [...others, ...demoted].slice(SLOTS_PER_GROUP)) {
-        if (!ticket.revoked) {
-          ticket.revoked = true;
-          this.channel.postMessage({ type: "revoke", id: ticket.id });
-        }
+        this.revoke(ticket);
       }
       this.grant(origin);
     }
@@ -125,6 +125,7 @@ export class Hub {
       (ticket) => ticket.slot === this.active
     ).length;
     let background = held.length - foreground;
+    const granted = [];
     for (const ticket of queued) {
       // Revoked requests still count until their worker drops the HTTP future.
       if (foreground + background === 2 * SLOTS_PER_GROUP) break;
@@ -141,18 +142,66 @@ export class Hub {
         () => this.release(ticket.id),
         LEASE_MS + QUEUE_RETRY_MS
       );
+      ticket.turn = setTimeout(() => {
+        ticket.hadTurn = true;
+        this.makeWay(origin);
+      }, TURN_MS);
+      granted.push(ticket);
+    }
+    const waited = this.waiting(origin).length > 0;
+    for (const ticket of granted) {
+      // Where others wait already, a poll in the background is a short one:
+      // it ends by itself, answered. Everywhere else it is as long as the
+      // foreground's, and makes way when somebody comes.
+      ticket.short = waited && ticket.slot !== this.active;
       this.channel.postMessage({
         type: "grant",
         id: ticket.id,
-        background: ticket.slot !== this.active,
+        // The name is from when every background poll was short: a worker of
+        // an earlier version still reads it.
+        background: ticket.short,
       });
     }
+    this.makeWay(origin);
+  }
+
+  /** The requests that wait for one of the background's slots. */
+  waiting(origin) {
+    return Array.from(this.tickets.values()).filter(
+      (ticket) =>
+        ticket.origin === origin && !ticket.held && ticket.slot !== this.active
+    );
+  }
+
+  /**
+   * Ends as many long background polls as there are requests waiting for a
+   * slot, those that have had their turn, the oldest first. The others follow
+   * when their turn is over.
+   */
+  makeWay(origin) {
+    const background = this.held(origin).filter(
+      (ticket) => ticket.slot !== this.active
+    );
+    const ending = background.filter(
+      (ticket) => ticket.short || ticket.revoked
+    ).length;
+    background
+      .filter((ticket) => ticket.hadTurn && !ticket.short && !ticket.revoked)
+      .slice(0, Math.max(0, this.waiting(origin).length - ending))
+      .forEach((ticket) => this.revoke(ticket));
+  }
+
+  revoke(ticket) {
+    if (ticket.revoked) return;
+    ticket.revoked = true;
+    this.channel.postMessage({ type: "revoke", id: ticket.id });
   }
 
   release(id) {
     const ticket = this.tickets.get(id);
     if (!ticket) return;
     clearTimeout(ticket.expiry);
+    clearTimeout(ticket.turn);
     this.tickets.delete(id);
     this.grant(ticket.origin);
   }
@@ -177,7 +226,10 @@ export class Hub {
   }
 
   close() {
-    this.tickets.forEach((ticket) => clearTimeout(ticket.expiry));
+    this.tickets.forEach((ticket) => {
+      clearTimeout(ticket.expiry);
+      clearTimeout(ticket.turn);
+    });
     this.channel.close();
   }
 }
