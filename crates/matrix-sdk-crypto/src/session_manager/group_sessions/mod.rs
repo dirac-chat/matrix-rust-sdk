@@ -195,6 +195,13 @@ impl GroupSessionManager {
 
         let mut changes = Changes::default();
 
+        // Changed for Dirac: from the reading of the devices until they are
+        // saved: one deleted in between would be put back.
+        let store = self.store.crypto_store();
+        let _writes = match no_olm.is_empty() {
+            true => None,
+            false => Some(store.lock_identity_writes().await),
+        };
         for (user_id, devices) in &no_olm {
             for device_id in devices {
                 let device = self.store.get_device(user_id, device_id).await;
@@ -213,7 +220,7 @@ impl GroupSessionManager {
         }
 
         changes.outbound_group_sessions.push(session.clone());
-        self.store.crypto_store().save_withheld_marks(changes).await
+        store.save_withheld_marks(changes).await
     }
 
     #[cfg(test)]
@@ -1199,6 +1206,7 @@ mod tests {
         },
         olm::{Account, SenderData},
         session_manager::{CollectStrategy, group_sessions::CollectRecipientsResult},
+        store::types::{Changes, DeviceChanges},
         types::{
             DeviceKeys, EventEncryptionAlgorithm,
             events::{
@@ -1885,6 +1893,38 @@ mod tests {
         let device = machine.get_device(bob_id, "BOBDEVICE".into(), None).await.unwrap().unwrap();
 
         assert!(device.was_withheld_code_sent());
+    }
+
+    /// Changed for Dirac: a device deleted while it is noted that it was told
+    /// it gets no key is not put back.
+    #[async_test]
+    async fn test_a_device_deleted_as_its_no_olm_code_went_stays_deleted() {
+        let machine = OlmMachine::new(alice_id(), alice_device_id()).await;
+        let txn_id = TransactionId::new();
+        machine.mark_request_as_sent(&txn_id, &keys_query_response()).await.unwrap();
+        machine.mark_request_as_sent(&txn_id, &bob_keys_query_response()).await.unwrap();
+        let bob_id = user_id!("@bob:localhost");
+        let settings = EncryptionSettings::default();
+        let requests = machine
+            .share_room_key(room_id!("!test:localhost"), [bob_id].into_iter(), settings)
+            .await
+            .unwrap();
+        let bob = async || machine.get_device(bob_id, "BOBDEVICE".into(), None).await.unwrap();
+        let device = bob().await.expect("Bob's device").inner;
+
+        // The answer to a key query is being saved as the packet's comes.
+        let wrapper = machine.store().crypto_store();
+        let writes = wrapper.lock_identity_writes().await;
+        let response = ToDeviceResponse::new();
+        let mut marking =
+            std::pin::pin!(machine.mark_request_as_sent(&requests[0].txn_id, &response));
+        let soon = std::time::Duration::from_millis(100);
+        tokio::time::timeout(soon, &mut marking).await.expect_err("it waits for the other writer");
+        let devices = DeviceChanges { deleted: vec![device], ..Default::default() };
+        machine.store().save_changes(Changes { devices, ..Default::default() }).await.unwrap();
+        drop(writes);
+        marking.await.unwrap();
+        assert!(bob().await.is_none());
     }
 
     #[async_test]
