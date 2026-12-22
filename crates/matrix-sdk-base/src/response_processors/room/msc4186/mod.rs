@@ -80,7 +80,8 @@ pub async fn update_any_room(
     //
     // Don't read state events from the `timeline` field, because they might be
     // incomplete or staled already. We must only read state events from
-    // `required_state`.
+    // `required_state`. Changed for Dirac: but for leaves, see
+    // `leaves_only_in_timeline`.
     let mut state = State::from_msc4186(room_response.required_state.clone());
     let mut raw_state_events = state.collect(&[]);
 
@@ -253,13 +254,6 @@ pub async fn update_any_room(
     #[cfg(not(feature = "e2e-encryption"))]
     let mut new_user_ids = ();
 
-    // A sync already in flight when /members landed may bring back a
-    // departed member, or undo a real rejoin. Invalidate before the store
-    // can expose that change, including for checks predating the list.
-    if room.sync_crossed_list(sent_at) && changes_recipients(&room, &mut raw_state_events).await? {
-        room.invalidate_member_list();
-    }
-
     // Changed for Dirac: a limited timeline that has the last event synced
     // before skipped nothing, so no membership was missed either. What comes
     // after that event is new; before it are events synced earlier.
@@ -271,6 +265,23 @@ pub async fn update_any_room(
     let last_synced = room.last_synced_among(&timeline_ids);
     let skipped_events = room_response.limited && last_synced.is_none();
     let new_from = last_synced.map_or(0, |last| last + 1);
+
+    // Added for Dirac: who left by the timeline alone is stored as gone. Not
+    // where events were skipped, or where nothing tells the new events from old
+    // ones: who left long ago may be back.
+    let (leaves, mut leave_not_taken) = leaves_only_in_timeline(room_response, new_from, user_id);
+    if room.has_synced_events() && !skipped_events {
+        raw_state_events.extend(leaves);
+    } else {
+        leave_not_taken |= !leaves.is_empty();
+    }
+
+    // A sync already in flight when /members landed may bring back a
+    // departed member, or undo a real rejoin. Invalidate before the store
+    // can expose that change, including for checks predating the list.
+    if room.sync_crossed_list(sent_at) && changes_recipients(&room, &mut raw_state_events).await? {
+        room.invalidate_member_list();
+    }
 
     // Changed for Dirac: fewer members than those before make with the joins
     // and leaves that came: a leave is missing, as after skipped events. More
@@ -321,10 +332,7 @@ pub async fn update_any_room(
         .await?;
     }
 
-    if skipped_events
-        || leave_missing
-        || memberships_only_in_timeline(room_response, new_from).any(is_departure)
-    {
+    if skipped_events || leave_missing || leave_not_taken {
         room.note_members_gap();
         room_info.mark_members_missing();
     }
@@ -756,18 +764,65 @@ impl State {
 
 /// Changed for Dirac: whether a membership is one of a user who gets no room
 /// key any more.
-fn is_departure(membership: Option<String>) -> bool {
-    !matches!(membership.as_deref(), Some("join" | "invite"))
+fn is_departure(membership: Option<&str>) -> bool {
+    !matches!(membership, Some("join" | "invite"))
+}
+
+/// Added for Dirac: the leaves the response's timeline has, from its event
+/// `from` on, of users its required state says nothing of, where nothing in
+/// the timeline follows for them. And whether it has a leave only there that is
+/// none of these: the account's own, or one of who came back.
+fn leaves_only_in_timeline(
+    room_response: &http::response::Room,
+    from: usize,
+    own_user: &UserId,
+) -> (Vec<RawStateEventWithKeys<AnySyncStateEvent>>, bool) {
+    let mut left: BTreeSet<String> = memberships_only_in_timeline(room_response, from)
+        .filter(|(_, membership)| is_departure(membership.as_deref()))
+        .map(|(user, _)| user)
+        .collect();
+    if left.is_empty() {
+        return (Vec::new(), false);
+    }
+    let is_member = |event_type: &StateEventType| matches!(event_type, StateEventType::RoomMember);
+    let in_state: BTreeSet<String> = room_response
+        .required_state
+        .iter()
+        .filter_map(|raw| RawStateEventWithKeys::try_from_raw_state_event(raw.clone()))
+        .filter(|event| is_member(&event.event_type))
+        .map(|event| event.state_key)
+        .collect();
+    let mut last = BTreeMap::new();
+    for raw in room_response.timeline.iter().skip(from) {
+        if let Some(event) = RawStateEventWithKeys::try_from_raw_timeline_event(raw)
+            && is_member(&event.event_type)
+            && left.contains(&event.state_key)
+        {
+            last.insert(event.state_key.clone(), event);
+        }
+    }
+    last.retain(|user, event| {
+        let membership = event.deserialize().and_then(|event| match event {
+            AnySyncStateEvent::RoomMember(event) => Some(event.membership().as_str().to_owned()),
+            _ => None,
+        });
+        user != own_user.as_str()
+            && !in_state.contains(user)
+            && membership.is_some_and(|membership| is_departure(Some(&membership)))
+    });
+    left.retain(|user| !last.contains_key(user));
+    (last.into_values().collect(), !left.is_empty())
 }
 
 /// Changed for Dirac: the membership events the response's timeline has, from
 /// its event `from` on, that its required state does not have for the same
-/// user. State is only taken from the required state, so the stored member is
-/// then behind.
+/// user, each with the user. State is only taken from the required state, but
+/// for the last leaves (see [`leaves_only_in_timeline`]), so the stored member
+/// is then behind.
 fn memberships_only_in_timeline(
     room_response: &http::response::Room,
     from: usize,
-) -> impl Iterator<Item = Option<String>> + '_ {
+) -> impl Iterator<Item = (String, Option<String>)> + '_ {
     #[derive(serde::Deserialize)]
     struct Event {
         #[serde(rename = "type")]
@@ -799,5 +854,5 @@ fn memberships_only_in_timeline(
             event.state_key.map(|key| ((key, event.event_id), membership))
         })
         .filter(move |(member, _)| !in_state.contains(member))
-        .map(|(_, membership)| membership)
+        .map(|((user, _), membership)| (user, membership))
 }

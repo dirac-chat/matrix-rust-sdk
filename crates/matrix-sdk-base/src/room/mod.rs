@@ -143,8 +143,9 @@ pub struct Room {
 
     /// Changed for Dirac: when a sync last showed that someone may have left
     /// whom the stored members still have: it skipped events, or brought a
-    /// leave in the timeline only. No member list asked for before is good
-    /// enough for a room key, also not for a message sent before (see
+    /// leave in the timeline only. So does a time in which the account was not
+    /// in the room. No member list asked for before is good enough for a room
+    /// key, also not for a message sent before (see
     /// `Room::members_usable_since`). Zero until one does.
     pub(super) members_gap_at: Arc<AtomicU64>,
 
@@ -217,6 +218,12 @@ impl Room {
         }
     }
 
+    /// Added for Dirac: whether an event of a synced timeline is known that a
+    /// later timeline goes on from.
+    pub(crate) fn has_synced_events(&self) -> bool {
+        self.last_synced_event.lock().unwrap().is_some()
+    }
+
     /// Changed for Dirac: where among the events of a sync's timeline, oldest
     /// first, the one is that the last saved timeline ended with. With it the
     /// timeline goes on from there and nothing was skipped, also where the
@@ -249,9 +256,9 @@ impl Room {
     }
 
     /// Changed for Dirac: the moment of the newest sync that skipped events of
-    /// the room, brought a leave in its timeline only, or counted fewer
-    /// members than the joins and leaves it brought make. What was decided of
-    /// who gets a room key holds only while it stays the same.
+    /// the room, brought a leave in its timeline only that could not be stored,
+    /// or counted fewer members than the joins and leaves it brought make. What
+    /// was decided of who gets a room key holds only while it stays the same.
     pub fn members_gap_at(&self) -> u64 {
         self.members_gap_at.load(Ordering::SeqCst)
     }

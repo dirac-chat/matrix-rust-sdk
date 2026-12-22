@@ -1500,6 +1500,9 @@ impl BaseClient {
                 && !behind
             {
                 room.note_members_complete_as_of(moment);
+                // The joins no event told of are in it: one told after it is
+                // another, and must not hide a missing leave.
+                room.note_untold_joins(0);
             }
             behind
         };

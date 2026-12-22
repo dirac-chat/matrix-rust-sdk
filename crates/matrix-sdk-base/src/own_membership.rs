@@ -501,6 +501,26 @@ mod tests {
         response(entry)
     }
 
+    /// Whoever left while the account was not in the room is still stored: no
+    /// member list from before is gone by once it is back.
+    #[async_test]
+    async fn test_a_list_from_before_a_leave_is_none_after_the_return() {
+        let client = client().await;
+        let sync = async |event_id: &str, membership: &str| {
+            let sent = client.own_membership_ticket();
+            process_sent_at(&client, &own_member(event_id, membership), sent).await;
+        };
+        sync("$join", "join").await;
+        let room = client.get_room(hall()).unwrap();
+        room.note_members_list_asked(room.members_moment());
+        assert!(room.members_usable_since(0));
+        sync("$name", "join").await;
+        assert!(room.members_usable_since(0));
+        sync("$leave", "leave").await;
+        sync("$return", "join").await;
+        assert!(!room.members_usable_since(0));
+    }
+
     #[async_test]
     async fn test_member_grant_crossing_a_full_list() {
         use ruma::api::client::membership::get_member_events::v3 as members;

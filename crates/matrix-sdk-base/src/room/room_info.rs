@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -131,6 +131,11 @@ impl Room {
         // It is read while the info is locked, after which a new mark waits
         // for the lock and lands on the info put here.
         self.info.update(|current| {
+            // Changed for Dirac: nobody told who left while the account was
+            // not in the room, see `Room::members_gap_at`.
+            if info.state() == RoomState::Joined && current.state() != RoomState::Joined {
+                self.members_gap_at.fetch_max(RoomInfo::encryption_moment(), Ordering::SeqCst);
+            }
             *current = info;
             self.take_outside_member_marks(current);
         });
@@ -907,7 +912,7 @@ impl RoomInfo {
     /// answer out of date.
     pub fn encryption_moment() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        NEXT.fetch_add(1, Ordering::SeqCst)
     }
 
     /// Changed for Dirac: mark the known encryption state as given by the

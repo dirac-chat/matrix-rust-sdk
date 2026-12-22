@@ -1267,6 +1267,97 @@ mod tests {
         assert!(is_gap(&client, counted(5, &[])).await, "and one of them left");
     }
 
+    /// Added for Dirac: who leaves by the timeline alone is stored as gone, and
+    /// no list is missing for it. It stays a gap where the leave may be an old
+    /// one, where the user came back, and for the account itself.
+    #[async_test]
+    async fn test_a_leave_only_in_the_timeline_is_stored() {
+        let told = |count: u32, news: &[(&str, &str, &str)]| {
+            let mut room = counted(count, &[]);
+            for (event_id, user, membership) in news {
+                room.timeline.push(member_event(event_id, user, membership, None));
+            }
+            room
+        };
+        let client = logged_in_base_client(None).await;
+        let everyone = ["alice", "bob", "carol", "dan"];
+        let first = everyone.map(|user| (user, format!("${user}")));
+        let first: Vec<_> =
+            first.iter().map(|(user, id)| (id.as_str(), *user, "join", None)).collect();
+        let mut start = counted(5, &first);
+        start.timeline.clear();
+        is_gap(&client, start).await;
+        let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+        let stored = async |user: &str| {
+            let user = ruma::UserId::parse(format!("@{user}:e.uk")).unwrap();
+            room.get_member(&user).await.unwrap().unwrap().membership().as_str().to_owned()
+        };
+
+        // Nothing says that these events are new.
+        assert!(is_gap(&client, told(5, &[("$old", "alice", "leave")])).await, "may be old");
+        assert_eq!(stored("alice").await, "join");
+
+        assert!(!is_gap(&client, told(4, &[("$5", "bob", "leave")])).await, "left");
+        assert_eq!(stored("bob").await, "leave");
+        assert!(!is_gap(&client, told(3, &[("$6", "carol", "ban")])).await, "banned");
+        assert_eq!(stored("carol").await, "ban");
+
+        let news = [("$7", "dan", "leave"), ("$8", "dan", "join")];
+        assert!(is_gap(&client, told(3, &news)).await, "came back");
+        assert_eq!(stored("dan").await, "join");
+        let mut skipped = told(2, &[("$9", "dan", "leave")]);
+        skipped.limited = true;
+        assert!(is_gap(&client, skipped).await, "events were skipped");
+        assert_eq!(stored("dan").await, "join");
+
+        let own = client.session_meta().unwrap().user_id.clone();
+        let mut room = told(2, &[]);
+        room.timeline.push(make_membership_event(&own, MembershipState::Leave));
+        assert!(is_gap(&client, room).await, "the account's own");
+    }
+
+    /// Added for Dirac: a join counted before it was told hides no leave: not
+    /// where the count fell, and not once a member list had that join.
+    #[async_test]
+    async fn test_a_join_counted_early_hides_no_leave() {
+        use ruma::api::client::membership::get_member_events::v3 as members;
+
+        for listed in [false, true] {
+            let client = logged_in_base_client(None).await;
+            let first = [("$1", "alice", "join", None), ("$2", "bob", "join", None)];
+            is_gap(&client, counted(2, &first)).await;
+            let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+            assert!(!is_gap(&client, counted(3, &[])).await, "carol, counted early");
+            if listed {
+                let member = |id, user| {
+                    let event = member_event::<serde_json::Value>(id, user, "join", None);
+                    let mut event: serde_json::Value =
+                        serde_json::from_str(event.json().get()).unwrap();
+                    event["room_id"] = json!("!r:e.uk");
+                    Raw::new(&event).unwrap().cast_unchecked()
+                };
+                let everyone = [("$1", "alice"), ("$2", "bob"), ("$3", "carol")];
+                let list = everyone.map(|(id, user)| member(id, user)).to_vec();
+                let whole = client
+                    .receive_all_members_since(
+                        &room,
+                        client.own_membership_ticket(),
+                        room.state_save_counter(),
+                        room.members_moment(),
+                        &members::Request::new(room.room_id().to_owned()),
+                        &members::Response::new(list),
+                    )
+                    .await
+                    .unwrap();
+                assert!(whole);
+                // One more joined, and yet there are as many.
+                assert!(is_gap(&client, counted(3, &[("$4", "dan", "join", None)])).await);
+            } else {
+                assert!(is_gap(&client, counted(2, &[("$3", "carol", "join", None)])).await);
+            }
+        }
+    }
+
     /// Changed for Dirac: nothing that happens in a busy room is taken for a
     /// missing leave, with members that are stored or not.
     #[async_test]
