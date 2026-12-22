@@ -207,10 +207,10 @@ impl HttpError {
     }
 
     /// Added for Dirac: whether what was queued may still go through although
-    /// this attempt at it failed: anything but Matrix's own refusal of it.
-    /// What a proxy answers (a page that is no Matrix answer, whatever its
-    /// status), a busy or failing homeserver, a lost connection and a missing
-    /// answer say nothing about the request itself.
+    /// this attempt at it failed: anything but a refusal of it. What a proxy
+    /// answers for a homeserver it cannot reach, a busy or failing homeserver,
+    /// a lost connection and a missing answer say nothing about the request
+    /// itself; a proxy's own refusal of it does.
     pub fn may_pass(&self) -> bool {
         match self {
             HttpError::Cached(error) => error.may_pass(),
@@ -233,7 +233,20 @@ impl HttpError {
                                     StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
                                 )
                         }
-                        (None, _) => true,
+                        // A proxy's page. While the homeserver is away it may
+                        // be a 404; another that finds fault with the request
+                        // (one that takes a message's text for an attack)
+                        // does so each time.
+                        (None, status) => {
+                            !status.is_client_error()
+                                || matches!(
+                                    status,
+                                    StatusCode::NOT_FOUND
+                                        | StatusCode::REQUEST_TIMEOUT
+                                        | StatusCode::TOO_EARLY
+                                        | StatusCode::TOO_MANY_REQUESTS
+                                )
+                        }
                     }
                 }
                 FromHttpResponseError::Server(UiaaResponse::AuthResponse(_)) => false,
@@ -1032,10 +1045,7 @@ mod tests {
         time::SystemTime,
     };
 
-    use super::{
-        HttpError, RefreshTokenError, RetryKind, RumaApiError,
-        STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR,
-    };
+    use super::{HttpError, RefreshTokenError, RetryKind, RumaApiError};
     use crate::error::FromHttpResponseError;
 
     /// The error a request gets back when refreshing its access token failed
@@ -1051,18 +1061,20 @@ mod tests {
 
     /// Added for Dirac.
     #[test]
-    fn test_only_a_matrix_refusal_is_final_for_what_is_queued() {
+    fn test_only_a_refusal_is_final_for_what_is_queued() {
         let answered = |status: u16, body: &str| {
             let response = http::Response::builder().status(status).body(body.as_bytes()).unwrap();
             HttpError::Api(Box::new(FromHttpResponseError::Server(
                 RumaApiError::from_http_response(response),
             )))
         };
-        for status in [403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524] {
+        for status in [404, 408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524] {
             assert!(answered(status, "<html>no</html>").may_pass(), "{status}");
         }
         assert!(answered(429, r#"{"errcode": "M_UNKNOWN", "error": "busy"}"#).may_pass());
-        assert!(!answered(413, "<html>too large</html>").may_pass());
+        for status in [400, 403, 405, 413, 414] {
+            assert!(!answered(status, "<html>blocked</html>").may_pass(), "{status}");
+        }
         assert!(!answered(403, r#"{"errcode": "M_FORBIDDEN", "error": "no"}"#).may_pass());
         assert!(!answered(413, r#"{"errcode": "M_TOO_LARGE", "error": "no"}"#).may_pass());
 
@@ -1230,45 +1242,23 @@ mod tests {
 
     #[test]
     fn test_retry_kind_of_http_status_codes() {
-        let retry_status_code = [
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-            StatusCode::SERVICE_UNAVAILABLE,
-            StatusCode::GATEWAY_TIMEOUT,
-            StatusCode::INSUFFICIENT_STORAGE,
-            StatusCode::from_u16(STATUS_CODE_PROXY_UNKNOWN_SERVER_ERROR).unwrap(),
-        ];
-
-        // Check retryable status codes
-        for code in retry_status_code.iter() {
-            assert_matches!(
-                RetryKind::from_status_code(code.to_owned()),
-                Some(RetryKind::Transient { .. })
-            );
-        }
-
-        // Check any possible (existing) non-error code
-        for i in 1..400 {
-            let Ok(code) = StatusCode::from_u16(i) else {
-                continue;
-            };
-            if retry_status_code.contains(&code) {
-                continue;
+        // Changed for Dirac: every status there is, with 520 to 524: what a
+        // proxy answers for a homeserver it cannot reach, or that did not
+        // answer it in time.
+        let transient = [408, 429, 500, 502, 503, 504, 507, 520, 521, 522, 523, 524];
+        for status in 100..1000 {
+            let kind = RetryKind::from_status_code(StatusCode::from_u16(status).unwrap());
+            if transient.contains(&status) {
+                assert_matches!(
+                    kind,
+                    Some(RetryKind::Transient { retry_after: None }),
+                    "{status}"
+                );
+            } else if (400..600).contains(&status) {
+                assert_matches!(kind, Some(RetryKind::Permanent), "{status}");
+            } else {
+                assert_matches!(kind, None, "{status}");
             }
-            assert_matches!(RetryKind::from_status_code(code.to_owned()), None);
-        }
-
-        // Check any possible (existing) error code
-        for i in 400..600 {
-            let Ok(code) = StatusCode::from_u16(i) else {
-                continue;
-            };
-            if retry_status_code.contains(&code) {
-                continue;
-            }
-            assert_matches!(RetryKind::from_status_code(code), Some(RetryKind::Permanent));
         }
     }
 }
