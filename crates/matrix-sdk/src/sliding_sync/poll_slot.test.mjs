@@ -238,3 +238,66 @@ test("an account taken out of view makes way like any in the background", (t) =>
     hub.close();
   }
 });
+
+test("a slot is kept for as long as its poll may take", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
+  // Every channel of a name hears what the others say.
+  const open = new Set();
+  class Channel {
+    constructor() {
+      open.add(this);
+    }
+    postMessage(data) {
+      for (const other of open) if (other !== this) other.onmessage?.({ data });
+    }
+    close() {
+      open.delete(this);
+    }
+  }
+  const globals = {
+    BroadcastChannel: Channel,
+    PerformanceObserver: undefined,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  const before = Object.fromEntries(
+    Object.keys(globals).map((name) => [name, globalThis[name]])
+  );
+  Object.assign(globalThis, globals);
+  const hub = new Hub(new Channel(), "front");
+  // Its own copy of the module's state.
+  const worker = await import("./poll_slot.js?worker");
+  try {
+    worker.startPollScheduler("test", "front");
+    const origin = "https://matrix.example.org";
+    const take = async (wait) => {
+      const lifetime = new AbortController();
+      const [revoked, short, needed] = await worker.acquirePollSlot(
+        origin,
+        lifetime.signal
+      );
+      assert.equal(short, false);
+      if (wait) needed(wait);
+      return { lifetime, revoked };
+    };
+    // The longest poll and the time its answer gets.
+    const long = await take(70_000);
+    const unsaid = await take();
+    t.mock.timers.tick(65_000);
+    assert.equal(unsaid.revoked.aborted, true);
+    assert.equal(long.revoked.aborted, false);
+    unsaid.lifetime.abort();
+    t.mock.timers.tick(5_000);
+    assert.equal(long.revoked.aborted, false);
+    assert.equal(hub.held(origin).length, 1);
+    // One whose worker is gone is given to others all the same.
+    t.mock.timers.tick(5_000);
+    assert.equal(long.revoked.aborted, true);
+    t.mock.timers.tick(1_000);
+    assert.equal(hub.held(origin).length, 0);
+  } finally {
+    worker.stopPollScheduler();
+    hub.close();
+    Object.assign(globalThis, before);
+  }
+});

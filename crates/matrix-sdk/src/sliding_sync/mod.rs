@@ -1168,6 +1168,7 @@ impl SlidingSync {
                 }
                 let poll = next.timeout.unwrap_or_default();
                 let wait = self.inner.health.sent(poll, ANSWER_MARGIN, false);
+                slot.needed_for(wait);
                 let request_config = request_config.timeout(wait);
                 select! {
                     biased;

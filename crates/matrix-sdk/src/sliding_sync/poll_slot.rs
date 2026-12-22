@@ -1,6 +1,6 @@
 // Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 
-use js_sys::Array;
+use js_sys::{Array, Function};
 use wasm_bindgen::prelude::*;
 use web_sys::{AbortController, AbortSignal};
 
@@ -48,6 +48,8 @@ impl Drop for Lifetime {
 pub(super) struct PollSlot {
     _lifetime: Lifetime,
     revoked: AbortSignal,
+    /// Says how long the slot is needed (`poll_slot.js`).
+    needed: Function,
     /// Others wait for the slot already: the poll is a short one.
     pub(super) short: bool,
 }
@@ -59,7 +61,13 @@ impl PollSlot {
         let grant = grant.dyn_into::<Array>().ok()?;
         let revoked = grant.get(0).dyn_into::<AbortSignal>().ok()?;
         let short = grant.get(1).as_bool().unwrap_or(false);
-        Some(Self { _lifetime: lifetime, revoked, short })
+        let needed = grant.get(2).dyn_into::<Function>().ok()?;
+        Some(Self { _lifetime: lifetime, revoked, needed, short })
+    }
+
+    /// Keeps the slot for a poll whose answer is waited for as long as `wait`.
+    pub(super) fn needed_for(&self, wait: std::time::Duration) {
+        let _ = self.needed.call1(&JsValue::NULL, &JsValue::from_f64(wait.as_secs_f64() * 1000.0));
     }
 
     pub(super) async fn revoked(&self) {

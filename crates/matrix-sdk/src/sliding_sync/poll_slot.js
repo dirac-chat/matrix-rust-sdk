@@ -1,7 +1,11 @@
 // Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 
 const LONG_POLL_MS = 30_000;
+/** How long a slot is kept, until its poll says how long it takes at the most
+ * (`needed`). */
 const LEASE_MS = 65_000;
+/** How long it is kept beyond that: the poll ends by itself. */
+const LEASE_MARGIN_MS = 5_000;
 const QUEUE_RETRY_MS = 1_000;
 const PROTOCOL_MAX_AGE_MS = 120_000;
 const SLOTS_PER_GROUP = 2;
@@ -138,10 +142,7 @@ export class Hub {
       }
       clearTimeout(ticket.expiry);
       ticket.held = true;
-      ticket.expiry = setTimeout(
-        () => this.release(ticket.id),
-        LEASE_MS + QUEUE_RETRY_MS
-      );
+      this.keep(ticket, LEASE_MS);
       ticket.turn = setTimeout(() => {
         ticket.hadTurn = true;
         this.makeWay(origin);
@@ -163,6 +164,15 @@ export class Hub {
       });
     }
     this.makeWay(origin);
+  }
+
+  /** Gives the slot to others after `lease`, a moment after its worker does. */
+  keep(ticket, lease) {
+    clearTimeout(ticket.expiry);
+    ticket.expiry = setTimeout(
+      () => this.release(ticket.id),
+      lease + QUEUE_RETRY_MS
+    );
   }
 
   /** The requests that wait for one of the background's slots. */
@@ -209,6 +219,9 @@ export class Hub {
   receive(message) {
     if (message.type === "release") {
       this.release(message.id);
+    } else if (message.type === "keep") {
+      const ticket = this.tickets.get(message.id);
+      if (ticket?.held) this.keep(ticket, message.lease);
     } else if (message.type === "request") {
       let ticket = this.tickets.get(message.id);
       if (ticket?.held) return;
@@ -263,11 +276,25 @@ class Account {
         clearInterval(ticket.retry);
         ticket.controller = new AbortController();
         ticket.expiry = setTimeout(() => ticket.controller.abort(), LEASE_MS);
-        ticket.ready([ticket.controller.signal, data.background]);
+        ticket.ready([
+          ticket.controller.signal,
+          data.background,
+          (wait) => this.needed(data.id, wait),
+        ]);
       } else if (data.type === "revoke" && ticket) {
         ticket.controller?.abort();
       }
     };
+  }
+
+  /** The poll in slot `id` ends after `wait` at the latest. */
+  needed(id, wait) {
+    const ticket = this.tickets.get(id);
+    const lease = wait + LEASE_MARGIN_MS;
+    if (!ticket?.controller || lease <= LEASE_MS) return;
+    clearTimeout(ticket.expiry);
+    ticket.expiry = setTimeout(() => ticket.controller.abort(), lease);
+    this.channel.postMessage({ type: "keep", id, lease });
   }
 
   take(origin, lifetime) {
