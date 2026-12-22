@@ -312,6 +312,61 @@ async fn test_sync_service_offline_mode() {
     assert_next_matches_with_timeout!(states, 2000, State::Running);
 }
 
+// Changed for Dirac: the longer a homeserver is away, the less often it is
+// asked whether it is back; whoever opens the app or sends something does not
+// wait for the next time.
+#[async_test]
+async fn test_a_homeserver_that_is_away_is_asked_at_once_when_someone_waits() {
+    let mock_server = own_server().await;
+    let client = mock_server.client_builder().build().await;
+    let sync_service =
+        SyncService::builder(client.clone()).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+
+    mock_server.mock_sliding_sync().error_unrecognized().mount().await;
+    let away = mock_server.mock_versions().error500().mount_as_scoped().await;
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    assert_next_matches_with_timeout!(states, 2000, State::Offline);
+
+    let asked = async || {
+        let requests = mock_server.server().received_requests().await.unwrap();
+        requests.iter().filter(|request| request.url.path().ends_with("/versions")).count()
+    };
+    // Between two checks that are seconds apart, with nothing asked just now
+    // (a check asks twice, a moment apart).
+    let quiet = async || {
+        let mut before = asked().await;
+        let mut since = tokio::time::Instant::now();
+        while since.elapsed() < Duration::from_millis(1000) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let now = asked().await;
+            if now != before {
+                (before, since) = (now, tokio::time::Instant::now());
+            }
+        }
+        before
+    };
+    tokio::time::sleep(Duration::from_millis(5000)).await;
+    let before = quiet().await;
+
+    // The app comes into view.
+    client.set_sync_in_view(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(asked().await > before, "it is asked at once");
+    // Being in view is nothing new.
+    let before = quiet().await;
+    client.set_sync_in_view(true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(asked().await, before);
+
+    // Something is sent.
+    drop(away);
+    mock_server.mock_versions().ok().mount().await;
+    client.want_sync();
+    assert_next_matches_with_timeout!(states, 1000, State::Running);
+}
+
 #[async_test]
 async fn test_sync_service_offline_mode_stopping() {
     let mock_server = MatrixMockServer::new().await;

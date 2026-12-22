@@ -68,24 +68,24 @@ const OFFLINE_MODE_SLEEP_TIME: Duration = Duration::from_millis(500);
 const OFFLINE_MODE_SLEEP_MAX: Duration = Duration::from_secs(5);
 
 /// Changed for Dirac: the longest wait between two checks once they have gone
-/// on for as long as the first of each pair. A homeserver or a network that is
+/// on for [`OFFLINE_MODE_LATER`]. A homeserver or a network that is
 /// away for that long is mostly away for much longer, and each check costs a
-/// phone or a laptop its radio. Whoever comes back to the app, or to a
-/// network, has it asked at once, and as often as at first
-/// ([`Client::renew_sync`]).
-const OFFLINE_MODE_SLEEP_LATER: [(Duration, Duration); 2] = [
-    (Duration::from_secs(60), Duration::from_secs(10)),
-    (Duration::from_secs(10 * 60), Duration::from_secs(30)),
-];
+/// phone or a laptop its radio. Shorter while the app can be seen
+/// ([`Client::set_sync_in_view`]) than while it cannot. Whoever comes back to
+/// the app, or sends something, has it asked at once ([`Client::want_sync`]);
+/// on a new network, also as often as at first ([`Client::renew_sync`]).
+const OFFLINE_MODE_LATER: Duration = Duration::from_secs(60);
+const OFFLINE_MODE_SLEEP_IN_VIEW: Duration = Duration::from_secs(10);
+const OFFLINE_MODE_SLEEP_OUT_OF_VIEW: Duration = Duration::from_secs(30);
 
 /// Changed for Dirac: how long to wait before the next check, `waited` after
 /// the one before (if there was one), with the checks going on for `since`.
-fn offline_mode_sleep(since: Duration, waited: Option<Duration>) -> Duration {
-    let most = OFFLINE_MODE_SLEEP_LATER
-        .iter()
-        .rev()
-        .find(|(after, _)| since >= *after)
-        .map_or(OFFLINE_MODE_SLEEP_MAX, |(_, most)| *most);
+fn offline_mode_sleep(since: Duration, waited: Option<Duration>, in_view: bool) -> Duration {
+    let most = match in_view {
+        _ if since < OFFLINE_MODE_LATER => OFFLINE_MODE_SLEEP_MAX,
+        true => OFFLINE_MODE_SLEEP_IN_VIEW,
+        false => OFFLINE_MODE_SLEEP_OUT_OF_VIEW,
+    };
     waited.map_or(OFFLINE_MODE_SLEEP_TIME, |waited| (waited * 2).min(most))
 }
 
@@ -375,8 +375,9 @@ impl SyncTaskSupervisor {
                         if error.is_unanswered() {
                             client.http_client().renew_connections(false);
                         }
-                        let wait = offline_mode_sleep(started.elapsed(), waited);
-                        sleep(wait).await;
+                        let wait =
+                            offline_mode_sleep(started.elapsed(), waited, client.sync_in_view());
+                        select(pin!(sleep(wait)), pin!(client.next_sync_want())).await;
                         waited = Some(wait);
                     }
                 }
@@ -447,8 +448,10 @@ impl SyncTaskSupervisor {
 
         let report = pin!(Self::supervisor_report(receiver));
         // Changed for Dirac: not waited for once the caller knows that
-        // something changed (`Client::renew_sync`).
-        let wait = select(Box::pin(sleep(delay)), Box::pin(client.next_sync_renewal()));
+        // something changed (`Client::renew_sync`), or that someone waits
+        // for the syncs (`Client::want_sync`).
+        let told = select(Box::pin(client.next_sync_renewal()), Box::pin(client.next_sync_want()));
+        let wait = select(Box::pin(sleep(delay)), told);
 
         match select(report, wait).await {
             Either::Left((report, _)) => Some(report),
@@ -1420,12 +1423,13 @@ mod tests {
     use super::offline_mode_sleep;
 
     /// Changed for Dirac: how often a homeserver that is away is asked if it
-    /// is back, each check failing at once, and when the last one was.
-    fn checks(away: Duration) -> (usize, Duration) {
+    /// is back, each check failing at once, and how late its return is seen
+    /// at that moment.
+    fn checks(away: Duration, in_view: bool) -> (usize, Duration) {
         let (mut at, mut asked, mut waited) = (Duration::ZERO, 0, None);
         loop {
             asked += 1;
-            let wait = offline_mode_sleep(at, waited);
+            let wait = offline_mode_sleep(at, waited, in_view);
             if at + wait > away {
                 return (asked, at + wait - away);
             }
@@ -1438,15 +1442,22 @@ mod tests {
     #[test]
     fn test_a_homeserver_that_stays_away_is_asked_less_often() {
         let minutes = |minutes: u64| Duration::from_secs(60 * minutes);
-        let (first, _) = checks(minutes(1));
-        assert!((14..=16).contains(&first), "{first} in the first minute");
-        let (hour, _) = checks(minutes(60));
-        assert!(hour <= 175, "{hour} in an hour");
+        for in_view in [true, false] {
+            let (first, _) = checks(minutes(1), in_view);
+            assert!((14..=16).contains(&first), "{first} in the first minute");
+        }
+        let (hour, _) = checks(minutes(60), true);
+        assert!(hour <= 370, "{hour} in an hour in view");
+        let (hour, _) = checks(minutes(60), false);
+        assert!(hour <= 135, "{hour} in an hour out of view");
         // How late the return is seen, at most.
-        for (away, late) in [(minutes(1), 5), (minutes(9), 10), (minutes(60), 30)] {
-            for second in 0..60 {
-                let (_, seen) = checks(away + Duration::from_secs(second) - minutes(1));
-                assert!(seen <= Duration::from_secs(late), "{away:?} {second}: {seen:?}");
+        for (from, in_view, late) in
+            [(0, true, 5), (1, true, 10), (59, true, 10), (0, false, 5), (59, false, 30)]
+        {
+            for second in 0..55 {
+                let away = minutes(from) + Duration::from_secs(second);
+                let (_, seen) = checks(away, in_view);
+                assert!(seen <= Duration::from_secs(late), "{away:?} {in_view}: {seen:?}");
             }
         }
     }

@@ -213,8 +213,8 @@ impl Leaving {
     /// already asks for an answer at once: cutting it short again and again
     /// would keep a slow homeserver from ever answering. Once someone comes
     /// back to the app, only when it is a long poll, or when the loop waits
-    /// before it asks again. Says what happened. Nothing is lost when it is
-    /// dropped and called again.
+    /// before it asks again; once the syncs are wanted, only then. Says what
+    /// happened. Nothing is lost when it is dropped and called again.
     async fn next(&mut self, health: &Health) -> Event {
         loop {
             let (changed, new_connections) = select! {
@@ -235,6 +235,9 @@ impl Leaving {
             // A browser's page asks by itself for long polls to be left.
             let polls = cfg!(not(target_family = "wasm")) && health.long_polling();
             if now.attended != before.attended && (health.holding() || polls) {
+                return Event::Attended;
+            }
+            if now.wanted != before.wanted && health.holding() {
                 return Event::Attended;
             }
             if (new_connections || now.silent != before.silent) && !health.proving() {

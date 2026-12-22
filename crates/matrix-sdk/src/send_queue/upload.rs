@@ -369,6 +369,8 @@ impl RoomSendQueue {
         trace!("manager sends a media to the background task");
 
         self.inner.notifier.notify_one();
+        // Changed for Dirac: as for an event.
+        room.client().want_sync();
 
         let send_handle = SendHandle {
             room: self.clone(),
@@ -538,6 +540,8 @@ impl RoomSendQueue {
         trace!("manager sends a gallery to the background task");
 
         self.inner.notifier.notify_one();
+        // Changed for Dirac: as for an event.
+        room.client().want_sync();
 
         let send_handle = SendHandle {
             room: self.clone(),

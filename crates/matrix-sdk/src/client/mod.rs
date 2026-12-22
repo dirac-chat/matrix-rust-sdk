@@ -440,6 +440,9 @@ pub(crate) struct SyncRenewed {
     pub(crate) silent: u64,
     /// How many times someone came back to wait for what the syncs bring.
     pub(crate) attended: u64,
+    /// How many times a homeserver that is left alone for a while was to be
+    /// asked now ([`Client::want_sync`]).
+    pub(crate) wanted: u64,
     /// Whether the caller asked last because the device lost its network
     /// ([`Client::leave_lost_network`]).
     pub(crate) lost: bool,
@@ -492,6 +495,10 @@ pub(crate) struct ClientInner {
     /// Changed for Dirac: whether someone uses the app
     /// ([`Client::set_sync_attended`]).
     pub(crate) sync_attended: std::sync::atomic::AtomicBool,
+
+    /// Changed for Dirac: whether the app can be seen
+    /// ([`Client::set_sync_in_view`]).
+    pub(crate) sync_in_view: std::sync::atomic::AtomicBool,
 
     /// The underlying HTTP client.
     pub(crate) http_client: HttpClient,
@@ -708,6 +715,7 @@ impl ClientInner {
             sync_presence_changed,
             sync_renewed: watch::Sender::new(SyncRenewed::default()),
             sync_attended: Default::default(),
+            sync_in_view: Default::default(),
             http_client,
             base_client,
             caches,
@@ -4866,6 +4874,44 @@ impl Client {
         let before = self.inner.sync_attended.swap(attended, std::sync::atomic::Ordering::SeqCst);
         if attended && !before {
             self.inner.sync_renewed.send_modify(|renewed| renewed.attended += 1);
+        }
+    }
+
+    /// Changed for Dirac: whether the app can be seen, used or not. A
+    /// homeserver that is away is asked more often then whether it is back,
+    /// and at once when the app comes into view.
+    pub fn set_sync_in_view(&self, in_view: bool) {
+        let before = self.inner.sync_in_view.swap(in_view, std::sync::atomic::Ordering::SeqCst);
+        if in_view && !before {
+            self.want_sync();
+        }
+    }
+
+    /// Changed for Dirac: whether the app can be seen
+    /// ([`Self::set_sync_in_view`]).
+    pub fn sync_in_view(&self) -> bool {
+        self.inner.sync_in_view.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Changed for Dirac: a homeserver that did not answer and is left alone
+    /// for a while is asked now, once: someone waits for it, having sent
+    /// something for one. Costs nothing while the syncs run.
+    pub fn want_sync(&self) {
+        self.inner.sync_renewed.send_modify(|renewed| renewed.wanted += 1);
+    }
+
+    /// Changed for Dirac: resolves the next time the syncs are wanted
+    /// ([`Self::want_sync`]), counting from the call.
+    pub fn next_sync_want(&self) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
+        let mut renewed = self.inner.sync_renewed.subscribe();
+        let wanted = renewed.borrow_and_update().wanted;
+        async move {
+            while renewed.changed().await.is_ok() {
+                if renewed.borrow_and_update().wanted != wanted {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
         }
     }
 

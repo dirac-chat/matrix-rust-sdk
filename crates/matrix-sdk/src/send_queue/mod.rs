@@ -929,6 +929,9 @@ impl RoomSendQueue {
         trace!(%transaction_id, "manager sends a raw event to the background task");
 
         self.inner.notifier.notify_one();
+        // Changed for Dirac: a homeserver that was away is asked now if it is
+        // back.
+        room.client().want_sync();
 
         let send_handle = SendHandle {
             room: self.clone(),
@@ -1009,6 +1012,8 @@ impl RoomSendQueue {
         trace!(%transaction_id, "manager sends a redaction event to the background task");
 
         self.inner.notifier.notify_one();
+        // Changed for Dirac: as for an event.
+        room.client().want_sync();
 
         let send_handle = SendHandle {
             room: self.clone(),

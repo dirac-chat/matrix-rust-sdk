@@ -3,6 +3,7 @@ use std::{assert_matches, ops::Not as _, sync::Arc, time::Duration};
 
 use as_variant::as_variant;
 use eyeball_im::VectorDiff;
+use futures_util::FutureExt as _;
 #[cfg(feature = "unstable-msc4274")]
 use matrix_sdk::attachment::{GalleryConfig, GalleryItemInfo};
 use matrix_sdk::{
@@ -474,6 +475,35 @@ async fn test_nothing_sent_when_disabled() {
 
     let result = room.send(RoomMessageEventContent::text_plain("Hello, World!")).await.unwrap();
     assert_eq!(result.response.event_id, event_id);
+}
+
+// Changed for Dirac: whoever sends something waits for the homeserver: one that
+// is left alone for a while, being away, is asked at once if it is back.
+#[async_test]
+async fn test_sending_wants_the_syncs() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    client.send_queue().set_enabled(false).await;
+
+    let wanted = client.next_sync_want();
+    assert!(wanted.now_or_never().is_none());
+
+    let wanted = client.next_sync_want();
+    let handle = room
+        .send_queue()
+        .send(RoomMessageEventContent::text_plain("Hello, World!").into())
+        .await
+        .unwrap();
+    assert!(wanted.now_or_never().is_some(), "after a message");
+
+    let wanted = client.next_sync_want();
+    handle.abort().await.unwrap();
+    assert!(wanted.now_or_never().is_none(), "nothing is sent");
+
+    let wanted = client.next_sync_want();
+    room.send_queue().redact(event_id!("$1").to_owned(), None).await.unwrap();
+    assert!(wanted.now_or_never().is_some(), "after a deletion");
 }
 
 #[async_test]
