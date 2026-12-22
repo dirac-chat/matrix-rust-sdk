@@ -1466,12 +1466,7 @@ impl RoomSendQueue {
                     };
 
                     if is_recoverable {
-                        let asked = match err {
-                            crate::Error::EncryptionHeld(crate::EncryptionHold::Checking) => {
-                                room.encryption_question_wait()
-                            }
-                            _ => err.asked_to_wait(),
-                        };
+                        let asked = room.asked_to_wait(&err);
                         *queue.asked_until.lock() = asked.map(|asked| Instant::now() + asked);
                         // Changed for Dirac: a reaction, a deletion or a vote
                         // lets the messages behind it go first from now on. A

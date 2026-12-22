@@ -57,7 +57,7 @@ use super::Room;
 #[cfg(feature = "e2e-encryption")]
 use crate::http_client::DispatchTicket;
 use crate::{
-    HttpError, HttpResult, Result, TransmissionProgress,
+    Client, HttpError, HttpResult, Result, TransmissionProgress,
     attachment::AttachmentConfig,
     client::futures::SendRequest,
     config::RequestConfig,
@@ -200,8 +200,9 @@ impl<'a> SendRawMessageLikeEvent<'a> {
 
     /// Changed for Dirac: gives up after a few tries at once, rather than two
     /// minutes, when the event cannot be handed over as it was prepared
-    /// (nothing is sent then; fails with [`crate::EncryptionHold::Waiting`]):
-    /// for a caller that tries again itself.
+    /// (nothing is sent then; fails with [`crate::EncryptionHold::Waiting`]),
+    /// and at once when the homeserver asks for a longer wait: for a caller
+    /// that tries again itself.
     pub fn held_briefly(mut self) -> Self {
         self.held_briefly = true;
         self
@@ -445,12 +446,19 @@ struct PreparedMessageLikeEvent<'a> {
 /// ([`SendRawMessageLikeEvent::held_briefly`]).
 const PREPARED_AT_MOST: usize = 5;
 
+/// Changed for Dirac: the longest wait asked for by the homeserver that is
+/// waited out before an event is sent again for such a sender.
+const WAITED_BRIEFLY: Duration = Duration::from_secs(5);
+
 /// Changed for Dirac: the tries of what could not be handed to the transport
-/// as it was prepared, so that nothing of it was sent. They are bounded by
-/// the time they take together, from the first refusal on, apart from the
-/// tries of what may have arrived.
-#[derive(Default)]
+/// as it was prepared, so that nothing of it was sent, or was refused by the
+/// homeserver for a while. They are bounded by the time they take together,
+/// from the first refusal on, apart from the tries of what may have arrived.
 pub(super) struct Unsent {
+    client: Client,
+    /// How often the homeserver may refuse it ([`RequestConfig::retry_limit`]).
+    limit: Option<usize>,
+    refusals: usize,
     since: Option<Instant>,
     tries: u32,
 }
@@ -460,18 +468,41 @@ impl Unsent {
     const AT_MOST: Duration = Duration::from_secs(120);
     const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
-    /// Waits before the next try, or says that there is none.
-    pub(super) async fn again(&mut self) -> bool {
-        if self.since.get_or_insert_with(Instant::now).elapsed() >= Self::AT_MOST {
+    pub(super) fn new(client: &Client, config: &RequestConfig) -> Self {
+        let limit = config.retry_limit;
+        Self { client: client.clone(), limit, refusals: 0, since: None, tries: 0 }
+    }
+
+    /// Waits before the next try, for as long as the homeserver `asked` at
+    /// least, or says at once that there is none. The wait ends with the
+    /// client's requests ([`HttpClient::end_requests`]).
+    ///
+    /// [`HttpClient::end_requests`]: crate::HttpClient::end_requests
+    pub(super) async fn again(&mut self, asked: Option<Duration>) -> bool {
+        if asked.is_some() {
+            self.refusals += 1;
+            if self.limit.is_some_and(|limit| self.refusals >= limit) {
+                return false;
+            }
+        }
+        let asked = asked.unwrap_or_default();
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if since.elapsed() + asked >= Self::AT_MOST {
             return false;
         }
         // The first is at once: having had to wait on the way is no trouble.
-        if self.tries > 0 {
-            let pause = Duration::from_millis(500).saturating_mul(1 << (self.tries - 1).min(16));
-            matrix_sdk_common::sleep::sleep(pause.min(Self::LONGEST_PAUSE)).await;
-        }
+        let pause = match self.tries {
+            0 => Duration::ZERO,
+            tries => Duration::from_millis(500).saturating_mul(1 << (tries - 1).min(16)),
+        };
+        let pause = pause.min(Self::LONGEST_PAUSE).max(asked);
         self.tries += 1;
-        true
+        if pause.is_zero() {
+            return true;
+        }
+        let held = HttpError::held_back(pause);
+        let config = RequestConfig::new();
+        self.client.http_client().wait_to_send_again(&held, &config, 1, Instant::now()).await
     }
 }
 
@@ -481,8 +512,8 @@ impl Unsent {
 /// wait on the way there (for the rate limit, while the device slept), and one
 /// that is to be sent again (after a failure, a token refresh, over new
 /// connections), is prepared anew, from the same content and under the same
-/// transaction ID. In plaintext it is not sent again after a failure: whoever
-/// sends it decides that.
+/// transaction ID. In plaintext it is not sent again after a failure, other
+/// than a refusal that says how long to wait: whoever sends it decides that.
 #[allow(clippy::too_many_arguments)]
 async fn prepare_and_send<'a, R, T>(
     room: &Room,
@@ -507,7 +538,8 @@ where
     let config = request_config.unwrap_or_else(|| room.client.request_config());
 
     let first_sent = Instant::now();
-    let (mut held, mut unsent, mut failures, mut refreshed) = (0, Unsent::default(), 0, false);
+    let (mut held, mut unsent, mut failures, mut refreshed) =
+        (0, Unsent::new(&room.client, &config), 0, false);
     loop {
         let prepared =
             prepare_message_like_event(room, event_type, content.clone(), local_media).await;
@@ -517,40 +549,42 @@ where
                 // A wait its check gave back, now that the room's lock is free.
                 // The send queue keeps the event, and the wait.
                 Err(error) => {
-                    let http_client = room.client.http_client();
-                    if !held_briefly
-                        && http_client.wait_out(&error, &config, &mut failures, first_sent).await
-                    {
+                    let asked = room.asked_to_wait(&error);
+                    if !held_briefly && asked.is_some() && unsent.again(asked).await {
                         continue;
                     }
                     return Err(error);
                 }
             };
-        let config = if plain {
-            room.check_plain_dispatch()?;
-            config.no_replay()
-        } else {
-            config
-        };
+        let config = if plain { config.no_replay() } else { config };
         let guarded = guard.is_some();
-        let sent = room
-            .client
-            .send(request(txn_id.clone(), event_type, content)?)
-            .with_request_config(config)
-            .with_dispatch_guard(guard)
-            .await;
+        let sent = match plain.then(|| room.check_plain_dispatch()) {
+            // As when the transport's guard refuses it.
+            Some(Err(crate::Error::EncryptionHeld(_))) => Err(HttpError::DispatchRefused),
+            Some(Err(error)) => return Err(error),
+            _ => {
+                room.client
+                    .send(request(txn_id.clone(), event_type, content)?)
+                    .with_request_config(config)
+                    .with_dispatch_guard(guard)
+                    .await
+            }
+        };
         let error = match sent {
             Ok(response) => return Ok((response, encryption_info)),
             Err(error) => error,
         };
+        let asked = error.asked_to_wait();
         let again = match &error {
             HttpError::DispatchRefused => {
                 held += 1;
-                if held_briefly { held < PREPARED_AT_MOST } else { unsent.again().await }
+                if held_briefly { held < PREPARED_AT_MOST } else { unsent.again(None).await }
             }
             HttpError::RefreshedNotReplayed => !std::mem::replace(&mut refreshed, true),
             // The transport sends any other again itself.
-            _ if plain || !guarded => false,
+            _ if !guarded => false,
+            _ if asked.is_some() && !held_briefly => unsent.again(asked).await,
+            _ if plain || asked.is_some_and(|asked| asked > WAITED_BRIEFLY) => false,
             _ => {
                 failures += 1;
                 let http_client = room.client.http_client();

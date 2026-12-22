@@ -5,9 +5,15 @@ use eyeball::SharedObservable;
 use matrix_sdk::{
     TransmissionProgress,
     attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo, BaseVideoInfo, Thumbnail},
+    authentication::matrix::MatrixSession,
+    config::RequestConfig,
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
     room::reply::{EnforceThread, Reply},
-    test_utils::mocks::MatrixMockServer,
+    store::RoomLoadSettings,
+    test_utils::{
+        client::{mock_session_meta, mock_session_tokens_with_refresh},
+        mocks::MatrixMockServer,
+    },
 };
 use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
 use ruma::{
@@ -19,9 +25,13 @@ use ruma::{
             message::{AddMentions, ReplyWithinThread, TextMessageEventContent},
         },
     },
-    mxc_uri, owned_mxc_uri, uint,
+    mxc_uri, owned_mxc_uri, room_id, uint,
 };
 use serde_json::json;
+use wiremock::{
+    Mock, Request, ResponseTemplate,
+    matchers::{method, path},
+};
 
 #[async_test]
 async fn test_room_attachment_send() {
@@ -948,9 +958,7 @@ async fn test_room_upload_attachment_is_tried_once() {
 
     let client = mock
         .client_builder()
-        .on_builder(|builder| {
-            builder.request_config(matrix_sdk::config::RequestConfig::short_retry())
-        })
+        .on_builder(|builder| builder.request_config(RequestConfig::short_retry()))
         .build()
         .await;
     let room = mock.sync_default_joined_room(&client).await;
@@ -1010,4 +1018,73 @@ async fn test_room_attachment_send_extra_content() {
         .unwrap();
 
     assert_eq!(expected_event_id, response.event_id);
+}
+
+// Added for Dirac: a file refused with an access token that is new by then, or
+// for a moment, goes up again by itself, and its thumbnail does not. One
+// refused for longer than that is told at once.
+#[async_test]
+async fn test_a_file_refused_for_now_keeps_its_thumbnail() {
+    for (status, answer, goes) in [
+        (401, json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "old", "soft_logout": true }), true),
+        (429, json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "", "retry_after_ms": 1000 }), true),
+        (
+            429,
+            json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "", "retry_after_ms": 130_000 }),
+            false,
+        ),
+    ] {
+        let mock = MatrixMockServer::new().await;
+        let client = mock
+            .client_builder()
+            .unlogged()
+            .on_builder(|builder| {
+                builder.handle_refresh_tokens().request_config(RequestConfig::new())
+            })
+            .build()
+            .await;
+        let tokens = mock_session_tokens_with_refresh();
+        client
+            .matrix_auth()
+            .restore_session(
+                MatrixSession { meta: mock_session_meta(), tokens },
+                RoomLoadSettings::default(),
+            )
+            .await
+            .unwrap();
+        let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+        mock.mock_authenticated_media_config().expect_any_access_token().ok_default().mount().await;
+        mock.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "5" })))
+            .mount(mock.server())
+            .await;
+        // The second upload, the file, is refused once.
+        let uploads = std::sync::atomic::AtomicUsize::new(0);
+        mock.mock_upload()
+            .expect_any_access_token()
+            .respond_with(move |_: &Request| {
+                match uploads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    1 => ResponseTemplate::new(status).set_body_json(&answer),
+                    n => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "content_uri": format!("mxc://b.c/{n}") })),
+                }
+            })
+            .expect(if goes { 3 } else { 2 })
+            .mount()
+            .await;
+        mock.mock_room_send().expect_any_access_token().ok(event_id!("$1")).mount().await;
+        let config = AttachmentConfig::new().thumbnail(Some(Thumbnail {
+            data: b"a small picture".to_vec(),
+            content_type: mime::IMAGE_JPEG,
+            height: uint!(10),
+            width: uint!(10),
+            size: uint!(15),
+        }));
+        let sent = room
+            .send_attachment("picture.jpg", &mime::IMAGE_JPEG, b"a picture".to_vec(), config)
+            .await;
+        assert_eq!(sent.is_ok(), goes, "{sent:?}");
+    }
 }

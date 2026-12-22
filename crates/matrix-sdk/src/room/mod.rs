@@ -2003,6 +2003,18 @@ impl Room {
         Some(left).filter(|left| !left.is_zero())
     }
 
+    /// Added for Dirac: how long the homeserver asked to wait when a send to
+    /// this room failed with `error`, if it did: for the send, or for the
+    /// question about the room's encryption before it.
+    pub fn asked_to_wait(&self, error: &Error) -> Option<Duration> {
+        match error {
+            Error::EncryptionHeld(crate::EncryptionHold::Checking) => {
+                self.encryption_question_wait()
+            }
+            _ => error.asked_to_wait(),
+        }
+    }
+
     /// Changed for Dirac: asks the homeserver for the room's
     /// `m.room.encryption` event with the empty state key, now: never from a
     /// cache, never one question for two decisions, sent once. Says whether
@@ -4332,24 +4344,28 @@ impl Room {
         let (media_source, thumbnail) = 'uploaded: {
             // Asked for before the decision, which would be old after it.
             self.client.load_or_fetch_max_upload_size().await?;
-            let plain_config =
-                request_config.unwrap_or_else(|| self.client.request_config()).no_replay();
+            let config = request_config.unwrap_or_else(|| self.client.request_config());
+            let mut unsent = futures::Unsent::new(&self.client, &config);
+            let plain_config = config.no_replay();
             let file_config = plain_config.timeout(Media::reasonable_upload_timeout(&data));
-            let mut unsent = futures::Unsent::default();
             // Kept while the file is tried again.
             let mut plain_thumbnail = None;
             loop {
                 let decided = match self.decide_sending_encryption().await {
                     Ok((state, _)) if state.is_encrypted() => break,
                     Ok((_, decided)) => decided,
-                    Err(Error::EncryptionHeld(hold))
-                        if hold.is_recoverable()
-                            && plain_thumbnail.is_some()
-                            && unsent.again().await =>
-                    {
-                        continue;
+                    Err(error) => {
+                        let held = matches!(&error, Error::EncryptionHeld(hold)
+                            if hold.is_recoverable());
+                        let asked = self.asked_to_wait(&error);
+                        if held
+                            && (plain_thumbnail.is_some() || asked.is_some())
+                            && unsent.again(asked).await
+                        {
+                            continue;
+                        }
+                        return Err(error);
                     }
-                    Err(error) => return Err(error),
                 };
                 let guard = Some(self.plain_dispatch_guard(decided));
                 let media = self.client.media();
@@ -4388,8 +4404,14 @@ impl Room {
                         );
                     }
                     Ok(None) => {}
-                    // Not handed over: nothing of it went up.
-                    Err(Error::EncryptionHeld(_)) if unsent.again().await => {}
+                    // Nothing of it went up: not handed over, or refused with
+                    // the access token, which is new now, or for a while.
+                    Err(error)
+                        if (matches!(&error, Error::EncryptionHeld(_))
+                            || matches!(&error, Error::Http(http)
+                                if matches!(**http, crate::HttpError::RefreshedNotReplayed))
+                            || error.asked_to_wait().is_some())
+                            && unsent.again(error.asked_to_wait()).await => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -8399,6 +8421,81 @@ mod tests {
         assert_eq!(encryption_reads(&server).await, 12);
     }
 
+    // Changed for Dirac: a message the homeserver refuses for a while goes once
+    // that is over, or is told at once: when it takes longer than somebody
+    // waits, or its sender tries again itself.
+    #[async_test]
+    async fn test_a_refused_message_waits_as_long_as_the_homeserver_asked() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server.mock_room_send().ok(event_id!("$sent")).mount().await;
+        let cases = [(1_500, false, true), (130_000, false, false), (1_500, true, false)];
+        // The message itself, or the question about the room's encryption.
+        for ((asked, briefly, goes), path) in cases
+            .into_iter()
+            .flat_map(|case| [(case, "/send/"), (case, r"/state/m\.room\.encryption")])
+        {
+            let refusal = serde_json::json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "Slow down", "retry_after_ms": asked,
+            });
+            Mock::given(path_regex(path))
+                .respond_with(ResponseTemplate::new(429).set_body_json(refusal))
+                .up_to_n_times(1)
+                .with_priority(1)
+                .mount(server.server())
+                .await;
+            let content = serde_json::json!({ "msgtype": "m.text", "body": "hello" });
+            let mut sending =
+                room.send_raw("m.room.message", content).with_request_config(RequestConfig::new());
+            if briefly {
+                sending = sending.held_briefly();
+            }
+            let started = Instant::now();
+            let sent = sending.await;
+            assert_eq!(sent.is_ok(), goes, "{path}: {sent:?}");
+            if let Err(error) = &sent {
+                let left = room.asked_to_wait(error).expect("asked");
+                assert!(left <= Duration::from_millis(asked) && !left.is_zero());
+            }
+            assert_eq!(started.elapsed() >= Duration::from_millis(1_500), goes, "{path}");
+        }
+    }
+
+    // Changed for Dirac: the wait for a refused message ends with the
+    // client's requests, and there is none for a sender that wants no retries.
+    #[async_test]
+    async fn test_a_refused_message_does_not_outlast_the_requests_or_the_retries() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        Mock::given(path_regex("/send/"))
+            .respond_with(ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "Slow down", "retry_after_ms": 2_000,
+            })))
+            .mount(server.server())
+            .await;
+        for (config, ended) in
+            [(RequestConfig::new().disable_retry(), false), (RequestConfig::new(), true)]
+        {
+            let content = serde_json::json!({ "msgtype": "m.text", "body": "hello" });
+            let room = room.clone();
+            let sending = tokio::spawn(async move {
+                room.send_raw("m.room.message", content).with_request_config(config).await
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(sending.is_finished(), !ended);
+            client.http_client().end_requests(Duration::ZERO);
+            let sent = tokio::time::timeout(Duration::from_millis(500), sending).await;
+            sent.expect("it still waits").unwrap().unwrap_err();
+            client.http_client().resume_requests();
+            // The homeserver takes requests again.
+            tokio::time::sleep(Duration::from_millis(1_600)).await;
+        }
+    }
+
     // Changed for Dirac: a file held after its thumbnail went up goes up in
     // the end, and the thumbnail once.
     #[async_test]
@@ -8487,9 +8584,7 @@ mod tests {
             let server = MatrixMockServer::new().await;
             let client = server
                 .client_builder()
-                .on_builder(|builder| {
-                    builder.renew_http_clients_with(|| Some(Default::default()))
-                })
+                .on_builder(|builder| builder.renew_http_clients_with(|| Some(Default::default())))
                 .build()
                 .await;
             let room = server.sync_default_joined_room(&client).await;
@@ -8500,9 +8595,14 @@ mod tests {
                 let room = room.clone();
                 async move { room.encryption_state_for_sending().await }
             });
-            while server.server().received_requests().await.unwrap().iter().all(|request| {
-                !request.url.path().contains("m.room.encryption")
-            }) {
+            while server
+                .server()
+                .received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|request| !request.url.path().contains("m.room.encryption"))
+            {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             tokio::time::sleep(Duration::from_millis(300)).await;

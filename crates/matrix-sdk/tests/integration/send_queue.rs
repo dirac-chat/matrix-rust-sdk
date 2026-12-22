@@ -6,7 +6,7 @@ use eyeball_im::VectorDiff;
 #[cfg(feature = "unstable-msc4274")]
 use matrix_sdk::attachment::{GalleryConfig, GalleryItemInfo};
 use matrix_sdk::{
-    Client, MemoryStore, ThreadingSupport, assert_let_timeout,
+    Client, MemoryStore, QueueWedgeError, ThreadingSupport, assert_let_timeout,
     attachment::{AttachmentConfig, AttachmentInfo, BaseImageInfo, Thumbnail},
     authentication::matrix::MatrixSession,
     config::StoreConfig,

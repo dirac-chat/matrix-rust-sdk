@@ -1863,7 +1863,7 @@ async fn test_a_long_wait_the_homeserver_asks_for_does_not_hold_the_room() {
             .respond_with(move |_: &Request| {
                 *noted.lock().unwrap() = true;
                 ResponseTemplate::new(429).set_body_json(json!({
-                    "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 600_000,
+                    "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 100_000,
                 }))
             })
             .up_to_n_times(1)
