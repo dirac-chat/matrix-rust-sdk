@@ -52,7 +52,6 @@ use ruma::{
     OwnedRoomId, RoomId,
     api::{client::sync::sync_events::msc4186 as http, error::ErrorKind},
     assign,
-    time::Instant,
 };
 use tokio::{
     select,
@@ -80,7 +79,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Event, Health, Hold, Kept, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, AfterFailure, Event, Health, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result,
@@ -163,33 +162,23 @@ fn worth_sending_again(error: &crate::Error) -> bool {
         && matches!(error.retry_kind(), RetryKind::NetworkFailure | RetryKind::Transient { .. })
 }
 
-/// Changed for Dirac: how long the sync loop waits before it sends a request
-/// that failed again.
-#[derive(Clone, Copy, Debug, Default)]
-struct Wait(Option<Hold>);
-
-impl Wait {
-    /// Waits until the request may be sent. Another sync of this client that
-    /// is answered meanwhile shows that a refused one may be too: the syncs
-    /// come back together.
-    async fn over(self, client: &Client, health: &Health) {
-        if let Some((left, kept)) = self
-            .0
-            .and_then(|hold| Some((hold.until.checked_duration_since(Instant::now())?, hold.kept)))
-        {
-            if kept == Kept::No {
-                select! {
-                    () = sleep(left) => {}
-                    () = client.next_sync_response() => health.woken(),
-                }
-            } else {
-                sleep(left).await;
+/// Changed for Dirac: waits until the sync loop may send its next request
+/// ([`Health::hold`]). Another sync of this client that is answered meanwhile
+/// shows that a refused one may be too: the syncs come back together.
+async fn hold_over(client: &Client, health: &Health) {
+    while let Some(left) = health.hold().left() {
+        if health.hold().ends_with_an_answer() {
+            select! {
+                () = sleep(left) => {}
+                () = client.next_sync_response() => health.woken(),
             }
+        } else {
+            sleep(left).await;
         }
-        // Waited for here as well, where the time does not count as the
-        // homeserver's, and the request is made up after it.
-        client.http_client().admitted("POST", &sync_url(client)).await;
     }
+    // Waited for here as well, where the time does not count as the
+    // homeserver's, and the request is made up after it.
+    client.http_client().admitted("POST", &sync_url(client)).await;
 }
 
 /// Changed for Dirac: tells a sync loop when to leave its connection.
@@ -1203,9 +1192,7 @@ impl SlidingSync {
                 continuous.then(|| Outgoing::start(&self.inner.client, self.is_e2ee_enabled()));
 
             let mut ongoing = false;
-            // Until when the next request waits after a failed one.
-            let mut wait =
-                Wait(self.inner.health.started(continuous, leaving.network_changes()));
+            self.inner.health.started(continuous, leaving.network_changes());
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1235,7 +1222,7 @@ impl SlidingSync {
 
                 let update_summary = {
                     let mut iteration = pin!(async {
-                        wait.over(&self.inner.client, &self.inner.health).await;
+                        hold_over(&self.inner.client, &self.inner.health).await;
                         self.sync_iteration(driver, handling).await
                     });
 
@@ -1311,14 +1298,12 @@ impl SlidingSync {
                     Some(None) => {
                         ongoing = false;
                         if let Some(event) = left {
-                            let network_changes = leaving.network_changes();
-                            wait = Wait(self.inner.health.left(wait.0, event, network_changes));
+                            self.inner.health.left(event, leaving.network_changes());
                         }
                         continue;
                     }
 
                     Some(Some(update_summary)) => {
-                        wait = Wait::default();
                         match update_summary {
                             Ok(updates) => {
                                 ongoing = !move_on;
@@ -1336,10 +1321,13 @@ impl SlidingSync {
                                 if is_synapse_incompatible_token_error(&error)
                                     && let Some(olm_machine) = &*self.inner.client.olm_machine().await {
                                     // Just delete the token since that error should only happen
-                                    // once when upgrading to Sliding Sync.
-
-
-                                    if let Ok(()) = olm_machine.store().delete_next_batch_token().await {
+                                    // once when upgrading to Sliding Sync. Changed for Dirac: one
+                                    // that comes without a token to delete is an error like any
+                                    // other; asking again would only bring it back at once.
+                                    let store = olm_machine.store();
+                                    if let Ok(Some(_)) = store.next_batch_token().await
+                                        && let Ok(()) = store.delete_next_batch_token().await
+                                    {
                                         warn!("Outdated to_device token loaded from cache. Retrying without token.");
                                         continue;
                                     }
@@ -1357,10 +1345,14 @@ impl SlidingSync {
                                     let hold = self.inner.health.refused(status, asked);
                                     warn!(status, ?hold, "A sync request was refused, sending it again");
                                     ongoing = false;
-                                    wait = Wait(Some(hold));
                                     continue;
                                 }
 
+                                if let crate::Error::Http(http_error) = &error
+                                    && http_error.is_not_connected()
+                                {
+                                    self.inner.health.never_sent();
+                                }
                                 let failure = SyncFailure::of(&error);
                                 let again = worth_sending_again(&error);
                                 let next = self.inner.health.failed(failure, again);
@@ -1372,7 +1364,6 @@ impl SlidingSync {
                                 if let AfterFailure::Again(hold) = next {
                                     warn!(?error, ?hold, "A sync request failed, sending it again");
                                     ongoing = false;
-                                    wait = Wait(Some(hold));
                                     continue;
                                 }
 
@@ -2611,6 +2602,64 @@ mod tests {
             assert!(to_device.enabled);
             assert_eq!(to_device.since, Some(since_token));
         }
+    }
+
+    // Changed for Dirac: the homeserver that finds the to-device token to be
+    // another sync's is asked once more without it, and not again and again
+    // when it goes on saying so.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_an_incompatible_to_device_token_is_left_once() -> Result<()> {
+        use matrix_sdk_base::crypto::store::types::Changes;
+
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errcode": "M_INVALID_PARAM",
+                "error": "1 validation error for SlidingSyncBody\n'extensions.to_device.since' \
+                          is invalid (should look like an int)",
+            })))
+            .mount(&server)
+            .await;
+        client
+            .olm_machine()
+            .await
+            .as_ref()
+            .unwrap()
+            .store()
+            .save_changes(Changes {
+                next_batch_token: Some("another".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sliding_sync = client
+            .sliding_sync("test")?
+            .with_to_device_extension(
+                assign!(http::request::ToDevice::default(), { enabled: true }),
+            )
+            .build()
+            .await?;
+
+        let mut stream = pin!(sliding_sync.sync());
+        let answer = tokio::time::timeout(Duration::from_secs(20), stream.next())
+            .await
+            .expect("the sync should say that it failed");
+        assert!(answer.unwrap().is_err());
+        let since: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| SlidingSyncMatcher.matches(request))
+            .map(|request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                body["extensions"]["to_device"]["since"].as_str().map(ToOwned::to_owned)
+            })
+            .collect();
+        assert_eq!(since, [Some("another".to_owned()), None]);
+        Ok(())
     }
 
     // With MSC4186, with the `e2ee` extension enabled, if a request has no

@@ -101,6 +101,10 @@ const REFUSAL_ASKED_MAX: Duration = Duration::from_secs(60);
 /// See [`REFUSAL_WAIT_LONG`].
 const REFUSALS_LONG: u32 = 18;
 
+/// A request without a position that ends sooner than this did not get to
+/// the homeserver's work on it: something in between turned it away.
+const BEGUN_AFTER: Duration = Duration::from_secs(1);
+
 /// A request cut off after at least this long was cut as a long poll, by
 /// something between here and the homeserver that ends quiet connections.
 const CUT_AFTER: Duration = Duration::from_secs(4);
@@ -185,28 +189,45 @@ impl SyncHealth {
     }
 }
 
-/// Until when the next request waits, and what ends the wait sooner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Hold {
-    pub until: Instant,
-    pub kept: Kept,
-}
+/// Until when the next request waits, for each reason there is, by what ends
+/// that sooner ([`Kept`]): none lends another its time or its strictness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hold([Option<Instant>; 4]);
 
 impl Hold {
-    /// The longer of the two, kept to as strictly as the stricter.
-    fn max(self, other: Self) -> Self {
-        Self { until: self.until.max(other.until), kept: self.kept.max(other.kept) }
+    /// Holds until `until` as well, for a reason `kept` to that strictly.
+    fn and(mut self, kept: Kept, until: Instant) -> Self {
+        let before = &mut self.0[kept as usize];
+        *before = (*before).max(Some(until));
+        self
+    }
+
+    /// Until when nothing is sent.
+    fn until(&self) -> Option<Instant> {
+        self.0.into_iter().max().flatten()
+    }
+
+    /// How long that is from now on, if it is still to come.
+    pub(super) fn left(&self) -> Option<Duration> {
+        self.until()?.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())
+    }
+
+    /// Whether another sync's answer ends some of it ([`Health::woken`]).
+    pub(super) fn ends_with_an_answer(&self) -> bool {
+        self.0[Kept::No as usize].is_some_and(|until| until > Instant::now())
     }
 
     /// What is left of it after `event`.
-    pub(super) fn after(self, event: Event) -> Option<Self> {
-        match (self.kept, event) {
-            (Kept::No, _) | (Kept::UntilAwaited, Event::NetworkChanged | Event::Attended) => None,
-            (Kept::PastNetworkChange, Event::NetworkChanged) => {
-                Some(Self { until: self.until.min(Instant::now() + FIRST_HOLD_MOVED), ..self })
-            }
-            _ => Some(self),
+    fn after(mut self, event: Event) -> Self {
+        self.0[Kept::No as usize] = None;
+        if event != Event::NewConnection {
+            self.0[Kept::UntilAwaited as usize] = None;
         }
+        if event == Event::NetworkChanged {
+            let first = &mut self.0[Kept::PastNetworkChange as usize];
+            *first = first.map(|until| until.min(Instant::now() + FIRST_HOLD_MOVED));
+        }
+        self
     }
 }
 
@@ -253,9 +274,8 @@ struct Inner {
     failures: u32,
     /// Whether the loop runs for as long as the app does.
     continuous: bool,
-    /// How long no request is to be sent, after one the homeserver may still
-    /// be at work on.
-    hold: Option<Hold>,
+    /// How long no request is to be sent.
+    hold: Hold,
     /// The last such wait after a request without a position.
     first_wait: Duration,
     /// How many changes of the network the loops know of
@@ -314,7 +334,8 @@ impl Inner {
         }
         let Some(sent) = sent else { return false };
         // A failure at once came before the homeserver began.
-        if now.saturating_duration_since(sent.at) < CUT_AFTER {
+        let begun = if sent.first { BEGUN_AFTER } else { CUT_AFTER };
+        if now.saturating_duration_since(sent.at) < begun {
             return false;
         }
         // A long poll cut on the way was only waiting there. A refusal, or the
@@ -332,30 +353,29 @@ impl Inner {
     /// that is given up here, has run: the homeserver goes on with it.
     fn give_up(&mut self, sent: Sent, now: Instant) {
         let until = now + now.saturating_duration_since(sent.at).min(FIRST_ANSWER_WAIT);
-        let hold = Hold { until, kept: Kept::PastNetworkChange };
-        self.hold = Some(self.hold.map_or(hold, |before| before.max(hold)));
+        self.hold = self.hold.and(Kept::PastNetworkChange, until);
     }
 
     /// Holds the next request back, for the homeserver may still be at work on
     /// `sent`.
-    fn hold(&mut self, sent: Option<Sent>, now: Instant) -> Hold {
+    fn hold(&mut self, sent: Option<Sent>, now: Instant) {
         self.unanswered = self.unanswered.saturating_add(1);
-        let hold = match sent {
+        let (kept, wait) = match sent {
             Some(sent) if sent.first => {
-                let ran = now.saturating_duration_since(sent.at);
+                // The device may have slept since.
+                let ran = now.saturating_duration_since(sent.at).min(FIRST_ANSWER_WAIT);
                 self.first_wait = self.first_wait.saturating_mul(2).min(FIRST_HOLD_MAX).max(ran);
-                Hold { until: now + self.first_wait, kept: Kept::PastNetworkChange }
+                (Kept::PastNetworkChange, self.first_wait)
             }
             _ => {
                 let wait = UNANSWERED_WAITS
                     .get(self.unanswered as usize - 1)
                     .copied()
                     .unwrap_or(UNANSWERED_WAIT_MAX);
-                Hold { until: now + wait, kept: Kept::UntilAwaited }
+                (Kept::UntilAwaited, wait)
             }
         };
-        self.hold = Some(hold);
-        hold
+        self.hold = self.hold.and(kept, now + wait);
     }
 }
 
@@ -370,7 +390,7 @@ impl Health {
             unanswered: 0,
             failures: 0,
             continuous: false,
-            hold: None,
+            hold: Hold::default(),
             first_wait: Duration::ZERO,
             network_changes: 0,
             refusals: 0,
@@ -406,43 +426,40 @@ impl Health {
     }
 
     /// A loop starts, one that runs for as long as the app does if
-    /// `continuous`. Gives the wait before its first request, when an earlier
-    /// loop left one that the homeserver may still be at work on.
+    /// `continuous`. What an earlier loop was asked to wait for, or waited for
+    /// because the homeserver may still be at work, is waited for by this one.
     /// `network_changes`: how often the network changed so far, perhaps while
     /// no loop ran.
-    pub(super) fn started(&self, continuous: bool, network_changes: u64) -> Option<Hold> {
+    pub(super) fn started(&self, continuous: bool, network_changes: u64) {
         let mut inner = self.0.lock().unwrap();
         inner.continuous = continuous;
-        if inner.network_changes != network_changes {
-            inner.network_changes = network_changes;
-            inner.hold = inner.hold.and_then(|hold| hold.after(Event::NetworkChanged));
-        }
-        inner.hold.filter(|hold| hold.until > Instant::now())
+        let changed = std::mem::replace(&mut inner.network_changes, network_changes);
+        let same = changed == network_changes;
+        let event = if same { Event::NewConnection } else { Event::NetworkChanged };
+        inner.hold = inner.hold.after(event);
     }
 
     /// The loop leaves its connection for `event`, and gives up the request
-    /// under way, if any. `wait`: what it waited for. Gives what is left to
-    /// wait for before it asks again.
-    pub(super) fn left(
-        &self,
-        wait: Option<Hold>,
-        event: Event,
-        network_changes: u64,
-    ) -> Option<Hold> {
+    /// under way, if any.
+    pub(super) fn left(&self, event: Event, network_changes: u64) {
         let mut inner = self.0.lock().unwrap();
         // The new connections may be heard of before the change itself.
         let changed = std::mem::replace(&mut inner.network_changes, network_changes);
         let event = if changed == network_changes { event } else { Event::NetworkChanged };
-        let given_up = inner.sent.take().filter(|sent| sent.first && inner.continuous);
-        if let Some(sent) = given_up {
+        if let Some(sent) = inner.sent.take().filter(|sent| sent.first && inner.continuous) {
             inner.give_up(sent, Instant::now());
         }
-        inner.hold = inner.hold.and_then(|hold| hold.after(event));
-        let wait = wait.and_then(|wait| wait.after(event));
-        match (wait, inner.hold.filter(|_| given_up.is_some())) {
-            (Some(wait), Some(hold)) => Some(wait.max(hold)),
-            (wait, hold) => wait.or(hold),
-        }
+        inner.hold = inner.hold.after(event);
+    }
+
+    /// How long the next request waits.
+    pub(super) fn hold(&self) -> Hold {
+        self.0.lock().unwrap().hold
+    }
+
+    /// The request under way never reached the homeserver.
+    pub(super) fn never_sent(&self) {
+        self.0.lock().unwrap().sent = None;
     }
 
     /// Whether the request under way is to be waited for even though another
@@ -460,7 +477,9 @@ impl Health {
 
     /// Another sync's answer ended the wait before the next request.
     pub(super) fn woken(&self) {
-        self.0.lock().unwrap().woken = true;
+        let mut inner = self.0.lock().unwrap();
+        inner.woken = true;
+        inner.hold = inner.hold.after(Event::NewConnection);
     }
 
     /// Asks that the next request be answered at once.
@@ -574,7 +593,7 @@ impl Health {
         }
         inner.prove = false;
         inner.unanswered = 0;
-        inner.hold = None;
+        inner.hold = Hold::default();
         inner.first_wait = Duration::ZERO;
         inner.failures = 0;
         inner.refusals = 0;
@@ -624,21 +643,17 @@ impl Health {
         let longest =
             if inner.refusals < REFUSALS_LONG { REFUSAL_WAIT_MAX } else { REFUSAL_WAIT_LONG };
         let wait = FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest);
-        let hold = Hold { until: now + wait, kept: inner.kept() };
+        // What was waited for before this request is over.
+        inner.hold = Hold::default().and(inner.kept(), now + wait);
         // Never sooner for having been asked to wait a moment, or not at all.
-        let hold = match asked {
-            Some(asked) => {
-                let until = now + asked.min(REFUSAL_ASKED_MAX);
-                hold.max(Hold { until, kept: Kept::Always })
-            }
-            None => hold,
-        };
-        let hold = match inner.may_go_on(sent, SyncFailure::Status(status), now) {
-            true => inner.hold(sent, now).max(hold),
-            false => hold,
-        };
-        inner.health.acts_by = Some(hold.until);
-        hold
+        if let Some(asked) = asked {
+            inner.hold = inner.hold.and(Kept::Always, now + asked.min(REFUSAL_ASKED_MAX));
+        }
+        if inner.may_go_on(sent, SyncFailure::Status(status), now) {
+            inner.hold(sent, now);
+        }
+        inner.health.acts_by = inner.hold.until();
+        inner.hold
     }
 
     /// The request ended with `failure`, one worth sending again if `again`.
@@ -649,16 +664,19 @@ impl Health {
         inner.health.failure = Some(failure);
         inner.prove = true;
         let sent = inner.sent.take();
-        let held = inner.may_go_on(sent, failure, now).then(|| inner.hold(sent, now));
-        inner.health.acts_by = held.map(|hold| hold.until);
+        inner.hold = Hold::default();
+        if inner.may_go_on(sent, failure, now) {
+            inner.hold(sent, now);
+        }
+        inner.health.acts_by = inner.hold.until();
         if failure == SyncFailure::NoAnswer {
             // Overdue from now on, until an answer comes.
             inner.health.due = Some(inner.health.due.map_or(now, |due| due.min(now)));
             // Somebody waits for the few answers of a short loop, and has
             // other ways to ask.
-            return match held {
-                Some(hold) if inner.continuous => AfterFailure::Again(hold),
-                _ => AfterFailure::End,
+            return match inner.continuous {
+                true => AfterFailure::Again(inner.hold),
+                false => AfterFailure::End,
             };
         }
         if !again {
@@ -682,10 +700,9 @@ impl Health {
             return AfterFailure::End;
         }
         let wait = FAILURE_WAIT * (1 << (inner.failures % FAILURES_MAX - 1));
-        let hold = Hold { until: now + wait, kept: inner.kept() };
-        let hold = held.map_or(hold, |held| held.max(hold));
-        inner.health.acts_by = Some(hold.until);
-        AfterFailure::Again(hold)
+        inner.hold = inner.hold.and(inner.kept(), now + wait);
+        inner.health.acts_by = inner.hold.until();
+        AfterFailure::Again(inner.hold)
     }
 }
 
@@ -704,7 +721,7 @@ mod tests {
 
     /// How long `hold` still lasts, to a tenth of a second.
     fn left(hold: Hold) -> u64 {
-        let left = hold.until.saturating_duration_since(Instant::now());
+        let left = hold.left().unwrap_or_default();
         (left.as_millis() as u64 + 50) / 100 * 100
     }
 
@@ -713,6 +730,21 @@ mod tests {
             AfterFailure::Again(hold) => left(hold),
             AfterFailure::End => panic!("the loop ends"),
         }
+    }
+
+    /// What ends the strictest of `hold`.
+    fn kept(hold: Hold) -> Kept {
+        [Kept::Always, Kept::PastNetworkChange, Kept::UntilAwaited, Kept::No]
+            .into_iter()
+            .find(|kept| hold.0[*kept as usize].is_some())
+            .expect("it holds")
+    }
+
+    /// What is left for the next loop.
+    fn restarted(health: &Health, network_changes: u64) -> u64 {
+        health.stopped();
+        health.started(true, network_changes);
+        left(health.hold())
     }
 
     #[test]
@@ -811,7 +843,7 @@ mod tests {
         let health = Health::new();
         let refused = || {
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
-            health.refused(503, None).kept
+            kept(health.refused(503, None))
         };
         assert_eq!([refused(), refused()], [Kept::No; 2]);
         health.woken();
@@ -820,7 +852,7 @@ mod tests {
         let AfterFailure::Again(hold) = health.failed(SyncFailure::Status(500), true) else {
             panic!("the loop ends");
         };
-        assert_eq!(hold.kept, Kept::UntilAwaited);
+        assert_eq!(kept(hold), Kept::UntilAwaited);
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         health.answered();
         assert_eq!(refused(), Kept::No);
@@ -845,6 +877,31 @@ mod tests {
             assert_eq!(after(&|health| left(health.refused(status, None))), 100_000, "{status}");
         }
         assert_eq!(after(&|health| held(health.failed(SyncFailure::Connection, true))), 100_000);
+        // One that was never connected did not even begin.
+        let never_sent = |health: &Health| {
+            health.never_sent();
+            held(health.failed(SyncFailure::Connection, true))
+        };
+        assert_eq!(after(&never_sent), 500);
+    }
+
+    #[test]
+    fn a_first_request_cut_off_after_seconds_may_be_under_way() {
+        let after = |ran: Duration, failure: SyncFailure| {
+            let health = Health::new();
+            health.started(true, 0);
+            health.sent(POLL, PROOF_MARGIN, true);
+            health.0.lock().unwrap().sent.as_mut().unwrap().at -= ran;
+            held(health.failed(failure, true))
+        };
+        let seconds = Duration::from_secs;
+        for failure in [SyncFailure::Connection, SyncFailure::Status(502)] {
+            assert_eq!(after(seconds(3), failure), 3_000, "{failure:?}");
+            // A proxy that finds no homeserver says so at once.
+            assert_eq!(after(Duration::from_millis(200), failure), 500, "{failure:?}");
+        }
+        // The device slept in between: no longer than any is waited for.
+        assert_eq!(after(seconds(400), SyncFailure::NoAnswer), 240_000);
     }
 
     #[test]
@@ -944,15 +1001,14 @@ mod tests {
         }
         assert_eq!(holds, [240_000; 3]);
         // Also by the loop that runs next.
-        health.stopped();
-        assert_eq!(health.started(true, 0).map(|hold| hold.kept), Some(Kept::PastNetworkChange));
+        assert_eq!(restarted(&health, 0), 240_000);
+        assert_eq!(kept(health.hold()), Kept::PastNetworkChange);
         health.answered();
-        assert_eq!(health.started(true, 0), None);
+        assert_eq!(restarted(&health, 0), 0);
         // One given up because the loop ended is no less under way.
         health.sent(POLL, PROOF_MARGIN, true);
         health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(20);
-        health.stopped();
-        assert_eq!(health.started(true, 0).map(left), Some(20_000));
+        assert_eq!(restarted(&health, 0), 20_000);
     }
 
     #[test]
@@ -970,7 +1026,10 @@ mod tests {
 
     #[test]
     fn a_change_of_the_network_ends_the_wait_for_what_it_cut_off() {
-        let moved = |health: &Health, wait| health.left(wait, Event::NetworkChanged, 1);
+        let after = |health: &Health, event, network_changes| {
+            health.left(event, network_changes);
+            left(health.hold())
+        };
         // Under way without a position: asked again soon, not at once.
         for (ran, waits) in [(5, 5_000), (100, 15_000)] {
             let health = Health::new();
@@ -979,33 +1038,54 @@ mod tests {
             health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(ran);
             assert!(health.must_finish(false));
             assert!(!health.must_finish(true));
-            assert_eq!(moved(&health, None).map(left), Some(waits));
+            assert_eq!(after(&health, Event::NetworkChanged, 1), waits);
         }
         // Given up before the change.
         let health = Health::new();
         health.started(true, 0);
         health.sent(POLL, PROOF_MARGIN, true);
         health.0.lock().unwrap().sent.as_mut().unwrap().at -= FIRST_ANSWER_WAIT;
-        let AfterFailure::Again(hold) = health.failed(SyncFailure::NoAnswer, true) else {
-            panic!("the loop ends");
-        };
-        assert_eq!(health.left(Some(hold), Event::Attended, 0), Some(hold));
-        assert_eq!(moved(&health, Some(hold)).map(left), Some(15_000));
+        assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 240_000);
+        assert_eq!(after(&health, Event::Attended, 0), 240_000);
+        assert_eq!(after(&health, Event::NetworkChanged, 1), 15_000);
         // With a position: at once.
-        let health = Health::new();
-        health.started(true, 0);
         for event in [Event::NetworkChanged, Event::Attended] {
+            let health = Health::new();
+            health.started(true, 0);
             health.sent(Duration::ZERO, PROOF_MARGIN, false);
-            let AfterFailure::Again(hold) = health.failed(SyncFailure::NoAnswer, true) else {
-                panic!("the loop ends");
-            };
+            assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 5_000);
             assert!(health.holding());
-            assert_eq!(health.left(Some(hold), Event::NewConnection, 0), Some(hold));
-            assert_eq!(health.left(Some(hold), event, 0), None);
+            assert_eq!(after(&health, Event::NewConnection, 0), 5_000);
+            assert_eq!(after(&health, event, 0), 0);
         }
         // Not what the homeserver asked for.
-        let hold = health.refused(429, Some(Duration::from_secs(30)));
-        assert_eq!(moved(&health, Some(hold)), Some(hold));
+        health.refused(429, Some(Duration::from_secs(30)));
+        assert_eq!(after(&health, Event::NetworkChanged, 2), 30_000);
+    }
+
+    #[test]
+    fn a_time_asked_for_lasts_beyond_the_loop_and_lends_nothing_its_strictness() {
+        let health = Health::new();
+        health.started(true, 0);
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        assert_eq!(left(health.refused(429, Some(Duration::from_secs(45)))), 45_000);
+        // Another sync failed: both are stopped, and started again.
+        assert_eq!(restarted(&health, 0), 45_000);
+        assert_eq!(restarted(&health, 1), 45_000);
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        health.answered();
+        assert_eq!(restarted(&health, 1), 0);
+        // Asked for less than the back-off: the rest of that ends as ever.
+        for _ in 0..4 {
+            health.sent(Duration::ZERO, PROOF_MARGIN, false);
+            health.refused(503, None);
+        }
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3)))), 8_000);
+        assert!(health.hold().ends_with_an_answer());
+        health.woken();
+        assert_eq!(left(health.hold()), 3_000);
+        assert!(!health.hold().ends_with_an_answer());
     }
 
     #[test]
@@ -1014,9 +1094,7 @@ mod tests {
         health.started(true, 0);
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         health.failed(SyncFailure::NoAnswer, true);
-        health.stopped();
-        assert_eq!(health.started(true, 0).map(left), Some(5_000));
-        health.stopped();
-        assert_eq!(health.started(true, 1), None);
+        assert_eq!(restarted(&health, 0), 5_000);
+        assert_eq!(restarted(&health, 1), 0);
     }
 }
