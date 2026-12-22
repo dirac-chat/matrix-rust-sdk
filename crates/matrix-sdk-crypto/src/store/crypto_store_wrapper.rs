@@ -3,7 +3,10 @@ use std::{future, ops::Deref, sync::Arc};
 
 use futures_core::Stream;
 use futures_util::StreamExt;
-use matrix_sdk_common::cross_process_lock::{CrossProcessLock, CrossProcessLockConfig};
+use matrix_sdk_common::{
+    cross_process_lock::{CrossProcessLock, CrossProcessLockConfig},
+    executor::spawn,
+};
 use ruma::{DeviceId, OwnedDeviceId, OwnedRoomId, OwnedUserId, UserId};
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 use tokio_stream::wrappers::{BroadcastStream, errors::BroadcastStreamRecvError};
@@ -74,7 +77,7 @@ pub(crate) struct CryptoStoreWrapper {
     /// answer, see [`CryptoStoreWrapper::reset_epoch()`].
     identity_uploads: std::sync::atomic::AtomicU64,
     /// Changed for Dirac: see [`CryptoStoreWrapper::recipients_epoch()`].
-    recipients_epoch: std::sync::atomic::AtomicU64,
+    recipients_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Changed for Dirac: see [`CryptoStoreWrapper::own_keys_answers()`].
     own_keys_answers: tokio::sync::watch::Sender<u64>,
 }
@@ -258,21 +261,35 @@ impl CryptoStoreWrapper {
     pub async fn save_changes(&self, changes: Changes) -> store::Result<()> {
         // Changed for Dirac: see `Self::recipients_epoch()`.
         let recipients_changed = !changes.devices.is_empty() || !changes.identities.is_empty();
-        self.save(changes).await?;
-        if recipients_changed {
-            self.note_recipients_change();
-        }
-        Ok(())
+        self.save(changes, recipients_changed).await
     }
 
     /// Changed for Dirac: [`Self::save_changes`] for what is noted once a room
     /// key's packet went: that a device in `changes` was told that it gets
     /// none changes nothing of who gets the key.
     pub(crate) async fn save_withheld_marks(&self, changes: Changes) -> store::Result<()> {
-        self.save(changes).await
+        self.save(changes, false).await
     }
 
-    async fn save(&self, changes: Changes) -> store::Result<()> {
+    /// Changed for Dirac: writes `changes`, with devices or identities in
+    /// them, and moves [`Self::recipients_epoch()`] on as soon as the store is
+    /// done with them, whatever becomes of the caller: in a task of its own,
+    /// as a store may finish the write of a caller that is gone.
+    async fn write_recipients(
+        &self,
+        changes: Changes,
+    ) -> store::Result<Vec<(OwnedRoomId, String)>> {
+        let (store, epoch) = (self.store.clone(), self.recipients_epoch.clone());
+        spawn(async move {
+            let written = store.save_changes_refusing(changes).await;
+            epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            written
+        })
+        .await
+        .map_err(|error| CryptoStoreError::Backend(format!("{error:?}").into()))?
+    }
+
+    async fn save(&self, changes: Changes, recipients_changed: bool) -> store::Result<()> {
         let mut room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
@@ -322,7 +339,11 @@ impl CryptoStoreWrapper {
 
         // Changed for Dirac: a session the store did not keep is not
         // announced as received.
-        let refused = self.store.save_changes_refusing(changes).await?;
+        let refused = if recipients_changed {
+            self.write_recipients(changes).await?
+        } else {
+            self.store.save_changes_refusing(changes).await?
+        };
         keep_announced(&mut room_key_updates, &refused);
 
         // If we updated our own public identity, log it for debugging purposes
@@ -429,12 +450,11 @@ impl CryptoStoreWrapper {
         if !updated_identities.is_empty() {
             let identity_changes =
                 IdentityChanges { changed: updated_identities, ..Default::default() };
-            self.store
-                .save_changes(Changes {
-                    identities: identity_changes.clone(),
-                    ..Default::default()
-                })
-                .await?;
+            self.write_recipients(Changes {
+                identities: identity_changes.clone(),
+                ..Default::default()
+            })
+            .await?;
 
             let _ = self.identities_broadcaster.send((
                 Some(own_identity_after.clone()),
@@ -635,11 +655,16 @@ impl Deref for CryptoStoreWrapper {
 
 #[cfg(test)]
 mod test {
+    use std::{sync::atomic::Ordering, time::Duration};
+
     use matrix_sdk_test::async_test;
     use ruma::user_id;
 
     use super::*;
-    use crate::machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper;
+    use crate::{
+        machine::test_helpers::get_machine_pair_with_setup_sessions_test_helper,
+        store::MemoryStore, verification::failing_store::FailingStore,
+    };
 
     /// Changed for Dirac: a reader of the identities stream that fell
     /// behind is told so with an update that holds nothing.
@@ -662,6 +687,49 @@ mod test {
         let (own, identities, devices) = stream.next().await.expect("an update");
         assert!(own.is_none() && identities.new.is_empty() && identities.changed.is_empty());
         assert!(devices.new.is_empty() && devices.changed.is_empty() && devices.deleted.is_empty());
+    }
+
+    /// Changed for Dirac: a change of devices that the store has taken in moves
+    /// the epoch on, also when something after it fails, or its caller is
+    /// gone before the store is done.
+    #[async_test]
+    async fn test_a_saved_device_change_always_moves_the_epoch_on() {
+        let user_id = user_id!("@alice:example.com");
+        let (alice, _) =
+            get_machine_pair_with_setup_sessions_test_helper(user_id, user_id, false).await;
+        let device = alice.get_device(user_id, alice.device_id(), None).await.unwrap().unwrap();
+        let (store, _) = FailingStore::new(Arc::new(MemoryStore::new()));
+        let (fail_reads, slow) = (store.fail_reads_after_write.clone(), store.slow_write.clone());
+        let wrapper =
+            Arc::new(CryptoStoreWrapper::new(user_id, "OTHER".into(), store.into_crypto_store()));
+        let changes = |devices| Changes { devices, ..Default::default() };
+        let new = DeviceChanges { new: vec![device.inner.clone()], ..Default::default() };
+        wrapper.save_changes(changes(new.clone())).await.unwrap();
+
+        let epoch = wrapper.recipients_epoch();
+        fail_reads.store(true, Ordering::SeqCst);
+        let deleted = DeviceChanges { deleted: vec![device.inner.clone()], ..Default::default() };
+        wrapper.save_changes(changes(deleted)).await.expect_err("the read after it fails");
+        let stored = async || wrapper.get_device(user_id, alice.device_id()).await.unwrap();
+        assert!(stored().await.is_none(), "the device is gone");
+        assert!(wrapper.recipients_epoch() > epoch, "after a failed read");
+
+        let epoch = wrapper.recipients_epoch();
+        slow.store(true, Ordering::SeqCst);
+        let saving = spawn({
+            let (wrapper, changes) = (wrapper.clone(), changes(new));
+            async move { wrapper.save_changes(changes).await }
+        });
+        while slow.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        saving.abort();
+        assert!(saving.await.unwrap_err().is_cancelled());
+        while stored().await.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(wrapper.recipients_epoch() > epoch, "without its caller");
     }
 
     #[async_test]

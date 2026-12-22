@@ -23,10 +23,13 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use async_trait::async_trait;
-use matrix_sdk_common::cross_process_lock::CrossProcessLockGeneration;
+use matrix_sdk_common::{
+    cross_process_lock::CrossProcessLockGeneration, executor::spawn, sleep::sleep,
+};
 use ruma::{
     DeviceId, OwnedDeviceId, RoomId, TransactionId, UserId, events::secret::request::SecretName,
 };
@@ -55,6 +58,12 @@ use crate::{
 pub(crate) struct FailingStore {
     inner: Arc<DynCryptoStore>,
     fail_trust: Arc<AtomicBool>,
+    /// Once set, the reads of identities after the next write fail.
+    pub(crate) fail_reads_after_write: Arc<AtomicBool>,
+    reads_fail: AtomicBool,
+    /// Once set, the next write takes a while, and ends also if its caller is
+    /// gone, as a database's does.
+    pub(crate) slow_write: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for FailingStore {
@@ -68,7 +77,14 @@ impl FailingStore {
     /// trust.
     pub(crate) fn new(memory: Arc<MemoryStore>) -> (Self, Arc<AtomicBool>) {
         let fail_trust = Arc::new(AtomicBool::new(false));
-        (Self { inner: memory.into_crypto_store(), fail_trust: fail_trust.clone() }, fail_trust)
+        let store = Self {
+            inner: memory.into_crypto_store(),
+            fail_trust: fail_trust.clone(),
+            fail_reads_after_write: Default::default(),
+            reads_fail: Default::default(),
+            slow_write: Default::default(),
+        };
+        (store, fail_trust)
     }
 }
 
@@ -105,7 +121,20 @@ impl CryptoStore for FailingStore {
         if trust && self.fail_trust.swap(false, Ordering::SeqCst) {
             return Err(CryptoStoreError::Backend("the test store failed this write".into()));
         }
-        self.inner.save_changes(changes).await
+        if self.slow_write.swap(false, Ordering::SeqCst) {
+            let inner = self.inner.clone();
+            return spawn(async move {
+                sleep(Duration::from_millis(50)).await;
+                inner.save_changes(changes).await
+            })
+            .await
+            .unwrap();
+        }
+        self.inner.save_changes(changes).await?;
+        if self.fail_reads_after_write.swap(false, Ordering::SeqCst) {
+            self.reads_fail.store(true, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     async fn save_pending_changes(&self, changes: PendingChanges) -> Result<(), Self::Error> {
@@ -261,6 +290,9 @@ impl CryptoStore for FailingStore {
         &self,
         user_id: &UserId,
     ) -> Result<Option<UserIdentityData>, Self::Error> {
+        if self.reads_fail.swap(false, Ordering::SeqCst) {
+            return Err(CryptoStoreError::Backend("the test store failed this read".into()));
+        }
         self.inner.get_user_identity(user_id).await
     }
 

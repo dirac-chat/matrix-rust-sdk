@@ -16,7 +16,7 @@
 mod cache;
 mod event_enums;
 #[cfg(test)]
-mod failing_store;
+pub(crate) mod failing_store;
 mod machine;
 #[cfg(feature = "qrcode")]
 mod qrcode;
