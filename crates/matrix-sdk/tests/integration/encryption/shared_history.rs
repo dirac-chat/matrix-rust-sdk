@@ -1300,6 +1300,47 @@ async fn join_at_replacing_invite(
         .await;
 }
 
+/// Changed for Dirac: a verification request to someone who left the direct
+/// chat invites them again without the room's history, which nobody asked to
+/// share. An invite the user makes there does share it.
+#[async_test]
+async fn test_an_invite_for_a_verification_request_shares_no_history() {
+    let (server, alice, room) = alice_room_with_history().await;
+    let alice_user_id = user_id!("@alice:localhost");
+    let bob_user_id = user_id!("@bob:localhost");
+    let f = EventFactory::new().room(room.room_id()).sender(alice_user_id);
+
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_global_account_data(f.direct().add_user(bob_user_id, room.room_id()));
+        })
+        .await;
+    server.mock_invite_user_by_id().ok().expect(2).mount().await;
+    server
+        .mock_get_members()
+        .ok(vec![
+            f.member(alice_user_id).into_raw(),
+            f.member(alice_user_id).invited(bob_user_id).into_raw(),
+        ])
+        .mount()
+        .await;
+    server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+    server.mock_room_send().ok(event_id!("$request")).mock_once().mount().await;
+    let _members = members_as_the_homeserver_has_them(&server, "$bob-invite").await;
+    let bundles = async || {
+        let requests = server.server().received_requests().await.unwrap();
+        requests.iter().filter(|r| r.url.path().contains("/media/v3/upload")).count()
+    };
+
+    let bob = alice.encryption().get_user_identity(bob_user_id).await.unwrap().unwrap();
+    bob.request_verification().await.unwrap();
+    assert_eq!(bundles().await, 0, "the room's history was shared");
+
+    room.invite_user_by_id(bob_user_id).await.unwrap();
+    assert_eq!(bundles().await, 1);
+}
+
 // Changed for Dirac: an invite whose history could not be delivered stands,
 // says so, and the history can be shared again while the homeserver says
 // the user is invited; nothing binds it to one attempt.
