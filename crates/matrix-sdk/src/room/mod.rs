@@ -1466,6 +1466,33 @@ impl Room {
             .await
     }
 
+    /// Changed for Dirac: asks the homeserver for the member event of one user
+    /// and keeps it, where the list is only behind on that one: far less work
+    /// for a homeserver than the whole list. Asked once, without retries.
+    ///
+    /// Returns whether an event came that could be read.
+    pub async fn load_member(&self, user_id: &UserId) -> Result<bool> {
+        let ticket = self.client.own_membership_ticket();
+        let asked_at = self.inner.state_save_counter();
+        let mut request = get_state_event_for_key::v3::Request::new(
+            self.room_id().to_owned(),
+            StateEventType::RoomMember,
+            user_id.to_string(),
+        );
+        request.format = get_state_event_for_key::v3::StateEventFormat::Event;
+        let response = self
+            .client
+            .send(request)
+            .with_request_config(RequestConfig::new().disable_retry())
+            .await?;
+        let event = response.into_event().cast_unchecked();
+        Ok(self
+            .client
+            .base_client()
+            .receive_member(&self.inner, user_id, ticket, asked_at, &event)
+            .await?)
+    }
+
     /// Changed for Dirac: waits before a member list request of this room
     /// while its last ones came back behind, see [`MembersRequestWait`].
     pub(crate) async fn wait_for_member_request(&self) {

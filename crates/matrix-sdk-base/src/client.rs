@@ -53,10 +53,11 @@ use ruma::{
         StateEvent, StateEventType,
         ignored_user_list::IgnoredUserListEventContent,
         push_rules::{PushRulesEvent, PushRulesEventContent},
-        room::member::SyncRoomMemberEvent,
+        room::member::{RoomMemberEvent, SyncRoomMemberEvent},
     },
     profile::UserProfileUpdate,
     push::Ruleset,
+    serde::Raw,
 };
 use tokio::sync::{Mutex, MutexGuard, broadcast};
 #[cfg(feature = "e2e-encryption")]
@@ -1157,6 +1158,80 @@ impl BaseClient {
             response,
         )
         .await
+    }
+
+    /// Changed for Dirac: takes in the member event of `user_id` alone, as the
+    /// homeserver gave it to a request for `room` sent after `ticket` and
+    /// `asked_at` were read (see [`Self::receive_all_members_since`]). What a
+    /// sync brought of them meanwhile stays.
+    ///
+    /// Returns `false` for an answer that is not their member event.
+    pub async fn receive_member(
+        &self,
+        room: &Room,
+        user_id: &UserId,
+        ticket: MembershipTicket,
+        asked_at: u64,
+        event: &Raw<RoomMemberEvent>,
+    ) -> Result<bool> {
+        let room_id = room.room_id();
+        let Ok(member) = event.deserialize() else { return Ok(false) };
+        if member.state_key() != user_id {
+            return Ok(false);
+        }
+        let mut context = Context::default();
+        {
+            let state_store_guard = self.state_store_lock().lock().await;
+            if self.state_store.room(room_id).is_none()
+                || self.state_store.own_memberships.lock().changed_since(room_id, ticket)
+                || self.state_store.member_saved_since(room_id, user_id.as_str(), asked_at)
+            {
+                return Ok(true);
+            }
+            if is_member_active(member.membership()) {
+                if let StateEvent::Original(original) = &member
+                    && let Some(name) = &original.content.displayname
+                {
+                    let name = DisplayName::new(name);
+                    let mut users =
+                        self.state_store.get_users_with_display_name(room_id, &name).await?;
+                    users.insert(user_id.to_owned());
+                    context
+                        .state_changes
+                        .ambiguity_maps
+                        .insert(room_id.to_owned(), HashMap::from([(name, users)]));
+                }
+                #[cfg(feature = "e2e-encryption")]
+                processors::e2ee::tracked_users::update(
+                    self.olm_machine().await.as_ref(),
+                    room.encryption_state(),
+                    &BTreeSet::from([user_id.to_owned()]),
+                )
+                .await?;
+            }
+            let event_type = member.event_type();
+            let member: SyncRoomMemberEvent = member.into();
+            processors::profiles::upsert_or_delete(&mut context, room_id, &member);
+            context
+                .state_changes
+                .state
+                .entry(room_id.to_owned())
+                .or_default()
+                .entry(event_type)
+                .or_default()
+                .insert(user_id.to_string(), event.clone().cast());
+            processors::changes::save_and_apply(
+                context,
+                &self.state_store,
+                &state_store_guard,
+                &self.ignore_user_list_changes,
+                None,
+            )
+            .await?;
+        }
+        let user = BTreeSet::from([user_id.to_owned()]);
+        let _ = room.room_member_updates_sender.send(RoomMembersUpdate::Partial(user));
+        Ok(true)
     }
 
     async fn receive_members(

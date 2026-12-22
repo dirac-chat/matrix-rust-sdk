@@ -1339,4 +1339,55 @@ mod tests {
         own.note_change(room_id!("!a:b"));
         assert!(own.changed_since(room_id!("!a:b"), ticket));
     }
+
+    /// One member's event is kept without the whole list, and never over what
+    /// a sync brought while it was asked for.
+    #[async_test]
+    async fn test_one_member_is_taken_in_without_the_list() {
+        let client = client().await;
+        let room = client.get_or_create_room(hall(), RoomState::Joined);
+        let event = |membership: &str, name: &str| {
+            Raw::from_json_string(
+                serde_json::json!({
+                    "type": "m.room.member", "state_key": me(), "sender": me(),
+                    "room_id": hall(), "event_id": format!("${name}"), "origin_server_ts": 1,
+                    "content": { "membership": membership, "displayname": name },
+                })
+                .to_string(),
+            )
+            .unwrap()
+        };
+        let sent = client.own_membership_ticket();
+        let asked_at = room.state_save_counter();
+        assert!(room.get_member(me()).await.unwrap().is_none());
+
+        // The event of someone else, or none at all.
+        let other = user_id!("@other:localhost");
+        assert!(
+            !client
+                .receive_member(&room, other, sent, asked_at, &event("join", "me"))
+                .await
+                .unwrap()
+        );
+        let content = Raw::from_json_string(r#"{"membership":"join"}"#.to_owned()).unwrap();
+        assert!(!client.receive_member(&room, me(), sent, asked_at, &content).await.unwrap());
+        assert!(room.get_member(me()).await.unwrap().is_none());
+
+        assert!(
+            client.receive_member(&room, me(), sent, asked_at, &event("join", "me")).await.unwrap()
+        );
+        let member = room.get_member(me()).await.unwrap().expect("the member");
+        assert_eq!(member.display_name(), Some("me"));
+        assert!(!room.are_members_synced(), "one member is not the list");
+
+        // An answer to what was asked before that.
+        assert!(
+            client
+                .receive_member(&room, me(), sent, asked_at, &event("join", "old"))
+                .await
+                .unwrap()
+        );
+        let member = room.get_member(me()).await.unwrap().expect("the member");
+        assert_eq!(member.display_name(), Some("me"));
+    }
 }
