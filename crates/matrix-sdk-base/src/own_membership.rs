@@ -1431,4 +1431,42 @@ mod tests {
         let member = room.get_member(me()).await.unwrap().expect("the member");
         assert_eq!(member.display_name(), Some("me"));
     }
+
+    /// A member read alone changes what the list does: who shares a name, and
+    /// that a sync sent before it may be older. One of another room is none.
+    #[async_test]
+    async fn test_one_member_read_alone_counts_as_the_list_does() {
+        let client = client().await;
+        let room = client.get_or_create_room(hall(), RoomState::Joined);
+        let (ann, bob) = (user_id!("@ann:localhost"), user_id!("@bob:localhost"));
+        let take_in = async |room_id: &RoomId, user: &UserId, membership: &str, name: &str| {
+            let event = serde_json::json!({
+                "type": "m.room.member", "state_key": user, "sender": user, "room_id": room_id,
+                "event_id": format!("${name}-{membership}-{}", user.localpart()),
+                "origin_server_ts": 1,
+                "content": { "membership": membership, "displayname": name },
+            });
+            let event = Raw::from_json_string(event.to_string()).unwrap();
+            let (ticket, asked_at) = (client.own_membership_ticket(), room.state_save_counter());
+            client.receive_member(&room, user, ticket, asked_at, &event).await.unwrap()
+        };
+        let shares_name =
+            async || room.get_member(bob).await.unwrap().expect("bob").name_ambiguous();
+
+        assert!(!take_in(room_id!("!other:localhost"), ann, "join", "Sam").await);
+        assert!(room.get_member(ann).await.unwrap().is_none());
+
+        let sent = client.own_membership_ticket();
+        assert!(!room.sync_crossed_list(Some(sent)));
+        assert!(take_in(hall(), ann, "join", "Sam").await);
+        assert!(room.sync_crossed_list(Some(sent)));
+        assert!(take_in(hall(), bob, "join", "Sam").await);
+        assert!(shares_name().await);
+        assert!(take_in(hall(), ann, "join", "Ann").await);
+        assert!(!shares_name().await);
+        assert!(take_in(hall(), ann, "join", "Sam").await);
+        assert!(shares_name().await);
+        assert!(take_in(hall(), ann, "leave", "Sam").await);
+        assert!(!shares_name().await);
+    }
 }

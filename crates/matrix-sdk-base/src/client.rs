@@ -1176,7 +1176,7 @@ impl BaseClient {
     ) -> Result<bool> {
         let room_id = room.room_id();
         let Ok(member) = event.deserialize() else { return Ok(false) };
-        if member.state_key() != user_id {
+        if member.state_key() != user_id || member.room_id() != room_id {
             return Ok(false);
         }
         let mut context = Context::default();
@@ -1188,20 +1188,8 @@ impl BaseClient {
             {
                 return Ok(true);
             }
+            #[cfg(feature = "e2e-encryption")]
             if is_member_active(member.membership()) {
-                if let StateEvent::Original(original) = &member
-                    && let Some(name) = &original.content.displayname
-                {
-                    let name = DisplayName::new(name);
-                    let mut users =
-                        self.state_store.get_users_with_display_name(room_id, &name).await?;
-                    users.insert(user_id.to_owned());
-                    context
-                        .state_changes
-                        .ambiguity_maps
-                        .insert(room_id.to_owned(), HashMap::from([(name, users)]));
-                }
-                #[cfg(feature = "e2e-encryption")]
                 processors::e2ee::tracked_users::update(
                     self.olm_machine().await.as_ref(),
                     room.encryption_state(),
@@ -1211,6 +1199,9 @@ impl BaseClient {
             }
             let event_type = member.event_type();
             let member: SyncRoomMemberEvent = member.into();
+            let mut ambiguity_cache = AmbiguityCache::new(self.state_store.inner.clone());
+            ambiguity_cache.handle_event(&context.state_changes, room_id, &member).await?;
+            context.state_changes.ambiguity_maps = ambiguity_cache.cache;
             processors::profiles::upsert_or_delete(&mut context, room_id, &member);
             context
                 .state_changes
@@ -1228,6 +1219,10 @@ impl BaseClient {
                 None,
             )
             .await?;
+            // As a list: a sync sent before this may bring back what it says
+            // no longer.
+            let received = self.state_store.own_memberships.lock().tick();
+            room.note_members_list_received(received);
         }
         let user = BTreeSet::from([user_id.to_owned()]);
         let _ = room.room_member_updates_sender.send(RoomMembersUpdate::Partial(user));
