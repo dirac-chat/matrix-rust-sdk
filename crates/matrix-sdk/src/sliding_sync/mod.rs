@@ -324,6 +324,9 @@ pub(super) struct SlidingSyncInner {
 
     /// Changed for Dirac: what the sync loop waits for, and since when.
     health: Health,
+
+    /// Changed for Dirac: what the last request carried.
+    carried: std::sync::Mutex<Carried>,
 }
 
 impl SlidingSync {
@@ -856,6 +859,12 @@ impl SlidingSync {
                 restored_fields.and_then(|fields| fields.to_device_token);
         }
 
+        *self.inner.carried.lock().unwrap() = Carried {
+            pos: request.pos.clone(),
+            #[cfg(feature = "e2e-encryption")]
+            to_device: request.extensions.to_device.since.clone(),
+        };
+
         // Configure long-polling. We need some time for the long-poll itself,
         // and extra time for the network delays.
         let whole = self.inner.poll_timeout + self.inner.network_timeout;
@@ -1341,7 +1350,10 @@ impl SlidingSync {
                             Err(error) => {
                                 if error.client_api_error_kind() == Some(&ErrorKind::UnknownPos) {
                                     // The Sliding Sync session has expired. Let's reset `pos`.
-                                    self.expire_session().await;
+                                    // Changed for Dirac: unless it is another one by now.
+                                    if self.stands_where_it_was_sent().await {
+                                        self.expire_session().await;
+                                    }
                                 }
 
                                 #[cfg(feature = "e2e-encryption")]
@@ -1350,13 +1362,24 @@ impl SlidingSync {
                                     // Just delete the token since that error should only happen
                                     // once when upgrading to Sliding Sync. Changed for Dirac: one
                                     // that comes without a token to delete is an error like any
-                                    // other; asking again would only bring it back at once.
+                                    // other; asking again would only bring it back at once. A
+                                    // token stored since the request was sent is not the one the
+                                    // homeserver found fault with: it is kept, and asked with.
                                     let store = olm_machine.store();
-                                    if let Ok(Some(_)) = store.next_batch_token().await
-                                        && let Ok(()) = store.delete_next_batch_token().await
-                                    {
-                                        warn!("Outdated to_device token loaded from cache. Retrying without token.");
-                                        continue;
+                                    let refused =
+                                        self.inner.carried.lock().unwrap().to_device.take();
+                                    if let Ok(Some(stored)) = store.next_batch_token().await {
+                                        if refused != Some(stored) {
+                                            info!(
+                                                "The to_device token changed meanwhile. \
+                                                 Retrying with it."
+                                            );
+                                            continue;
+                                        }
+                                        if let Ok(()) = store.delete_next_batch_token().await {
+                                            warn!("Outdated to_device token loaded from cache. Retrying without token.");
+                                            continue;
+                                        }
                                     }
                                 }
 
@@ -1435,6 +1458,24 @@ impl SlidingSync {
         if let Err(err) = self.try_expire_session().await {
             warn!("Failed to invalidate cached sliding sync state: {err}");
         }
+    }
+
+    /// Changed for Dirac: whether the position is still the one the last
+    /// request was sent at, also in the store where that is shared: another
+    /// owner of it may have gone on meanwhile.
+    async fn stands_where_it_was_sent(&self) -> bool {
+        let position = self.inner.position.lock().await;
+        let stored = if self.inner.share_pos {
+            restore_sliding_sync_state(&self.inner.client, &self.inner.storage_key)
+                .await
+                .ok()
+                .flatten()
+                .map(|fields| fields.pos)
+        } else {
+            None
+        };
+        let current = stored.unwrap_or_else(|| position.pos.clone());
+        current == self.inner.carried.lock().unwrap().pos
     }
 
     /// Changed for Dirac: [`Self::expire_session`], which fails when the reset
@@ -1614,6 +1655,15 @@ impl SlidingSync {
         position_lock.pos = Some(new_pos);
         position_lock.first_sent = None;
     }
+}
+
+/// Changed for Dirac: what the last request said of how far this sliding sync
+/// is: what a homeserver finds fault with is that, not what is stored since.
+#[derive(Debug, Default)]
+pub(super) struct Carried {
+    pos: Option<String>,
+    #[cfg(feature = "e2e-encryption")]
+    to_device: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2633,6 +2683,94 @@ mod tests {
             assert!(to_device.enabled);
             assert_eq!(to_device.since, Some(since_token));
         }
+    }
+
+    // Changed for Dirac: what the homeserver refuses is what the request
+    // carried: a token or a position stored since, by another owner of the
+    // store, is kept, and asked with next.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_what_was_stored_since_the_refused_request_is_kept() -> Result<()> {
+        use matrix_sdk_base::crypto::store::types::Changes;
+
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let olm = client.olm_machine().await.clone().unwrap();
+        let store_token = async |token: &str| {
+            let next_batch_token = Some(token.to_owned());
+            olm.store().save_changes(Changes { next_batch_token, ..Default::default() }).await
+        };
+        store_token("another").await.unwrap();
+        let sliding_sync = client
+            .sliding_sync("test")?
+            .share_pos()
+            .with_to_device_extension(
+                assign!(http::request::ToDevice::default(), { enabled: true }),
+            )
+            .build()
+            .await?;
+        let store_pos = async |pos: &str| {
+            let position = super::SlidingSyncPositionMarkers::restored(Some(pos.to_owned()));
+            sliding_sync.cache_to_storage(&position).await
+        };
+        store_pos("old").await?;
+
+        let slow = Duration::from_millis(500);
+        let refused = |errcode: &str, error: &str| {
+            ResponseTemplate::new(400)
+                .set_body_json(json!({ "errcode": errcode, "error": error }))
+                .set_delay(slow)
+        };
+        let token_refused = refused(
+            "M_INVALID_PARAM",
+            "1 validation error for SlidingSyncBody\n'extensions.to_device.since' is invalid \
+             (should look like an int)",
+        );
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(token_refused)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(refused("M_UNKNOWN_POS", "unknown"))
+            .mount(&server)
+            .await;
+        let syncs = async || {
+            let mut requests = server.received_requests().await.unwrap();
+            requests.retain(|request| SlidingSyncMatcher.matches(request));
+            requests
+        };
+        let asked = async |count: usize| {
+            while syncs().await.len() < count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        let mut stream = pin!(sliding_sync.sync());
+        let (answer, stored) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(20), stream.next()),
+            async {
+                asked(1).await;
+                store_token("7").await.unwrap();
+                asked(2).await;
+                store_pos("new").await
+            }
+        );
+        stored?;
+        assert!(answer.expect("the sync should say that it failed").unwrap().is_err());
+
+        let requests = syncs().await;
+        let since = |n: usize| {
+            requests[n].body_json::<serde_json::Value>().unwrap()["extensions"]["to_device"]
+                ["since"]
+                .clone()
+        };
+        assert_eq!((requests.len(), since(0), since(1)), (2, json!("another"), json!("7")));
+        assert_eq!(olm.store().next_batch_token().await.unwrap().as_deref(), Some("7"));
+        let (next, ..) = sliding_sync.generate_sync_request().await?;
+        assert_eq!(next.pos.as_deref(), Some("new"));
+        Ok(())
     }
 
     // Changed for Dirac: the homeserver that finds the to-device token to be

@@ -337,6 +337,7 @@ impl SlidingSyncBuilder {
             poll_timeout: self.poll_timeout,
             network_timeout: self.network_timeout,
             health: super::health::Health::new(),
+            carried: Default::default(),
         }))
     }
 }
