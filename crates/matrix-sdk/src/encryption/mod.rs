@@ -1083,6 +1083,22 @@ impl FromStr for DuplicateOneTimeKeyErrorMessage {
     }
 }
 
+/// Changed for Dirac: a `/keys/query` request registered as in flight, which
+/// is ended when this is dropped (see `OlmMachine::key_query_failed()`), so
+/// that nothing waits for an answer that will not come.
+struct QueryInFlight<'a> {
+    olm: Option<OlmMachine>,
+    request_id: &'a TransactionId,
+}
+
+impl Drop for QueryInFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(olm) = &self.olm {
+            olm.key_query_failed(self.request_id);
+        }
+    }
+}
+
 impl Client {
     pub(crate) async fn olm_machine(&self) -> RwLockReadGuard<'_, Option<OlmMachine>> {
         self.base_client().olm_machine().await
@@ -1222,6 +1238,11 @@ impl Client {
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
         config: RequestConfig,
     ) -> Result<get_keys::v3::Response> {
+        // Changed for Dirac: the request stays registered only while it is in
+        // flight, also if this future is dropped half-way. The machine is not
+        // kept locked meanwhile.
+        let olm = self.olm_machine().await.clone();
+        let _in_flight = QueryInFlight { olm, request_id };
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
         let response = self.send(request).with_request_config(config).await?;

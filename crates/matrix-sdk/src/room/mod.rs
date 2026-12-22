@@ -4087,32 +4087,24 @@ impl Room {
 
         // Changed for Dirac: a request already in flight about them, the
         // sync's or another room's, is waited for rather than sent again.
-        olm.wait_for_key_queries_about(&members_with_unknown_devices, Duration::from_secs(10))
-            .await;
+        let limit = until.saturating_duration_since(Instant::now());
+        olm.wait_for_key_queries_about(&members_with_unknown_devices, limit).await;
         let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
         let members_with_unknown_devices: Vec<&UserId> = members_with_unknown_devices
             .into_iter()
             .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
             .collect();
+        if members_with_unknown_devices.is_empty() {
+            return Ok(());
+        }
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
         let (req_id, request) =
             olm.query_keys_for_users_tracked(members_with_unknown_devices.iter().copied()).await?;
-
-        // Changed for Dirac: the request stays registered only while it is
-        // in flight, also if this future is dropped half-way; one with
-        // nobody to ask about is not sent and leaves nothing to wait for.
-        let in_flight = QueryInFlight { olm, req_id: &req_id };
-        if request.device_keys.is_empty() {
-            return Ok(());
-        }
         let config = self.client.request_config().waits_until(until);
-        let result = self.client.keys_query_with(&req_id, request.device_keys, config).await;
-        if result.is_ok() {
-            std::mem::forget(in_flight);
-        }
-        result.map(|_| ())
+        self.client.keys_query_with(&req_id, request.device_keys, config).await?;
+        Ok(())
     }
 
     /// Changed for Dirac: the users the room key goes to whose devices are
@@ -6873,7 +6865,7 @@ mod tests {
             RoomIdOrAllRooms,
             get_retention_configuration::msc1763::{LifetimeLimits, RetentionLimits},
         },
-        event_id,
+        device_id, event_id,
         events::{
             relation::RelationType,
             room::{member::MembershipState, retention::RoomRetentionEventContent},
@@ -9082,6 +9074,82 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// A room with a member whose devices are to be asked for, and what the
+    /// homeserver answers the sync's request for them, once.
+    #[cfg(feature = "e2e-encryption")]
+    async fn room_asking_for_devices(
+        server: &MatrixMockServer,
+        answer: ResponseTemplate,
+    ) -> (Client, Room) {
+        let (alice, bob) = (user_id!("@alice:b.c"), user_id!("@bob:b.c"));
+        server.mock_crypto_endpoints_preset().await;
+        let client =
+            server.client_builder_for_crypto_end_to_end(alice, device_id!("ALICE")).build().await;
+        let f = EventFactory::new().sender(bob);
+        let room = JoinedRoomBuilder::new(room_id!("!devices:b.c")).add_state_event(f.member(bob));
+        let room = server.sync_room(&client, room).await;
+        client.update_tracked_users_for_testing([bob]).await;
+        Mock::given(path_regex(r"/keys/query$"))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        (client, room)
+    }
+
+    /// A key query of the sync that failed, or was dropped, is not waited for
+    /// by the next message.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_key_query_the_sync_lost_is_not_waited_for() {
+        for (status, delay) in [(500, 0), (200, 60)] {
+            let server = MatrixMockServer::new().await;
+            let answer = ResponseTemplate::new(status)
+                .set_body_json(serde_json::json!({}))
+                .set_delay(Duration::from_secs(delay));
+            let (client, room) = room_asking_for_devices(&server, answer).await;
+            let sent = timeout(client.send_outgoing_requests(), Duration::from_secs(2)).await;
+            assert_eq!(sent.is_err(), delay > 0);
+
+            let until = Instant::now() + crate::http_client::LONGEST_LOCKED_WAIT;
+            let asked = room.query_keys_for_untracked_or_dirty_users(until);
+            timeout(asked, Duration::from_secs(5)).await.expect("nothing is in flight").unwrap();
+        }
+    }
+
+    /// A key query on its way is waited for no longer than whoever waits may
+    /// hold what it holds.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_key_query_on_its_way_is_waited_for_within_the_limit() {
+        let server = MatrixMockServer::new().await;
+        let answer = ResponseTemplate::new(200)
+            .set_body_json(serde_json::json!({}))
+            .set_delay(Duration::from_secs(60));
+        let (client, room) = room_asking_for_devices(&server, answer).await;
+        let start = Instant::now();
+        let limit = Duration::from_secs(1);
+        let asking = async {
+            // The sync's request goes first.
+            matrix_sdk_common::sleep::sleep(Duration::from_millis(300)).await;
+            timeout(
+                room.query_keys_for_untracked_or_dirty_users(start + limit),
+                Duration::from_secs(6),
+            )
+            .await
+            .expect("the limit holds")
+            .unwrap();
+            start.elapsed()
+        };
+        let sync = client.send_outgoing_requests();
+        let waited = tokio::select! {
+            waited = asking => waited,
+            _ = sync => panic!("the sync's request is still on its way"),
+        };
+        assert!(waited >= limit, "it is waited for: {waited:?}");
+    }
+
     // Changed for Dirac: the observer of redactions is waited for before
     // the request goes and before `Room::redact` returns, and is told how
     // the homeserver answered.
@@ -9251,20 +9319,4 @@ pub enum RedactionOutcome {
     Refused,
     /// No answer that says: it may have applied.
     Unknown,
-}
-
-/// Changed for Dirac: a `/keys/query` request registered as in flight, which
-/// is ended when this is dropped (see `OlmMachine::key_query_failed()`), so
-/// that nothing waits for an answer that will not come.
-#[cfg(feature = "e2e-encryption")]
-struct QueryInFlight<'a> {
-    olm: &'a matrix_sdk_base::crypto::OlmMachine,
-    req_id: &'a TransactionId,
-}
-
-#[cfg(feature = "e2e-encryption")]
-impl Drop for QueryInFlight<'_> {
-    fn drop(&mut self) {
-        self.olm.key_query_failed(self.req_id);
-    }
 }

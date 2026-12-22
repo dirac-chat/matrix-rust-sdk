@@ -852,9 +852,8 @@ impl OlmMachine {
         self.inner.identity_manager.wait_for_queries_about(users, timeout).await
     }
 
-    /// Changed for Dirac: a `/keys/query` request from
-    /// [`OlmMachine::query_keys_for_users_tracked`] that failed, so that
-    /// nothing waits for its answer.
+    /// Changed for Dirac: a `/keys/query` request that failed, or whose
+    /// answer nobody takes any more, so that nothing waits for it.
     pub fn key_query_failed(&self, request_id: &TransactionId) {
         self.inner.identity_manager.query_ended(request_id)
     }
