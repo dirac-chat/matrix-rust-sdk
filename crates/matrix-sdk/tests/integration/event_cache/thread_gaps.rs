@@ -548,6 +548,8 @@ async fn mock_deletions(
 async fn mock_context(scene: &Scene, held: &str, end: &str) {
     Mock::given(method("GET"))
         .and(path_regex(format!(r"/context/{}$", held.replace('$', "(%24|\\$)"))))
+        // Not every member of the room.
+        .and(query_param("filter", r#"{"lazy_load_members":true}"#))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "start": "before", "end": end, "events_before": [], "events_after": [],
             "event": scene.f.text_msg("held").event_id(&id(held)).into_raw_timeline(),
@@ -575,14 +577,14 @@ async fn test_what_a_sync_skipped_the_deletion_of_is_deleted() {
     let event_cache = client.event_cache().unwrap();
     scene.sync(&client, None, vec![scene.reply("$1"), scene.reply("$2"), scene.reply("$3")]).await;
     // Nothing was skipped: nothing is asked.
-    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
 
     // Two gaps before anyone asks: what both hold is read, from the newest
     // gap back to what was held before the oldest.
     scene.sync(&client, Some("gap1"), vec![scene.message("$m")]).await;
     scene.sync(&client, Some("gap2"), vec![scene.message("$n")]).await;
     // An error leaves it to be asked again, also by the app started again.
-    event_cache.read_skipped_deletions(room_id()).await.unwrap_err();
+    event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap_err();
     assert!(!is_deleted(&client, "$1").await);
     drop(client);
     let client = scene.client().await;
@@ -591,13 +593,13 @@ async fn test_what_a_sync_skipped_the_deletion_of_is_deleted() {
     mock_context(&scene, "$3", "held").await;
     mock_deletions(&scene, "gap2", Some("held"), &["$2"], Some("more")).await;
     mock_deletions(&scene, "more", Some("held"), &["$1", "$unknown"], None).await;
-    assert!(event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
     assert!(is_deleted(&client, "$1").await);
     assert!(is_deleted(&client, "$2").await);
     assert!(!is_deleted(&client, "$3").await);
 
     // Once.
-    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
 }
 
 #[async_test]
@@ -619,7 +621,34 @@ async fn test_deletions_are_read_up_to_a_held_event_the_homeserver_does_not_give
         .await;
     // Deletions from long before the gap: no further page is asked for.
     mock_deletions(&scene, "gap", None, &["$1"], Some("older")).await;
-    assert!(event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
     assert!(is_deleted(&client, "$1").await);
-    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
+}
+
+/// What was deleted long before the newest gap page is not left out, however
+/// many pages it takes, and an error costs only the page that failed.
+#[async_test]
+async fn test_deletions_are_read_to_the_last_page_and_go_on_after_an_error() {
+    const PAGES: usize = 130;
+    let scene = Scene::new().await;
+    let client = scene.client().await;
+    let event_cache = client.event_cache().unwrap();
+    scene.sync(&client, None, vec![scene.reply("$1"), scene.reply("$2")]).await;
+    scene.sync(&client, Some("page0"), vec![scene.message("$m")]).await;
+    mock_context(&scene, "$2", "held").await;
+    // Each once.
+    for page in 0..PAGES {
+        let (from, end) = (format!("page{page}"), format!("page{}", page + 1));
+        mock_deletions(&scene, &from, Some("held"), &[], Some(&end)).await;
+    }
+
+    let mut reached = None;
+    event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap_err();
+    assert!(!is_deleted(&client, "$1").await);
+    mock_deletions(&scene, &format!("page{PAGES}"), Some("held"), &["$1"], None).await;
+    assert!(event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
+    assert!(is_deleted(&client, "$1").await);
+    assert!(!is_deleted(&client, "$2").await);
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut reached).await.unwrap());
 }

@@ -57,6 +57,10 @@ use matrix_sdk_base::{
 };
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_common::serde_helpers::extract_redaction_target;
+#[cfg(feature = "e2e-encryption")]
+use matrix_sdk_common::sleep::sleep;
+#[cfg(feature = "e2e-encryption")]
+use ruma::time::Instant;
 use ruma::{EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId};
 use tokio::sync::{
     OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
@@ -369,6 +373,19 @@ impl fmt::Debug for EventCacheDropHandles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventCacheDropHandles").finish_non_exhaustive()
     }
+}
+
+/// Changed for Dirac: how far [`EventCache::read_skipped_deletions`] got in
+/// what a sync skipped.
+#[cfg(feature = "e2e-encryption")]
+#[derive(Clone, Debug)]
+pub struct DeletionsReached {
+    /// The token of the gap it reads back from.
+    gap: String,
+    /// Where the events held before it end, if the homeserver said.
+    until: Option<String>,
+    /// The token of the page to read next.
+    from: String,
 }
 
 /// An event cache, providing lots of useful functionality for clients.
@@ -760,11 +777,18 @@ impl EventCache {
     /// until the room's own gap is filled whole: a thread's relations do not
     /// hold deletions, and a deleted reply would stay readable.
     ///
-    /// Returns whether it read any. After an error it reads them again.
+    /// Page by page to the last, with a pause after each as long as the
+    /// homeserver took for it.
+    ///
+    /// Returns whether it read any. After an error, called again with the same
+    /// `reached`, it goes on from the page that failed.
     #[cfg(feature = "e2e-encryption")]
-    pub async fn read_skipped_deletions(&self, room_id: &RoomId) -> Result<bool> {
+    pub async fn read_skipped_deletions(
+        &self,
+        room_id: &RoomId,
+        reached: &mut Option<DeletionsReached>,
+    ) -> Result<bool> {
         const PAGE: u32 = 100;
-        const MAX_PAGES: usize = 100;
         /// How far the clocks of two homeservers may be apart, in ms.
         const CLOCKS: u64 = 60 * 60 * 1000;
 
@@ -776,29 +800,43 @@ impl EventCache {
         loop {
             let gap = thread_gaps::load(&weak_room).await?;
             let (Some(token), Some(held)) = (gap.token, gap.deletions_after) else {
+                *reached = None;
                 return Ok(read);
             };
 
-            // Where the events held before end. A homeserver that does not say
-            // it has the time of the events tell.
-            let until =
-                match room.event_with_context(&held.event_id, false, 0u32.into(), None).await {
-                    Ok(context) => context.next_batch_token,
-                    Err(error) if error.as_client_api_error().is_some() => {
-                        debug!(event_id = %held.event_id, %error, "no context of a held event");
-                        None
+            let (until, from) = match reached.take().filter(|reached| reached.gap == token) {
+                Some(reached) => (reached.until, reached.from),
+                // Where the events held before end. A homeserver that does not
+                // say it has the time of the events tell. Without `true` it
+                // would give every member of the room as well.
+                None => {
+                    let context =
+                        room.event_with_context(&held.event_id, true, 0u32.into(), None);
+                    match context.await {
+                        Ok(context) => (context.next_batch_token, token.clone()),
+                        Err(error) if error.as_client_api_error().is_some() => {
+                            debug!(event_id = %held.event_id, %error, "no context of a held event");
+                            (None, token.clone())
+                        }
+                        Err(error) => return Err(pagination_error(error)),
                     }
-                    Err(error) => return Err(pagination_error(error)),
-                };
-            let mut from = Some(token.clone());
-            for _ in 0..MAX_PAGES {
-                let Some(asked) = from.take() else { break };
+                }
+            };
+            let mut next = Some(from);
+            while let Some(from) = next.take() {
+                *reached = Some(DeletionsReached {
+                    gap: token.clone(),
+                    until: until.clone(),
+                    from: from.clone(),
+                });
                 let mut options = MessagesOptions::backward();
-                options.from = Some(asked.clone());
+                options.from = Some(from.clone());
                 options.to = until.clone();
                 options.limit = PAGE.into();
                 options.filter.types = Some(vec!["m.room.redaction".to_owned()]);
+                let asked = Instant::now();
                 let page = room.messages(options).await.map_err(pagination_error)?;
+                let took = Instant::now().saturating_duration_since(asked);
 
                 let rules = room.redaction_rules();
                 let deleted: Vec<_> = page
@@ -815,13 +853,13 @@ impl EventCache {
                             u64::from(ts.get()) + CLOCKS < u64::from(held.ts.get())
                         })
                     });
-                if page.end.as_ref() == Some(&asked) {
-                    break;
-                }
-                if !before_held {
-                    from = page.end;
+                // The same place again: there is nothing before it.
+                next = page.end.filter(|end| !before_held && *end != from);
+                if next.is_some() {
+                    sleep(took).await;
                 }
             }
+            *reached = None;
 
             let (room_cache, _drop_handles) = self.room(room_id).await?;
             let _state = room_cache.state().write().await?;
