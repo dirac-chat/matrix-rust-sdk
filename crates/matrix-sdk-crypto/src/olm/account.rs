@@ -1424,6 +1424,11 @@ impl Account {
                 // use the session. If we don't have their device, this means
                 // that we haven't tried to send them any Megolm sessions yet,
                 // so we don't need to worry about it.
+                //
+                // Changed for Dirac: from the reading of the device until it is
+                // saved: one deleted or blocked in between would be put back.
+                let wrapper = store.crypto_store();
+                let _writes = wrapper.lock_identity_writes().await;
                 if let Some(device) = store.get_device_from_curve_key(sender, sender_key).await? {
                     let mut device_data = device.inner;
                     device_data.olm_wedging_index.increment();

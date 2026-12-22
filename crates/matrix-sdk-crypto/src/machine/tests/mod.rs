@@ -77,6 +77,7 @@ use crate::{
             bootstrap_requests_to_keys_query_response, get_machine_after_query_test_helper,
             get_machine_pair_with_session, get_machine_pair_with_session_using_store,
             get_machine_pair_with_setup_sessions_test_helper, get_prepared_machine_test_helper,
+            receive_encrypted_to_device_test_helper,
         },
     },
     olm::{BackedUpRoomKey, ExportedRoomKey, SenderData, VerifyJson},
@@ -1830,6 +1831,44 @@ async fn test_a_gossiped_key_is_checked_against_the_identity_saved_meanwhile() {
     );
     let status = second_alice.cross_signing_status().await;
     assert!(!status.has_self_signing, "nothing of the old identity is installed");
+}
+
+/// Changed for Dirac: a device deleted while a message of its opens a new Olm
+/// session is not put back.
+#[async_test]
+async fn test_a_device_deleted_as_it_opens_a_session_stays_deleted() {
+    let (alice, bob) = get_machine_pair_with_session(alice_id(), user_id(), false).await;
+    let message = alice
+        .get_device(bob.user_id(), bob.device_id(), None)
+        .await
+        .unwrap()
+        .expect("Bob's device")
+        .encrypt_event_raw("m.dummy", &json!({}), CollectStrategy::AllDevices)
+        .await
+        .unwrap();
+    let sender = async || bob.get_device(alice.user_id(), alice.device_id(), None).await.unwrap();
+    let device = sender().await.expect("Alice's device").inner;
+
+    // The answer to a key query is being saved as the message comes.
+    let wrapper = bob.store().crypto_store();
+    let writes = wrapper.lock_identity_writes().await;
+    let settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    let mut receiving = std::pin::pin!(receive_encrypted_to_device_test_helper(
+        alice.user_id(),
+        &bob,
+        &settings,
+        message
+    ));
+    tokio::time::timeout(Duration::from_millis(100), &mut receiving)
+        .await
+        .expect_err("it waits for the other writer");
+    let devices = DeviceChanges { deleted: vec![device], ..Default::default() };
+    bob.store().save_changes(Changes { devices, ..Default::default() }).await.unwrap();
+    drop(writes);
+    let received = tokio::time::timeout(Duration::from_secs(5), receiving).await.unwrap();
+    assert_matches!(received, ProcessedToDeviceEvent::Decrypted { .. });
+    assert!(sender().await.is_none());
 }
 
 /// Changed for Dirac: a store from before the fix of the import, whose
