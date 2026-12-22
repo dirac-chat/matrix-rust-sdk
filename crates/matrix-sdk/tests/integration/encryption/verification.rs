@@ -18,9 +18,8 @@ use matrix_sdk::{
         mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
     },
 };
-use matrix_sdk_base::crypto::{
-    SasState,
-    vodozemac::{Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey, sas::Sas as OlmSas},
+use matrix_sdk_base::crypto::vodozemac::{
+    Curve25519PublicKey, Curve25519SecretKey, Ed25519SecretKey, sas::Sas as OlmSas,
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, test_json::keys_query_sets::sign_json};
 use ruma::{
@@ -1429,19 +1428,19 @@ async fn deliver_events(server: &MatrixMockServer, client: &Client, events: Vec<
 ///    two devices proceed until the keys have been exchanged.
 /// 4. The homeserver sends a `m.key.verification.start` event, pretending to be
 ///    the second device, to the first device.
-/// 5. The first device auto-accepts the new SAS verification object, if the
-///    request switched to one. The homeserver sends its own ephemeral key. It
-///    knows the first device's ephemeral key, since verification events are not
-///    encrypted: either a new one, if the first device accepted the new SAS
-///    verification, or the one from the original key exchange.
+/// 5. Changed for Dirac: the first device ends the whole request, instead of
+///    keeping the original SAS verification. The homeserver sends its own
+///    ephemeral key. It knows the first device's one from the original key
+///    exchange, since verification events are not encrypted.
 /// 6. The user keeps looking at the emojis of the original SAS verification,
-///    which match, and confirms the verification object the request currently
-///    holds. The homeserver sends a `m.key.verification.mac` event for the fake
-///    device keys.
+///    which match, and confirms it. The homeserver sends a
+///    `m.key.verification.mac` event for the fake device keys.
 ///
 /// The fake device keys must not get verified.
 #[async_test]
 async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device() {
+    use ruma::events::key::verification::cancel::CancelCode;
+
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
 
@@ -1592,19 +1591,13 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         })
         .await;
 
-    // A downstream user of the SDK might keep showing the emojis of the SAS
-    // verification object it started with, while it blindly picks up whatever
-    // verification object the request now holds, and auto-accepts it if it's a
-    // new one.
-    assert_let!(
-        VerificationRequestState::Transitioned {
-            verification: Verification::SasV1(firsts_current_sas)
-        } = firsts_request.state()
-    );
-
-    if matches!(firsts_current_sas.state(), SasState::Started { .. }) {
-        firsts_current_sas.accept().await.unwrap();
-    }
+    // Changed for Dirac: a start out of order ends the request, and with it the
+    // verification whose emojis are shown. No other one takes its place.
+    assert_let!(VerificationRequestState::Cancelled(cancel_info) = firsts_request.state());
+    assert_eq!(cancel_info.cancel_code(), &CancelCode::UnexpectedMessage);
+    assert!(firsts_sas.is_cancelled());
+    let current = first.encryption().get_verification(&user_id, &flow_id).await;
+    assert!(current.is_none_or(|verification| verification.is_cancelled()));
 
     // The homeserver sends its own ephemeral key.
     let homeserver_sas = OlmSas::new();
@@ -1623,24 +1616,18 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         })
         .await;
 
-    // The homeserver intercepts the events the first device sends to the
-    // second device and learns the new ephemeral key of the first device, if
-    // it sent one. Otherwise it uses the one from the original key exchange.
-    let firsts_ephemeral_key = last_verification_key(&take_to_device_events(
-        &to_device_queue,
-        &user_id,
-        &second_device_id,
-    ))
-    .unwrap_or(firsts_original_ephemeral_key);
+    // The first device sent no new ephemeral key, the homeserver uses the one
+    // from the original key exchange.
+    let sent = take_to_device_events(&to_device_queue, &user_id, &second_device_id);
+    assert!(last_verification_key(&sent).is_none());
 
     // The user is still looking at the emojis of the original SAS
-    // verification, which match, and presses the "the emojis match" button,
-    // which confirms the verification object the request currently holds.
-    firsts_current_sas.confirm().await.unwrap();
+    // verification, which match, and presses the "the emojis match" button.
+    firsts_sas.confirm().await.unwrap();
 
     // The homeserver can now calculate the MAC for its fake device keys.
     let established_sas = homeserver_sas
-        .diffie_hellman(Curve25519PublicKey::from_base64(&firsts_ephemeral_key).unwrap())
+        .diffie_hellman(Curve25519PublicKey::from_base64(&firsts_original_ephemeral_key).unwrap())
         .unwrap();
 
     // This is duplicating a bit of the logic we have in the the crypto
@@ -1702,7 +1689,7 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         "The fake device keys injected by the homeserver should not be verified"
     );
     assert!(
-        !firsts_current_sas.is_done(),
+        !firsts_sas.is_done(),
         "The SAS verification with the homeserver should not succeed"
     );
 }

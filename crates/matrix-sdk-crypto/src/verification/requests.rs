@@ -2270,6 +2270,8 @@ mod tests {
     #[cfg(feature = "qrcode")]
     use matrix_sdk_qrcode::{QrVerificationData, SelfVerificationData};
     use matrix_sdk_test::async_test;
+    #[cfg(feature = "qrcode")]
+    use ruma::events::secret::request::SecretName;
     use ruma::{
         OwnedDeviceId, UserId, device_id, event_id,
         events::key::verification::{
@@ -2279,12 +2281,20 @@ mod tests {
         to_device::DeviceIdOrAllDevices,
     };
     use strass::assert_let;
+    #[cfg(feature = "qrcode")]
+    use tokio::sync::Mutex;
 
     use super::{InnerRequest, Passive, RequestState, VerificationRequest};
     #[cfg(feature = "qrcode")]
-    use crate::verification::qrcode::ScanError;
+    use crate::{
+        OwnUserIdentityData,
+        olm::Account,
+        store::{CryptoStoreWrapper, MemoryStore, types::Changes},
+        verification::qrcode::ScanError,
+    };
     use crate::{
         DeviceData, SasState, VerificationRequestState,
+        olm::PrivateCrossSigningIdentity,
         types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest},
         verification::{
             FlowId, Verification, VerificationStore,
@@ -3038,6 +3048,109 @@ mod tests {
         assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
     }
 
+    /// Added for Dirac: a request between two devices of ours, ready on both.
+    /// Each knows the other one and the identity of `served`. The first holds
+    /// the private keys `held` and trusts the identity if `trusted`, the
+    /// second does neither.
+    #[cfg(feature = "qrcode")]
+    async fn requests_between_our_devices(
+        served: &PrivateCrossSigningIdentity,
+        held: PrivateCrossSigningIdentity,
+        trusted: bool,
+    ) -> (VerificationRequest, VerificationRequest) {
+        let first = Account::with_device_id(alice_id(), device_id!("FIRST"));
+        let second = Account::with_device_id(alice_id(), device_id!("SECOND"));
+        let mut stores = Vec::new();
+
+        for (account, other, private_identity, trusted) in [
+            (&first, &second, held, trusted),
+            (&second, &first, PrivateCrossSigningIdentity::empty(alice_id()), false),
+        ] {
+            let identity = OwnUserIdentityData::from_private(served).await;
+            if trusted {
+                identity.mark_as_verified();
+            }
+            let mut changes = Changes::default();
+            changes.identities.new.push(identity.into());
+            changes.devices.new.push(DeviceData::from_account(other));
+            let inner =
+                CryptoStoreWrapper::new(account.user_id(), account.device_id(), MemoryStore::new());
+            inner.save_changes(changes).await.unwrap();
+            stores.push(VerificationStore {
+                account: account.static_data.clone(),
+                inner: inner.into(),
+                private_identity: Mutex::new(private_identity).into(),
+            });
+        }
+
+        let first_request = build_test_request(&stores[0], alice_id(), Some(all_methods()));
+        let second_request = build_incoming_verification_request(&stores[1], &first_request).await;
+        let second_device = DeviceData::from_account(&second);
+        do_accept_request(&second_request, second_device, &first_request, Some(all_methods()));
+
+        (first_request, second_request)
+    }
+
+    /// The code `request` shows, as the other device reads it.
+    #[cfg(feature = "qrcode")]
+    async fn shown_code(request: &VerificationRequest) -> QrVerificationData {
+        let code = request.generate_qr_code().await.unwrap().unwrap();
+        QrVerificationData::from_bytes(code.to_bytes().unwrap()).unwrap()
+    }
+
+    /// Added for Dirac: a device of ours that does not trust our identity
+    /// shows a code that asks the other device to confirm it. One that does
+    /// not trust it either refuses: both may only have it from the homeserver.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_only_a_device_that_trusts_our_identity_confirms_it() {
+        for trusted in [false, true] {
+            let ours = PrivateCrossSigningIdentity::new(alice_id().to_owned());
+            let held = PrivateCrossSigningIdentity::empty(alice_id());
+            let (first, second) = requests_between_our_devices(&ours, held, trusted).await;
+
+            let code = shown_code(&second).await;
+            assert_matches!(code, QrVerificationData::SelfVerificationNoMasterKey(_));
+            let scanned = first.scan_qr_code(code).await;
+
+            if trusted {
+                assert!(scanned.unwrap().unwrap().reciprocated());
+            } else {
+                assert_matches!(scanned, Err(ScanError::MissingCrossSigningIdentity(_)));
+                assert!(first.is_ready(), "emoji can still be compared");
+            }
+        }
+    }
+
+    /// Added for Dirac: a code vouches for our master key only if this device
+    /// holds its private part. Being able to sign devices is not enough.
+    #[async_test]
+    #[cfg(feature = "qrcode")]
+    async fn test_a_code_vouches_only_for_a_master_key_we_hold() {
+        for holds_master in [false, true] {
+            let ours = PrivateCrossSigningIdentity::new(alice_id().to_owned());
+            let master = ours.export_secret(&SecretName::CrossSigningMasterKey).await.unwrap();
+            let self_signing = ours.export_secret(&SecretName::CrossSigningSelfSigningKey).await;
+            let held = PrivateCrossSigningIdentity::empty(alice_id());
+            held.import_secrets_unchecked(
+                holds_master.then_some(master.as_str()),
+                self_signing.as_deref(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(held.can_sign_devices().await);
+            let (first, _) = requests_between_our_devices(&ours, held, false).await;
+
+            let code = shown_code(&first).await;
+            if holds_master {
+                assert_matches!(code, QrVerificationData::SelfVerification(_));
+            } else {
+                assert_matches!(code, QrVerificationData::SelfVerificationNoMasterKey(_));
+            }
+        }
+    }
+
     /// Changed for Dirac: a comparison or a scan made while the request was
     /// cancelled is not taken up: nothing goes into the cache, and the
     /// request stays cancelled.
@@ -3272,7 +3385,7 @@ mod tests {
         do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
 
         *alice_store.private_identity.lock().await =
-            crate::olm::PrivateCrossSigningIdentity::new(alice_id().to_owned());
+            PrivateCrossSigningIdentity::new(alice_id().to_owned());
 
         let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
         let content: OutgoingContent = request.try_into().unwrap();

@@ -1247,7 +1247,7 @@ mod tests {
             let alice_device = DeviceData::from_account(&alice_account);
             let bob_device = DeviceData::from_account(&bob_account);
             let mut changes = Changes::default();
-            changes.identities.new.push(identity.clone().into());
+            changes.identities.new.push(identity.into());
             changes.devices.new.push(bob_device.clone());
             store.save_changes(changes).await.unwrap();
             let identities = store.get_identities(bob_device.clone()).await.unwrap();
@@ -1265,8 +1265,12 @@ mod tests {
                 inner: memory_store(bob_account.user_id(), bob_account.device_id()),
                 private_identity: Mutex::new(ours.clone()).into(),
             };
+            // Bob's device trusts our identity, without which it would refuse
+            // to scan.
+            let trusted = crate::OwnUserIdentityData::from_private(&ours).await;
+            trusted.mark_as_verified();
             let mut changes = Changes::default();
-            changes.identities.new.push(identity.into());
+            changes.identities.new.push(trusted.into());
             changes.devices.new.push(alice_device.clone());
             bob_store.save_changes(changes).await.unwrap();
             let qr_code = QrVerificationData::from_bytes(alice.to_bytes().unwrap()).unwrap();
@@ -1397,7 +1401,7 @@ mod tests {
             ours.sign_device_keys(&mut bob_keys).await.unwrap();
             let bob_device = DeviceData::try_from(&bob_keys).unwrap();
             let mut changes = Changes::default();
-            changes.identities.new.push(identity.clone().into());
+            changes.identities.new.push(identity.into());
             changes.devices.new.push(bob_device.clone());
             store.save_changes(changes).await.unwrap();
 
@@ -1416,8 +1420,12 @@ mod tests {
                 inner: memory_store(bob_account.user_id(), bob_account.device_id()),
                 private_identity: Mutex::new(ours.clone()).into(),
             };
+            // Bob's device trusts our identity, without which it would refuse
+            // to scan.
+            let trusted = crate::OwnUserIdentityData::from_private(&ours).await;
+            trusted.mark_as_verified();
             let mut changes = Changes::default();
-            changes.identities.new.push(identity.into());
+            changes.identities.new.push(trusted.into());
             changes.devices.new.push(alice_device.clone());
             bob_store.save_changes(changes).await.unwrap();
 
