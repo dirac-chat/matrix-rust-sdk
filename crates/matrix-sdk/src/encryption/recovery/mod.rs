@@ -1080,9 +1080,19 @@ impl Recovery {
     pub(crate) async fn update_recovery_state(&self) -> Result<()> {
         // Changed for Dirac: one look at a time, published in the order the
         // looks began. No caller holds the `OlmMachine` lock here, which the
-        // look reads.
-        let _one_at_a_time = self.client.inner.e2ee.recovery_state_update.lock().await;
+        // look reads. One that began after this one was asked for did its
+        // work: several ask at once, at every start, and each look asks the
+        // homeserver.
+        use std::sync::atomic::Ordering;
+        let e2ee = &self.client.inner.e2ee;
+        let asked = e2ee.recovery_looks_asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut covered = e2ee.recovery_state_update.lock().await;
+        if *covered >= asked {
+            return Ok(());
+        }
+        let covers = e2ee.recovery_looks_asked.load(Ordering::SeqCst);
         let new_state = self.check_recovery_state().await?;
+        *covered = covers;
         let old_state = self.client.inner.e2ee.recovery_state.set(new_state);
 
         if new_state != old_state {
@@ -1302,6 +1312,55 @@ pub(crate) mod tests {
         Recovery { client: client.clone() }.update_recovery_state().await.unwrap();
         first.await.unwrap().unwrap();
         assert_eq!(client.encryption().recovery().state(), RecoveryState::Enabled);
+    }
+
+    // Changed for Dirac: looks asked for while one is under way make one more
+    // together, which begins after all of them were asked for.
+    #[async_test]
+    async fn test_looks_asked_for_together_ask_the_homeserver_once() {
+        use std::time::Duration;
+
+        use wiremock::{
+            Mock, ResponseTemplate,
+            matchers::{method, path_regex},
+        };
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        client.encryption().wait_for_e2ee_initialization_tasks().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"account_data/m\.secret_storage\.default_key$"))
+            .respond_with(
+                ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Not found" }))
+                    .set_delay(Duration::from_millis(300)),
+            )
+            .mount(server.server())
+            .await;
+        let asked = async || {
+            let requests = server.server().received_requests().await.unwrap_or_default();
+            requests
+                .iter()
+                .filter(|request| request.url.path().ends_with("m.secret_storage.default_key"))
+                .count()
+        };
+        let before = asked().await;
+        let look = || {
+            let client = client.clone();
+            tokio::spawn(async move { Recovery { client }.update_recovery_state().await })
+        };
+        let mut looks = vec![look()];
+        while asked().await == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        looks.extend((0..4).map(|_| look()));
+        for look in looks {
+            look.await.unwrap().unwrap();
+        }
+        assert_eq!(asked().await, before + 2);
+        // Later, it is looked anew.
+        look().await.unwrap().unwrap();
+        assert_eq!(asked().await, before + 3);
     }
 
     // If recovery fails due when importing a secret from secret storage, we

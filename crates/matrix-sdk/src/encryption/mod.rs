@@ -235,7 +235,13 @@ pub(crate) struct EncryptionData {
     /// its first read to the state it publishes, so that a look that began
     /// earlier, as before a backup was deleted, cannot publish after one
     /// that began later.
-    pub(crate) recovery_state_update: Mutex<()>,
+    ///
+    /// Holds how many of the looks asked for the last one covered
+    /// ([`Self::recovery_looks_asked`]): those asked before it began.
+    pub(crate) recovery_state_update: Mutex<u64>,
+
+    /// Changed for Dirac: how many looks at the recovery state were asked for.
+    pub(crate) recovery_looks_asked: std::sync::atomic::AtomicU64,
 
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
@@ -369,6 +375,7 @@ impl EncryptionData {
             backup_state: Default::default(),
             recovery_state: Default::default(),
             recovery_state_update: Default::default(),
+            recovery_looks_asked: Default::default(),
             dehydrated_devices_state: Default::default(),
             staged_recovery_key: StdMutex::new(None),
             reset_activity: Default::default(),
