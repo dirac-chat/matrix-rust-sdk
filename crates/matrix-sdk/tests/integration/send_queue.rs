@@ -2099,6 +2099,37 @@ async fn test_unwedge_unrecoverable_errors() {
     assert_update!((global_watch, watch) => sent { txn=txn1, event_id=event_id!("$42") });
 }
 
+// Added for Dirac: `abort_if_wedged` takes out a request parked after a
+// failure for good, and leaves one that is tried again since.
+#[async_test]
+async fn test_abort_if_wedged_leaves_what_is_tried_again() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    client.send_queue().set_enabled(true).await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let q = room.send_queue();
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().error_too_large().mount().await;
+
+    let handle = q.send(RoomMessageEventContent::text_plain("refused").into()).await.unwrap();
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+
+    // Tried again before the clean-up gets to it: it stays.
+    q.set_enabled(false);
+    handle.unwedge().await.unwrap();
+    assert!(!handle.abort_if_wedged().await.unwrap());
+    assert_eq!(q.subscribe().await.unwrap().0.len(), 1);
+
+    // Refused again, it goes, once.
+    q.set_enabled(true);
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+    assert!(handle.abort_if_wedged().await.unwrap());
+    assert!(!handle.abort_if_wedged().await.unwrap());
+    assert!(q.subscribe().await.unwrap().0.is_empty());
+}
+
 // Changed for Dirac: a message in plaintext rejected for its access token is
 // not sent again by the token refresh that follows, but the refresh's success
 // makes it a recoverable failure: the queue decides again (asking whether the

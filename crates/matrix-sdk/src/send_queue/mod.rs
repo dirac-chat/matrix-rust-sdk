@@ -2408,6 +2408,22 @@ impl QueueStorage {
             .await?)
     }
 
+    /// Added for Dirac: removes a request that is still wedged, looked at
+    /// and removed under the queue's lock. Says whether it was.
+    async fn remove_wedged(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+        let requests = store.load_send_queue_requests(&self.room_id).await?;
+        let wedged = requests
+            .iter()
+            .any(|request| request.transaction_id == *transaction_id && request.is_wedged());
+        Ok(wedged && store.remove_send_queue_request(&self.room_id, transaction_id).await?)
+    }
+
     /// The transaction ids of the requests that were wedged because the
     /// access token had been rejected.
     async fn requests_with_expired_token(
@@ -4121,6 +4137,24 @@ impl SendHandle {
     /// Returns true if the sending could be aborted, false if not.
     pub async fn abort_unless_being_sent(&self) -> Result<bool, RoomSendQueueStorageError> {
         self.abort_impl(None, false).await
+    }
+
+    /// Added for Dirac: takes the request out of the queue if it is still
+    /// parked after a failure for good: not one that was sent, taken back or
+    /// is tried again meanwhile. For whoever cleans up after a failure they
+    /// heard of, which may be long over.
+    ///
+    /// Returns whether it was taken out.
+    pub async fn abort_if_wedged(&self) -> Result<bool, RoomSendQueueStorageError> {
+        if !self.room.inner.queue.remove_wedged(&self.transaction_id).await? {
+            return Ok(false);
+        }
+        // What was queued after it can go now.
+        self.room.inner.notifier.notify_one();
+        self.room.send_update(RoomSendQueueUpdate::CancelledLocalEvent {
+            transaction_id: self.transaction_id.clone(),
+        });
+        Ok(true)
     }
 
     /// Aborts the sending of the event, if it wasn't sent yet, with an optional
