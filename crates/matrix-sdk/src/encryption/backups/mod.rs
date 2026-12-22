@@ -88,6 +88,9 @@ pub struct CurrentBackup {
     /// Whether it is signed by the account's identity or by a verified
     /// device of the account.
     pub trusted: bool,
+    /// Whether it carries a signature of the account's identity, trusted or
+    /// not: [`Backups::sign_current_with_identity()`] adds none then.
+    pub signed_by_identity: bool,
 }
 
 /// Changed for Dirac: what [`Backups::restore_current()`] did, counted in
@@ -896,9 +899,13 @@ impl Backups {
         let key = olm_machine.store().load_backup_keys().await?.decryption_key;
         let key_matches =
             key.map(|key| info.as_ref().is_some_and(|info| key.backup_key_matches(info)));
-        let trusted = match info {
-            Some(info) => olm_machine.backup_machine().verify_backup(info, false).await?.trusted(),
-            None => false,
+        let (trusted, signed_by_identity) = match info {
+            Some(info) => {
+                let signatures = olm_machine.backup_machine().verify_backup(info, false).await?;
+                let identity = signatures.user_identity_signature;
+                (signatures.trusted(), identity != SignatureState::Missing)
+            }
+            None => (false, false),
         };
 
         Ok(Some(CurrentBackup {
@@ -906,6 +913,7 @@ impl Backups {
             count: current.count.into(),
             key_matches,
             trusted,
+            signed_by_identity,
         }))
     }
 
@@ -3491,7 +3499,8 @@ mod test {
         // Without the identity's private master key, nothing is signed.
         assert!(!backups.sign_current_with_identity().await.unwrap());
         assert_eq!(updates().await, 0);
-        assert!(!backups.current_backup().await.unwrap().unwrap().trusted);
+        let current = backups.current_backup().await.unwrap().unwrap();
+        assert!(!current.trusted && !current.signed_by_identity, "{current:?}");
 
         client.encryption().bootstrap_cross_signing(None).await.unwrap();
         client.encryption().request_user_identity(me).await.unwrap();
@@ -3522,7 +3531,8 @@ mod test {
             .as_object_mut()
             .unwrap()
             .retain(|id, _| id == &master_key_id || id == "ed25519:GONEDEVICE");
-        assert!(backups.current_backup().await.unwrap().unwrap().trusted);
+        let current = backups.current_backup().await.unwrap().unwrap();
+        assert!(current.trusted && current.signed_by_identity, "{current:?}");
         assert!(!backups.sign_current_with_identity().await.unwrap());
         assert_eq!(updates().await, 1);
 

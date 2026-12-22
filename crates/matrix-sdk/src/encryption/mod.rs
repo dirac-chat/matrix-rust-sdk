@@ -4187,10 +4187,24 @@ impl Encryption {
         // How long until a failed attempt is tried again.
         const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(30);
 
-        let in_use = match self.backups().fetch_exists_on_server().await {
-            Ok(false) => Ok(false),
-            Ok(true) => self.recovery().are_backups_marked_as_disabled().await.map(|off| !off),
-            Err(error) => Err(error.into()),
+        // A device that holds a backup key asks no other for it: whether there
+        // is a backup makes no difference then.
+        let holds_key = match self.client.olm_machine().await.as_ref() {
+            Some(olm) => olm
+                .backup_machine()
+                .get_backup_keys()
+                .await
+                .is_ok_and(|keys| keys.decryption_key.is_some()),
+            None => false,
+        };
+        let in_use = if holds_key {
+            Ok(false)
+        } else {
+            match self.backups().fetch_exists_on_server().await {
+                Ok(false) => Ok(false),
+                Ok(true) => self.recovery().are_backups_marked_as_disabled().await.map(|off| !off),
+                Err(error) => Err(error.into()),
+            }
         };
         let (backup_known, backup_key) = match in_use {
             Ok(in_use) => (true, in_use),
