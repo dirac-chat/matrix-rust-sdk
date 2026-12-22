@@ -79,7 +79,7 @@ pub use self::{
 use self::{
     cache::restore_sliding_sync_state,
     client::SlidingSyncResponseProcessor,
-    health::{ANSWER_MARGIN, AfterFailure, Event, Health, PROOF_MARGIN},
+    health::{ANSWER_MARGIN, AfterFailure, Event, Health, Network, PROOF_MARGIN},
 };
 use crate::{
     Client, HttpError, Result,
@@ -196,9 +196,10 @@ impl Leaving {
         Self { renewed, connections: client.inner.http_client.renewals(), before }
     }
 
-    /// How often the network changed so far.
-    fn network_changes(&self) -> u64 {
-        self.renewed.borrow().asked
+    /// How often the network changed so far, and whether it is gone since.
+    fn network(&self) -> Network {
+        let SyncRenewed { asked, lost, .. } = *self.renewed.borrow();
+        Network { changes: asked, lost }
     }
 
     /// Tells only of what comes from now on.
@@ -1229,7 +1230,7 @@ impl SlidingSync {
                 continuous.then(|| Outgoing::start(&self.inner.client, self.is_e2ee_enabled()));
 
             let mut ongoing = false;
-            self.inner.health.started(continuous, leaving.network_changes());
+            self.inner.health.started(continuous, leaving.network());
             loop {
                 let driver = Driver::Loop {
                     ongoing,
@@ -1335,7 +1336,7 @@ impl SlidingSync {
                     Some(None) => {
                         ongoing = false;
                         if let Some(event) = left {
-                            self.inner.health.left(event, leaving.network_changes());
+                            self.inner.health.left(event, leaving.network());
                         }
                         continue;
                     }
@@ -4275,6 +4276,21 @@ mod tests {
         let answer = tokio::time::timeout(Duration::from_secs(2), sync.next()).await;
         assert_matches!(answer, Ok(Some(Ok(_))), "it is asked at once");
         Ok(())
+    }
+
+    // Changed for Dirac: a sync loop hears whether the network went or is
+    // back.
+    #[async_test]
+    async fn test_a_sync_hears_that_the_network_is_gone() {
+        let client = logged_in_client(None).await;
+        let health = super::Health::new();
+        let mut leaving = super::Leaving::new(&client);
+        client.leave_lost_network();
+        assert_eq!(leaving.next(&health).await, super::Event::NetworkChanged);
+        assert_eq!(leaving.network(), super::Network { changes: 1, lost: true });
+        client.renew_sync();
+        assert_eq!(leaving.next(&health).await, super::Event::NetworkChanged);
+        assert_eq!(leaving.network(), super::Network { changes: 2, lost: false });
     }
 
     // Changed for Dirac: the wait before syncs that failed are started again

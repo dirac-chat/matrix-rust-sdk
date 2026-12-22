@@ -435,6 +435,9 @@ pub(crate) struct SyncRenewed {
     pub(crate) silent: u64,
     /// How many times someone came back to wait for what the syncs bring.
     pub(crate) attended: u64,
+    /// Whether the caller asked last because the device lost its network
+    /// ([`Client::leave_lost_network`]).
+    pub(crate) lost: bool,
 }
 
 pub(crate) struct ClientInner {
@@ -4805,8 +4808,24 @@ impl Client {
     /// or changed networks, or a request got no answer. An answer under way
     /// is not lost: the homeserver gives it again.
     pub fn renew_sync(&self) {
+        self.renew_sync_after_change(false);
+    }
+
+    /// Changed for Dirac: [`Self::renew_sync`] for when the device has no
+    /// network anymore, for what is under way to fail at once rather than when
+    /// its dead connections are found out. To be followed by
+    /// [`Self::renew_sync`] once there is one: the two are one change of the
+    /// network.
+    pub fn leave_lost_network(&self) {
+        self.renew_sync_after_change(true);
+    }
+
+    fn renew_sync_after_change(&self, lost: bool) {
         self.inner.http_client.renew_connections(true);
-        self.inner.sync_renewed.send_modify(|renewed| renewed.asked += 1);
+        self.inner.sync_renewed.send_modify(|renewed| {
+            renewed.asked += 1;
+            renewed.lost = lost;
+        });
     }
 
     /// Changed for Dirac: [`Self::renew_sync`] for a sync request that got no
