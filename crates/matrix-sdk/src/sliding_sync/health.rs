@@ -96,9 +96,9 @@ const REFUSAL_WAIT_MAX: Duration = Duration::from_secs(8);
 /// two minutes.
 const REFUSAL_WAIT_LONG: Duration = Duration::from_secs(30);
 
-/// The longest wait a refusal can ask for: the sync is what finds that the
-/// homeserver takes requests again, and one a minute is no load.
-const REFUSAL_ASKED_MAX: Duration = Duration::from_secs(60);
+/// The longest wait a refusal can ask for, as for any other request. The
+/// pause of everything else may end sooner (`gate`).
+const REFUSAL_ASKED_MAX: Duration = crate::http_client::gate::LONGEST_LIMITED;
 
 /// See [`REFUSAL_WAIT_LONG`].
 const REFUSALS_LONG: u32 = 18;
@@ -835,9 +835,9 @@ mod tests {
         assert_eq!(waits[17..], [30_000; 3]);
         assert_eq!(health.get().failure, Some(SyncFailure::Status(429)));
         assert!(health.get().refused.is_some());
-        // The time asked for is kept to, up to a minute, and never none.
+        // The time asked for is kept to, up to ten minutes, and never none.
         assert_eq!(left(health.refused(503, Some(Duration::from_secs(45)))), 45_000);
-        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3_600)))), 60_000);
+        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3_600)))), 600_000);
         // Nor sooner than without it.
         for asked in [Duration::ZERO, Duration::from_secs(1)] {
             assert_eq!(left(health.refused(429, Some(asked))), 30_000);
@@ -1104,6 +1104,12 @@ mod tests {
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         health.answered();
         assert_eq!(restarted(&health, 1), 0);
+        // As long as any other request waits.
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        assert_eq!(left(health.refused(503, Some(Duration::from_secs(300)))), 300_000);
+        health.sent(Duration::ZERO, PROOF_MARGIN, false);
+        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3_600)))), 600_000);
+        health.answered();
         // Asked for less than the back-off: the rest of that ends as ever.
         for _ in 0..4 {
             health.sent(Duration::ZERO, PROOF_MARGIN, false);

@@ -981,8 +981,40 @@ where
         return Ok(response);
     }
     let (parts, body) = response.into_parts();
+    let retry_after = parts.headers.get(http::header::RETRY_AFTER).map(|value| value.as_bytes());
+    let asked = matches!(parts.status.as_u16(), 429 | 503)
+        .then(|| gate::asked_wait(retry_after, &body))
+        .flatten();
     let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
-    Err(HttpError::from(FromHttpResponseError::Server(E::from_http_response(response))))
+    let error = HttpError::from(FromHttpResponseError::Server(E::from_http_response(response)));
+    Err(with_asked_wait(error, asked))
+}
+
+/// Changed for Dirac: `error`, a refusal for a while, with the wait it asked
+/// for: a proxy's page, or an answer without an error code of its own, has no
+/// place for one, and is told as the limit it is. The pause of everything
+/// that goes to the homeserver may be over before that (`gate`).
+fn with_asked_wait(mut error: HttpError, asked: Option<Duration>) -> HttpError {
+    use ruma::api::error::{ErrorBody, ErrorKind, LimitExceededErrorData, RetryAfter};
+
+    let Some(asked) = asked.filter(|asked| !asked.is_zero()) else { return error };
+    if let HttpError::Api(api) = &mut error
+        && let FromHttpResponseError::Server(crate::error::RumaApiError::MatrixError(answer)) =
+            &mut **api
+        && matches!(answer.error_kind(), None | Some(ErrorKind::Unknown))
+    {
+        let message = match &answer.body {
+            ErrorBody::Standard(body) => body.message.clone(),
+            _ => answer.status_code.canonical_reason().unwrap_or_default().to_owned(),
+        };
+        let mut limit = LimitExceededErrorData::new();
+        limit.retry_after = Some(RetryAfter::Delay(asked.min(gate::LONGEST_LIMITED)));
+        answer.body = ErrorBody::Standard(ruma::api::error::StandardErrorBody::new(
+            ErrorKind::LimitExceeded(limit),
+            message,
+        ));
+    }
+    error
 }
 
 // Split out so it only gets compiled once, not monomorphized per request type.
@@ -1436,6 +1468,39 @@ mod tests {
         let config = RequestConfig::default().patient_with_refusals(Duration::from_secs(30));
         assert_eq!(super::browser_patience(&config, false), Some(Duration::from_secs(30)));
         assert_eq!(super::browser_patience(&config, true), None);
+    }
+
+    #[test]
+    fn a_refusal_keeps_the_wait_it_asked_for_whatever_its_page() {
+        use ruma::api::error::ErrorKind;
+
+        let refusal = |status: u16, after: Option<&str>, body: &'static str| {
+            let mut response = http::Response::builder().status(status);
+            if let Some(after) = after {
+                response = response.header("Retry-After", after);
+            }
+            let response = response.body(bytes::Bytes::from_static(body.as_bytes())).unwrap();
+            super::check_endpoint_error::<ruma::api::error::Error>(response).unwrap_err()
+        };
+        let page = "<html>Service Unavailable</html>";
+        let unknown = r#"{"errcode":"M_UNKNOWN","error":"Server is unavailable"}"#;
+        let asked = |error: &crate::HttpError| super::refusal(error).unwrap();
+        for (status, body) in [(503, page), (429, page), (503, unknown), (429, unknown)] {
+            let error = refusal(status, Some("90"), body);
+            assert_eq!(asked(&error), (status, Some(Duration::from_secs(90))), "{body}");
+        }
+        let told = refusal(503, Some("90"), unknown).as_client_api_error().unwrap().to_string();
+        assert!(told.contains("Server is unavailable"), "{told}");
+        let hour = refusal(503, Some("3600"), page);
+        assert_eq!(asked(&hour).1, Some(Duration::from_secs(600)));
+        for after in [None, Some("0")] {
+            assert_eq!(asked(&refusal(503, after, page)), (503, None));
+        }
+        // An error code that says more is kept, and nothing else is a refusal.
+        let own = r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#;
+        let kept = refusal(429, Some("90"), own);
+        assert_eq!(kept.client_api_error_kind(), Some(&ErrorKind::Unrecognized));
+        assert_eq!(asked(&refusal(502, Some("90"), page)), (502, None));
     }
 
     #[test]
