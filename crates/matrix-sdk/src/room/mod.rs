@@ -2301,7 +2301,9 @@ impl Room {
     /// stored is complete, for something that began at `since`.
     #[cfg(feature = "e2e-encryption")]
     pub(crate) async fn load_members_again(&self, since: u64) -> Result<()> {
-        self.request_members_for(Some((since, &std::sync::atomic::AtomicU32::new(1)))).await?;
+        let lists = std::sync::atomic::AtomicU32::new(1);
+        let until = Instant::now() + LONGEST_LOCKED_WAIT;
+        self.request_members_for(Some((since, &lists)), until).await?;
         self.update_active_service_members().await?;
         Ok(())
     }
