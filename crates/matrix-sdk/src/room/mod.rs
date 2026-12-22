@@ -3746,6 +3746,14 @@ impl Room {
     /// (`Room::members_moment`): the key goes by a member list that is
     /// complete or was asked for after that (`Room::members_usable_since`).
     async fn share_room_key(&self, since: u64) -> Result<()> {
+        /// How often a packet is handed over that could not go because it had
+        /// to wait first.
+        const KEY_PACKET_REFUSED_AT_MOST: usize = 5;
+
+        use ruma::api::client::to_device::send_event_to_device;
+
+        use crate::HttpError;
+
         self.ensure_room_joined()?;
 
         // Changed for Dirac: what the recipients were collected from. Each
@@ -3756,19 +3764,22 @@ impl Room {
         // is discarded, so that the next check collects again and shares a
         // new one.
         let olm = self.client.olm_machine().await.clone();
-        let olm = olm.as_ref().expect("Olm machine wasn't started");
-        let dispatch_state = || {
-            (
-                self.state_epoch(),
-                olm.recipients_epoch(),
-                self.members_usable_since(since),
-                self.members_gap_at(),
-                format!(
-                    "{:?} {:?}",
-                    self.history_visibility_or_default(),
-                    self.encryption_settings()
-                ),
-            )
+        let olm = olm.expect("Olm machine wasn't started");
+        let dispatch_state = {
+            let (room, olm) = (self.clone(), olm.clone());
+            move || {
+                (
+                    room.state_epoch(),
+                    olm.recipients_epoch(),
+                    room.members_usable_since(since),
+                    room.members_gap_at(),
+                    format!(
+                        "{:?} {:?}",
+                        room.history_visibility_or_default(),
+                        room.encryption_settings()
+                    ),
+                )
+            }
         };
         let mut collected = dispatch_state();
         // Changed for Dirac: recipients are only collected from a member list
@@ -3783,28 +3794,77 @@ impl Room {
 
         let requests = self.client.base_client().share_room_key(self.room_id()).await?;
 
+        let config = self.client.request_config();
         for request in requests {
-            let current = dispatch_state();
-            if current != collected {
-                warn!(
-                    room_state_changed = current.0 != collected.0,
-                    recipient_devices_changed = current.1 != collected.1,
-                    member_list_completeness_changed = current.2 != collected.2,
-                    member_gap = current.3 != collected.3,
-                    room_policy_changed = current.4 != collected.4,
-                    "The room changed while its key was being shared, dropping the rest"
+            let first_sent = Instant::now();
+            let (mut refused, mut failures, mut refreshed) = (0, 0, false);
+            let response = loop {
+                let decided = self.client.http_client().deciding();
+                let current = dispatch_state();
+                if current != collected {
+                    warn!(
+                        room_state_changed = current.0 != collected.0,
+                        recipient_devices_changed = current.1 != collected.1,
+                        member_list_completeness_changed = current.2 != collected.2,
+                        member_gap = current.3 != collected.3,
+                        room_policy_changed = current.4 != collected.4,
+                        "The room changed while its key was being shared, dropping the rest"
+                    );
+                    olm.discard_room_key(self.room_id()).await?;
+                    return Err(Error::RoomKeyRecipientsUnsettled);
+                }
+                // Checked by the transport as well, right before the packet
+                // goes. One it did not take, or that is to be sent again,
+                // comes back here, and goes to the same devices under the same
+                // transaction ID while the room is still as it was.
+                let guard: crate::http_client::DispatchGuard = Arc::new({
+                    let (dispatch_state, collected) = (dispatch_state.clone(), collected.clone());
+                    move || {
+                        (decided.holds() && dispatch_state() == collected)
+                            .then(crate::http_client::DispatchTicket::uncounted)
+                    }
+                });
+                let packet = send_event_to_device::v3::Request::new_raw(
+                    request.event_type.clone(),
+                    request.txn_id.clone(),
+                    request.messages.clone(),
                 );
-                olm.discard_room_key(self.room_id()).await?;
-                return Err(Error::RoomKeyRecipientsUnsettled);
-            }
-            let response = self.client.send_to_device(&request).await?;
+                let sent = self
+                    .client
+                    .send(packet)
+                    .with_request_config(config)
+                    .with_dispatch_guard(Some(guard))
+                    .await;
+                let error = match sent {
+                    Ok(response) => break response,
+                    Err(error) => error,
+                };
+                let again = match &error {
+                    HttpError::DispatchRefused => {
+                        refused += 1;
+                        refused < KEY_PACKET_REFUSED_AT_MOST
+                    }
+                    HttpError::RefreshedNotReplayed => !std::mem::replace(&mut refreshed, true),
+                    _ => {
+                        failures += 1;
+                        let http_client = self.client.http_client();
+                        http_client.wait_to_send_again(&error, &config, failures, first_sent).await
+                    }
+                };
+                if !again {
+                    return Err(error.into());
+                }
+            };
+            let unchanged = dispatch_state() == collected;
             self.client.mark_request_as_sent(&request.txn_id, &response).await?;
             // What this client saved for the packet itself (a device told the
             // key is withheld) is no change of the room: only that, what is
             // known of devices, is taken over. The room's state, its member
             // list and its settings stay as the recipients were collected
             // from, for every packet.
-            collected.1 = olm.recipients_epoch();
+            if unchanged {
+                collected.1 = olm.recipients_epoch();
+            }
         }
 
         Ok(())

@@ -65,8 +65,12 @@ use super::{
     },
 };
 use crate::{
-    Error, Result, Room, client::is_internal_to_device_type, encryption::RecipientCheck,
-    event_handler::EventHandlerDropGuard, room::MessagesOptions, sync::RoomUpdate,
+    Error, Result, Room,
+    client::is_internal_to_device_type,
+    encryption::{CheckedRecipients, RecipientCheck},
+    event_handler::EventHandlerDropGuard,
+    room::MessagesOptions,
+    sync::RoomUpdate,
     widget::machine::SendToDeviceEventResponse,
 };
 
@@ -909,14 +913,20 @@ fn past_deadline(check: RecipientCheck, not_after: u64) -> RecipientCheck {
     std::sync::Arc::new(
         move |listed| -> matrix_sdk_common::BoxFuture<
             'static,
-            std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+            std::result::Result<CheckedRecipients, String>,
         > {
-            let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0);
-            if now > not_after {
-                Box::pin(std::future::ready(Ok(Vec::new())))
-            } else {
-                check(listed)
+            let in_time =
+                move || u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0) <= not_after;
+            if !in_time() {
+                let (devices, still) = (Vec::new(), std::sync::Arc::new(|| true));
+                return Box::pin(std::future::ready(Ok(CheckedRecipients { devices, still })));
             }
+            let checking = check(listed);
+            Box::pin(async move {
+                let CheckedRecipients { devices, still } = checking.await?;
+                let still = std::sync::Arc::new(move || in_time() && still());
+                Ok(CheckedRecipients { devices, still })
+            })
         },
     )
 }

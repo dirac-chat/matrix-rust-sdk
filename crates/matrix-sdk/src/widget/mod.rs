@@ -44,7 +44,7 @@ mod machine;
 mod matrix;
 mod settings;
 
-pub use crate::encryption::RecipientCheck;
+pub use crate::encryption::{CheckedRecipients, RecipientCheck, StillHolds};
 
 /// Changed for Dirac: a widget's request read as the driver reads it
 /// ([`request::decode`]).

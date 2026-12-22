@@ -91,11 +91,22 @@ async fn encrypted_room(
     room_id: &RoomId,
     members: &[&UserId],
 ) -> (Client, Client, Room) {
+    encrypted_room_asked_with(server, room_id, members, RequestConfig::new().disable_retry()).await
+}
+
+/// The same, with what Alice's requests do when they fail.
+async fn encrypted_room_asked_with(
+    server: &MatrixMockServer,
+    room_id: &RoomId,
+    members: &[&UserId],
+    config: RequestConfig,
+) -> (Client, Client, Room) {
     server.mock_crypto_endpoints_preset().await;
     let alice_id = user_id!("@alice:localhost");
     let bob_id = user_id!("@bob:localhost");
     let alice = server
         .client_builder_for_crypto_end_to_end(alice_id, device_id!("ALICEDEVICE"))
+        .on_builder(|builder| builder.request_config(config))
         .build()
         .await;
     let bob =
@@ -624,6 +635,73 @@ async fn test_a_device_deleted_after_preparing_does_not_get_the_key() {
         "the deleted device is forgotten"
     );
     assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// A room key the homeserver did not take is sent again, after the wait it
+/// asked for, only if its recipients still are those of the room: not to a
+/// device deleted meanwhile, which a new key is made without. While nothing
+/// changed the same packet goes again, also when everything to the homeserver
+/// had to wait.
+#[async_test]
+async fn test_a_room_key_sent_again_goes_to_who_may_have_it_then() {
+    for (deleted, status, answer) in [
+        (true, 429, json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "", "retry_after_ms": 3000 })),
+        (false, 503, json!({ "errcode": "M_UNKNOWN", "error": "", "retry_after_ms": 1000 })),
+    ] {
+        let server = MatrixMockServer::new().await;
+        let room_id = room_id!("!hall:localhost");
+        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+        let config = RequestConfig::new().retry_limit(3);
+        let (alice, bob, room) =
+            encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], config).await;
+        let _phone = server
+            .set_up_new_device_for_encryption(&bob, &owned_device_id!("BOBPHONE"), vec![&alice])
+            .await;
+        let shares = record_shares(&server, Default::default()).await;
+        let packets = Arc::new(Mutex::new(Vec::new()));
+        let recorded = packets.clone();
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/_matrix/client/.*/sendToDevice/m.room.encrypted/.*"))
+            .respond_with(move |request: &Request| {
+                recorded.lock().unwrap().push(request.url.path().to_owned());
+                ResponseTemplate::new(status).set_body_json(&answer)
+            })
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+
+        let preparing = tokio::spawn({
+            let room = room.clone();
+            async move { room.prepare_to_encrypt().await }
+        });
+        until(|| !packets.lock().unwrap().is_empty()).await;
+        if deleted {
+            server.delete_device_keys(bob_id, device_id!("BOBPHONE"));
+            server.mock_sync().ok_and_run(&alice, |builder| {
+                builder.add_change_device(bob_id);
+            }).await;
+            alice.encryption().request_user_identity(bob_id).await.unwrap();
+        }
+        assert!(preparing.await.unwrap().expect("the room should get ready"));
+
+        let shares = shares.lock().unwrap().clone();
+        let mut expected = devices(&[(bob_id, "BOBDEVICE"), (bob_id, "BOBPHONE")]);
+        if deleted {
+            expected = devices(&[(bob_id, "BOBDEVICE")]);
+        }
+        assert_eq!(shares, vec![expected], "deleted: {deleted}");
+        let first = packets.lock().unwrap()[0].clone();
+        let same = server
+            .server()
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|request| request.url.path() == first)
+            .count();
+        assert_eq!(same, if deleted { 1 } else { 2 }, "the same packet, or another");
+    }
 }
 
 /// A member who joins between the preparation and the message gets the key

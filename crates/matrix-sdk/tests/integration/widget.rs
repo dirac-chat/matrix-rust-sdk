@@ -29,8 +29,8 @@ use matrix_sdk::{
         MatrixMockServer, RoomMessagesResponseTemplate, encryption::PendingToDeviceMessages,
     },
     widget::{
-        ActionCheck, Capabilities, CapabilitiesProvider, RecipientCheck, WidgetDriver,
-        WidgetDriverHandle, WidgetSettings,
+        ActionCheck, Capabilities, CapabilitiesProvider, CheckedRecipients, RecipientCheck,
+        WidgetDriver, WidgetDriverHandle, WidgetSettings,
     },
 };
 use matrix_sdk_base::crypto::CollectStrategy;
@@ -2690,10 +2690,11 @@ fn keeping(
         asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let kept = kept.lock().unwrap().clone();
         Box::pin(async move {
-            Ok(listed
+            let devices = listed
                 .into_iter()
                 .filter(|(user, device)| kept.contains(&(user.to_string(), device.to_string())))
-                .collect())
+                .collect();
+            Ok(CheckedRecipients { devices, still: Arc::new(|| true) })
         })
     })
 }
@@ -2831,6 +2832,79 @@ async fn test_checked_send_asks_again_before_trying_again() {
     // Before the devices were resolved, before the first attempt, and before
     // the attempt that was not made.
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// Changed for Dirac: what a check found is asked about once more as the
+/// message leaves, and the check itself again when that no longer holds, or
+/// the message had to wait for the homeserver's rate limit: a device that is
+/// not kept anymore then gets nothing.
+#[async_test]
+async fn test_checked_send_is_checked_as_it_leaves() {
+    for limited in [false, true] {
+        let kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>> = Default::default();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let limits: Arc<std::sync::OnceLock<Client>> = Default::default();
+        let check: RecipientCheck = Arc::new({
+            let (kept, asked, limits) = (kept.clone(), asked.clone(), limits.clone());
+            let keeping = keeping(kept.clone(), asked.clone());
+            move |listed| {
+                let (kept, asked, limits) = (kept.clone(), asked.clone(), limits.clone());
+                let checking = keeping(listed);
+                Box::pin(async move {
+                    let CheckedRecipients { devices, .. } = checking.await?;
+                    // The last check before the send: Bob leaves after it.
+                    let last = asked.load(std::sync::atomic::Ordering::SeqCst) == 2;
+                    if last && limited {
+                        let client = limits.get().unwrap();
+                        let now = ruma::time::Instant::now();
+                        client.http_client().answered(
+                            &client.homeserver(),
+                            now,
+                            503,
+                            Some(b"1"),
+                            b"",
+                        );
+                        kept.lock().unwrap().clear();
+                    }
+                    let still = Arc::new(move || {
+                        if last {
+                            kept.lock().unwrap().clear();
+                        }
+                        !last || limited
+                    });
+                    Ok(CheckedRecipients { devices, still })
+                })
+            }
+        });
+        let (alice, bob, mock_server, driver_handle) =
+            run_test_driver_e2e_checked(false, true, Some(check)).await;
+        limits.set(alice).unwrap();
+        let (bob_id, bob_device_id) = (bob.user_id().unwrap(), bob.device_id().unwrap());
+        kept.lock().unwrap().insert((bob_id.to_string(), bob_device_id.to_string()));
+        negotiate_capabilities(
+            &driver_handle,
+            json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+        )
+        .await;
+        mock_server.mock_send_to_device().ok().expect(0).mount().await;
+        send_request(
+            &driver_handle,
+            "0000000",
+            "send_to_device",
+            json!({
+                "type": "my.custom.to_device_type",
+                "encrypted": true,
+                "messages": { bob_id: { bob_device_id: { "param1": "test" } } }
+            }),
+        );
+        let msg = recv_message(&driver_handle).await;
+        assert_eq!(
+            msg["response"],
+            json!({ "omitted": { bob_id: [bob_device_id] } }),
+            "limited: {limited}"
+        );
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
 }
 
 /// Changed for Dirac: the device a message names of itself, unlisted by

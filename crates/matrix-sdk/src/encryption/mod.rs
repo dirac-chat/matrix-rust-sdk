@@ -1628,6 +1628,34 @@ impl Client {
     }
 }
 
+/// Changed for Dirac: whether what a [`RecipientCheck`] found still holds, as
+/// far as is known at once.
+#[cfg(all(feature = "experimental-send-custom-to-device", not(target_family = "wasm")))]
+pub type StillHolds = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Changed for Dirac: whether what a [`RecipientCheck`] found still holds, as
+/// far as is known at once.
+#[cfg(all(feature = "experimental-send-custom-to-device", target_family = "wasm"))]
+pub type StillHolds = Arc<dyn Fn() -> bool>;
+
+/// Changed for Dirac: what a [`RecipientCheck`] found.
+#[cfg(feature = "experimental-send-custom-to-device")]
+#[derive(Clone)]
+pub struct CheckedRecipients {
+    /// The devices that may get the message.
+    pub devices: Vec<(OwnedUserId, OwnedDeviceId)>,
+    /// Asked last, right before the message is handed to the transport, which
+    /// may be a while after the check: once it no longer holds, nothing goes
+    /// out, and the check is asked again.
+    pub still: StillHolds,
+}
+
+#[cfg(feature = "experimental-send-custom-to-device")]
+impl std::fmt::Debug for CheckedRecipients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedRecipients").field("devices", &self.devices).finish_non_exhaustive()
+    }
+}
+
 /// Changed for Dirac: the devices, of those listed, that may get a
 /// to-device message now ([`Client::send_encrypted_to_device_checked`]), or
 /// why that cannot be told, in which case nothing is sent.
@@ -1637,7 +1665,7 @@ pub type RecipientCheck = Arc<
             Vec<(OwnedUserId, OwnedDeviceId)>,
         ) -> matrix_sdk_common::BoxFuture<
             'static,
-            std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+            std::result::Result<CheckedRecipients, String>,
         > + Send
         + Sync,
 >;
@@ -1650,7 +1678,7 @@ pub type RecipientCheck = Arc<
         Vec<(OwnedUserId, OwnedDeviceId)>,
     ) -> matrix_sdk_common::BoxFuture<
         'static,
-        std::result::Result<Vec<(OwnedUserId, OwnedDeviceId)>, String>,
+        std::result::Result<CheckedRecipients, String>,
     >,
 >;
 
@@ -1670,6 +1698,11 @@ pub(crate) struct CheckedSend {
 /// again when the homeserver cannot be reached.
 #[cfg(feature = "experimental-send-custom-to-device")]
 const CHECKED_SEND_RETRIES: u32 = 2;
+
+/// Changed for Dirac: how often its recipients are checked again at once
+/// because what a check found was old before the message could go.
+#[cfg(feature = "experimental-send-custom-to-device")]
+const CHECKED_AGAIN_AT_ONCE: u32 = 4;
 
 #[cfg(feature = "experimental-send-custom-to-device")]
 impl Client {
@@ -1743,7 +1776,9 @@ impl Client {
     /// on its way. `check` keeps the devices that may still get it: it is
     /// asked right before the devices are resolved and keys claimed, and
     /// again right before every attempt to send, the SDK's own retries
-    /// included (they are made here, each after a new check). A device
+    /// included (they are made here, each after a new check). What it found
+    /// is asked about once more as the message is handed to the transport,
+    /// and checked again when it no longer holds then. A device
     /// left out is not counted as a failure: it is named as omitted. A check
     /// that cannot tell fails the send, and nothing more goes out.
     pub(crate) async fn send_encrypted_to_device_checked(
@@ -1774,8 +1809,8 @@ impl Client {
             .iter()
             .map(|device| (device.user_id().to_owned(), device.device_id().to_owned()))
             .collect();
-        let allowed: BTreeSet<_> =
-            check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?.into_iter().collect();
+        let checked = check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?;
+        let allowed: BTreeSet<_> = checked.devices.into_iter().collect();
         recipient_devices.retain(|device| {
             let keep =
                 allowed.contains(&(device.user_id().to_owned(), device.device_id().to_owned()));
@@ -1811,8 +1846,9 @@ impl Client {
 
         for request in requests {
             let mut messages = request.messages.clone();
-            let mut attempt = 0;
+            let (mut attempt, mut refused) = (0, 0);
             loop {
+                let decided = self.http_client().deciding();
                 let listed = messages
                     .iter()
                     .flat_map(|(user_id, devices)| {
@@ -1822,8 +1858,13 @@ impl Client {
                         })
                     })
                     .collect();
-                let allowed: BTreeSet<_> =
-                    check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?.into_iter().collect();
+                let CheckedRecipients { devices, still } =
+                    check(listed).await.map_err(|reason| Error::UnknownError(reason.into()))?;
+                let allowed: BTreeSet<_> = devices.into_iter().collect();
+                let decided = decided.answered();
+                let guard: crate::http_client::DispatchGuard = Arc::new(move || {
+                    (decided.holds() && still()).then(crate::http_client::DispatchTicket::uncounted)
+                });
                 messages.retain(|user_id, devices| {
                     devices.retain(|device, _| {
                         let device_id = as_variant!(device, DeviceIdOrAllDevices::DeviceId);
@@ -1850,11 +1891,17 @@ impl Client {
                         ruma_request,
                         Some(RequestConfig::new().disable_retry()),
                         Default::default(),
-                        None,
+                        Some(guard),
                     )
                     .await;
                 if sent.is_ok() {
                     break;
+                }
+                if matches!(sent, Err(HttpError::DispatchRefused))
+                    && refused < CHECKED_AGAIN_AT_ONCE
+                {
+                    refused += 1;
+                    continue;
                 }
                 if attempt < CHECKED_SEND_RETRIES {
                     attempt += 1;
