@@ -96,9 +96,14 @@ const REFUSAL_WAIT_MAX: Duration = Duration::from_secs(8);
 /// two minutes.
 const REFUSAL_WAIT_LONG: Duration = Duration::from_secs(30);
 
-/// The longest wait a refusal can ask for, as for any other request. The
-/// pause of everything else may end sooner (`gate`).
-const REFUSAL_ASKED_MAX: Duration = crate::http_client::gate::LONGEST_LIMITED;
+/// The longest wait a homeserver that limits the rate can ask for, as for any
+/// other request. The pause of everything else may end sooner (`gate`).
+const LIMIT_ASKED_MAX: Duration = crate::http_client::gate::LONGEST_LIMITED;
+
+/// The same for any other refusal. A proxy in front of a homeserver that is
+/// down tends to name a fixed time, an hour for example, that says nothing of
+/// when it is back: nothing would arrive for as long.
+const REFUSAL_ASKED_MAX: Duration = Duration::from_secs(60);
 
 /// See [`REFUSAL_WAIT_LONG`].
 const REFUSALS_LONG: u32 = 18;
@@ -690,7 +695,8 @@ impl Health {
         inner.hold = Hold::default().and(inner.kept(), now + wait);
         // Never sooner for having been asked to wait a moment, or not at all.
         if let Some(asked) = asked {
-            inner.hold = inner.hold.and(Kept::Always, now + asked.min(REFUSAL_ASKED_MAX));
+            let longest = if status == 429 { LIMIT_ASKED_MAX } else { REFUSAL_ASKED_MAX };
+            inner.hold = inner.hold.and(Kept::Always, now + asked.min(longest));
         }
         if inner.may_go_on(sent, SyncFailure::Status(status), now) {
             inner.hold(sent, now);
@@ -862,9 +868,12 @@ mod tests {
         assert_eq!(waits[17..], [30_000; 3]);
         assert_eq!(health.get().failure, Some(SyncFailure::Status(429)));
         assert!(health.get().refused.is_some());
-        // The time asked for is kept to, up to ten minutes, and never none.
+        // The time asked for is kept to, and never none: up to ten minutes for
+        // a limit, up to one for what a proxy says of a homeserver that is down.
+        let hour = Some(Duration::from_secs(3_600));
         assert_eq!(left(health.refused(503, Some(Duration::from_secs(45)))), 45_000);
-        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3_600)))), 600_000);
+        assert_eq!(left(health.refused(503, hour)), 60_000);
+        assert_eq!(left(health.refused(429, hour)), 600_000);
         // Nor sooner than without it.
         for asked in [Duration::ZERO, Duration::from_secs(1)] {
             assert_eq!(left(health.refused(429, Some(asked))), 30_000);
@@ -1159,11 +1168,11 @@ mod tests {
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
         health.answered();
         assert_eq!(restarted(&health, 1), 0);
-        // As long as any other request waits.
+        // As long as any other request waits, where it is a limit.
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
-        assert_eq!(left(health.refused(503, Some(Duration::from_secs(300)))), 300_000);
+        assert_eq!(left(health.refused(429, Some(Duration::from_secs(300)))), 300_000);
         health.sent(Duration::ZERO, PROOF_MARGIN, false);
-        assert_eq!(left(health.refused(503, Some(Duration::from_secs(3_600)))), 600_000);
+        assert_eq!(left(health.refused(503, Some(Duration::from_secs(300)))), 60_000);
         health.answered();
         // Asked for less than the back-off: the rest of that ends as ever.
         for _ in 0..4 {
