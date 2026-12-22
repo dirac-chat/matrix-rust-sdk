@@ -2146,6 +2146,62 @@ async fn test_abort_if_wedged_or_queued_leaves_what_waits_for_a_sign_in() {
     assert_eq!(q.subscribe().await.unwrap().0.len(), 1);
 }
 
+// Added for Dirac: a message and a file given up before the queue starts stay
+// in it, failed for the reason given, also what waited for a new sign-in; each
+// goes only once it is retried.
+#[async_test]
+async fn test_give_up_keeps_what_was_queued_until_it_is_retried() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let q = room.send_queue();
+    mock.mock_authenticated_media_config().ok_default().mount().await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    let signed_out = mock.mock_room_send().error_unknown_token(false).mount_as_scoped().await;
+    let text = q.send(RoomMessageEventContent::text_plain("old").into()).await.unwrap();
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+    drop(signed_out);
+    q.set_enabled(false);
+    let file = q
+        .send_attachment("old.txt", mime::TEXT_PLAIN, b"old".to_vec(), AttachmentConfig::new())
+        .await
+        .unwrap();
+
+    let reason = || QueueWedgeError::GenericApiError { msg: "too old".to_owned() };
+    for handle in [&text, &file] {
+        assert!(handle.give_up(reason()).await.unwrap());
+    }
+    let (echoes, _) = q.subscribe().await.unwrap();
+    assert_eq!(echoes.len(), 2);
+    for echo in &echoes {
+        assert_let!(LocalEchoContent::Event { send_error: Some(error), .. } = &echo.content);
+        assert_matches!(error, QueueWedgeError::GenericApiError { msg } if msg == "too old");
+    }
+
+    mock.mock_upload().ok(mxc_uri!("mxc://b.c/old")).expect(1).mount().await;
+    mock.mock_room_send().ok(event_id!("$old")).expect(2).mount().await;
+    q.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    let sent = async || {
+        let requests = mock.server().received_requests().await.unwrap();
+        let to = |part: &str| requests.iter().filter(|r| r.url.path().contains(part)).count();
+        (to("/send/m.room.message"), to("/media/v3/upload"))
+    };
+    assert_eq!(sent().await, (1, 0), "only the one refused for its token");
+    for handle in [&text, &file] {
+        handle.unwedge().await.unwrap();
+    }
+    timeout(Duration::from_secs(5), async {
+        while !q.subscribe().await.unwrap().0.is_empty() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(sent().await, (3, 1));
+}
+
 // Added for Dirac: `abort_if_wedged` takes out a request parked after a
 // failure for good, and leaves one that is tried again since.
 #[async_test]

@@ -2566,6 +2566,37 @@ impl QueueStorage {
             .await?)
     }
 
+    /// Added for Dirac: marks those of these requests that are queued as
+    /// wedged, whatever they were, unless one is being sent. Says whether any
+    /// was marked.
+    async fn give_up(
+        &self,
+        transaction_ids: &[&TransactionId],
+        reason: QueueWedgeError,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        let guard = self.store.lock().await;
+        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref());
+        if being_sent.is_some_and(|txn| transaction_ids.contains(&txn)) {
+            return Ok(false);
+        }
+        let client = guard.client()?;
+        let store = client.state_store();
+        let mut marked = false;
+        for request in store.load_send_queue_requests(&self.room_id).await? {
+            if transaction_ids.contains(&&*request.transaction_id) {
+                store
+                    .update_send_queue_request_status(
+                        &self.room_id,
+                        &request.transaction_id,
+                        Some(reason.clone()),
+                    )
+                    .await?;
+                marked = true;
+            }
+        }
+        Ok(marked)
+    }
+
     /// Added for Dirac: removes a request that failed for good, or with
     /// `queued` also one that would be tried again, unless it is being sent.
     /// Never one that only waits for a new sign-in or for the room's
@@ -4326,6 +4357,25 @@ impl SendHandle {
     /// again, unless it is being sent: for whoever gives it up as too old.
     pub async fn abort_if_wedged_or_queued(&self) -> Result<bool, RoomSendQueueStorageError> {
         self.abort_given_up(true).await
+    }
+
+    /// Added for Dirac: keeps the request in the queue as one that failed for
+    /// good with `reason`, also one that waits for something: it goes again
+    /// only once it is retried ([`Self::unwedge`]). Not one being sent. For
+    /// whoever looks through the queue before it starts; tells no observer.
+    ///
+    /// Returns whether it was kept so.
+    pub async fn give_up(
+        &self,
+        reason: QueueWedgeError,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        // Of a file, only the request whose turn it is has a row.
+        let mut transaction_ids = vec![&*self.transaction_id];
+        for handles in &self.media_handles {
+            transaction_ids.push(&handles.upload_file_txn);
+            transaction_ids.extend(handles.upload_thumbnail_txn.as_deref());
+        }
+        self.room.inner.queue.give_up(&transaction_ids, reason).await
     }
 
     async fn abort_given_up(&self, queued: bool) -> Result<bool, RoomSendQueueStorageError> {
