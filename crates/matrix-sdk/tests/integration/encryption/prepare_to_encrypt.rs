@@ -11,8 +11,7 @@ use std::{
 use futures_util::StreamExt as _;
 use matrix_sdk::{
     Client, Room, SlidingSync, SlidingSyncList, SlidingSyncMode, config::RequestConfig,
-    send_queue::RoomSendQueueUpdate,
-    test_utils::mocks::MatrixMockServer,
+    send_queue::RoomSendQueueUpdate, test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
