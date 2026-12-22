@@ -177,7 +177,8 @@ use tracing::{debug, info, instrument, trace, warn};
 #[cfg(feature = "qrcode")]
 use super::qrcode::{QrVerification, QrVerificationState, ScanError};
 use super::{
-    CancelInfo, Cancelled, FlowId, IdentitiesBeingVerified, Verification, VerificationStore,
+    CancelInfo, Cancelled, FlowId, IdentitiesBeingVerified, MismatchedCrossSigningIdentity,
+    Verification, VerificationStore,
     cache::VerificationCache,
     event_enums::{CancelContent, OutgoingContent, ReadyContent, RequestContent, StartContent},
 };
@@ -1167,7 +1168,21 @@ impl VerificationRequest {
             "Received a new verification start event",
         );
 
-        let identities = store.get_identities(other_device_data).await?;
+        let identities = match store.get_identities(other_device_data).await {
+            Ok(identities) => identities,
+            // Changed for Dirac: our private keys are not those of our
+            // identity, so the request ends, on the other side too. An error
+            // would fail the whole sync the start came with, again each time.
+            Err(CryptoStoreError::Backend(error))
+                if error.is::<MismatchedCrossSigningIdentity>() =>
+            {
+                if let Some(request) = self.cancel_with_code(CancelCode::KeyMismatch) {
+                    self.verification_cache.add_verification_request(request);
+                }
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         let conflicts = self.take_start(sender, content, identities);
         self.verification_cache.cancel_conflicts(None, conflicts);
 
@@ -2269,7 +2284,7 @@ mod tests {
     #[cfg(feature = "qrcode")]
     use crate::verification::qrcode::ScanError;
     use crate::{
-        DeviceData, VerificationRequestState,
+        DeviceData, SasState, VerificationRequestState,
         types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest, ToDeviceRequest},
         verification::{
             FlowId, Verification, VerificationStore,
@@ -3202,6 +3217,72 @@ mod tests {
         assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
         assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
         assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+    }
+
+    /// Changed for Dirac: a second start does not replace a comparison the
+    /// other side started and we did not accept yet either, whichever side
+    /// sorts first.
+    #[async_test]
+    async fn test_second_start_before_sas_is_accepted_is_ignored() {
+        let (alice, alice_store, bob, bob_store) = setup_stores().await;
+
+        // Bob starts.
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+        start_twice(&bob_request, &alice_request, bob_id()).await;
+
+        // Alice starts.
+        let alice_request = build_test_request(&alice_store, bob_id(), None);
+        let bob_request = build_incoming_verification_request(&bob_store, &alice_request).await;
+        do_accept_request(&bob_request, DeviceData::from_account(&bob), &alice_request, None);
+        start_twice(&alice_request, &bob_request, alice_id()).await;
+
+        async fn start_twice(
+            starting: &VerificationRequest,
+            receiving: &VerificationRequest,
+            sender: &UserId,
+        ) {
+            let (_, request) = starting.start_sas().await.unwrap().unwrap();
+            let content: OutgoingContent = request.try_into().unwrap();
+            let content = StartContent::try_from(&content).unwrap();
+            receiving.receive_start(sender, &content).await.unwrap();
+            let first = receiving.verification_cache.get_sas(sender, "TEST_FLOW_ID").unwrap();
+            assert_matches!(first.state(), SasState::Started { .. });
+
+            receiving.receive_start(sender, &content).await.unwrap();
+
+            // The one in the cache is still the first one: what is done with
+            // it shows in the first.
+            let kept = receiving.verification_cache.get_sas(sender, "TEST_FLOW_ID").unwrap();
+            assert!(kept.accept().is_some());
+            assert!(first.has_been_accepted());
+        }
+    }
+
+    /// Changed for Dirac: a start that comes while our private keys are not
+    /// those of our identity ends the request with a cancellation, and is no
+    /// error, which would fail the sync it came with.
+    #[async_test]
+    async fn test_start_with_mismatched_own_keys_cancels() {
+        let (alice, alice_store, _bob, bob_store) = setup_stores().await;
+
+        let bob_request = build_test_request(&bob_store, alice_id(), None);
+        let alice_request = build_incoming_verification_request(&alice_store, &bob_request).await;
+        do_accept_request(&alice_request, DeviceData::from_account(&alice), &bob_request, None);
+
+        *alice_store.private_identity.lock().await =
+            crate::olm::PrivateCrossSigningIdentity::new(alice_id().to_owned());
+
+        let (_, request) = bob_request.start_sas().await.unwrap().unwrap();
+        let content: OutgoingContent = request.try_into().unwrap();
+        let content = StartContent::try_from(&content).unwrap();
+        alice_request.receive_start(bob_id(), &content).await.unwrap();
+
+        assert!(alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").is_none());
+        assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
+        assert_eq!(info.cancel_code(), &CancelCode::KeyMismatch);
+        assert_cancel_sent(&alice_request, &CancelCode::KeyMismatch);
     }
 
     /// Changed for Dirac: a second start while the comparison's result is
