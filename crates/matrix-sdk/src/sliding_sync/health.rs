@@ -83,7 +83,9 @@ const FIRST_ANSWER_DUE: Duration = Duration::from_secs(5);
 const FIRST_HOLD_MAX: Duration = Duration::from_secs(2 * 60);
 
 /// The longest wait after such a request once the device's network changed:
-/// its answer cannot come anymore, and nothing else is shown meanwhile.
+/// its answer cannot come anymore, and nothing else is shown meanwhile. Once
+/// until an answer comes: a homeserver does not end the work it began, and one
+/// asked anew at each change would do it over and over side by side.
 const FIRST_HOLD_MOVED: Duration = Duration::from_secs(15);
 
 /// The longest wait after a refusal that named no time: whoever refuses can
@@ -217,13 +219,14 @@ impl Hold {
         self.0[Kept::No as usize].is_some_and(|until| until > Instant::now())
     }
 
-    /// What is left of it after `event`.
-    fn after(mut self, event: Event) -> Self {
+    /// What is left of it after `event`; `sooner` if a change of the network
+    /// may end the wait for a request without a position before its time.
+    fn after(mut self, event: Event, sooner: bool) -> Self {
         self.0[Kept::No as usize] = None;
         if event != Event::NewConnection {
             self.0[Kept::UntilAwaited as usize] = None;
         }
-        if event == Event::NetworkChanged {
+        if event == Event::NetworkChanged && sooner {
             let first = &mut self.0[Kept::PastNetworkChange as usize];
             *first = first.map(|until| until.min(Instant::now() + FIRST_HOLD_MOVED));
         }
@@ -251,7 +254,8 @@ pub(super) enum Kept {
     No,
     /// Until the device's network changes, or someone comes back to the app.
     UntilAwaited,
-    /// To its end, or for [`FIRST_HOLD_MOVED`] after a change of the network.
+    /// To its end, or for [`FIRST_HOLD_MOVED`] after the first change of the
+    /// network.
     PastNetworkChange,
     /// To its end: the homeserver asked for it.
     Always,
@@ -278,6 +282,9 @@ struct Inner {
     hold: Hold,
     /// The last such wait after a request without a position.
     first_wait: Duration,
+    /// Whether a change of the network ended such a wait sooner since the last
+    /// answer.
+    first_moved: bool,
     /// How many changes of the network the loops know of
     /// ([`Health::started`]).
     network_changes: u64,
@@ -311,6 +318,14 @@ struct Sent {
 }
 
 impl Inner {
+    /// What is left of the hold after `event`.
+    fn hold_after(&mut self, event: Event) {
+        let first = |hold: &Hold| hold.0[Kept::PastNetworkChange as usize];
+        let before = first(&self.hold);
+        self.hold = self.hold.after(event, !self.first_moved);
+        self.first_moved |= first(&self.hold) != before;
+    }
+
     /// Learns from a request that failed how long a poll may be on the way
     /// to the homeserver before something cuts it.
     fn note_cut(&mut self, sent: Option<Sent>, now: Instant) {
@@ -392,6 +407,7 @@ impl Health {
             continuous: false,
             hold: Hold::default(),
             first_wait: Duration::ZERO,
+            first_moved: false,
             network_changes: 0,
             refusals: 0,
             woken: false,
@@ -435,8 +451,7 @@ impl Health {
         inner.continuous = continuous;
         let changed = std::mem::replace(&mut inner.network_changes, network_changes);
         let same = changed == network_changes;
-        let event = if same { Event::NewConnection } else { Event::NetworkChanged };
-        inner.hold = inner.hold.after(event);
+        inner.hold_after(if same { Event::NewConnection } else { Event::NetworkChanged });
     }
 
     /// The loop leaves its connection for `event`, and gives up the request
@@ -449,7 +464,7 @@ impl Health {
         if let Some(sent) = inner.sent.take().filter(|sent| sent.first && inner.continuous) {
             inner.give_up(sent, Instant::now());
         }
-        inner.hold = inner.hold.after(event);
+        inner.hold_after(event);
     }
 
     /// How long the next request waits.
@@ -479,7 +494,7 @@ impl Health {
     pub(super) fn woken(&self) {
         let mut inner = self.0.lock().unwrap();
         inner.woken = true;
-        inner.hold = inner.hold.after(Event::NewConnection);
+        inner.hold_after(Event::NewConnection);
     }
 
     /// Asks that the next request be answered at once.
@@ -595,6 +610,7 @@ impl Health {
         inner.unanswered = 0;
         inner.hold = Hold::default();
         inner.first_wait = Duration::ZERO;
+        inner.first_moved = false;
         inner.failures = 0;
         inner.refusals = 0;
         inner.woken = false;
@@ -1048,6 +1064,19 @@ mod tests {
         assert_eq!(held(health.failed(SyncFailure::NoAnswer, true)), 240_000);
         assert_eq!(after(&health, Event::Attended, 0), 240_000);
         assert_eq!(after(&health, Event::NetworkChanged, 1), 15_000);
+        // Once: the homeserver may be at work on both, and is not asked a
+        // third time at the next change.
+        health.sent(POLL, PROOF_MARGIN, true);
+        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+        assert_eq!(after(&health, Event::NetworkChanged, 2), 100_000);
+        assert_eq!(after(&health, Event::NetworkChanged, 3), 100_000);
+        assert_eq!(restarted(&health, 4), 100_000);
+        // Until it answered.
+        health.sent(POLL, PROOF_MARGIN, true);
+        health.answered();
+        health.sent(POLL, PROOF_MARGIN, true);
+        health.0.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_secs(100);
+        assert_eq!(after(&health, Event::NetworkChanged, 5), 15_000);
         // With a position: at once.
         for event in [Event::NetworkChanged, Event::Attended] {
             let health = Health::new();
