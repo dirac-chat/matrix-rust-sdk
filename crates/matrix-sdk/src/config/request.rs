@@ -60,6 +60,8 @@ pub struct RequestConfig {
     pub(crate) costly: bool,
     /// Changed for Dirac: see [`RequestConfig::renewed_by_caller()`].
     pub(crate) renewed_by_caller: bool,
+    /// Changed for Dirac: see [`RequestConfig::again_when_silent()`].
+    pub(crate) again_when_silent: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -78,6 +80,7 @@ impl Debug for RequestConfig {
             refusal_patience,
             costly,
             renewed_by_caller,
+            again_when_silent,
         } = self;
 
         let mut res = fmt.debug_struct("RequestConfig");
@@ -112,6 +115,10 @@ impl Debug for RequestConfig {
             res.field("renewed_by_caller", &true);
         }
 
+        if *again_when_silent {
+            res.field("again_when_silent", &true);
+        }
+
         res.finish()
     }
 }
@@ -131,6 +138,7 @@ impl Default for RequestConfig {
             refusal_patience: None,
             costly: false,
             renewed_by_caller: false,
+            again_when_silent: false,
         }
     }
 }
@@ -216,6 +224,15 @@ impl RequestConfig {
     #[must_use]
     pub(crate) fn renewed_by_caller(mut self) -> Self {
         self.renewed_by_caller = true;
+        self
+    }
+
+    /// Changed for Dirac: send a request that may arrive more than once again
+    /// when it was silent for long, see
+    /// [`Client::send_until_answered`][crate::Client::send_until_answered].
+    #[must_use]
+    pub(crate) fn again_when_silent(mut self) -> Self {
+        self.again_when_silent = true;
         self
     }
 

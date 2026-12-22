@@ -43,7 +43,7 @@ impl HttpClient {
         sends: &super::Sends,
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
     ) -> Result<http::Response<Bytes>, HttpError> {
-        sends.waiting.store(false, Ordering::SeqCst);
+        sends.waiting.send_replace(false);
         let Some(patience) = config.refusal_patience else {
             return self.send_once(request, config, send_progress, guard, sends, check_error).await;
         };
@@ -79,9 +79,9 @@ impl HttpClient {
                 return Err(error);
             };
             tracing::warn!("Error {error:?} received, will retry in {wait:?}");
-            sends.waiting.store(true, Ordering::SeqCst);
+            sends.waiting.send_replace(true);
             matrix_sdk_common::sleep::sleep(wait).await;
-            sends.waiting.store(false, Ordering::SeqCst);
+            sends.waiting.send_replace(false);
             backoff = (backoff * 2).min(super::PATIENT_WAIT_MAX);
         }
     }
@@ -103,9 +103,9 @@ impl HttpClient {
         let uri = request.uri().clone();
         let path = uri.path().to_owned();
         if let Some(gate) = &gate {
-            sends.waiting.store(true, Ordering::SeqCst);
+            sends.waiting.send_replace(true);
             let waited = gate.pass(&self.limits, request.method().as_str(), &path).await;
-            sends.waiting.store(false, Ordering::SeqCst);
+            sends.waiting.send_replace(false);
             // What the guard admitted was decided before the wait.
             if waited && guard.is_some() {
                 return Err(HttpError::DispatchRefused);

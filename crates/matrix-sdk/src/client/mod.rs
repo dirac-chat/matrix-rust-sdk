@@ -31,7 +31,7 @@ use async_stream::stream;
 use eyeball::{SharedObservable, Subscriber};
 use eyeball_im::{Vector, VectorDiff};
 use futures_core::Stream;
-use futures_util::{StreamExt, future::OptionFuture, join, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::OptionFuture, join};
 use http::StatusCode;
 #[cfg(feature = "e2e-encryption")]
 use matrix_sdk_base::crypto::{
@@ -49,9 +49,7 @@ use matrix_sdk_base::{
     sync::{Notification, RoomUpdates},
     task_monitor::TaskMonitor,
 };
-use matrix_sdk_common::{
-    cross_process_lock::CrossProcessLockConfig, sleep::sleep, timeout::timeout, ttl::TtlValue,
-};
+use matrix_sdk_common::{cross_process_lock::CrossProcessLockConfig, sleep::sleep, ttl::TtlValue};
 #[cfg(feature = "e2e-encryption")]
 use ruma::events::{InitialStateEvent, room::encryption::RoomEncryptionEventContent};
 use ruma::{
@@ -179,14 +177,6 @@ use crate::search_index::SearchIndex;
 /// How long the cached homeserver message retention configuration is
 /// considered fresh: 6 hours.
 const RETENTION_CONFIGURATION_TTL: Duration = Duration::from_hours(6);
-
-/// How long each silence lasts after which [`Client::send_until_answered`]
-/// sends its request once more: once, after most of a request's time. A
-/// homeserver that is slow, rather than a connection that lost the request,
-/// is not sent copies of it (3, 5 and 10 seconds before: on a homeserver
-/// that took 3 to 40 seconds to answer, each receipt went out four times).
-const SILENT_REQUEST_WAITS: [Duration; 1] =
-    [Duration::from_secs(if cfg!(test) { 1 } else { 20 })];
 
 #[cfg(not(target_family = "wasm"))]
 type NotificationHandlerFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -2971,7 +2961,8 @@ impl Client {
     /// request or an answer lost on a poor connection would otherwise be
     /// noticed only once the request times out. What was sent before is still
     /// waited for, so that a slow homeserver is not given up, and the first
-    /// answer counts.
+    /// answer counts. The time the request waits to be sent, as while the
+    /// homeserver refuses requests, does not count.
     pub async fn send_until_answered<Request>(
         &self,
         request: Request,
@@ -2985,32 +2976,8 @@ impl Client {
         Request::IncomingResponse: SendOutsideWasm + SyncOutsideWasm,
         HttpError: From<FromHttpResponseError<Request::EndpointError>>,
     {
-        // The time a request is held for a rate limit is no silence: a second
-        // one would only wait beside it.
-        let mut receipt = self.homeserver();
-        receipt.set_path("/receipt");
-        self.inner.http_client.admitted("POST", &receipt).await;
-        let send = || self.send(request.clone()).with_request_config(config).into_future();
-        let mut sent = FuturesUnordered::from_iter([send()]);
-        let mut silences = SILENT_REQUEST_WAITS.into_iter();
-        loop {
-            let answer = match silences.next() {
-                Some(silence) => match timeout(sent.next(), silence).await {
-                    Ok(answer) => answer,
-                    Err(_) => {
-                        sent.push(send());
-                        continue;
-                    }
-                },
-                None => sent.next().await,
-            };
-            match answer {
-                // This one never reached the homeserver; another still may.
-                Some(Err(error)) if error.as_client_api_error().is_none() && !sent.is_empty() => {}
-                Some(answer) => return answer,
-                None => unreachable!("a request is always under way"),
-            }
-        }
+        let config = config.unwrap_or_else(|| self.request_config());
+        self.send(request).with_request_config(config.again_when_silent()).await
     }
 
     pub(crate) async fn send_inner<Request>(

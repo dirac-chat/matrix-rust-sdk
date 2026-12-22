@@ -199,7 +199,7 @@ impl HttpClient {
         let retry_count = AtomicU64::new(1);
 
         let send_request = || {
-            sends.waiting.store(false, Ordering::SeqCst);
+            sends.waiting.send_replace(false);
             let send_progress = send_progress.clone();
             let guard = guard.clone();
             async {
@@ -218,10 +218,10 @@ impl HttpClient {
                     // Changed for Dirac: nothing goes to a homeserver that
                     // limits the rate until its pause is over (`gate`).
                     if let Some(gate) = &gate {
-                        sends.waiting.store(true, Ordering::SeqCst);
+                        sends.waiting.send_replace(true);
                         let (method, path) = (request.method().as_str(), request.uri().path());
                         let waited = gate.pass(&self.limits, method, path).await;
-                        sends.waiting.store(false, Ordering::SeqCst);
+                        sends.waiting.send_replace(false);
                         // What the guard admitted was decided before the wait.
                         if waited && guarded {
                             return Err(HttpError::DispatchRefused);
@@ -301,7 +301,7 @@ impl HttpClient {
                 }
             })
             .notify(|error, duration| {
-                sends.waiting.store(true, Ordering::SeqCst);
+                sends.waiting.send_replace(true);
                 warn!("Error {error:?} received, will retry in {duration:?}");
             })
             .await;

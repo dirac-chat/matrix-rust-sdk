@@ -13,14 +13,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(any(test, target_family = "wasm"))]
+use std::sync::atomic::AtomicBool;
 use std::{
     any::type_name,
     borrow::Cow,
     fmt::Debug,
     num::NonZeroUsize,
+    pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -28,6 +31,7 @@ use std::{
 use bytes::{Bytes, BytesMut};
 use bytesize::ByteSize;
 use eyeball::SharedObservable;
+use futures_util::future::select;
 use http::Method;
 use matrix_sdk_base::SendOutsideWasm;
 use ruma::api::{
@@ -36,7 +40,7 @@ use ruma::api::{
     error::{FromHttpResponseError, IntoHttpError},
     path_builder,
 };
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tracing::{Instrument, debug, error, field::debug, trace, warn};
 
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
@@ -263,11 +267,40 @@ impl Probe {
 
 /// Changed for Dirac: what [`HttpClient::end_requests`] goes by for a request.
 pub(crate) struct Sends {
-    /// Whether it waits to be sent, rather than for its answer.
-    pub(crate) waiting: AtomicBool,
+    /// Whether it waits to be sent, rather than for its answer. Set anew for
+    /// each send.
+    pub(crate) waiting: watch::Sender<bool>,
     /// Whether it refreshes the session's tokens.
     pub(crate) is_refresh: bool,
 }
+
+impl Sends {
+    fn new(is_refresh: bool) -> Self {
+        Self { waiting: watch::Sender::new(true), is_refresh }
+    }
+
+    /// Waits until one send has gone without an answer for [`SILENCE`]. The
+    /// time a request waits to be sent, as while the homeserver refuses
+    /// requests, is no silence.
+    async fn silent(&self) {
+        let mut waiting = self.waiting.subscribe();
+        loop {
+            let under_way = !*waiting.borrow_and_update();
+            tokio::select! {
+                () = matrix_sdk_common::sleep::sleep(SILENCE), if under_way => return,
+                // Never fails: `self` has the sender.
+                Ok(()) = waiting.changed() => {}
+            }
+        }
+    }
+}
+
+/// Changed for Dirac: after how long without an answer a request goes once
+/// more ([`RequestConfig::again_when_silent`]): most of a request's time. A
+/// homeserver that is slow, rather than a connection that lost the request,
+/// is not sent copies of it (3, 5 and 10 seconds before: on a homeserver that
+/// took 3 to 40 seconds to answer, each receipt went out four times).
+const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 
 /// Changed for Dirac: connections are not left again before this has passed:
 /// several requests that find the same connection dead leave it once
@@ -379,7 +412,7 @@ impl HttpClient {
     /// Changed for Dirac: waits until a request is to end without an answer
     /// ([`Self::end_requests`]); `waiting` says whether it waits to be sent
     /// at the moment.
-    async fn cut_off(&self, waiting: &AtomicBool) {
+    async fn cut_off(&self, waiting: &watch::Sender<bool>) {
         let mut ending = self.ending.subscribe();
         loop {
             let until = *ending.borrow_and_update();
@@ -388,7 +421,7 @@ impl HttpClient {
                 let _ = ending.changed().await;
                 continue;
             };
-            if waiting.load(Ordering::SeqCst) {
+            if *waiting.borrow() {
                 return;
             }
             let left = until.saturating_duration_since(ruma::time::Instant::now());
@@ -431,7 +464,7 @@ impl HttpClient {
             return false;
         }
         warn!("Error {error:?} received, will prepare it again in {wait:?}");
-        let waiting = AtomicBool::new(true);
+        let waiting = watch::Sender::new(true);
         tokio::select! {
             () = matrix_sdk_common::sleep::sleep(wait) => true,
             () = self.cut_off(&waiting) => false,
@@ -781,11 +814,15 @@ impl HttpClient {
 
         // Changed for Dirac: see `Self::end_requests`.
         let is_refresh = request.uri().path().ends_with("/refresh");
-        let sends = Sends { waiting: AtomicBool::new(true), is_refresh };
+        let sends = Sends::new(is_refresh);
         let sending = async {
             // will be automatically dropped at the end of this block
             let _handle = self.concurrent_request_semaphore.acquire().await;
-            self.send_request(request, config, send_progress, guard, &sends, check_error).await
+            if config.again_when_silent {
+                self.send_until_answered(request, config, &sends, check_error).await
+            } else {
+                self.send_request(request, config, send_progress, guard, &sends, check_error).await
+            }
         };
 
         // There's a bunch of state in send_request, factor out a pinned
@@ -801,6 +838,32 @@ impl HttpClient {
             }
         })
         .await
+    }
+
+    /// Changed for Dirac: see [`RequestConfig::again_when_silent`].
+    async fn send_until_answered(
+        &self,
+        request: http::Request<Bytes>,
+        config: RequestConfig,
+        sends: &Sends,
+        check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
+    ) -> Result<http::Response<Bytes>, HttpError> {
+        let send = |sends| {
+            self.send_request(request.clone(), config, Default::default(), None, sends, check_error)
+        };
+        let repeat = Sends::new(false);
+        let mut first = pin!(send(sends));
+        tokio::select! {
+            answered = &mut first => return answered,
+            () = sends.silent() => {}
+        }
+        let second = pin!(send(&repeat));
+        let (answered, other) = select(first, second).await.factor_first();
+        match answered {
+            // This one never reached the homeserver; the other still may.
+            Err(error) if error.as_client_api_error().is_none() => other.await,
+            answered => answered,
+        }
     }
 }
 

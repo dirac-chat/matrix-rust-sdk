@@ -10,6 +10,7 @@ use assert_matches::assert_matches;
 use futures_util::future::join_all;
 use matrix_sdk::{
     EncryptionHold, assert_next_with_timeout, assert_recv_with_timeout,
+    config::RequestConfig,
     room::{Receipts, RoomMemberRole, edit::EditedContent},
     test_utils::mocks::MatrixMockServer,
 };
@@ -607,6 +608,42 @@ async fn test_a_receipt_answered_slowly_is_sent_once() {
     timeout(room.send_multiple_receipts(receipts), Duration::from_millis(7_500))
         .await
         .expect("the answer to the first request counts")
+        .unwrap();
+}
+
+#[async_test]
+async fn test_a_receipt_the_homeserver_puts_off_is_sent_once_when_it_may() {
+    let server = MatrixMockServer::new().await;
+    let client = server
+        .client_builder()
+        .on_builder(|builder| builder.request_config(RequestConfig::new().retry_limit(3)))
+        .build()
+        .await;
+    let room = server.sync_default_joined_room(&client).await;
+
+    // Put off for longer than a silence, then answered.
+    server
+        .mock_send_read_markers()
+        .respond_with(ResponseTemplate::new(429).set_body_json(json!({
+            "errcode": "M_LIMIT_EXCEEDED", "error": "Slow down", "retry_after_ms": 22_000,
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_send_read_markers()
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(5)),
+        )
+        .expect(1)
+        .mount()
+        .await;
+
+    let receipts = Receipts::new().fully_read_marker(owned_event_id!("$xxxxxx:example.org"));
+    timeout(room.send_multiple_receipts(receipts), Duration::from_secs(40))
+        .await
+        .expect("the receipt is taken after the wait")
         .unwrap();
 }
 
