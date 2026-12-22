@@ -88,7 +88,7 @@ impl Class {
             .iter()
             .any(has)
             || ["/login", "/logout"].iter().any(has)
-            || path.ends_with("/upload")
+            || is_upload(path)
             || path.ends_with("/refresh")
         {
             Self::Prompt
@@ -118,8 +118,11 @@ pub(super) fn is_media(path: &str) -> bool {
     path.contains("/media/")
 }
 
+/// Whether it is a file on its way to the homeserver: the endpoint itself,
+/// not a download from a server, or of a file, whose name says so.
 fn is_upload(path: &str) -> bool {
-    is_media(path) && path.contains("/upload")
+    path.split_once("/_matrix/media/")
+        .is_some_and(|(_, versioned)| versioned.split('/').nth(1) == Some("upload"))
 }
 
 /// The kind of request one to `path` is, as a homeserver limits them: its path
@@ -644,6 +647,14 @@ mod tests {
         let until = gate.holds(&limits, "POST", upload).expect("not a second time");
         assert!(until.saturating_duration_since(Instant::now()) >= seconds(89));
         assert!(gate.closed_until(Class::Prompt).is_none());
+        // What is downloaded says nothing by its name.
+        let named = "/_matrix/client/v1/media/download/upload.example.org/uploaded";
+        gate.note(&limits, named, Instant::now(), 503, Some(b"200"), b"");
+        let until = gate.holds(&limits, "POST", upload).expect("held by its own");
+        assert!(until.saturating_duration_since(Instant::now()) < seconds(110));
+        let until = gate.holds(&limits, "GET", MEDIA).expect("held as any download");
+        assert!(until.saturating_duration_since(Instant::now()) > seconds(190));
+        assert!(gate.holds(&limits, "PUT", "/_matrix/media/v3/upload/b.c/id").is_some());
         // A refusal of anything else holds media as well.
         gate.note(&limits, PRESENCE, Instant::now(), 503, None, b"");
         assert!(gate.holds(&Limits::default(), "GET", MEDIA).is_some());
