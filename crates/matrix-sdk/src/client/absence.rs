@@ -112,29 +112,38 @@ impl Client {
 }
 
 impl Room {
+    /// Since when the complete member list stored may lack who left, if so.
+    fn untold_since(&self, absence: &Absence) -> Option<u64> {
+        absence
+            .of(self.room_id())
+            .filter(|since| self.are_members_synced() && !self.members_list_asked_since(*since))
+    }
+
+    /// Added for Dirac: waits a moment, after an absence of this client
+    /// ([`Client::was_away`]), for the sync to tell of the room. False where
+    /// it did not and the complete member list stored cannot be gone by.
+    pub async fn told_after_absence(&self) -> bool {
+        let mut absence = self.client.inner.absence.subscribe();
+        let told = absence.wait_for(|absence| self.untold_since(absence).is_none());
+        timeout(told, NEWS_WAIT).await.is_ok()
+    }
+
     /// Added for Dirac: waits until the member list stored can be gone by
     /// after an absence of this client ([`Client::was_away`]): the sync told
     /// of the room since, or else the list was asked for since. Does nothing
     /// where the list is not complete: it is asked for anyway.
     pub(crate) async fn catch_up_after_absence(&self) -> crate::Result<()> {
-        let mut absence = self.client.inner.absence.subscribe();
-        let unknown = |absence: &Absence| {
-            absence
-                .of(self.room_id())
-                .filter(|since| self.are_members_synced() && !self.members_list_asked_since(*since))
-        };
-        let told = absence.wait_for(|absence| unknown(absence).is_none());
-        if timeout(told, NEWS_WAIT).await.is_ok() {
+        if self.told_after_absence().await {
             return Ok(());
         }
         tracing::info!(room_id = ?self.room_id(), "The sync does not answer, asking for the members");
         // The second for a first one that went with a request from before.
         for _ in 0..2 {
-            let since = unknown(&self.client.inner.absence.borrow());
+            let since = self.untold_since(&self.client.inner.absence.borrow());
             let Some(since) = since else { return Ok(()) };
             self.load_members_again(since).await?;
         }
-        if unknown(&self.client.inner.absence.borrow()).is_some() {
+        if self.untold_since(&self.client.inner.absence.borrow()).is_some() {
             return Err(crate::Error::RoomKeyRecipientsUnsettled);
         }
         Ok(())

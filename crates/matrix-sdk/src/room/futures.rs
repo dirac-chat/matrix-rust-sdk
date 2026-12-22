@@ -1256,7 +1256,7 @@ pub(crate) async fn ensure_ready_locked(
         if room.members_usable_since(since) {
             break;
         }
-        room.load_members_for_check(since, budget).await?;
+        room.load_members_for_check(since, &budget.lists, budget.waits_until).await?;
     }
     if !room.members_usable_since(since) {
         return Err(crate::Error::RoomKeyRecipientsUnsettled);
