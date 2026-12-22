@@ -1756,7 +1756,9 @@ impl RoomSendQueue {
     /// with the rest.
     pub fn needs_restart(&self) -> bool {
         let aside = self.inner.queue.aside.lock();
-        !self.is_enabled() || (!aside.due && !aside.requests.is_empty())
+        !self.is_enabled()
+            || (!aside.due && !aside.requests.is_empty())
+            || self.inner.queue.edit_left.load(Ordering::SeqCst)
     }
 
     /// Added for Dirac: what is left of the wait the homeserver asked for when
@@ -2122,6 +2124,10 @@ struct QueueStorage {
     /// Added for Dirac: what waits behind the rest after a failure.
     aside: Arc<SyncMutex<Aside>>,
 
+    /// Added for Dirac: whether an edit still waits though its event was sent,
+    /// as the event could not be asked for.
+    edit_left: Arc<AtomicBool>,
+
     /// Added for Dirac: see [`RoomSendQueue::asked_to_wait`].
     asked_until: Arc<SyncMutex<Option<Instant>>>,
 
@@ -2213,6 +2219,7 @@ impl QueueStorage {
             fail_media_write: Default::default(),
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
+            edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             fail_sweeps: Default::default(),
@@ -3554,6 +3561,16 @@ impl QueueStorage {
 
                     let edit_event = match room.make_edit_event(&event_id, edited_content).await {
                         Ok(e) => e,
+                        // Changed for Dirac: the event cannot be asked for
+                        // now; the edit is tried again with the next look.
+                        Err(crate::room::edit::EditError::Fetch(err))
+                            if as_variant::as_variant!(&*err, crate::Error::Http)
+                                .is_some_and(|err| err.may_pass()) =>
+                        {
+                            warn!("couldn't get the event to edit, keeping the edit: {err}");
+                            self.edit_left.store(true, Ordering::SeqCst);
+                            return Ok(false);
+                        }
                         Err(err) => {
                             warn!("couldn't create edited event: {err}");
                             return Ok(true);
@@ -3805,6 +3822,7 @@ impl QueueStorage {
         let guard = self.store.lock().await;
         let client = guard.client()?;
         let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref());
+        self.edit_left.store(false, Ordering::SeqCst);
         Ok(self.apply_dependents(&client, being_sent, None, new_updates, promoted_edits).await?)
     }
 

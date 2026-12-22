@@ -6190,6 +6190,63 @@ async fn test_given_up_after_its_upload_in_sqlite() {
     }
 }
 
+/// Added for Dirac: an edit that waited for its message is not lost when the
+/// homeserver cannot give the sent message back at that moment. It goes once
+/// the queue is started again; nothing else waits for it.
+#[async_test]
+async fn test_a_waiting_edit_outlives_a_failure_to_get_its_message() {
+    let store = MemoryStore::new().into_state_store();
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &Arc::new(MemoryMediaStore::new())).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().ok(event_id!("$first")).mount().await;
+    let failing = mock.mock_room_event().error500().mount_as_scoped().await;
+
+    client.send_queue().set_enabled(false).await;
+    let queue = room.send_queue();
+    let text = RoomMessageEventContent::text_plain;
+    queue.send(text("first").into()).await.unwrap();
+    let txn = store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id.clone();
+    store
+        .save_dependent_queued_request(
+            room_id,
+            &txn,
+            ChildTransactionId::new(),
+            MilliSecondsSinceUnixEpoch::now(),
+            DependentQueuedRequestKind::EditEvent {
+                new_content: SerializableEventContent::new(&text("second").into()).unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    queue.send(text("next").into()).await.unwrap();
+    client.send_queue().set_enabled(true).await;
+    sleep(Duration::from_millis(500)).await;
+    let bodies = async || {
+        let sent = events_sent(&mock).await;
+        sent.iter().map(|(_, content)| content["body"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(bodies().await, ["first", "next"]);
+    assert_eq!(store.load_dependent_queued_requests(room_id).await.unwrap().len(), 1);
+    assert!(queue.needs_restart());
+
+    drop(failing);
+    let original = EventFactory::new()
+        .text_msg("first")
+        .event_id(event_id!("$first"))
+        .sender(client.user_id().unwrap())
+        .room(room_id)
+        .into_event();
+    mock.mock_room_event().ok(original).mount().await;
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(bodies().await, ["first", "next", "* second"]);
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    assert!(!queue.needs_restart());
+}
+
 #[async_test]
 async fn test_clear_in_the_middle_of_an_upload() {
     let store = Arc::new(MemoryStore::new());
