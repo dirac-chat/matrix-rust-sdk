@@ -53,7 +53,7 @@ const SYNC_STREAK: u32 = 7;
 /// The longest pause of everything that a homeserver's own time can impose. A
 /// proxy's page for a homeserver that is down may ask for an hour, and only a
 /// request finds that it is back: one a minute is no load.
-const LONGEST_ASKED: Duration = Duration::from_secs(60);
+pub(super) const LONGEST_ASKED: Duration = Duration::from_secs(60);
 
 /// The same for a limit on one kind of request ([`Limits`]), and for the
 /// retries of the request refused.
@@ -125,6 +125,15 @@ fn is_upload(path: &str) -> bool {
         .is_some_and(|(_, versioned)| versioned.split('/').nth(1) == Some("upload"))
 }
 
+/// Whether it is a question about devices, a claim of their one-time keys, an
+/// upload of our own or a to-device message, which has a kind of its own by
+/// its transaction ID. Each is still to be sent after a refusal, and what
+/// comes next (a sync's answer, a message, someone who types) sends it.
+fn is_made_anew(path: &str) -> bool {
+    ["/keys/query", "/keys/claim", "/keys/upload"].iter().any(|end| path.ends_with(end))
+        || path.contains("/sendToDevice/")
+}
+
 /// The kind of request one to `path` is, as a homeserver limits them: its path
 /// without the IDs in it.
 fn kind(path: &str) -> String {
@@ -152,15 +161,20 @@ impl Limits {
         let wait = asked.unwrap_or(FIRST_PAUSE).min(LONGEST_LIMITED);
         let mut limits = self.0.lock().unwrap();
         limits.retain(|_, until| *until > now);
-        put_off(limits.entry(kind(path)).or_insert(now), now + with_jitter(wait));
+        // Whoever sends one of those again waits as long as it was asked to.
+        let wait = if is_made_anew(path) { wait } else { with_jitter(wait) };
+        put_off(limits.entry(kind(path)).or_insert(now), now + wait);
     }
 
     /// Until when a request with `method` to `path` is held: a read that
-    /// does not go first, or an upload. Never another write (a message, a
-    /// receipt, account data).
+    /// does not go first, an upload, or one for the end-to-end encryption that
+    /// whoever sends it makes anew after a failure ([`is_made_anew`]). Never
+    /// another write (a message, a receipt, account data).
     fn until(&self, method: &str, path: &str) -> Option<Instant> {
-        let optional = method.eq_ignore_ascii_case("GET") && !goes_first(path) || is_upload(path);
-        optional.then(|| self.0.lock().unwrap().get(&kind(path)).copied()).flatten()
+        let held = method.eq_ignore_ascii_case("GET") && !goes_first(path)
+            || is_upload(path)
+            || is_made_anew(path);
+        held.then(|| self.0.lock().unwrap().get(&kind(path)).copied()).flatten()
     }
 }
 
@@ -384,6 +398,13 @@ impl Gate {
                     limits.limited(path, asked);
                 } else {
                     self.refused(asked);
+                }
+            }
+            // The request itself is to wait, whoever sends it next. That a
+            // proxy does not get through once says less of all others.
+            502 | 504 | 520..=524 if !is_media(path) => {
+                if let Some(asked) = asked_wait(retry_after, body) {
+                    limits.limited(path, Some(asked.min(LONGEST_ASKED)));
                 }
             }
             ..400 => self.served(sent),
@@ -656,12 +677,42 @@ mod tests {
         assert!(gate.holds(&limits, "POST", SYNC).is_none());
         refuse(SYNC);
         assert!(gate.holds(&limits, "POST", SYNC).is_none(), "its own retries wait");
+        // What the end-to-end encryption would only send again.
+        let packet = "/_matrix/client/v3/sendToDevice/m.room.encrypted/one";
+        for (method, path) in [
+            ("POST", "/_matrix/client/v3/keys/query"),
+            ("POST", "/_matrix/client/v3/keys/claim"),
+            ("POST", "/_matrix/client/v3/keys/upload"),
+            ("PUT", packet),
+        ] {
+            assert!(gate.holds(&limits, method, path).is_none(), "{path}");
+            refuse(path);
+            assert!(gate.holds(&limits, method, path).is_some(), "{path}");
+        }
+        let another = "/_matrix/client/v3/sendToDevice/m.room.encrypted/two";
+        assert!(gate.holds(&limits, "PUT", another).is_none(), "another packet goes");
         // Another account on the same homeserver has limits of its own.
         assert!(gate.holds(&Limits::default(), "GET", another).is_none());
         // What a proxy limits is everyone's.
         let body = br#"{"errcode":"M_UNKNOWN","error":"Server is unavailable"}"#;
         gate.note(&limits, PRESENCE, Instant::now(), 429, None, body);
         assert!(gate.holds(&Limits::default(), "GET", MESSAGES).is_some());
+    }
+
+    #[test]
+    fn a_proxy_that_does_not_get_through_holds_what_it_refused_for_a_minute_at_most() {
+        let gate = Gate::default();
+        let limits = Limits::default();
+        let claim = "/_matrix/client/v3/keys/claim";
+        gate.note(&limits, claim, Instant::now(), 502, None, b"");
+        assert!(gate.holds(&limits, "POST", claim).is_none(), "it named no time");
+        gate.note(&limits, claim, Instant::now(), 502, Some(b"3600"), b"");
+        let until = gate.holds(&limits, "POST", claim).expect("held");
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(left > seconds(59) && left <= LONGEST_ASKED);
+        for class in CLASSES {
+            assert!(gate.closed_until(class).is_none(), "{class:?}");
+        }
     }
 
     #[test]
