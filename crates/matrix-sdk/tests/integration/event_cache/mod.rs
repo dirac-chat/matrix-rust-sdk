@@ -3362,8 +3362,15 @@ async fn test_backpagination_with_its_response_finishes_without_a_caller() {
     reading.await.unwrap();
 
     // The response comes, and the pagination's only caller goes away while
-    // it waits to add the page.
-    sleep(Duration::from_millis(800)).await;
+    // it waits to add the page: from then on no other reader gets in.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while room_event_cache.rfind_map_event_in_memory_by(|_| None::<()>).now_or_never().is_some()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the page never came");
     caller.abort();
     release.send(()).unwrap();
     reader.await.unwrap();
@@ -3398,8 +3405,16 @@ async fn test_backpagination_with_its_response_finishes_without_a_caller() {
     let (events, _) = room_event_cache.subscribe().await.unwrap();
     assert_eq!(events.len(), 2);
     // The gap is gone: the page had no token before it, so the pagination
-    // reached the room's start.
-    assert_eq!(pagination.status().get(), PaginationStatus::Idle { hit_timeline_start: true });
+    // reached the room's start. It ends after the subscribers were told.
+    let mut status = pagination.status();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while status.get() == PaginationStatus::Paginating {
+            status.next().await;
+        }
+    })
+    .await
+    .expect("the pagination never ended");
+    assert_eq!(status.get(), PaginationStatus::Idle { hit_timeline_start: true });
 }
 
 #[async_test]
