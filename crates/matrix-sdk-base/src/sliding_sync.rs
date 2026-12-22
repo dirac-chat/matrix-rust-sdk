@@ -1184,6 +1184,161 @@ mod tests {
         assert!(gap_after(0, vec![(bob, leave)]).await, "Bob had left already");
     }
 
+    /// A member event as a homeserver sends it, `before` being the membership
+    /// the user had.
+    fn member_event<K>(
+        event_id: &str,
+        user: &str,
+        membership: &str,
+        before: Option<&str>,
+    ) -> Raw<K> {
+        let user = format!("@{user}:e.uk");
+        let unsigned = match before {
+            Some(before) => json!({ "prev_content": { "membership": before } }),
+            None => json!({}),
+        };
+        Raw::new(&json!({
+            "type": "m.room.member", "state_key": user, "sender": user,
+            "event_id": event_id, "origin_server_ts": 1,
+            "content": { "membership": membership }, "unsigned": unsigned,
+        }))
+        .unwrap()
+        .cast_unchecked()
+    }
+
+    /// An answer that counts `count` members, with new member events: they come
+    /// in the timeline and as state.
+    fn counted(count: u32, news: &[(&str, &str, &str, Option<&str>)]) -> http::response::Room {
+        let mut room = http::response::Room::new();
+        room.joined_count = Some(count.into());
+        for (event_id, user, membership, before) in news {
+            room.timeline.push(member_event(event_id, user, membership, *before));
+            room.required_state.push(member_event(event_id, user, membership, *before));
+        }
+        room
+    }
+
+    /// Whether a member list has to be asked for again after `room`, also by a
+    /// check that has one asked for just before.
+    async fn is_gap(client: &BaseClient, room: http::response::Room) -> bool {
+        let room_id = room_id!("!r:e.uk");
+        let before = client.get_room(room_id).map(|room| room.members_gap_at());
+        client
+            .process_sliding_sync(
+                &response_with_room(room_id, room),
+                &RequestedRequiredStates::default(),
+                &client.state_store_lock().lock().await,
+            )
+            .await
+            .expect("Failed to process sync");
+        let room = client.get_room(room_id).unwrap();
+        before.is_some_and(|before| room.members_gap_at() != before)
+    }
+
+    /// Changed for Dirac: neither an invite nor a join hides that someone left
+    /// whose leave did not come.
+    #[async_test]
+    async fn test_a_missing_leave_is_a_gap_whatever_came_with_it() {
+        let (join, invite, leave) = ("join", "invite", "leave");
+        let client = logged_in_base_client(None).await;
+        let first = [("$1", "alice", join, None), ("$2", "bob", join, None)];
+        is_gap(&client, counted(9, &first)).await;
+        let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+
+        assert!(is_gap(&client, counted(8, &[("$3", "carol", invite, None)])).await, "invite");
+        assert!(is_gap(&client, counted(7, &[("$4", "dan", "knock", None)])).await, "knock");
+
+        // One joined and another left: the count is the same.
+        room.mark_members_synced();
+        assert!(is_gap(&client, counted(7, &[("$5", "erin", join, None)])).await, "join");
+        assert!(!room.are_members_synced(), "the stored members are not whole");
+        assert!(
+            is_gap(&client, counted(7, &[("$6", "carol", join, Some(invite))])).await,
+            "an invite taken"
+        );
+        // Also with a leave that came, and with one of someone never joined.
+        let news = [("$7", "frank", join, Some(leave)), ("$8", "bob", leave, Some(join))];
+        assert!(is_gap(&client, counted(6, &news)).await, "a join and a leave");
+        let news = [("$9", "grace", leave, Some(invite))];
+        assert!(is_gap(&client, counted(5, &news)).await, "an invite refused");
+        // More members than were told: no one has a key who should not.
+        assert!(!is_gap(&client, counted(6, &[])).await);
+        assert!(!room.are_members_synced(), "but someone is not stored yet");
+        assert!(is_gap(&client, counted(5, &[])).await, "and one of them left");
+    }
+
+    /// Changed for Dirac: nothing that happens in a busy room is taken for a
+    /// missing leave, with members that are stored or not.
+    #[async_test]
+    async fn test_the_member_traffic_of_a_busy_room_is_no_gap() {
+        let (join, invite, leave, ban) = ("join", "invite", "leave", "ban");
+        let client = logged_in_base_client(None).await;
+        let first = [("$1", "alice", join, None), ("$2", "bob", join, None)];
+        is_gap(&client, counted(500, &first)).await;
+        let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+        room.mark_members_synced();
+
+        // Senders whose member events come with their messages: one who is
+        // there for long, one who left long ago.
+        let mut senders = counted(500, &[]);
+        senders.required_state.push(member_event("$old1", "carol", join, None));
+        senders.required_state.push(member_event("$old2", "dan", leave, Some(join)));
+        assert!(!is_gap(&client, senders).await, "senders");
+        assert!(room.are_members_synced(), "nothing to load for any of them");
+
+        for (count, news, what) in [
+            (500, vec![("$3", "alice", join, Some(join))], "a new name"),
+            (500, vec![("$4", "erin", join, Some(join))], "a new name of someone not stored"),
+            (500, vec![("$5", "frank", invite, None)], "an invite"),
+            (500, vec![("$6", "frank", leave, Some(invite))], "an invite refused"),
+        ] {
+            assert!(!is_gap(&client, counted(count, &news)).await, "{what}");
+            assert!(room.are_members_synced(), "nothing to load for {what}");
+        }
+        for (count, news, what) in [
+            (501, vec![("$7", "grace", join, None)], "a join"),
+            (502, vec![("$8", "frank", join, Some(leave))], "a return"),
+            (501, vec![("$9", "bob", leave, Some(join))], "a leave"),
+            (500, vec![("$10", "heidi", ban, Some(join))], "a ban of someone not stored"),
+            (500, vec![("$11", "heidi", leave, Some(ban))], "a ban taken back"),
+            (
+                500,
+                vec![("$12", "ivan", join, None), ("$13", "alice", leave, Some(join))],
+                "a join and a leave",
+            ),
+            (
+                500,
+                vec![("$14", "judy", join, None), ("$15", "judy", leave, Some(join))],
+                "someone passing through",
+            ),
+            (
+                500,
+                vec![("$16", "grace", leave, Some(join)), ("$17", "grace", join, Some(leave))],
+                "a leave and a return",
+            ),
+            // The count is ahead of the events by one join.
+            (501, vec![], "a join counted early"),
+            (501, vec![("$18", "kim", join, None)], "the join that was counted"),
+            (502, vec![("$19", "leo", join, None)], "the next one"),
+        ] {
+            assert!(!is_gap(&client, counted(count, &news)).await, "{what}");
+        }
+
+        // A subscription brings events again that the list brought before.
+        let mut again =
+            counted(503, &[("$19", "leo", join, None), ("$20", "mia", join, None)]);
+        again.limited = true;
+        assert!(!is_gap(&client, again).await, "a join brought again");
+
+        // A member list that landed first has what the sync brings then.
+        room.mark_members_synced();
+        let mut landed = http::response::Room::new();
+        landed.required_state.push(member_event("$21", "mia", leave, Some(join)));
+        assert!(!is_gap(&client, landed).await);
+        let news = [("$21", "mia", leave, Some(join))];
+        assert!(!is_gap(&client, counted(502, &news)).await, "a leave known from the list");
+    }
+
     /// Changed for Dirac: a limited timeline says the member list fell behind
     /// only if it skipped something: not if it has the last event synced
     /// before, as the answer to a subscription that asks for more events of a

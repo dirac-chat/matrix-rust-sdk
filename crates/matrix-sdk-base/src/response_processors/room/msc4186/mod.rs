@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use as_variant::as_variant;
 use matrix_sdk_common::timer;
 use ruma::{
-    JsOption, OwnedEventId, OwnedRoomId, RoomId, UserId,
+    JsOption, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::sync::sync_events::{
         msc4186 as http,
         v3::{InviteState, InvitedRoom, KnockState, KnockedRoom},
@@ -260,12 +260,36 @@ pub async fn update_any_room(
         room.invalidate_member_list();
     }
 
-    // Changed for Dirac: more members gone than leaves came with it: a leave
-    // is missing, as after skipped events.
-    let gone = room_response
-        .joined_count
-        .map_or(0, |count| room_info.joined_members_count().saturating_sub(count.into()));
-    let leave_missing = gone > 0 && gone > members_left(&room, &mut raw_state_events).await?;
+    // Changed for Dirac: a limited timeline that has the last event synced
+    // before skipped nothing, so no membership was missed either. What comes
+    // after that event is new; before it are events synced earlier.
+    let timeline_ids: Vec<_> = room_response
+        .timeline
+        .iter()
+        .map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
+        .collect();
+    let last_synced = room.last_synced_among(&timeline_ids);
+    let skipped_events = room_response.limited && last_synced.is_none();
+    let new_from = last_synced.map_or(0, |last| last + 1);
+
+    // Changed for Dirac: fewer members than those before make with the joins
+    // and leaves that came: a leave is missing, as after skipped events. More
+    // of them only leave the list to be loaded again (see `properties`).
+    let mut leave_missing = false;
+    if let Some(count) = room_response.joined_count.map(u64::from) {
+        let before = room_info.joined_members_count();
+        if skipped_events || before == 0 {
+            // Nothing to compare the count with.
+            room.note_untold_joins(0);
+        } else {
+            let (joined, left) = joined_and_left(&room, room_response, new_from).await?;
+            // The homeserver may count someone in the answer before the one
+            // that brings the join.
+            let untold = (count + left).saturating_sub(before + joined);
+            let counted_early = room.note_untold_joins(untold);
+            leave_missing = count + left < before + joined.saturating_sub(counted_early);
+        }
+    }
 
     state_events::sync::dispatch(
         context,
@@ -297,22 +321,12 @@ pub async fn update_any_room(
         .await?;
     }
 
-    // Changed for Dirac: a limited timeline that has the last event synced
-    // before skipped nothing, so no membership was missed either. What comes
-    // after that event is new; before it are events synced earlier.
-    let timeline_ids: Vec<_> = room_response
-        .timeline
-        .iter()
-        .map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
-        .collect();
-    let last_synced = room.last_synced_among(&timeline_ids);
-    let skipped_events = room_response.limited && last_synced.is_none();
-    let new_from = last_synced.map_or(0, |last| last + 1);
     if skipped_events
         || leave_missing
         || memberships_only_in_timeline(room_response, new_from).any(is_departure)
     {
         room.note_members_gap();
+        room_info.mark_members_missing();
     }
 
     properties(context, room_id, room_response, &mut room_info, is_new_room, skipped_events);
@@ -574,32 +588,73 @@ async fn changes_recipients(
     Ok(incoming.values().any(active))
 }
 
-/// Changed for Dirac: how many users `events` bring the leave of, a removal or
-/// a ban included; not one already stored as not joined.
-async fn members_left(
+/// Changed for Dirac: how many members joined and how many left by what an
+/// answer that skipped nothing tells itself. What is new is in its timeline
+/// from the event `new_from` on. Its state alone also has members of long ago,
+/// sent along with a message of theirs, so a join only there is none; a leave
+/// there is one if the user is stored as joined.
+async fn joined_and_left(
     room: &Room,
-    events: &mut [RawStateEventWithKeys<AnySyncStateEvent>],
-) -> Result<u64> {
-    let mut left: BTreeSet<_> = events
-        .iter_mut()
-        .filter(|raw| raw.event_type == StateEventType::RoomMember)
-        .filter_map(|raw| raw.deserialize_as(|e| as_variant!(e, AnySyncStateEvent::RoomMember)))
-        .filter(|event| *event.membership() != MembershipState::Join)
-        .map(|event| event.state_key().clone())
-        .collect();
+    room_response: &http::response::Room,
+    new_from: usize,
+) -> Result<(u64, u64)> {
+    #[derive(serde::Deserialize)]
+    struct Event {
+        #[serde(rename = "type")]
+        event_type: String,
+        state_key: Option<OwnedUserId>,
+        content: Content,
+        unsigned: Option<Unsigned>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        prev_content: Option<Content>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Content {
+        membership: Option<MembershipState>,
+    }
+    fn members<'a, T: 'a>(
+        events: impl Iterator<Item = &'a Raw<T>>,
+    ) -> impl Iterator<Item = (OwnedUserId, bool, Option<bool>)> {
+        let is_joined = |content: Content| content.membership == Some(MembershipState::Join);
+        events
+            .filter_map(|raw| serde_json::from_str::<Event>(raw.json().get()).ok())
+            .filter(|event| event.event_type == "m.room.member")
+            .filter_map(move |event| {
+                let before = event.unsigned.and_then(|unsigned| unsigned.prev_content);
+                Some((event.state_key?, is_joined(event.content), before.map(is_joined)))
+            })
+    }
+
+    // Of each user, whether they were joined and whether they are.
+    let mut changes = BTreeMap::new();
+    for (user, is, was) in members(room_response.timeline.iter().skip(new_from)) {
+        changes.entry(user).or_insert((was.unwrap_or(false), is)).1 = is;
+    }
+    for (user, is, _) in members(room_response.required_state.iter()) {
+        if !is {
+            changes.entry(user).or_insert((false, false));
+        }
+    }
     let stored = room
         .store
         .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(
             room.room_id(),
-            left.iter(),
+            changes.keys(),
         )
         .await?;
+    // A member list may have told of a change before the sync does, or the
+    // user may not be stored yet: either one is enough for having been joined.
     for member in stored.iter().filter_map(|raw| raw.deserialize().ok()) {
-        if *member.membership() != MembershipState::Join {
-            left.remove(member.user_id());
+        if *member.membership() == MembershipState::Join
+            && let Some((was, _)) = changes.get_mut(member.user_id())
+        {
+            *was = true;
         }
     }
-    Ok(left.len() as u64)
+    let count = |change| changes.values().filter(|found| **found == change).count() as u64;
+    Ok((count((false, true)), count((true, false))))
 }
 
 /// Whether a state event is the account's own member event.
@@ -713,8 +768,6 @@ fn memberships_only_in_timeline(
     room_response: &http::response::Room,
     from: usize,
 ) -> impl Iterator<Item = Option<String>> + '_ {
-    use std::collections::BTreeSet as Set;
-
     #[derive(serde::Deserialize)]
     struct Event {
         #[serde(rename = "type")]
@@ -728,7 +781,7 @@ fn memberships_only_in_timeline(
         membership: Option<String>,
     }
     let parse = |json: &str| serde_json::from_str::<Event>(json).ok();
-    let in_state: Set<(String, Option<String>)> = room_response
+    let in_state: BTreeSet<(String, Option<String>)> = room_response
         .required_state
         .iter()
         .filter_map(|raw| parse(raw.json().get()))

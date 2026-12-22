@@ -151,6 +151,10 @@ pub struct Room {
     /// Changed for Dirac: the last event of the newest timeline of this
     /// session that was saved. A later timeline that has it skipped nothing.
     last_synced_event: Arc<StdMutex<Option<OwnedEventId>>>,
+
+    /// Changed for Dirac: how many more joined members the newest count had
+    /// than the joins that came with it tell.
+    untold_joins: Arc<AtomicU64>,
 }
 
 impl Room {
@@ -209,6 +213,7 @@ impl Room {
             members_complete_as_of: Default::default(),
             members_gap_at: Default::default(),
             last_synced_event: Default::default(),
+            untold_joins: Default::default(),
         }
     }
 
@@ -230,6 +235,12 @@ impl Room {
         *self.last_synced_event.lock().unwrap() = Some(event_id);
     }
 
+    /// Changed for Dirac: takes in how many joins the newest count of members
+    /// has that no event told, and gives back how many the one before had.
+    pub(crate) fn note_untold_joins(&self, joins: u64) -> u64 {
+        self.untold_joins.swap(joins, Ordering::SeqCst)
+    }
+
     /// Changed for Dirac: see `Room::members_gap_at`. Takes effect at once,
     /// whether or not the sync that shows it can be saved.
     pub(crate) fn note_members_gap(&self) {
@@ -239,7 +250,7 @@ impl Room {
 
     /// Changed for Dirac: the moment of the newest sync that skipped events of
     /// the room, brought a leave in its timeline only, or counted fewer
-    /// members than the leaves it brought tell. What was decided of
+    /// members than the joins and leaves it brought make. What was decided of
     /// who gets a room key holds only while it stays the same.
     pub fn members_gap_at(&self) -> u64 {
         self.members_gap_at.load(Ordering::SeqCst)
