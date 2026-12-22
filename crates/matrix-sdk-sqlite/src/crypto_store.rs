@@ -232,6 +232,20 @@ impl SqliteCryptoStore {
         self.static_account.read().unwrap().clone()
     }
 
+    /// Added for Dirac: a stored identity, or none for one that is not valid:
+    /// an earlier version took one with several keys in the place of one. It
+    /// counts as unknown until the next `/keys/query` answer gives it: an
+    /// error would fail every answer that names its user.
+    fn deserialize_identity(&self, value: &[u8]) -> Result<Option<UserIdentityData>> {
+        match self.deserialize_value(value) {
+            Err(Error::Decode(error)) => {
+                warn!(%error, "A stored user identity is not valid, leaving it out");
+                Ok(None)
+            }
+            identity => identity.map(Some),
+        }
+    }
+
     /// Acquire a connection for executing read operations.
     #[instrument(skip_all)]
     async fn read(&self) -> Result<SqliteAsyncConn> {
@@ -1855,8 +1869,10 @@ impl CryptoStore for SqliteCryptoStore {
             .await?;
         let mut all = BTreeMap::new();
         for (user_id, rows) in users.iter().zip(rows) {
-            if let Some(value) = rows.into_iter().next() {
-                all.insert((*user_id).to_owned(), self.deserialize_value(&value)?);
+            if let Some(value) = rows.into_iter().next()
+                && let Some(identity) = self.deserialize_identity(&value)?
+            {
+                all.insert((*user_id).to_owned(), identity);
             }
         }
         Ok(all)
@@ -1878,8 +1894,9 @@ impl CryptoStore for SqliteCryptoStore {
             .await?
             .get_user_identity(user_id)
             .await?
-            .map(|value| self.deserialize_value(&value))
-            .transpose()?)
+            .map(|value| self.deserialize_identity(&value))
+            .transpose()?
+            .flatten())
     }
 
     async fn is_message_known(
@@ -2212,6 +2229,56 @@ mod tests {
             .expect("Can't open the test store");
 
         TestDb { _dir: tmpdir, database }
+    }
+
+    /// Added for Dirac: an identity an earlier version stored with two master
+    /// keys counts as unknown, and does not fail the reading of others.
+    #[async_test]
+    async fn test_an_identity_with_two_master_keys_counts_as_unknown() {
+        use serde_json::json;
+        use vodozemac::Ed25519SecretKey;
+
+        use super::SqliteConnectionExt as _;
+        use crate::utils::{EncryptableStore as _, SqliteAsyncConnExt as _};
+
+        let dir = tempdir().unwrap();
+        let store = SqliteCryptoStore::open(dir.path(), Some("secret")).await.unwrap();
+        let (one, two) = (user_id!("@one:localhost"), user_id!("@two:localhost"));
+
+        for (user_id, master_keys) in [(one, 1), (two, 2)] {
+            let key = |usage: &str, count: usize| {
+                let keys: serde_json::Map<_, _> = (0..count)
+                    .map(|_| {
+                        let key = Ed25519SecretKey::new().public_key().to_base64();
+                        (format!("ed25519:{key}"), key.into())
+                    })
+                    .collect();
+                json!({ "user_id": user_id, "usage": [usage], "keys": keys })
+            };
+            let master_key = key("master", master_keys);
+            let identity = json!({ "Other": {
+                "version": "2",
+                "user_id": user_id,
+                "master_key": master_key,
+                "self_signing_key": key("self_signing", 1),
+                "pinned_master_key": master_key,
+                "previously_verified": false,
+            }});
+            let row = store.encode_key("identity", user_id.as_bytes());
+            let data = store.serialize_value(&identity).unwrap();
+            store
+                .write()
+                .await
+                .unwrap()
+                .with_transaction(move |txn| txn.set_identity(&row, &data))
+                .await
+                .unwrap();
+        }
+
+        assert!(store.get_user_identity(one).await.unwrap().is_some());
+        assert!(store.get_user_identity(two).await.unwrap().is_none());
+        let both = store.get_identities_of_users(&[one, two]).await.unwrap();
+        assert_eq!(both.keys().collect::<Vec<_>>(), [one]);
     }
 
     /// Changed for Dirac: a session saved under another room with the same

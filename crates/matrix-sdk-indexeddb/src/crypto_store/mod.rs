@@ -504,6 +504,25 @@ impl IndexeddbCryptoStore {
         self.static_account.read().unwrap().clone()
     }
 
+    /// Added for Dirac: a stored identity, or none for one that is not valid:
+    /// an earlier version took one with several keys in the place of one. It
+    /// counts as unknown until the next `/keys/query` answer gives it: an
+    /// error would fail every answer that names its user.
+    fn deserialize_identity(&self, value: JsValue) -> Result<Option<UserIdentityData>> {
+        match self.serializer.deserialize_value(value).map_err(Into::into) {
+            Err(
+                IndexeddbCryptoStoreError::Serialization(error)
+                | IndexeddbCryptoStoreError::CryptoStoreError(CryptoStoreError::Serialization(
+                    error,
+                )),
+            ) => {
+                warn!(%error, "A stored user identity is not valid, leaving it out");
+                Ok(None)
+            }
+            identity => identity.map(Some),
+        }
+    }
+
     /// Transform an [`InboundGroupSession`] into a `JsValue` holding a
     /// [`InboundGroupSessionIndexedDbObject`], ready for storing.
     async fn serialize_inbound_group_session(
@@ -1506,8 +1525,7 @@ impl_crypto_store! {
         let found = join_all(keys.iter().map(|key| os.get(key).into_future())).await;
         let mut all = BTreeMap::new();
         for (user_id, found) in users.iter().zip(found) {
-            let identity: Option<UserIdentityData> =
-                found?.map(|i| self.serializer.deserialize_value(i)).transpose()?;
+            let identity = found?.map(|i| self.deserialize_identity(i)).transpose()?.flatten();
             if let Some(identity) = identity {
                 all.insert((*user_id).to_owned(), identity);
             }
@@ -1521,15 +1539,17 @@ impl_crypto_store! {
     }
 
     async fn get_user_identity(&self, user_id: &UserId) -> Result<Option<UserIdentityData>> {
-        self.inner
+        Ok(self
+            .inner
             .transaction(keys::IDENTITIES)
             .with_mode(TransactionMode::Readonly)
             .build()?
             .object_store(keys::IDENTITIES)?
             .get(&self.serializer.encode_key(keys::IDENTITIES, user_id))
             .await?
-            .map(|i| self.serializer.deserialize_value(i).map_err(Into::into))
-            .transpose()
+            .map(|i| self.deserialize_identity(i))
+            .transpose()?
+            .flatten())
     }
 
     async fn is_message_known(&self, hash: &OlmMessageHash) -> Result<bool> {
