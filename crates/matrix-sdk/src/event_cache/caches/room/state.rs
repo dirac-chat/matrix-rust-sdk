@@ -74,7 +74,7 @@ use crate::event_cache::redecryptor;
 use crate::{event_cache::caches::room::LinkedChunkUpdateSender, room::WeakRoom};
 
 /// Changed for Dirac: a gap a sync left in the room.
-pub(super) struct NewGap {
+pub struct NewGap {
     /// The previous-batch token to fill it from.
     pub token: String,
     /// Whether the sync may have skipped events newer than the ones held
@@ -885,6 +885,11 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // fall between known events, see the shrink below. One check for
         // both, made before anything of this sync is written.
         let held_nothing = self.known_to_hold_nothing();
+        // Changed for Dirac: the same for a client that shares its store with
+        // others (the web app's tabs), as far as the last load tells: enough
+        // to say that no thread of the room missed anything.
+        let had_nothing = held_nothing
+            || (self.state.in_step_with_store && self.state.room_linked_chunk.holds_nothing());
 
         let DeduplicationOutcome {
             all_events: events,
@@ -983,7 +988,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             .is_some_and(|held| events.iter().any(|event| event.event_id() == Some(held)));
         if let Some(token) = &prev_batch_token
             && self.state.enabled_thread_support
-            && !held_nothing
+            && !had_nothing
             && skipped_events
         {
             // An own event may have been loaded from the send queue, ahead of

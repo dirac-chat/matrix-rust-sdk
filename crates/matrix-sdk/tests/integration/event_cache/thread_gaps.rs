@@ -662,8 +662,10 @@ async fn test_a_limited_sync_with_the_newest_event_held_skipped_nothing() {
     let client = scene.client().await;
     let event_cache = client.event_cache().unwrap();
     let root_message = scene.f.text_msg("root").event_id(root()).into_raw_sync();
-    // What the list brought.
-    scene.sync(&client, None, vec![root_message.clone(), scene.reply("$1")]).await;
+    // The list's answer, the first of the room: there is more before it, but
+    // nothing was held that could have missed any of it.
+    scene.sync(&client, Some("list"), vec![root_message.clone(), scene.reply("$1")]).await;
+    assert!(!event_cache.refresh_thread_summaries(room_id()).await.unwrap());
     let open = Open::new(&client).await;
     let gaps = open.gaps().await;
 
