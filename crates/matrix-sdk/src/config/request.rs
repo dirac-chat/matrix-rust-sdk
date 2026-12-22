@@ -56,6 +56,8 @@ pub struct RequestConfig {
     pub(crate) uncached: bool,
     /// Changed for Dirac: see [`RequestConfig::patient_with_refusals()`].
     pub(crate) refusal_patience: Option<Duration>,
+    /// Changed for Dirac: see [`RequestConfig::costly()`].
+    pub(crate) costly: bool,
     /// Changed for Dirac: see [`RequestConfig::renewed_by_caller()`].
     pub(crate) renewed_by_caller: bool,
 }
@@ -74,6 +76,7 @@ impl Debug for RequestConfig {
             no_replay,
             uncached,
             refusal_patience,
+            costly,
             renewed_by_caller,
         } = self;
 
@@ -101,6 +104,10 @@ impl Debug for RequestConfig {
             res.field("uncached", &true);
         }
 
+        if *costly {
+            res.field("costly", &true);
+        }
+
         if *renewed_by_caller {
             res.field("renewed_by_caller", &true);
         }
@@ -122,6 +129,7 @@ impl Default for RequestConfig {
             no_replay: false,
             uncached: false,
             refusal_patience: None,
+            costly: false,
             renewed_by_caller: false,
         }
     }
@@ -183,6 +191,20 @@ impl RequestConfig {
     #[must_use]
     pub fn patient_with_refusals(mut self, patience: Duration) -> Self {
         self.refusal_patience = Some(patience);
+        self
+    }
+
+    /// Changed for Dirac: the request costs the homeserver much work (a page
+    /// of history, all members of a room), which it goes on with when nobody
+    /// waits for the answer anymore. So it is sent again only when none of it
+    /// can still be under way: after a refusal for a while (429, 503), when no
+    /// connection could be made, as [`RequestConfig::retry_limit`] allows, or
+    /// when the device's network changed and its answer cannot come anymore.
+    /// Never after a timeout, a lost connection or any other error, nor when
+    /// the connections are renewed after a mere silence.
+    #[must_use]
+    pub fn costly(mut self) -> Self {
+        self.costly = true;
         self
     }
 

@@ -87,7 +87,7 @@ use crate::{
     client::SyncRenewed,
     config::RequestConfig,
     error::RetryKind,
-    http_client::{refusal, refused_for_a_while},
+    http_client::{Renewals, refusal, refused_for_a_while},
 };
 
 /// Changed for Dirac: how long a sync request the homeserver keeps refusing
@@ -198,7 +198,7 @@ impl Wait {
         }
         // Waited for here as well, where the time does not count as the
         // homeserver's, and the request is made up after it.
-        crate::wait_for_homeserver("POST", &sync_url(client)).await;
+        client.http_client().admitted("POST", &sync_url(client)).await;
     }
 }
 
@@ -1347,7 +1347,7 @@ impl SlidingSync {
     async fn left_connection(
         &self,
         renewed: &mut watch::Receiver<SyncRenewed>,
-        connections: &mut watch::Receiver<u64>,
+        connections: &mut watch::Receiver<Renewals>,
     ) -> bool {
         // What came before this is in the request, which is sent after it.
         let mut before = *renewed.borrow_and_update();

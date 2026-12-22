@@ -207,22 +207,29 @@ impl HttpClient {
                 // sent again over the one that replaces it, where it can be:
                 // not one to be sent once (`RequestConfig::no_replay`).
                 let (send_progress, guard) = (send_progress, guard);
-                let again = guard.is_none()
+                let guarded = guard.is_some();
+                let again = !guarded
                     && !config.renewed_by_caller
                     && !config.no_replay
                     && super::sent_again_when_renewed(request.method(), request.uri().path());
-                // Changed for Dirac: nothing goes to a homeserver that limits
-                // the rate until its pause is over (`gate`).
                 let gate = super::gate::gate_for(request.uri());
-                if let Some(gate) = &gate {
-                    sends.waiting.store(true, Ordering::SeqCst);
-                    gate.pass(request.method().as_str(), request.uri().path()).await;
-                    sends.waiting.store(false, Ordering::SeqCst);
-                }
+                let mut renewals = self.connections.renewals.subscribe();
                 let mut sent;
                 let response = loop {
+                    // Changed for Dirac: nothing goes to a homeserver that
+                    // limits the rate until its pause is over (`gate`).
+                    if let Some(gate) = &gate {
+                        sends.waiting.store(true, Ordering::SeqCst);
+                        let (method, path) = (request.method().as_str(), request.uri().path());
+                        let waited = gate.pass(&self.limits, method, path).await;
+                        sends.waiting.store(false, Ordering::SeqCst);
+                        // What the guard admitted was decided before the wait.
+                        if waited && guarded {
+                            return Err(HttpError::DispatchRefused);
+                        }
+                    }
                     sent = ruma::time::Instant::now();
-                    let mut renewals = self.connections.renewals.subscribe();
+                    let super::Renewals { all, moved } = *renewals.borrow_and_update();
                     let client = self.client_for(&request);
                     let sending = send_request_inner(
                         &client,
@@ -236,17 +243,18 @@ impl HttpClient {
                         response = sending => {
                             break response.inspect_err(|error| self.note_not_sent(error))?;
                         }
-                        Ok(()) = renewals.changed(), if again => {
+                        Ok(_) = renewals.wait_for(|now| {
+                            // The homeserver may still be at work on a costly
+                            // one, whose answer comes over the connection it
+                            // has unless that is gone.
+                            now.moved != moved || !config.costly && now.all != all
+                        }), if again => {
                             debug!("The connections were renewed, sending the request again");
                         }
                     }
                 };
-                self.note_heard();
-                let checked = check_error(response);
-                if let Some(gate) = &gate {
-                    gate.note(request.uri().path(), sent, &checked);
-                }
-                checked
+                self.note_answered(gate.as_deref(), request.uri().path(), sent, &response);
+                check_error(response)
             }
         };
 
@@ -271,25 +279,21 @@ impl HttpClient {
                 if self.requests_end() && !sends.is_refresh {
                     return None;
                 }
+                // Changed for Dirac: see `RequestConfig::costly`.
+                if config.costly && !super::refused_for_a_while(err) && !err.is_not_connected() {
+                    return None;
+                }
                 let wait =
                     adjust_backoff(err, backon_suggested_timeout, has_retry_limit, patience)?;
                 // Changed for Dirac: a patient request also waits for the
                 // homeserver's gate before it is sent again; that wait counts
                 // against its patience.
-                if let Some(patience) = &patience
-                    && super::refused_for_a_while(err)
-                    && let Some(gated) = super::gate::gate_for(request.uri()).and_then(|gate| {
-                        gate.longest_wait(request.method().as_str(), request.uri().path())
-                    })
-                {
-                    return super::within_patience(
-                        patience.patience,
-                        patience.first_sent,
-                        Some(wait.max(gated)),
-                        None,
-                    );
+                match &patience {
+                    Some(patience) if super::refused_for_a_while(err) => {
+                        self.patient_wait(&request, patience.patience, patience.first_sent, wait)
+                    }
+                    _ => Some(wait),
                 }
-                Some(wait)
             })
             .notify(|error, duration| {
                 sends.waiting.store(true, Ordering::SeqCst);

@@ -349,7 +349,7 @@ impl SyncTaskSupervisor {
                     }
                     Err(error) => {
                         if error.is_unanswered() {
-                            client.http_client().renew_connections();
+                            client.http_client().renew_connections(false);
                         }
                         sleep(wait).await;
                         wait = (wait * 2).min(OFFLINE_MODE_SLEEP_MAX);

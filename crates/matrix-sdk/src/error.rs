@@ -271,6 +271,13 @@ impl HttpError {
         }
     }
 
+    /// Changed for Dirac: whether no connection could be made: nothing of the
+    /// request reached the homeserver.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn is_not_connected(&self) -> bool {
+        matches!(self, HttpError::Reqwest(error) if error.is_connect())
+    }
+
     /// If this is a server error, returns whether it matches the expected
     /// format for an endpoint that is not implemented.
     pub fn is_endpoint_not_implemented(&self) -> bool {

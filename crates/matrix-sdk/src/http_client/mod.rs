@@ -135,6 +135,12 @@ pub struct HttpClient {
     /// Changed for Dirac: until when requests under way may still be
     /// answered, once they are to end ([`Self::end_requests`]).
     ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
+    /// Changed for Dirac: the homeserver's limits on this account (`gate`).
+    limits: Arc<gate::Limits>,
+    /// Changed for Dirac: whether it is being asked if anything answers
+    /// (`wasm::answers_unreadably`).
+    #[cfg(target_family = "wasm")]
+    probing: Arc<AtomicBool>,
 }
 
 /// Changed for Dirac: makes the clients anew, with no connection open yet: the
@@ -173,10 +179,20 @@ struct Connections {
     /// Counts the times the clients were made anew: requests under way that
     /// can be sent again are ([`sent_again_when_renewed`]). Never in a
     /// browser.
-    renewals: tokio::sync::watch::Sender<u64>,
+    renewals: tokio::sync::watch::Sender<Renewals>,
     /// When the clients were last made anew, by the clock on the wall.
     #[cfg(not(target_family = "wasm"))]
     renewed: std::sync::Mutex<Option<std::time::SystemTime>>,
+}
+
+/// Changed for Dirac: how often the connections were renewed.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
+pub(crate) struct Renewals {
+    all: u64,
+    /// Because the device slept or its network changed: the connections there
+    /// were are gone, and with them the answers that were to come.
+    moved: u64,
 }
 
 /// Changed for Dirac: what [`HttpClient::end_requests`] goes by for a request.
@@ -264,6 +280,9 @@ impl HttpClient {
             refusals: SharedObservable::new(None),
             unreachable: SharedObservable::new(None),
             ending: Default::default(),
+            limits: Default::default(),
+            #[cfg(target_family = "wasm")]
+            probing: Default::default(),
         }
     }
 
@@ -409,14 +428,15 @@ impl HttpClient {
         if now.duration_since(*heard).is_ok_and(|since| since < silence) {
             return false;
         }
-        self.renew(&mut heard)
+        self.renew(&mut heard, false)
     }
 
     /// Changed for Dirac: [`Self::renew_if_silent`] whatever was heard: a
-    /// request got no answer, or the device slept or changed networks. Once
-    /// for all that notice it within [`RENEWAL_INTERVAL`]. Does nothing in a
-    /// browser, whose connections are not the page's.
-    pub fn renew_connections(&self) {
+    /// request got no answer, or, when `moved`, the device slept or changed
+    /// networks. Once for all that notice it within [`RENEWAL_INTERVAL`]. Does
+    /// nothing in a browser, whose connections are not the page's.
+    #[cfg_attr(target_family = "wasm", allow(unused_variables))]
+    pub fn renew_connections(&self, moved: bool) {
         #[cfg(not(target_family = "wasm"))]
         {
             let mut heard = self.connections.heard.lock().unwrap();
@@ -425,13 +445,13 @@ impl HttpClient {
                 at.elapsed().is_ok_and(|since| since < RENEWAL_INTERVAL)
             });
             if !recent {
-                self.renew(&mut heard);
+                self.renew(&mut heard, moved);
             }
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn renew(&self, heard: &mut std::time::SystemTime) -> bool {
+    fn renew(&self, heard: &mut std::time::SystemTime, moved: bool) -> bool {
         let Some(MakeClients(make)) = &self.connections.make else { return false };
         let Some(clients) = make() else { return false };
         debug!("Leaving the connections to the homeserver for new ones");
@@ -439,21 +459,62 @@ impl HttpClient {
         let now = std::time::SystemTime::now();
         *heard = now;
         *self.connections.renewed.lock().unwrap() = Some(now);
-        self.connections.renewals.send_modify(|renewals| *renewals += 1);
+        self.connections.renewals.send_modify(|renewals| {
+            renewals.all += 1;
+            renewals.moved += u64::from(moved);
+        });
         true
     }
 
     /// Changed for Dirac: changes each time the connections are renewed.
-    pub(crate) fn renewals(&self) -> tokio::sync::watch::Receiver<u64> {
+    pub(crate) fn renewals(&self) -> tokio::sync::watch::Receiver<Renewals> {
         self.connections.renewals.subscribe()
     }
 
     /// Changed for Dirac: a request was answered.
     fn note_heard(&self) {
         self.unreachable.set_if_not_eq(None);
+        #[cfg(target_family = "wasm")]
+        self.probing.store(false, Ordering::SeqCst);
         #[cfg(not(target_family = "wasm"))]
         {
             *self.connections.heard.lock().unwrap() = std::time::SystemTime::now();
+        }
+    }
+
+    /// Changed for Dirac: the `wait` before a request sent with `patience`,
+    /// first at `first_sent`, is sent again, unless the time it may then still
+    /// wait at the homeserver's gate would end its patience. It waits there on
+    /// its own, for the gate may open sooner.
+    fn patient_wait(
+        &self,
+        request: &http::Request<Bytes>,
+        patience: Duration,
+        first_sent: ruma::time::Instant,
+        wait: Duration,
+    ) -> Option<Duration> {
+        let gated = gate::gate_for(request.uri())
+            .and_then(|gate| {
+                gate.longest_wait(&self.limits, request.method().as_str(), request.uri().path())
+            })
+            .unwrap_or_default();
+        within_patience(patience, first_sent, Some(wait.max(gated)), None).map(|_| wait)
+    }
+
+    /// Changed for Dirac: a request to `path` sent at `sent` was answered.
+    fn note_answered(
+        &self,
+        gate: Option<&gate::Gate>,
+        path: &str,
+        sent: ruma::time::Instant,
+        response: &http::Response<Bytes>,
+    ) {
+        self.note_heard();
+        if let Some(gate) = gate {
+            let retry_after =
+                response.headers().get(http::header::RETRY_AFTER).map(|value| value.as_bytes());
+            let status = response.status().as_u16();
+            gate.note(&self.limits, path, sent, status, retry_after, response.body());
         }
     }
 
@@ -1050,17 +1111,17 @@ mod tests {
         // Whatever was heard a moment ago.
         let mut renewals = client.renewals();
         client.note_heard();
-        client.renew_connections();
+        client.renew_connections(false);
         assert!(is(&client.raw(), "second"));
         assert!(renewals.has_changed().unwrap());
         renewals.mark_unchanged();
-        client.clone().renew_connections();
+        client.clone().renew_connections(false);
         assert_eq!(made.load(Ordering::SeqCst), 1);
         assert!(!renewals.has_changed().unwrap());
 
         let ago = std::time::SystemTime::now() - super::RENEWAL_INTERVAL;
         *client.connections.renewed.lock().unwrap() = Some(ago);
-        client.renew_connections();
+        client.renew_connections(false);
         assert_eq!(made.load(Ordering::SeqCst), 2);
     }
 
@@ -1172,6 +1233,209 @@ mod tests {
         // Answered on the connection it went out on, and sent only there.
         tokio::time::timeout(Duration::from_secs(5), asking).await.unwrap().unwrap().unwrap();
         assert!(arrivals.try_recv().is_err(), "sent again over the new connections");
+    }
+
+    /// A server that answers `/refused` with 503 and `retry_after`, and
+    /// anything else at once but for the first request, which it answers
+    /// after `slow`. Tells of each request it gets, by its path.
+    async fn slow_at_first(
+        slow: Duration,
+        retry_after: &'static str,
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        crate::forget_homeserver(&base);
+        let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+        spawn(async move {
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let slow = if std::mem::take(&mut first) { slow } else { Duration::ZERO };
+                let arrived = arrived.clone();
+                spawn(async move {
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).await.unwrap_or_default();
+                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                    let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                    let refused = path == "/refused";
+                    let _ = arrived.send(path);
+                    tokio::time::sleep(slow).await;
+                    let answer = if refused {
+                        format!(
+                            "HTTP/1.1 503 Busy\r\nRetry-After: {retry_after}\r\n\
+                             Connection: close\r\nContent-Length: 0\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
+                            .to_owned()
+                    };
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                });
+            }
+        });
+        (base, arrivals)
+    }
+
+    fn renewable() -> super::HttpClient {
+        super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(Some(
+            super::MakeClients(Arc::new(|| {
+                Some(super::Clients { inner: named("second"), bodies: None })
+            })),
+        ))
+    }
+
+    fn get(url: String) -> http::Request<bytes::Bytes> {
+        http::Request::get(url).body(bytes::Bytes::new()).unwrap()
+    }
+
+    #[async_test]
+    async fn test_a_costly_request_is_sent_again_only_once_the_network_changed() {
+        let config = RequestConfig::default().disable_retry().costly();
+        for moved in [false, true] {
+            let slow = Duration::from_millis(1_500);
+            let (base, mut arrivals) = slow_at_first(slow, "1").await;
+            let client = renewable();
+            let started = std::time::Instant::now();
+            let asking = spawn({
+                let client = client.clone();
+                async move { client.send_raw(get(format!("{base}/messages")), Some(config)).await }
+            });
+            arrivals.recv().await.unwrap();
+            client.renew_connections(moved);
+            asking.await.unwrap().unwrap();
+            assert_eq!(arrivals.try_recv().is_ok(), moved, "sent again: {moved}");
+            assert_eq!(started.elapsed() < slow, moved);
+        }
+    }
+
+    #[async_test]
+    async fn test_a_costly_request_whose_connection_was_lost_is_not_sent_again() {
+        use tokio::io::AsyncReadExt;
+
+        // Takes each request, and closes the connection without an answer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(AtomicU8::new(0));
+        let counted = asked.clone();
+        spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let client = super::HttpClient::new(named("costly"), RequestConfig::default());
+        let config = RequestConfig::default().retry_limit(3);
+        for (config, sends) in [(config.costly(), 1), (config, 3)] {
+            asked.store(0, Ordering::SeqCst);
+            let request = get(format!("http://{address}/messages"));
+            client.send_raw(request, Some(config)).await.unwrap_err();
+            assert_eq!(asked.load(Ordering::SeqCst), sends);
+        }
+        // A refusal is done with it.
+        let config = RequestConfig::default().retry_limit(3).costly();
+        let (client, asked, _server) = refused_whoami(config, 1, overloaded).await;
+        client.whoami().await.expect("answered on the second send");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[async_test]
+    async fn test_a_request_sent_again_over_new_connections_waits_for_the_rate_limit() {
+        let (base, mut arrivals) = slow_at_first(Duration::from_secs(60), "2").await;
+        let client = renewable();
+        let once = Some(RequestConfig::default().disable_retry());
+        let asking = spawn({
+            let (client, request) = (client.clone(), get(format!("{base}/context")));
+            async move { client.send_raw(request, once).await }
+        });
+        assert_eq!(arrivals.recv().await.unwrap(), "/context");
+        client.send_raw(get(format!("{base}/refused")), once).await.unwrap_err();
+        assert_eq!(arrivals.recv().await.unwrap(), "/refused");
+        let refused = std::time::Instant::now();
+
+        client.renew_connections(false);
+        assert_eq!(arrivals.recv().await.unwrap(), "/context");
+        assert!(refused.elapsed() >= Duration::from_millis(1_900), "{:?}", refused.elapsed());
+        asking.await.unwrap().unwrap();
+    }
+
+    #[async_test]
+    async fn test_the_header_of_a_503_says_how_long_the_homeserver_is_left_alone() {
+        let (base, _arrivals) = slow_at_first(Duration::ZERO, "40").await;
+        let once = Some(RequestConfig::default().disable_retry());
+        renewable().send_raw(get(format!("{base}/refused")), once).await.unwrap_err();
+        let until = crate::homeserver_refused_until(&base.parse().unwrap()).unwrap();
+        let left = until.saturating_duration_since(ruma::time::Instant::now());
+        assert!(left > Duration::from_secs(39), "{left:?}");
+    }
+
+    #[async_test]
+    async fn test_what_a_guard_admitted_before_a_rate_limit_is_decided_again() {
+        let (base, mut arrivals) = slow_at_first(Duration::ZERO, "1").await;
+        let client = renewable();
+        let once = RequestConfig::default().no_replay();
+        client.send_raw(get(format!("{base}/refused")), Some(once)).await.unwrap_err();
+        assert_eq!(arrivals.recv().await.unwrap(), "/refused");
+        let send = async || {
+            let request = http::Request::put(format!("{base}/send/m.room.message/t"))
+                .body(bytes::Bytes::from_static(b"{}"))
+                .unwrap();
+            let guard: super::DispatchGuard = Arc::new(|| Some(super::DispatchTicket::new(|| ())));
+            client
+                .send_http_request_raw(
+                    request,
+                    once,
+                    Default::default(),
+                    Some(guard),
+                    super::check_endpoint_error::<ruma::api::error::Error>,
+                )
+                .await
+        };
+        // Another device may have turned encryption on during the wait.
+        let held = send().await;
+        assert!(matches!(held, Err(crate::HttpError::DispatchRefused)), "{held:?}");
+        assert!(arrivals.try_recv().is_err(), "nothing was sent");
+        // Decided anew, with the gate open, it goes.
+        send().await.unwrap();
+        assert_eq!(arrivals.recv().await.unwrap(), "/send/m.room.message/t");
+    }
+
+    #[async_test]
+    async fn test_the_wait_for_the_rate_limit_is_no_silence() {
+        let slow = || {
+            ResponseTemplate::new(200)
+                .set_body_json(&*test_json::WHOAMI)
+                .set_delay(Duration::from_millis(700))
+        };
+        let (client, asked, _server) =
+            refused_whoami(RequestConfig::default().disable_retry(), u8::MAX, slow).await;
+        // Longer than an answer is waited for before the request goes again.
+        let now = ruma::time::Instant::now();
+        client.http_client().answered(&client.homeserver(), now, 503, Some(b"2"), b"");
+        client
+            .send_until_answered(ruma::api::client::account::whoami::v3::Request::new(), None)
+            .await
+            .unwrap();
+        assert!(now.elapsed() >= Duration::from_secs(2));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_goes_as_soon_as_the_rate_limit_is_over() {
+        let (client, asked, _server) = refused_whoami(patient(), 1, overloaded).await;
+        let asking = spawn({
+            let client = client.clone();
+            async move { client.whoami().await }
+        });
+        requests_reach(&asked, 1).await;
+        let refused = std::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Another request is served: the pause of two seconds is over.
+        let homeserver = client.homeserver();
+        let served = ruma::time::Instant::now();
+        client.http_client().answered(&homeserver, served, 200, None, b"{}");
+        asking.await.unwrap().expect("answered on the second send");
+        assert!(refused.elapsed() < Duration::from_millis(1_900), "{:?}", refused.elapsed());
     }
 
     #[async_test]

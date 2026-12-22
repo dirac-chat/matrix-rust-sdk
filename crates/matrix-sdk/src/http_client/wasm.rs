@@ -45,7 +45,7 @@ impl HttpClient {
     ) -> Result<http::Response<Bytes>, HttpError> {
         sends.waiting.store(false, Ordering::SeqCst);
         let Some(patience) = config.refusal_patience else {
-            return self.send_once(request, config, send_progress, guard, check_error).await;
+            return self.send_once(request, config, send_progress, guard, sends, check_error).await;
         };
         let first_sent = ruma::time::Instant::now();
         let mut backoff = Duration::from_millis(500);
@@ -56,6 +56,7 @@ impl HttpClient {
                     config,
                     send_progress.clone(),
                     guard.clone(),
+                    sends,
                     check_error,
                 )
                 .await
@@ -70,6 +71,7 @@ impl HttpClient {
                 RetryKind::Transient { retry_after } if super::refused_for_a_while(&error) => {
                     self.note_patient_send(true);
                     super::within_patience(patience, first_sent, retry_after, Some(backoff))
+                        .and_then(|wait| self.patient_wait(&request, patience, first_sent, wait))
                 }
                 _ => None,
             };
@@ -90,6 +92,7 @@ impl HttpClient {
         config: RequestConfig,
         send_progress: SharedObservable<TransmissionProgress>,
         guard: Option<super::DispatchGuard>,
+        sends: &super::Sends,
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
     ) -> Result<http::Response<Bytes>, HttpError> {
         tracing::debug!("Sending request");
@@ -100,7 +103,13 @@ impl HttpClient {
         let uri = request.uri().clone();
         let path = uri.path().to_owned();
         if let Some(gate) = &gate {
-            gate.pass(request.method().as_str(), &path).await;
+            sends.waiting.store(true, Ordering::SeqCst);
+            let waited = gate.pass(&self.limits, request.method().as_str(), &path).await;
+            sends.waiting.store(false, Ordering::SeqCst);
+            // What the guard admitted was decided before the wait.
+            if waited && guard.is_some() {
+                return Err(HttpError::DispatchRefused);
+            }
         }
 
         let before = ruma::time::Instant::now();
@@ -158,17 +167,15 @@ impl HttpClient {
             Err(error) => {
                 // What the syncs wait for: whether anything answers at all.
                 if error.is_lost_connection()
-                    && (config.refusal_patience.is_some() || path.ends_with("/client/versions"))
-                    && answers_unreadably(&uri).await
+                    && (path.ends_with("/sync") || path.ends_with("/client/versions"))
                 {
-                    self.note_heard();
+                    self.probe(&uri);
                 } else {
                     self.note_not_sent(&error);
                 }
                 return Err(error);
             }
         };
-        self.note_heard();
 
         let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
         let status_code = response.status();
@@ -179,11 +186,33 @@ impl HttpClient {
             .record("response_size", response_size.display().si_short().to_string())
             .record("request_duration", tracing::field::debug(request_duration));
 
-        let checked = check_error(response);
-        if let Some(gate) = &gate {
-            gate.note(&path, before, &checked);
+        self.note_answered(gate.as_deref(), &path, before, &response);
+        check_error(response)
+    }
+
+    /// Changed for Dirac: asks beside the request to `uri` that lost its
+    /// connection whether anything answers there ([`answers_unreadably`]), and
+    /// notes it. Once at a time for all that ask.
+    fn probe(&self, uri: &http::Uri) {
+        if self.probing.swap(true, Ordering::SeqCst) {
+            return;
         }
-        checked
+        let (client, uri) = (self.clone(), uri.clone());
+        let lost = ruma::time::Instant::now();
+        matrix_sdk_common::executor::spawn(async move {
+            let path = "/_matrix/client/versions";
+            if let Some(gate) = super::gate::gate_for(&uri) {
+                gate.pass(&client.limits, "GET", path).await;
+            }
+            if answers_unreadably(&uri).await {
+                client.note_heard();
+            } else if client.probing.swap(false, Ordering::SeqCst)
+                && client.unreachable.get().is_none()
+            {
+                // Nothing was heard meanwhile.
+                client.unreachable.set(Some(lost));
+            }
+        });
     }
 }
 
@@ -206,7 +235,9 @@ async fn answers_unreadably(uri: &http::Uri) -> bool {
         init.set_mode(web_sys::RequestMode::NoCors);
         init.set_cache(web_sys::RequestCache::NoStore);
         init.set_signal(Some(&abort.signal()));
-        let url = format!("{scheme}://{authority}/_matrix/client/versions");
+        // The homeserver may live under a path of its own.
+        let base = uri.path().split("/_matrix/").next().unwrap_or_default();
+        let url = format!("{scheme}://{authority}{base}/_matrix/client/versions");
         let request = web_sys::Request::new_with_str_and_init(&url, &init).ok()?;
         let global = js_sys::global();
         let fetch: js_sys::Function =

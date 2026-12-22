@@ -185,7 +185,8 @@ const RETENTION_CONFIGURATION_TTL: Duration = Duration::from_hours(6);
 /// homeserver that is slow, rather than a connection that lost the request,
 /// is not sent copies of it (3, 5 and 10 seconds before: on a homeserver
 /// that took 3 to 40 seconds to answer, each receipt went out four times).
-const SILENT_REQUEST_WAITS: [Duration; 1] = [Duration::from_secs(20)];
+const SILENT_REQUEST_WAITS: [Duration; 1] =
+    [Duration::from_secs(if cfg!(test) { 1 } else { 20 })];
 
 #[cfg(not(target_family = "wasm"))]
 type NotificationHandlerFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -2984,6 +2985,11 @@ impl Client {
         Request::IncomingResponse: SendOutsideWasm + SyncOutsideWasm,
         HttpError: From<FromHttpResponseError<Request::EndpointError>>,
     {
+        // The time a request is held for a rate limit is no silence: a second
+        // one would only wait beside it.
+        let mut receipt = self.homeserver();
+        receipt.set_path("/receipt");
+        self.inner.http_client.admitted("POST", &receipt).await;
         let send = || self.send(request.clone()).with_request_config(config).into_future();
         let mut sent = FuturesUnordered::from_iter([send()]);
         let mut silences = SILENT_REQUEST_WAITS.into_iter();
@@ -4832,7 +4838,7 @@ impl Client {
     /// or changed networks, or a request got no answer. An answer under way
     /// is not lost: the homeserver gives it again.
     pub fn renew_sync(&self) {
-        self.inner.http_client.renew_connections();
+        self.inner.http_client.renew_connections(true);
         self.inner.sync_renewed.send_modify(|renewed| renewed.asked += 1);
     }
 
@@ -4840,7 +4846,7 @@ impl Client {
     /// answer: another one under way that already asks for an answer at once
     /// is left alone.
     pub(crate) fn renew_sync_after_silence(&self) {
-        self.inner.http_client.renew_connections();
+        self.inner.http_client.renew_connections(false);
         self.inner.sync_renewed.send_modify(|renewed| renewed.silent += 1);
     }
 
@@ -4851,23 +4857,26 @@ impl Client {
     /// meanwhile: a connection that dies is found by its pings, which are no
     /// requests, and an answer that got lost by the time it was due.
     ///
-    /// Nothing changes in a browser, whose page asks for that itself
-    /// ([`Self::renew_sync`]).
+    /// A loop that waits before it asks a homeserver that gave no answer again
+    /// asks at once. In a browser that is all that happens: its page asks for
+    /// the long polls to be left itself ([`Self::renew_sync`]).
     pub fn set_sync_attended(&self, attended: bool) {
         let before = self.inner.sync_attended.swap(attended, std::sync::atomic::Ordering::SeqCst);
-        if attended && !before && cfg!(not(target_family = "wasm")) {
+        if attended && !before {
             self.inner.sync_renewed.send_modify(|renewed| renewed.attended += 1);
         }
     }
 
     /// Changed for Dirac: resolves the next time the syncs are asked to leave
-    /// their connections ([`Self::renew_sync`]), counting from the call.
+    /// their connections ([`Self::renew_sync`]), or someone comes back to the
+    /// app ([`Self::set_sync_attended`]), counting from the call.
     pub fn next_sync_renewal(&self) -> impl Future<Output = ()> + SendOutsideWasm + 'static {
         let mut renewed = self.inner.sync_renewed.subscribe();
+        let SyncRenewed { asked, attended, .. } = *renewed.borrow_and_update();
         async move {
-            let asked = renewed.borrow().asked;
             while renewed.changed().await.is_ok() {
-                if renewed.borrow_and_update().asked != asked {
+                let now = *renewed.borrow_and_update();
+                if now.asked != asked || now.attended != attended {
                     return;
                 }
             }
