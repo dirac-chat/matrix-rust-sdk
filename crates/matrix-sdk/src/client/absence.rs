@@ -1,10 +1,10 @@
 //! Added for Dirac: what a room key goes by after this client was away.
 //!
-//! A member list stays complete over a restart and while there is no
-//! connection, but whoever was removed meanwhile is still on it until the sync
-//! tells. [`Client::was_away`] says that such a time is over or has begun;
-//! until the sync told of a room since, no key of it is made or used by a list
-//! from before.
+//! A member list stays complete while there is no connection, but whoever was
+//! removed meanwhile is still on it until the sync tells. [`Client::was_away`]
+//! says that such a time is over or has begun; until the sync told of a room
+//! since, no key of it is made or used by a list from before. A start needs
+//! none of this: no list stored by an earlier run is taken as complete.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -84,10 +84,10 @@ impl Told {
 }
 
 impl Client {
-    /// Added for Dirac: to be called when this client starts, and when it has
-    /// lost touch with the homeserver or slept: until the sync has told of an
-    /// encrypted room since, a message there waits a moment for it, and then
-    /// asks for the room's member list, before a room key is made or used.
+    /// Added for Dirac: to be called when this client has lost touch with the
+    /// homeserver or slept: until the sync has told of an encrypted room
+    /// since, a message there waits a moment for it, and then asks for the
+    /// room's member list, before a room key is made or used.
     pub fn was_away(&self) {
         self.inner.absence.send_replace(Absence {
             since: Some(RoomInfo::encryption_moment()),
