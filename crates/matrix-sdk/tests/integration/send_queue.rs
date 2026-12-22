@@ -2118,6 +2118,34 @@ async fn test_abort_if_wedged_leaves_what_waits_for_a_sign_in() {
     assert_eq!(q.subscribe().await.unwrap().0.len(), 1);
 }
 
+// Added for Dirac: what is given up as too old is taken out while it is
+// queued, not if it waits for a new sign-in by then.
+#[async_test]
+async fn test_abort_if_wedged_or_queued_leaves_what_waits_for_a_sign_in() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let q = room.send_queue();
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_redact()
+        .respond_with_code_and_json(
+            401,
+            json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "Unrecognized access token" }),
+        )
+        .mount()
+        .await;
+
+    q.set_enabled(false);
+    let kept = q.redact(owned_event_id!("$1"), None).await.unwrap();
+    let old = q.redact(owned_event_id!("$2"), None).await.unwrap();
+    assert!(old.abort_if_wedged_or_queued().await.unwrap());
+    q.set_enabled(true);
+    assert!(!errors.recv().await.unwrap().is_recoverable);
+    assert!(!kept.abort_if_wedged_or_queued().await.unwrap());
+    assert_eq!(q.subscribe().await.unwrap().0.len(), 1);
+}
+
 // Added for Dirac: `abort_if_wedged` takes out a request parked after a
 // failure for good, and leaves one that is tried again since.
 #[async_test]
@@ -2400,6 +2428,86 @@ async fn test_failing_redaction_lets_messages_pass() {
     assert_eq!(next().await, (deletion, true));
     assert_eq!(next().await, (behind, true));
     assert!(!q.needs_restart());
+}
+
+/// What was set aside and is due goes after a bounded number of messages, not
+/// only once there are none; the messages keep their order.
+#[async_test]
+async fn test_what_was_set_aside_goes_between_many_messages() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    let q = room.send_queue();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+    mock.mock_room_state_encryption().plain().mount().await;
+    let failure = json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" });
+    mock.mock_room_redact().respond_with_code_and_json(500, failure).up_to_n_times(3).mount().await;
+    mock.mock_room_redact().ok(event_id!("$gone")).mock_once().mount().await;
+    mock.mock_room_send().ok(event_id!("$sent")).mount().await;
+
+    let deletion = q.redact(owned_event_id!("$1"), None).await.unwrap();
+    let deletion = deletion.transaction_id().to_owned();
+    let mut next = async |failed: bool| loop {
+        match timeout(Duration::from_secs(5), watch.recv()).await.expect("in time").unwrap() {
+            RoomSendQueueUpdate::SentEvent { transaction_id, .. } => return transaction_id,
+            RoomSendQueueUpdate::SendError { transaction_id, .. } if failed => {
+                return transaction_id;
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(next(true).await, deletion);
+    q.set_enabled(false);
+    let mut messages = Vec::new();
+    for body in 0..25 {
+        let content = RoomMessageEventContent::text_plain(body.to_string());
+        messages.push(q.send(content.into()).await.unwrap().transaction_id().to_owned());
+    }
+    q.set_enabled(true);
+    let mut sent = Vec::new();
+    for _ in 0..26 {
+        sent.push(next(false).await);
+    }
+    assert_eq!(sent.iter().position(|txn| *txn == deletion), Some(10));
+    sent.remove(10);
+    assert_eq!(sent, messages);
+}
+
+/// The wait the homeserver asked for when it refused a request is kept for
+/// whoever did not hear of the refusal; a failure that asks for none ends it.
+#[async_test]
+async fn test_the_wait_asked_for_is_kept() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+    let mut errors = client.send_queue().subscribe_errors();
+    let q = room.send_queue();
+    mock.mock_room_state_encryption().plain().mount().await;
+    assert_eq!(q.asked_to_wait(), Duration::ZERO);
+    for (asked, least, most) in [(90_000, 80, 90), (7_200_000, 590, 600)] {
+        let limited = mock
+            .mock_room_send()
+            .respond_with_code_and_json(
+                429,
+                json!({ "errcode": "M_LIMIT_EXCEEDED", "error": "Slow", "retry_after_ms": asked }),
+            )
+            .mount_as_scoped()
+            .await;
+        if q.is_enabled() {
+            q.send(RoomMessageEventContent::text_plain("1").into()).await.unwrap();
+        } else {
+            q.set_enabled(true);
+        }
+        assert!(errors.recv().await.unwrap().is_recoverable);
+        let left = q.asked_to_wait();
+        assert!(left > Duration::from_secs(least) && left <= Duration::from_secs(most), "{left:?}");
+        drop(limited);
+    }
+    let failure = json!({ "errcode": "M_UNKNOWN", "error": "Internal server error" });
+    mock.mock_room_send().respond_with_code_and_json(500, failure).mount().await;
+    q.set_enabled(true);
+    assert!(errors.recv().await.unwrap().is_recoverable);
+    assert_eq!(q.asked_to_wait(), Duration::ZERO);
 }
 
 #[async_test]

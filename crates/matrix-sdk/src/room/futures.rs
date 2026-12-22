@@ -182,6 +182,8 @@ pub struct SendRawMessageLikeEvent<'a> {
     sticky_duration: Option<StickyDurationMs>,
     /// Changed for Dirac: see [`SendRawMessageLikeEvent::with_local_media`].
     local_media: LocalMediaStatus,
+    /// Changed for Dirac: see [`SendRawMessageLikeEvent::held_briefly`].
+    held_briefly: bool,
 }
 
 impl<'a> SendRawMessageLikeEvent<'a> {
@@ -193,6 +195,15 @@ impl<'a> SendRawMessageLikeEvent<'a> {
     /// no media this client uploaded for it.
     pub fn with_local_media(mut self, local_media: LocalMediaStatus) -> Self {
         self.local_media = local_media;
+        self
+    }
+
+    /// Changed for Dirac: gives up after a few tries at once, rather than two
+    /// minutes, when the event cannot be handed over as it was prepared
+    /// (nothing is sent then; fails with [`crate::EncryptionHold::Waiting`]):
+    /// for a caller that tries again itself.
+    pub fn held_briefly(mut self) -> Self {
+        self.held_briefly = true;
         self
     }
 
@@ -212,6 +223,7 @@ impl<'a> SendRawMessageLikeEvent<'a> {
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
             local_media: LocalMediaStatus::NotUploaded,
+            held_briefly: false,
         }
     }
 
@@ -296,6 +308,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
             local_media,
+            held_briefly,
         } = self;
 
         let fut = async move {
@@ -306,6 +319,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
                 transaction_id,
                 request_config,
                 local_media,
+                held_briefly,
                 |txn_id, event_type, content| {
                     let request = send_message_event::v3::Request::new_raw(
                         room.room_id().to_owned(),
@@ -371,6 +385,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                     #[cfg(feature = "unstable-msc4354")]
                     sticky_duration,
                     local_media,
+                    held_briefly,
                 },
             delay,
         } = self;
@@ -383,6 +398,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                 transaction_id,
                 request_config,
                 local_media,
+                held_briefly,
                 |txn_id, event_type, content| {
                     let request = send_delayed_event::msc4140::Request::new_raw(
                         event_type.into(),
@@ -425,8 +441,39 @@ struct PreparedMessageLikeEvent<'a> {
 }
 
 /// Changed for Dirac: how often an event is prepared because it could not go
-/// as prepared before.
+/// as prepared before, when its sender tries again itself
+/// ([`SendRawMessageLikeEvent::held_briefly`]).
 const PREPARED_AT_MOST: usize = 5;
+
+/// Changed for Dirac: the tries of what could not be handed to the transport
+/// as it was prepared, so that nothing of it was sent. They are bounded by
+/// the time they take together, from the first refusal on, apart from the
+/// tries of what may have arrived.
+#[derive(Default)]
+pub(super) struct Unsent {
+    since: Option<Instant>,
+    tries: u32,
+}
+
+impl Unsent {
+    /// As long as the homeserver gets to answer a message.
+    const AT_MOST: Duration = Duration::from_secs(120);
+    const LONGEST_PAUSE: Duration = Duration::from_secs(10);
+
+    /// Waits before the next try, or says that there is none.
+    pub(super) async fn again(&mut self) -> bool {
+        if self.since.get_or_insert_with(Instant::now).elapsed() >= Self::AT_MOST {
+            return false;
+        }
+        // The first is at once: having had to wait on the way is no trouble.
+        if self.tries > 0 {
+            let pause = Duration::from_millis(500).saturating_mul(1 << (self.tries - 1).min(16));
+            matrix_sdk_common::sleep::sleep(pause.min(Self::LONGEST_PAUSE)).await;
+        }
+        self.tries += 1;
+        true
+    }
+}
 
 /// Changed for Dirac: prepares a message-like event and sends the request
 /// `request` makes of it. What goes was decided, and encrypted with a key that
@@ -436,6 +483,7 @@ const PREPARED_AT_MOST: usize = 5;
 /// connections), is prepared anew, from the same content and under the same
 /// transaction ID. In plaintext it is not sent again after a failure: whoever
 /// sends it decides that.
+#[allow(clippy::too_many_arguments)]
 async fn prepare_and_send<'a, R, T>(
     room: &Room,
     event_type: &'a str,
@@ -443,6 +491,7 @@ async fn prepare_and_send<'a, R, T>(
     transaction_id: Option<OwnedTransactionId>,
     request_config: Option<RequestConfig>,
     local_media: LocalMediaStatus,
+    held_briefly: bool,
     request: impl Fn(OwnedTransactionId, &str, Raw<AnyMessageLikeEventContent>) -> Result<R>,
 ) -> Result<(T, Option<EncryptionInfo>)>
 where
@@ -458,7 +507,7 @@ where
     let config = request_config.unwrap_or_else(|| room.client.request_config());
 
     let first_sent = Instant::now();
-    let (mut held, mut failures, mut refreshed) = (0, 0, false);
+    let (mut held, mut unsent, mut failures, mut refreshed) = (0, Unsent::default(), 0, false);
     loop {
         let PreparedMessageLikeEvent { event_type, content, encryption_info, plain, guard } =
             prepare_message_like_event(room, event_type, content.clone(), local_media).await?;
@@ -482,7 +531,7 @@ where
         let again = match &error {
             HttpError::DispatchRefused => {
                 held += 1;
-                held < PREPARED_AT_MOST
+                if held_briefly { held < PREPARED_AT_MOST } else { unsent.again().await }
             }
             HttpError::RefreshedNotReplayed => !std::mem::replace(&mut refreshed, true),
             // The transport sends any other again itself.

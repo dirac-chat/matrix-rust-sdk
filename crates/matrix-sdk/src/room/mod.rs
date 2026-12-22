@@ -4181,48 +4181,67 @@ impl Room {
         // used. Plaintext goes up once per decision.
         #[cfg(feature = "e2e-encryption")]
         let (media_source, thumbnail) = 'uploaded: {
-            let mut thumbnail = thumbnail;
             // Asked for before the decision, which would be old after it.
             self.client.load_or_fetch_max_upload_size().await?;
-            if !self.encryption_state_for_sending().await?.is_encrypted() {
-                let plain_config =
-                    request_config.unwrap_or_else(|| self.client.request_config()).no_replay();
-                let mut plain_thumbnail = None;
-                if let Some(original) = thumbnail.take() {
-                    let copy = Thumbnail {
-                        data: original.data.clone(),
-                        content_type: original.content_type.clone(),
-                        height: original.height,
-                        width: original.width,
-                        size: original.size,
-                    };
-                    self.check_plain_dispatch()?;
-                    plain_thumbnail = self
-                        .client
-                        .media()
-                        .upload_thumbnail(
-                            Some(original),
-                            send_progress.clone(),
-                            Some(plain_config),
-                            Some(self.plain_dispatch_guard()),
-                        )
-                        .await?;
-                    if self.encryption_state_for_sending().await?.is_encrypted() {
-                        thumbnail = Some(copy);
-                        plain_thumbnail = None;
+            let plain_config =
+                request_config.unwrap_or_else(|| self.client.request_config()).no_replay();
+            let file_config = plain_config.timeout(Media::reasonable_upload_timeout(&data));
+            let mut unsent = futures::Unsent::default();
+            // Kept while the file is tried again.
+            let mut plain_thumbnail = None;
+            loop {
+                match self.encryption_state_for_sending().await {
+                    Ok(state) if state.is_encrypted() => break,
+                    Ok(_) => {}
+                    Err(Error::EncryptionHeld(hold))
+                        if hold.is_recoverable()
+                            && plain_thumbnail.is_some()
+                            && unsent.again().await =>
+                    {
+                        continue;
                     }
+                    Err(error) => return Err(error),
                 }
-                if thumbnail.is_none() {
-                    self.check_plain_dispatch()?;
-                    let config = plain_config.timeout(Media::reasonable_upload_timeout(&data));
-                    let response = self
-                        .client
-                        .media()
-                        .upload(content_type, data.clone(), Some(config))
-                        .with_send_progress_observable(send_progress)
-                        .with_dispatch_guard(Some(self.plain_dispatch_guard()))
-                        .await?;
-                    break 'uploaded (MediaSource::Plain(response.content_uri), plain_thumbnail);
+                let guard = Some(self.plain_dispatch_guard());
+                let media = self.client.media();
+                let first = thumbnail.as_ref().filter(|_| plain_thumbnail.is_none());
+                let uploaded = match (self.check_plain_dispatch(), first) {
+                    (Err(error), _) => Err(error),
+                    (Ok(()), Some(thumbnail)) => {
+                        let copy = Thumbnail {
+                            data: thumbnail.data.clone(),
+                            content_type: thumbnail.content_type.clone(),
+                            height: thumbnail.height,
+                            width: thumbnail.width,
+                            size: thumbnail.size,
+                        };
+                        let progress = send_progress.clone();
+                        media
+                            .upload_thumbnail(Some(copy), progress, Some(plain_config), guard)
+                            .await
+                            .map(|uploaded| {
+                                plain_thumbnail = uploaded;
+                                None
+                            })
+                    }
+                    (Ok(()), None) => media
+                        .upload(content_type, data.clone(), Some(file_config))
+                        .with_send_progress_observable(send_progress.clone())
+                        .with_dispatch_guard(guard)
+                        .await
+                        .map(Some),
+                };
+                match uploaded {
+                    Ok(Some(response)) => {
+                        break 'uploaded (
+                            MediaSource::Plain(response.content_uri),
+                            plain_thumbnail,
+                        );
+                    }
+                    Ok(None) => {}
+                    // Not handed over: nothing of it went up.
+                    Err(Error::EncryptionHeld(_)) if unsent.again().await => {}
+                    Err(error) => return Err(error),
                 }
             }
             self.client
@@ -6658,7 +6677,7 @@ mod tests {
 
     use crate::{
         Client, Error, Room,
-        attachment::AttachmentConfig,
+        attachment::{AttachmentConfig, Thumbnail},
         config::RequestConfig,
         room::{
             EncryptionWriteFinished, SendingEncryption,
@@ -8148,6 +8167,89 @@ mod tests {
             "{uploaded:?}"
         );
         assert_eq!(requests_to(&server, "media/v3/upload").await, 0, "the plaintext file went up");
+    }
+
+    /// Mocks the question whether the room is encrypted: not, and the
+    /// homeserver refuses everything for a moment right after the answers
+    /// `closes` picks by their number, so that what goes next is held.
+    async fn mock_plain_with_pauses(
+        server: &MatrixMockServer,
+        client: &Client,
+        closes: impl Fn(usize) -> bool + Send + Sync + 'static,
+    ) {
+        let http = client.http_client().clone();
+        let homeserver = client.homeserver();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        server
+            .mock_room_state_encryption()
+            .respond_with(move |_: &wiremock::Request| {
+                if closes(asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
+                    let pause = br#"{ "retry_after_ms": 400 }"#;
+                    http.answered(&homeserver, Instant::now(), 503, None, pause);
+                }
+                ResponseTemplate::new(404)
+                    .set_body_json(serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "no" }))
+            })
+            .mount()
+            .await;
+    }
+
+    // Changed for Dirac: a message somebody waits for is prepared again for as
+    // long as nothing of it could be sent, however often that happens; the
+    // caller that tries again itself is told after a few times.
+    #[async_test]
+    async fn test_a_message_held_at_every_hand_over_goes_in_the_end() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        mock_plain_with_pauses(&server, &client, |asked| asked < 11).await;
+        server.mock_room_send().ok(event_id!("$sent")).expect(1).mount().await;
+        let content = serde_json::json!({ "msgtype": "m.text", "body": "hello" });
+        let briefly = room.send_raw("m.room.message", content.clone()).held_briefly().await;
+        assert!(
+            matches!(briefly, Err(Error::EncryptionHeld(crate::EncryptionHold::Waiting))),
+            "{briefly:?}"
+        );
+        assert_eq!(encryption_reads(&server).await, 5);
+        room.send_raw("m.room.message", content).await.unwrap();
+        assert_eq!(encryption_reads(&server).await, 12);
+    }
+
+    // Changed for Dirac: a file held after its thumbnail went up goes up in
+    // the end, and the thumbnail once.
+    #[async_test]
+    async fn test_a_file_held_at_the_hand_over_keeps_its_thumbnail() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        mock_plain_with_pauses(&server, &client, |asked| asked == 1 || asked == 2).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"media.*/config"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "m.upload.size": 1_000_000 })),
+            )
+            .mount(server.server())
+            .await;
+        server.mock_upload().ok(ruma::mxc_uri!("mxc://b.c/plain")).mount().await;
+        let config = AttachmentConfig::new().thumbnail(Some(Thumbnail {
+            data: b"a small picture".to_vec(),
+            content_type: mime::IMAGE_JPEG,
+            height: ruma::uint!(10),
+            width: ruma::uint!(10),
+            size: ruma::uint!(15),
+        }));
+        room.upload_attachment(
+            "picture.jpg",
+            &mime::IMAGE_JPEG,
+            b"a picture".to_vec(),
+            config,
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(encryption_reads(&server).await, 4);
+        assert_eq!(requests_to(&server, "media/v3/upload").await, 2);
     }
 
     // Changed for Dirac: whether a file goes in plaintext is decided after the

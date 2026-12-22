@@ -182,6 +182,7 @@ use ruma::{
         },
     },
     serde::Raw,
+    time::Instant,
 };
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, broadcast, oneshot};
 use tracing::{debug, error, info, instrument, trace, warn};
@@ -189,9 +190,10 @@ use tracing::{debug, error, info, instrument, trace, warn};
 #[cfg(feature = "unstable-msc4354")]
 use crate::utils::sticky_duration_ms;
 use crate::{
-    Client, Media, Room, SessionChange, TransmissionProgress,
+    Client, HttpError, Media, Room, SessionChange, TransmissionProgress,
     client::WeakClient,
     config::RequestConfig,
+    error::RetryKind,
     room::{WeakRoom, edit::EditedContent},
 };
 
@@ -1465,6 +1467,8 @@ impl RoomSendQueue {
                     };
 
                     if is_recoverable {
+                        *queue.asked_until.lock() =
+                            asked_by(&err).map(|asked| Instant::now() + asked);
                         // Changed for Dirac: a reaction, a deletion or a vote
                         // lets the messages behind it go first from now on. A
                         // homeserver that failed at it, rather than one that
@@ -1564,7 +1568,8 @@ impl RoomSendQueue {
                     .send_raw(&event_type, &event)
                     .with_transaction_id(&request.transaction_id)
                     .with_request_config(RequestConfig::short_retry().timeout(EVENT_SEND_TIMEOUT))
-                    .with_local_media(local_media);
+                    .with_local_media(local_media)
+                    .held_briefly();
 
                 #[cfg(feature = "unstable-msc4354")]
                 let future = match sticky_duration {
@@ -1748,6 +1753,14 @@ impl RoomSendQueue {
     pub fn needs_restart(&self) -> bool {
         let aside = self.inner.queue.aside.lock();
         !self.is_enabled() || (!aside.due && !aside.requests.is_empty())
+    }
+
+    /// Added for Dirac: what is left of the wait the homeserver asked for when
+    /// it refused the request that failed last. Kept here for whoever missed
+    /// the notice of that failure.
+    pub fn asked_to_wait(&self) -> Duration {
+        let until = *self.inner.queue.asked_until.lock();
+        until.map_or(Duration::ZERO, |until| until.saturating_duration_since(Instant::now()))
     }
 
     /// Changed for Dirac: makes the next media or gallery request fail at its
@@ -1984,21 +1997,29 @@ impl StoreLockGuard {
     }
 }
 
+/// Added for Dirac: how many other requests go before one that was set aside
+/// and is due.
+const GO_BEFORE_ASIDE: usize = 10;
+
 /// Added for Dirac: the reactions, deletions and votes that failed and are
-/// tried again later. What does not depend on them goes first.
+/// tried again later. What does not depend on them goes first, up to
+/// [`GO_BEFORE_ASIDE`] requests.
 struct Aside {
     /// In the order they are tried again.
     requests: Vec<OwnedTransactionId>,
     /// Whether they may be tried now: from when the queue is enabled until
     /// one of them fails.
     due: bool,
+    /// How many others went while one of them was due.
+    passed: usize,
 }
 
 impl Aside {
     /// What is sent next: the first request that is not set aside, nor acts
     /// on the same event as one that is (a second vote never overtakes the
-    /// first); then what is set aside. A request that failed for good holds
-    /// back what was queued after it, which what is set aside was not.
+    /// first); then what is set aside, or once enough others went before it.
+    /// A request that failed for good holds back what was queued after it,
+    /// which what is set aside was not.
     fn next<'a>(&mut self, queued: &'a [QueuedRequest]) -> Option<&'a QueuedRequest> {
         let find = |txn: &OwnedTransactionId| queued.iter().find(|req| req.transaction_id == *txn);
         self.requests.retain(|txn| find(txn).is_some());
@@ -2009,10 +2030,18 @@ impl Aside {
                 && (targets.is_empty()
                     || acts_on(&req.kind).is_none_or(|target| !targets.contains(&target)))
         });
-        let aside = || self.requests.first().filter(|_| self.due).and_then(find);
+        let aside = self.requests.first().filter(|_| self.due).and_then(find);
         match first {
-            Some(request) if !request.is_wedged() => Some(request),
-            _ => aside().or(first),
+            Some(request)
+                if !request.is_wedged() && (aside.is_none() || self.passed < GO_BEFORE_ASIDE) =>
+            {
+                self.passed = if aside.is_some() { self.passed + 1 } else { 0 };
+                Some(request)
+            }
+            _ => {
+                self.passed = 0;
+                aside.or(first)
+            }
         }
     }
 }
@@ -2041,6 +2070,21 @@ fn acts_on(kind: &QueuedRequestKind) -> Option<OwnedEventId> {
             .map(|relation| relation.event_id)
         }
         QueuedRequestKind::MediaUpload { .. } => None,
+    }
+}
+
+/// Added for Dirac: how long the homeserver asked to wait when it refused a
+/// request with `error`, if it said.
+fn asked_by(error: &crate::Error) -> Option<Duration> {
+    let crate::Error::Http(error) = error else { return None };
+    let mut error = &**error;
+    // Of a request this one needed first.
+    while let HttpError::Cached(first) = error {
+        error = first;
+    }
+    match error.retry_kind() {
+        RetryKind::Transient { retry_after } => retry_after,
+        _ => None,
     }
 }
 
@@ -2088,6 +2132,9 @@ struct QueueStorage {
 
     /// Added for Dirac: what waits behind the rest after a failure.
     aside: Arc<SyncMutex<Aside>>,
+
+    /// Added for Dirac: see [`RoomSendQueue::asked_to_wait`].
+    asked_until: Arc<SyncMutex<Option<Instant>>>,
 
     /// Changed for Dirac: for tests, how many of the next looks for such
     /// rows fail as on a store error.
@@ -2176,7 +2223,8 @@ impl QueueStorage {
             #[cfg(any(test, feature = "testing"))]
             fail_media_write: Default::default(),
             needs_sweep: Arc::new(AtomicBool::new(true)),
-            aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true })),
+            aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
+            asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
             fail_sweeps: Default::default(),
         }
@@ -2529,28 +2577,34 @@ impl QueueStorage {
             .await?)
     }
 
-    /// Added for Dirac: removes a request that is still wedged, looked at
-    /// and removed under the queue's lock, unless it only waits for a new
-    /// sign-in or for the room's encryption. Says whether it was removed.
-    async fn remove_wedged(
+    /// Added for Dirac: removes a request that failed for good, or with
+    /// `queued` also one that would be tried again, unless it is being sent.
+    /// Never one that only waits for a new sign-in or for the room's
+    /// encryption. Looked at and removed under the queue's lock. Says whether
+    /// it was removed.
+    async fn remove_given_up(
         &self,
         transaction_id: &TransactionId,
+        queued: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
+        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
+            == Some(transaction_id);
         let client = guard.client()?;
         let store = client.state_store();
         let requests = store.load_send_queue_requests(&self.room_id).await?;
-        let refused = requests.iter().any(|request| {
+        let given_up = requests.iter().any(|request| {
             request.transaction_id == *transaction_id
-                && !matches!(
-                    request.error,
-                    None | Some(
+                && match &request.error {
+                    None => queued && !being_sent,
+                    Some(
                         QueueWedgeError::ExpiredAccessToken
-                            | QueueWedgeError::EncryptionHeld { .. }
-                    )
-                )
+                        | QueueWedgeError::EncryptionHeld { .. },
+                    ) => false,
+                    Some(_) => true,
+                }
         });
-        Ok(refused && store.remove_send_queue_request(&self.room_id, transaction_id).await?)
+        Ok(given_up && store.remove_send_queue_request(&self.room_id, transaction_id).await?)
     }
 
     /// The transaction ids of the requests that were wedged because the
@@ -4276,7 +4330,17 @@ impl SendHandle {
     ///
     /// Returns whether it was taken out.
     pub async fn abort_if_wedged(&self) -> Result<bool, RoomSendQueueStorageError> {
-        if !self.room.inner.queue.remove_wedged(&self.transaction_id).await? {
+        self.abort_given_up(false).await
+    }
+
+    /// Added for Dirac: the same, also for a request that would be tried
+    /// again, unless it is being sent: for whoever gives it up as too old.
+    pub async fn abort_if_wedged_or_queued(&self) -> Result<bool, RoomSendQueueStorageError> {
+        self.abort_given_up(true).await
+    }
+
+    async fn abort_given_up(&self, queued: bool) -> Result<bool, RoomSendQueueStorageError> {
+        if !self.room.inner.queue.remove_given_up(&self.transaction_id, queued).await? {
             return Ok(false);
         }
         // What was queued after it can go now.
