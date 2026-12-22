@@ -15,9 +15,7 @@
 
 pub mod extensions;
 
-use std::collections::BTreeMap;
-#[cfg(feature = "e2e-encryption")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use as_variant::as_variant;
 use matrix_sdk_common::timer;
@@ -262,6 +260,13 @@ pub async fn update_any_room(
         room.invalidate_member_list();
     }
 
+    // Changed for Dirac: more members gone than leaves came with it: a leave
+    // is missing, as after skipped events.
+    let gone = room_response
+        .joined_count
+        .map_or(0, |count| room_info.joined_members_count().saturating_sub(count.into()));
+    let leave_missing = gone > 0 && gone > members_left(&room, &mut raw_state_events).await?;
+
     state_events::sync::dispatch(
         context,
         raw_state_events,
@@ -303,7 +308,10 @@ pub async fn update_any_room(
     let last_synced = room.last_synced_among(&timeline_ids);
     let skipped_events = room_response.limited && last_synced.is_none();
     let new_from = last_synced.map_or(0, |last| last + 1);
-    if skipped_events || memberships_only_in_timeline(room_response, new_from).any(is_departure) {
+    if skipped_events
+        || leave_missing
+        || memberships_only_in_timeline(room_response, new_from).any(is_departure)
+    {
         room.note_members_gap();
     }
 
@@ -564,6 +572,34 @@ async fn changes_recipients(
         }
     }
     Ok(incoming.values().any(active))
+}
+
+/// Changed for Dirac: how many users `events` bring the leave of, a removal or
+/// a ban included; not one already stored as not joined.
+async fn members_left(
+    room: &Room,
+    events: &mut [RawStateEventWithKeys<AnySyncStateEvent>],
+) -> Result<u64> {
+    let mut left: BTreeSet<_> = events
+        .iter_mut()
+        .filter(|raw| raw.event_type == StateEventType::RoomMember)
+        .filter_map(|raw| raw.deserialize_as(|e| as_variant!(e, AnySyncStateEvent::RoomMember)))
+        .filter(|event| *event.membership() != MembershipState::Join)
+        .map(|event| event.state_key().clone())
+        .collect();
+    let stored = room
+        .store
+        .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(
+            room.room_id(),
+            left.iter(),
+        )
+        .await?;
+    for member in stored.iter().filter_map(|raw| raw.deserialize().ok()) {
+        if *member.membership() != MembershipState::Join {
+            left.remove(member.user_id());
+        }
+    }
+    Ok(left.len() as u64)
 }
 
 /// Whether a state event is the account's own member event.

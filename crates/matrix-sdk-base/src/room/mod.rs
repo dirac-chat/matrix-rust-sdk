@@ -238,7 +238,8 @@ impl Room {
     }
 
     /// Changed for Dirac: the moment of the newest sync that skipped events of
-    /// the room or brought a leave in its timeline only. What was decided of
+    /// the room, brought a leave in its timeline only, or counted fewer
+    /// members than the leaves it brought tell. What was decided of
     /// who gets a room key holds only while it stays the same.
     pub fn members_gap_at(&self) -> u64 {
         self.members_gap_at.load(Ordering::SeqCst)

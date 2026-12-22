@@ -106,8 +106,9 @@ impl Room {
     /// incomplete while it was on its way: it is enough for a message the
     /// user sent at `since`, and not for one sent after that change.
     ///
-    /// Not so where that change was a sync that skipped events, or brought a
-    /// leave in its timeline only: someone the list has may have left, and
+    /// Not so where that change was a sync that skipped events, brought a
+    /// leave in its timeline only, or counted fewer members with no leave to
+    /// tell why: someone the list has may have left, and
     /// only a list asked for after it tells.
     pub fn members_usable_since(&self, since: u64) -> bool {
         let asked_at = self.members_list_asked_at.load(std::sync::atomic::Ordering::SeqCst);

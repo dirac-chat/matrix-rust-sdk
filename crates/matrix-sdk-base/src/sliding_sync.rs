@@ -1146,6 +1146,44 @@ mod tests {
         assert!(!client_room.are_members_synced(), "the count changed beside a new name");
     }
 
+    /// Changed for Dirac: a member list from before the count of joined members
+    /// fell is one from before a gap if no leave came that tells why.
+    #[async_test]
+    async fn test_a_fallen_count_is_a_gap_unless_the_leaves_came() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let (alice, bob) = (user_id!("@alice:e.uk"), user_id!("@bob:e.uk"));
+        let gap_after = |count: u32, members: Vec<(&'static UserId, MembershipState)>| {
+            let client = &client;
+            async move {
+                let before = client.get_room(room_id).map(|room| room.members_gap_at());
+                let mut room = http::response::Room::new();
+                room.joined_count = Some(count.into());
+                for (user, membership) in members {
+                    room.required_state.push(make_membership_event(user, membership));
+                }
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+                let after = client.get_room(room_id).map(|room| room.members_gap_at());
+                before.is_some_and(|before| after != Some(before))
+            }
+        };
+        let (join, leave) = (MembershipState::Join, MembershipState::Leave);
+        gap_after(5, vec![(alice, join.clone()), (bob, join.clone())]).await;
+        assert!(!gap_after(6, vec![]).await, "someone joined");
+        assert!(!gap_after(5, vec![(alice, leave.clone())]).await, "Alice left");
+        assert!(gap_after(4, vec![]).await, "who left?");
+        assert!(gap_after(3, vec![(bob, join)]).await, "not Bob");
+        assert!(gap_after(1, vec![(bob, leave.clone())]).await, "Bob, and who else?");
+        assert!(gap_after(0, vec![(bob, leave)]).await, "Bob had left already");
+    }
+
     /// Changed for Dirac: a limited timeline says the member list fell behind
     /// only if it skipped something: not if it has the last event synced
     /// before, as the answer to a subscription that asks for more events of a

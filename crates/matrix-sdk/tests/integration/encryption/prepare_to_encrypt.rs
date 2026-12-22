@@ -1435,6 +1435,8 @@ async fn leaves_during_the_key_query(
         false,
     );
     alice.process_sliding_sync_test_helper(&before, &Default::default()).await.unwrap();
+    let counted = members_counted(room_id, 3);
+    alice.process_sliding_sync_test_helper(&counted, &Default::default()).await.unwrap();
 
     // The list is loaded for the send, with Bob, and then the devices are
     // asked for.
@@ -1525,6 +1527,19 @@ async fn test_a_member_whose_leave_is_only_shown_during_a_send_gets_no_key() {
     .await;
 }
 
+/// Changed for Dirac: the same for a member count that falls while no leave
+/// says why: whoever left, the list from before still has them.
+#[async_test]
+async fn test_a_member_whose_leave_only_the_count_tells_during_a_send_gets_no_key() {
+    leaves_during_the_key_query(|room_id| {
+        let mut fewer = members_counted(room_id, 2);
+        // Counted at three before that.
+        fewer.pos = "fewer".to_owned();
+        fewer
+    })
+    .await;
+}
+
 /// Changed for Dirac: while every member list is overtaken by a gap, nobody
 /// can tell who is still in the room: nothing goes out, and nobody gets a key.
 /// The error leaves the message in the send queue, and once a list is not
@@ -1581,7 +1596,7 @@ async fn test_a_message_waits_while_gaps_overtake_every_member_list() {
 }
 
 /// Changed for Dirac: a message in a room whose member list is marked behind
-/// each time it is asked for, without end, by a changed count of its members,
+/// each time it is asked for, without end, by a growing count of its members,
 /// goes out through the send queue: a list asked for after the send's check
 /// began is enough for it, one is asked for, and Bob, who left before it was
 /// sent, gets no key. Before, the send gave up after its tries, the queue
@@ -1619,7 +1634,7 @@ async fn test_a_message_is_sent_while_changes_overtake_every_member_list() {
     let changes = tokio::spawn({
         let alice = alice.clone();
         async move {
-            for count in (2..4).cycle() {
+            for count in 3..10_000 {
                 let counted = members_counted(room_id, count);
                 alice
                     .process_sliding_sync_test_helper(&counted, &Default::default())
