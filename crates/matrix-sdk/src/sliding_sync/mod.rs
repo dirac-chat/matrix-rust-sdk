@@ -1154,10 +1154,16 @@ impl SlidingSync {
     ) -> Result<http::Response> {
         let client = &self.inner.client;
         let origin = client.homeserver().origin().ascii_serialization();
+        let mut sync_url = client.homeserver();
+        sync_url.set_path("/sync");
         let timeout = request.timeout.unwrap_or_default().as_secs_f64() * 1000.0;
         match poll_slot::browser_poll_plan(&origin, timeout, ongoing).as_str() {
             "immediate" => request.timeout = Some(Duration::ZERO),
             "limited" => loop {
+                // The slot is taken, for as long as the poll may take, once
+                // the homeserver takes requests: the wait for that is none of
+                // the poll's.
+                client.http_client().admitted("POST", &sync_url).await;
                 self.inner.health.queued();
                 let slot = poll_slot::PollSlot::acquire(&origin).await.ok_or_else(|| {
                     crate::HttpError::Transport("the browser poll scheduler stopped".to_owned())
@@ -1170,11 +1176,14 @@ impl SlidingSync {
                 let poll = next.timeout.unwrap_or_default();
                 let wait = self.inner.health.sent(poll, ANSWER_MARGIN, false);
                 slot.needed_for(wait);
-                let request_config = request_config.timeout(wait);
+                let request_config = request_config.timeout(wait).longest_wait(Duration::ZERO);
                 select! {
                     biased;
                     response = client.send(next).with_request_config(request_config) => {
-                        return Ok(response?);
+                        // It takes none anymore: the slot goes to others.
+                        if !matches!(response, Err(crate::HttpError::HeldBack(_))) {
+                            return Ok(response?);
+                        }
                     }
                     // Finish any response already in hand. Otherwise dropping
                     // the HTTP future moves the poll out of the way. The same

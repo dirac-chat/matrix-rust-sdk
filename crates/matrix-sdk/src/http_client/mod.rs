@@ -1719,6 +1719,30 @@ mod tests {
         }
     }
 
+    // As a browser's poll that holds one of the few slots: it takes it once
+    // the homeserver takes requests.
+    #[async_test]
+    async fn test_a_request_that_waits_for_nothing_is_sent_once_it_is_admitted() {
+        let (base, mut arrivals) = slow_at_first(Duration::ZERO, "2").await;
+        let client = renewable();
+        let once = RequestConfig::default().disable_retry();
+        client.send_raw(get(format!("{base}/refused")), Some(once)).await.unwrap_err();
+        arrivals.recv().await.unwrap();
+
+        let started = std::time::Instant::now();
+        let at_once = Some(once.longest_wait(Duration::ZERO));
+        let held = client.send_raw(get(format!("{base}/sync")), at_once).await;
+        let held = held.unwrap_err();
+        assert!(matches!(held, crate::HttpError::HeldBack(_)), "{held:?}");
+        assert!(super::refused_for_a_while(&held) && held.may_pass(), "as if refused");
+        assert!(held.asked_to_wait().is_some_and(|wait| wait <= Duration::from_secs(3)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(arrivals.try_recv().is_err(), "nothing was sent");
+        client.admitted("GET", &format!("{base}/sync").parse().unwrap()).await;
+        assert!(started.elapsed() > Duration::from_secs(1));
+        client.send_raw(get(format!("{base}/sync")), at_once).await.unwrap();
+    }
+
     #[async_test]
     async fn test_a_costly_request_whose_connection_was_lost_is_not_sent_again() {
         use tokio::io::AsyncReadExt;
