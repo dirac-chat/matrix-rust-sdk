@@ -726,9 +726,11 @@ impl Health {
         let longest =
             if inner.refusals < REFUSALS_LONG { REFUSAL_WAIT_MAX } else { REFUSAL_WAIT_LONG };
         let mut wait = FAILURE_WAIT.saturating_mul(1 << (inner.refusals - 1).min(16)).min(longest);
-        // Not where an answer to the other would no longer end the wait.
-        if !self.brings_rooms && !inner.woken && self.rooms_refused.load(Ordering::Relaxed) {
+        if !self.brings_rooms && self.rooms_refused.load(Ordering::Relaxed) {
             wait = STAND_BACK_WAIT;
+            // Refused since its last answer, the other ends a wait again with
+            // its next: they do not ask in turns without a pause.
+            inner.woken = false;
         }
         // What was waited for before this request is over.
         inner.hold = Hold::default().and(inner.kept(), now + wait);
@@ -978,13 +980,21 @@ mod tests {
         rooms.answered();
         other.woken();
         assert!(other.hold().left().is_none());
-        // Still refused, it asks at its own pace, also when the first is
-        // refused again: that one's answer would not end its wait anymore.
-        assert_eq!(left(refused(&other)), 2_000);
+        // Still refused, it asks at its own pace.
+        let hold = refused(&other);
+        assert_eq!((left(hold), kept(hold)), (2_000, Kept::UntilAwaited));
+        // Until the first is refused again: its next answer ends the wait
+        // once more.
         refused(&rooms);
-        assert_eq!(left(refused(&other)), 4_000);
+        let hold = refused(&other);
+        assert_eq!((left(hold), kept(hold)), (30_000, Kept::No));
+        rooms.sent(Duration::ZERO, PROOF_MARGIN, false);
+        rooms.answered();
+        other.woken();
+        assert!(other.hold().left().is_none());
         other.sent(Duration::ZERO, PROOF_MARGIN, false);
         other.answered();
+        refused(&rooms);
         assert_eq!(left(refused(&other)), 30_000);
         // Nor does it wait for one that does not run, or fails otherwise.
         rooms.stopped();
