@@ -504,33 +504,27 @@ impl SyncTaskSupervisor {
                     TerminationOrigin::Supervisor => (true, true),
                 };
 
+                // Changed for Dirac: a sync whose position the homeserver does
+                // not know anymore left it itself. The other's is another
+                // connection's, and most likely still good: leaving it too
+                // would make the homeserver put everything together again. If
+                // it is not, its next request says so.
+
                 // Stop both services, and wait for the streams to properly
                 // finish: at some point they'll return `None` and will exit
                 // their infinite loops, and their tasks will gracefully
                 // terminate.
 
-                if stop_room_list {
-                    if let Err(err) = room_list_service.stop_sync() {
-                        warn!(?report, "unable to stop room list service: {err:#}");
-                    }
-
-                    if report.has_expired() {
-                        room_list_service.expire_sync_session().await;
-                    }
+                if stop_room_list && let Err(err) = room_list_service.stop_sync() {
+                    warn!(?report, "unable to stop room list service: {err:#}");
                 }
 
                 if let Err(err) = room_list_task.await {
                     error!("when awaiting room list service: {err:#}");
                 }
 
-                if stop_encryption {
-                    if let Err(err) = encryption_sync.stop_sync() {
-                        warn!(?report, "unable to stop encryption sync: {err:#}");
-                    }
-
-                    if report.has_expired() {
-                        encryption_sync.expire_sync_session().await;
-                    }
+                if stop_encryption && let Err(err) = encryption_sync.stop_sync() {
+                    warn!(?report, "unable to stop encryption sync: {err:#}");
                 }
 
                 if let Err(err) = encryption_sync_task.await {

@@ -759,3 +759,67 @@ async fn test_sync_service_encryption_sync_keeps_positions_that_move_on() {
 
     sync_service.stop().await;
 }
+
+// Changed for Dirac: a homeserver that does not know the position of one sync
+// anymore says nothing about the other's: that one goes on from where it was,
+// instead of having everything put together again.
+#[async_test]
+async fn test_sync_service_keeps_the_position_of_the_sync_the_homeserver_still_knows() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let seen = Arc::new(Mutex::new(Vec::<(String, Option<String>)>::new()));
+    let recorded = seen.clone();
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            let conn = body["conn_id"].as_str().unwrap().to_owned();
+            let pos = request.url.query_pairs().find(|(key, _)| key == "pos");
+            let pos = pos.map(|(_, value)| value.into_owned());
+            let mut seen = recorded.lock().unwrap();
+            let before = seen.iter().filter(|(other, _)| *other == conn).count();
+            seen.push((conn.clone(), pos));
+            if conn == "encryption" && before == 3 {
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "errcode": "M_UNKNOWN_POS",
+                    "error": "Unknown position",
+                }));
+            }
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "pos": before.to_string() }))
+                .set_delay(Duration::from_millis(50))
+        })
+        .mount(server.server())
+        .await;
+    server.mock_versions().ok().mount().await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+    let from_the_start = |seen: &[(String, Option<String>)], conn: &str| {
+        seen.iter().filter(|(other, pos)| other == conn && pos.is_none()).count()
+    };
+    // Until the encryption sync began anew, and both went on after it.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            {
+                let seen = seen.lock().unwrap();
+                let anew =
+                    seen.iter().rposition(|(conn, pos)| conn == "encryption" && pos.is_none());
+                let after = seen.get(anew.unwrap_or(0) + 1..).unwrap_or_default();
+                let goes_on =
+                    |conn: &str| after.iter().filter(|(other, _)| other == conn).count() > 2;
+                if from_the_start(&seen, "encryption") == 2
+                    && goes_on("encryption")
+                    && goes_on("room-list")
+                {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both syncs should go on");
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(from_the_start(&seen, "room-list"), 1, "{seen:?}");
+    sync_service.stop().await;
+}
