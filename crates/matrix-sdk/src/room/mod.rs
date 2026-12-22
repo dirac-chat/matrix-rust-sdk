@@ -3087,6 +3087,31 @@ impl Room {
         }
     }
 
+    /// Changed for Dirac: decrypts an event with the keys this device holds,
+    /// and asks the key backup for none, unlike [`Room::decrypt_event`].
+    /// `None` where it holds no key for it.
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn decrypt_event_with_held_keys(
+        &self,
+        event: &Raw<AnySyncTimelineEvent>,
+    ) -> Option<TimelineEvent> {
+        let machine = self.client.olm_machine().await;
+        let decrypted = machine
+            .as_ref()?
+            .try_decrypt_room_event(
+                event.cast_ref_unchecked(),
+                self.inner.room_id(),
+                self.client.decryption_settings(),
+            )
+            .await;
+        match decrypted {
+            Ok(RoomEventDecryptionResult::Decrypted(decrypted)) => {
+                Some(TimelineEvent::from_decrypted(decrypted, None))
+            }
+            _ => None,
+        }
+    }
+
     /// Fetches the [`EncryptionInfo`] for an event decrypted with the supplied
     /// session_id.
     ///
