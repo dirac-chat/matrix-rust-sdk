@@ -3802,7 +3802,7 @@ impl Room {
                 )
             }
         };
-        let mut collected = dispatch_state();
+        let collected = dispatch_state();
         // Changed for Dirac: recipients are only collected from a member list
         // that is good enough when they are, and each packet then goes out
         // only while it still is (above): an earlier one marked incomplete
@@ -3876,16 +3876,10 @@ impl Room {
                     return Err(error.into());
                 }
             };
-            let unchanged = dispatch_state() == collected;
+            // What this client saves for the packet itself (a device told the
+            // key is withheld) is no change of what is known of devices, see
+            // `CryptoStoreWrapper::save_withheld_marks()`.
             self.client.mark_request_as_sent(&request.txn_id, &response).await?;
-            // What this client saved for the packet itself (a device told the
-            // key is withheld) is no change of the room: only that, what is
-            // known of devices, is taken over. The room's state, its member
-            // list and its settings stay as the recipients were collected
-            // from, for every packet.
-            if unchanged {
-                collected.1 = olm.recipients_epoch();
-            }
         }
 
         Ok(())

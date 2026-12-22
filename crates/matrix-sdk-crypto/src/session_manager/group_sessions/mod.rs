@@ -213,7 +213,7 @@ impl GroupSessionManager {
         }
 
         changes.outbound_group_sessions.push(session.clone());
-        self.store.save_changes(changes).await
+        self.store.crypto_store().save_withheld_marks(changes).await
     }
 
     #[cfg(test)]
@@ -1875,9 +1875,12 @@ mod tests {
         // only after the request has been marked as sent.
         assert!(!device.was_withheld_code_sent());
 
+        let epoch = machine.recipients_epoch();
         for request in requests {
             machine.mark_request_as_sent(&request.txn_id, &response).await.unwrap();
         }
+        // Changed for Dirac: who gets a key is as it was.
+        assert_eq!(machine.recipients_epoch(), epoch);
 
         let device = machine.get_device(bob_id, "BOBDEVICE".into(), None).await.unwrap().unwrap();
 

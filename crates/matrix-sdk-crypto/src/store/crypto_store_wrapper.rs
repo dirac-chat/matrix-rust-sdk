@@ -256,6 +256,23 @@ impl CryptoStoreWrapper {
     ///
     /// - `changes` - The set of changes that should be stored.
     pub async fn save_changes(&self, changes: Changes) -> store::Result<()> {
+        // Changed for Dirac: see `Self::recipients_epoch()`.
+        let recipients_changed = !changes.devices.is_empty() || !changes.identities.is_empty();
+        self.save(changes).await?;
+        if recipients_changed {
+            self.note_recipients_change();
+        }
+        Ok(())
+    }
+
+    /// Changed for Dirac: [`Self::save_changes`] for what is noted once a room
+    /// key's packet went: that a device in `changes` was told that it gets
+    /// none changes nothing of who gets the key.
+    pub(crate) async fn save_withheld_marks(&self, changes: Changes) -> store::Result<()> {
+        self.save(changes).await
+    }
+
+    async fn save(&self, changes: Changes) -> store::Result<()> {
         let mut room_key_updates: Vec<_> =
             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
 
@@ -303,14 +320,10 @@ impl CryptoStoreWrapper {
             }
         }
 
-        let recipients_changed = !devices.is_empty() || !identities.is_empty();
         // Changed for Dirac: a session the store did not keep is not
         // announced as received.
         let refused = self.store.save_changes_refusing(changes).await?;
         keep_announced(&mut room_key_updates, &refused);
-        if recipients_changed {
-            self.note_recipients_change();
-        }
 
         // If we updated our own public identity, log it for debugging purposes
         if tracing::level_enabled!(tracing::Level::DEBUG) {
