@@ -44,7 +44,7 @@ impl HttpClient {
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
     ) -> Result<http::Response<Bytes>, HttpError> {
         sends.waiting.send_replace(false);
-        let Some(patience) = config.refusal_patience else {
+        let Some(patience) = super::browser_patience(&config, guard.is_some()) else {
             return self.send_once(request, config, send_progress, guard, sends, check_error).await;
         };
         let first_sent = ruma::time::Instant::now();
@@ -55,7 +55,7 @@ impl HttpClient {
                     request.clone(),
                     config,
                     send_progress.clone(),
-                    guard.clone(),
+                    None,
                     sends,
                     check_error,
                 )

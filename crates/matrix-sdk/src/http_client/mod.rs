@@ -1208,6 +1208,15 @@ pub(crate) fn refusal(error: &HttpError) -> Option<(u16, Option<Duration>)> {
     Some((status, asked))
 }
 
+/// Changed for Dirac: for how long a browser's request goes on being refused
+/// under [`RequestConfig::patient_with_refusals`], if it is sent again at
+/// all: never one that is `guarded`, which is prepared anew for each send
+/// ([`DispatchGuard`]).
+#[cfg(any(test, target_family = "wasm"))]
+fn browser_patience(config: &RequestConfig, guarded: bool) -> Option<Duration> {
+    config.refusal_patience.filter(|_| !guarded)
+}
+
 /// Changed for Dirac: the wait before a request refused for a while is sent
 /// again under [`RequestConfig::patient_with_refusals`]: as long as the
 /// refusal asked (`asked`), else the back-off's (`backoff`), else
@@ -1420,6 +1429,13 @@ mod tests {
         client.note_heard();
         assert!(client.probe.end(begun).is_none());
         assert!(client.probe.begin().is_some());
+    }
+
+    #[test]
+    fn a_browser_sends_what_a_guard_admits_once() {
+        let config = RequestConfig::default().patient_with_refusals(Duration::from_secs(30));
+        assert_eq!(super::browser_patience(&config, false), Some(Duration::from_secs(30)));
+        assert_eq!(super::browser_patience(&config, true), None);
     }
 
     #[test]
