@@ -1932,10 +1932,8 @@ impl Client {
                         Some(guard),
                     )
                     .await;
-                if sent.is_ok() {
-                    break;
-                }
-                if matches!(sent, Err(HttpError::DispatchRefused))
+                let Err(error) = sent else { break };
+                if matches!(error, HttpError::DispatchRefused)
                     && refused < CHECKED_AGAIN_AT_ONCE
                 {
                     refused += 1;
@@ -1943,8 +1941,11 @@ impl Client {
                 }
                 if attempt < CHECKED_SEND_RETRIES {
                     attempt += 1;
-                    sleep(Duration::from_millis(500 << attempt)).await;
-                    continue;
+                    let wait = Duration::from_millis(500 << attempt)
+                        .max(error.asked_to_wait().unwrap_or_default());
+                    if self.http_client().pause(wait).await {
+                        continue;
+                    }
                 }
                 for (user_id, devices) in messages {
                     for device in devices.into_keys() {

@@ -1914,7 +1914,9 @@ async fn test_a_room_key_refused_for_long_leaves_the_wait_to_the_send_queue() {
     queue.send(RoomMessageEventContent::text_plain("hi").into()).await.unwrap();
     until(|| !queue.is_enabled()).await;
     let asked = queue.asked_to_wait();
-    assert!(asked > Duration::from_secs(500), "the queue knows of the wait: {asked:?}");
+    // A minute at most: what refused it is not the homeserver's own limit.
+    assert!(asked > Duration::from_secs(50), "the queue knows of the wait: {asked:?}");
+    assert!(asked <= Duration::from_secs(60), "{asked:?}");
 
     matrix_sdk::forget_homeserver(&server.uri());
     assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));

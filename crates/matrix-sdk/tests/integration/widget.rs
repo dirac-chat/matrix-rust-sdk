@@ -2834,6 +2834,59 @@ async fn test_checked_send_asks_again_before_trying_again() {
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
 }
 
+/// Changed for Dirac: a send that the homeserver refuses for a while is tried
+/// again once that is over, and not before (the widget is answered within nine
+/// seconds in any case).
+#[async_test]
+async fn test_checked_send_waits_as_long_as_the_homeserver_asks() {
+    let kept: Arc<std::sync::Mutex<BTreeSet<(String, String)>>> = Default::default();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (_, bob, mock_server, driver_handle) =
+        run_test_driver_e2e_checked(false, true, Some(keeping(kept.clone(), asked.clone()))).await;
+    let (bob_id, bob_device_id) = (bob.user_id().unwrap(), bob.device_id().unwrap());
+    kept.lock().unwrap().insert((bob_id.to_string(), bob_device_id.to_string()));
+    negotiate_capabilities(
+        &driver_handle,
+        json!(["org.matrix.msc3819.send.to_device:my.custom.to_device_type"]),
+    )
+    .await;
+    let sent: Arc<std::sync::Mutex<Vec<std::time::Instant>>> = Default::default();
+    let noted = sent.clone();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/v3/sendToDevice/.*"))
+        .respond_with(move |_: &wiremock::Request| {
+            let mut sent = noted.lock().unwrap();
+            sent.push(std::time::Instant::now());
+            match sent.len() {
+                1 => ResponseTemplate::new(429).set_body_json(json!({
+                    "errcode": "M_LIMIT_EXCEEDED", "error": "later", "retry_after_ms": 2_000,
+                })),
+                2 => ResponseTemplate::new(502).insert_header("Retry-After", "3"),
+                _ => ResponseTemplate::new(200).set_body_json(json!({})),
+            }
+        })
+        .mount(mock_server.server())
+        .await;
+    send_request(
+        &driver_handle,
+        "0000000",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": true,
+            "messages": { bob_id: { bob_device_id: { "param1": "test" } } }
+        }),
+    );
+    let msg = tokio::time::timeout(Duration::from_secs(30), recv_message(&driver_handle)).await;
+    assert_eq!(msg.expect("an answer")["response"], json!({}), "it arrived in the end");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[1] - sent[0] >= Duration::from_secs(2), "as the homeserver asked");
+    assert!(sent[2] - sent[1] >= Duration::from_secs(3), "as the proxy asked");
+    // Before the devices were resolved, and once before each attempt.
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 4);
+}
+
 /// Changed for Dirac: what a check found is asked about once more as the
 /// message leaves, and the check itself again when that no longer holds, or
 /// the message had to wait for the homeserver's rate limit: a device that is

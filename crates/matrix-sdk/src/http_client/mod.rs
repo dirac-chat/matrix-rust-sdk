@@ -1037,9 +1037,13 @@ where
     }
     let (parts, body) = response.into_parts();
     let retry_after = parts.headers.get(http::header::RETRY_AFTER).map(|value| value.as_bytes());
-    let asked = matches!(parts.status.as_u16(), 429 | 503)
-        .then(|| gate::asked_wait(retry_after, &body))
-        .flatten();
+    let longest = match parts.status.as_u16() {
+        429 => Some(gate::LONGEST_LIMITED),
+        502..=504 | 520..=524 => Some(gate::LONGEST_ASKED),
+        _ => None,
+    };
+    let asked = longest
+        .and_then(|longest| Some(gate::asked_wait(retry_after, &body)?.min(longest)));
     let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
     let error = HttpError::from(FromHttpResponseError::Server(E::from_http_response(response)));
     Err(with_asked_wait(error, asked))
@@ -1063,7 +1067,7 @@ fn with_asked_wait(mut error: HttpError, asked: Option<Duration>) -> HttpError {
             _ => answer.status_code.canonical_reason().unwrap_or_default().to_owned(),
         };
         let mut limit = LimitExceededErrorData::new();
-        limit.retry_after = Some(RetryAfter::Delay(asked.min(gate::LONGEST_LIMITED)));
+        limit.retry_after = Some(RetryAfter::Delay(asked));
         answer.body = ErrorBody::Standard(ruma::api::error::StandardErrorBody::new(
             ErrorKind::LimitExceeded(limit),
             message,
@@ -1540,13 +1544,18 @@ mod tests {
         let page = "<html>Service Unavailable</html>";
         let unknown = r#"{"errcode":"M_UNKNOWN","error":"Server is unavailable"}"#;
         let asked = |error: &crate::HttpError| super::refusal(error).unwrap();
-        for (status, body) in [(503, page), (429, page), (503, unknown), (429, unknown)] {
-            let error = refusal(status, Some("90"), body);
-            assert_eq!(asked(&error), (status, Some(Duration::from_secs(90))), "{body}");
+        for status in [429, 502, 503, 504, 522] {
+            for body in [page, unknown] {
+                let error = refusal(status, Some("50"), body);
+                assert_eq!(asked(&error), (status, Some(Duration::from_secs(50))), "{body}");
+                assert!(error.may_pass());
+            }
         }
         let told = refusal(503, Some("90"), unknown).as_client_api_error().unwrap().to_string();
         assert!(told.contains("Server is unavailable"), "{told}");
         let hour = refusal(503, Some("3600"), page);
+        assert_eq!(asked(&hour).1, Some(Duration::from_secs(60)), "a proxy knows no better");
+        let hour = refusal(429, Some("3600"), page);
         assert_eq!(asked(&hour).1, Some(Duration::from_secs(600)));
         for after in [None, Some("0")] {
             assert_eq!(asked(&refusal(503, after, page)), (503, None));
@@ -1555,7 +1564,7 @@ mod tests {
         let own = r#"{"errcode":"M_UNRECOGNIZED","error":"no"}"#;
         let kept = refusal(429, Some("90"), own);
         assert_eq!(kept.client_api_error_kind(), Some(&ErrorKind::Unrecognized));
-        assert_eq!(asked(&refusal(502, Some("90"), page)), (502, None));
+        assert!(super::refusal(&refusal(500, Some("50"), page)).is_none());
     }
 
     #[test]
@@ -2113,6 +2122,45 @@ mod tests {
         .await;
         client.whoami().await.expect("answered on the fourth send");
         assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    /// A proxy's page that names a time far off.
+    fn away() -> ResponseTemplate {
+        ResponseTemplate::new(502).insert_header("Retry-After", "50")
+    }
+
+    #[async_test]
+    async fn test_a_patient_request_waits_for_no_proxy_beyond_its_patience() {
+        let (client, asked, _server) = refused_whoami(patient(), u8::MAX, away).await;
+        let started = std::time::Instant::now();
+        client.whoami().await.expect_err("a proxy that does not get through");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
+    // The waits of a request sent under a lock are limited together, not each.
+    #[async_test]
+    async fn test_many_short_waits_are_given_back_as_one_long_one_is() {
+        fn briefly() -> ResponseTemplate {
+            ResponseTemplate::new(429).set_body_json(serde_json::json!({
+                "errcode": "M_LIMIT_EXCEEDED", "error": "", "retry_after_ms": 700,
+            }))
+        }
+        // Refused with a wait, and failing without one.
+        let cases: [(fn() -> ResponseTemplate, _); 2] = [
+            (briefly, 2..=3),
+            (|| ResponseTemplate::new(500).set_body_string("no"), 2..=4),
+        ];
+        for (refusal, sent) in cases {
+            let until = ruma::time::Instant::now() + Duration::from_secs(2);
+            let config = RequestConfig::default().waits_until(until);
+            let (client, asked, _server) = refused_whoami(config, u8::MAX, refusal).await;
+            let given_back = client.whoami().await.unwrap_err();
+            assert!(ruma::time::Instant::now() < until, "it waited no longer");
+            assert!(matches!(given_back, crate::HttpError::HeldBack(_)), "{given_back:?}");
+            assert!(given_back.asked_to_wait().is_some());
+            assert!(sent.contains(&asked.load(Ordering::SeqCst)), "{asked:?}");
+        }
     }
 
     #[async_test]
