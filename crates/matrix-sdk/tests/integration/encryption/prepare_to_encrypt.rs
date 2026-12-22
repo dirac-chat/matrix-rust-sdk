@@ -5,11 +5,13 @@
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+use futures_util::StreamExt as _;
 use matrix_sdk::{
-    Client, Room, config::RequestConfig, send_queue::RoomSendQueueUpdate,
+    Client, Room, SlidingSync, SlidingSyncList, SlidingSyncMode, config::RequestConfig,
+    send_queue::RoomSendQueueUpdate,
     test_utils::mocks::MatrixMockServer,
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
@@ -2045,4 +2047,214 @@ async fn test_a_message_goes_after_the_long_wait_its_check_was_asked_for() {
     room.send(RoomMessageEventContent::text_plain("hi")).await.expect("the message should go");
     assert!(started.elapsed() >= Duration::from_secs(22));
     assert_eq!(messages.lock().unwrap().len(), 1);
+}
+
+/// Added for Dirac: Alice was away from a room whose key Bob and Carl have
+/// and whose member list is complete, and Carl was removed meanwhile.
+struct Away {
+    server: MatrixMockServer,
+    alice: Client,
+    room: Room,
+    carl_id: OwnedUserId,
+    shares: Shares,
+    messages: Arc<Mutex<Vec<Value>>>,
+    sync: SlidingSync,
+    /// How often the member list was asked for before.
+    lists: usize,
+}
+
+const HALL: &str = "!hall:localhost";
+
+impl Away {
+    async fn new() -> Self {
+        let server = MatrixMockServer::new().await;
+        let room_id = room_id!("!hall:localhost");
+        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+        let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+        let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+        let carl_id = carl.user_id().unwrap().to_owned();
+        let members = Arc::new(Mutex::new("join"));
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+            .respond_with({
+                let (members, carl_id) = (members.clone(), carl_id.clone());
+                move |_: &Request| {
+                    let carl = *members.lock().unwrap();
+                    ResponseTemplate::new(200).set_body_json(json!({ "chunk": [
+                        membership(room_id, alice_id, "$a", "join"),
+                        membership(room_id, bob_id, "$b", "join"),
+                        membership(room_id, &carl_id, &format!("$carl-{carl}"), carl),
+                    ]}))
+                }
+            })
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let shares = record_shares(&server, Default::default()).await;
+        let messages = record_messages(&server).await;
+        assert!(room.prepare_to_encrypt().await.expect("the room should get ready"));
+        assert!(shared_with(&shares, &carl_id));
+        assert!(room.are_members_synced());
+        shares.lock().unwrap().clear();
+        *members.lock().unwrap() = "leave";
+
+        let list = SlidingSyncList::builder("all")
+            .sync_mode(SlidingSyncMode::new_selective().range(0..=19));
+        let sync = alice.sliding_sync("rooms").unwrap().add_list(list).build().await.unwrap();
+        let lists = member_requests(&server).await;
+        alice.was_away();
+        Self { server, alice, room, carl_id, shares, messages, sync, lists }
+    }
+
+    /// What the sync says of Carl, who was removed.
+    fn removed(&self) -> Value {
+        let left = membership(self.room.room_id(), &self.carl_id, "$carl-leave", "leave");
+        json!({ HALL: { "required_state": [left] } })
+    }
+
+    /// The next sync request is answered after `delay`, with `rooms` out of
+    /// `count`.
+    async fn sync(&self, delay: Duration, count: u32, rooms: Value) {
+        let answer = json!({ "pos": "1", "lists": { "all": { "count": count } }, "rooms": rooms });
+        Mock::given(method("POST"))
+            .and(path_regex(r"/org.matrix.simplified_msc3575/sync$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer).set_delay(delay))
+            .up_to_n_times(1)
+            .mount(self.server.server())
+            .await;
+        let sync = self.sync.clone();
+        let mut answers = Box::pin(sync.sync());
+        answers.next().await.expect("an answer").expect("no error");
+    }
+
+    /// Sends a message, and says how long that took.
+    async fn send(&self) -> Duration {
+        let began = Instant::now();
+        self.room
+            .send(RoomMessageEventContent::text_plain("are you there"))
+            .await
+            .expect("the message should be sent");
+        began.elapsed()
+    }
+
+    fn sent(&self) -> usize {
+        self.messages.lock().unwrap().len()
+    }
+
+    async fn lists_asked(&self) -> usize {
+        member_requests(&self.server).await - self.lists
+    }
+
+    /// Carl got no key, and Bob got a new one.
+    fn check_new_key(&self) {
+        let shares = self.shares.lock().unwrap().clone();
+        let bob = devices(&[(user_id!("@bob:localhost"), "BOBDEVICE")]);
+        assert_eq!(shares, [bob], "a new key, not for Carl");
+    }
+}
+
+/// Added for Dirac: after an absence a message waits for the sync to tell who
+/// left meanwhile, and nothing more is asked for.
+#[async_test]
+async fn test_after_an_absence_a_message_waits_for_the_sync() {
+    let away = Away::new().await;
+    let (took, ()) =
+        tokio::join!(away.send(), away.sync(Duration::from_millis(700), 1, away.removed()));
+    assert!(took >= Duration::from_millis(700), "{took:?}");
+    away.check_new_key();
+    assert_eq!(away.sent(), 1);
+    assert_eq!(away.lists_asked().await, 0);
+}
+
+/// Added for Dirac: so does what gets the room ready before a message.
+#[async_test]
+async fn test_after_an_absence_a_preparation_waits_for_the_sync() {
+    let away = Away::new().await;
+    let (prepared, ()) = tokio::join!(
+        away.room.prepare_to_encrypt(),
+        away.sync(Duration::from_millis(700), 1, away.removed())
+    );
+    assert!(prepared.unwrap());
+    away.check_new_key();
+    assert_eq!(away.lists_asked().await, 0);
+}
+
+/// Added for Dirac: where nothing happened meanwhile, the first answer lets
+/// the message go with the key there is, and nothing is asked for.
+#[async_test]
+async fn test_after_an_absence_without_news_the_key_is_used_on() {
+    let away = Away::new().await;
+    away.sync(Duration::ZERO, 20, json!({})).await;
+    let took = away.send().await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(away.sent(), 1);
+    assert!(away.shares.lock().unwrap().is_empty());
+    assert_eq!(away.lists_asked().await, 0);
+}
+
+/// Added for Dirac: an answer that covers only the first of the rooms says
+/// nothing of the others; the next one does.
+#[async_test]
+async fn test_after_an_absence_an_answer_without_the_room_does_not_count() {
+    let away = Away::new().await;
+    let sending = async {
+        let took = away.send().await;
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    };
+    let syncing = async {
+        away.sync(Duration::ZERO, 21, json!({})).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(away.sent(), 0, "the sync has not told of the room");
+        away.sync(Duration::ZERO, 21, away.removed()).await;
+    };
+    tokio::join!(sending, syncing);
+    away.check_new_key();
+    assert_eq!(away.lists_asked().await, 0);
+}
+
+/// Added for Dirac: the answer to a request from before the absence does not
+/// count either.
+#[async_test]
+async fn test_after_an_absence_an_answer_from_before_does_not_count() {
+    let away = Away::new().await;
+    let sending = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        away.alice.was_away();
+        away.send().await;
+    };
+    let syncing = away.sync(Duration::from_millis(600), 1, json!({}));
+    tokio::join!(sending, syncing);
+    away.check_new_key();
+    assert_eq!(away.lists_asked().await, 1);
+}
+
+/// Added for Dirac: while the sync gets no answer, the member list of the
+/// room is asked for instead, once, and the next message goes at once.
+#[async_test]
+async fn test_after_an_absence_without_a_sync_the_member_list_is_asked_for() {
+    let away = Away::new().await;
+    let took = away.send().await;
+    assert!(took >= Duration::from_secs(3), "{took:?}");
+    away.check_new_key();
+    assert_eq!(away.lists_asked().await, 1);
+    let took = away.send().await;
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(away.sent(), 2);
+    assert_eq!(away.lists_asked().await, 1);
+}
+
+/// Added for Dirac: a message in a room that is not encrypted waits for
+/// nothing.
+#[async_test]
+async fn test_after_an_absence_an_unencrypted_room_does_not_wait() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let room = server.sync_joined_room(&client, room_id!("!lobby:localhost")).await;
+    room.mark_members_synced();
+    server.mock_room_state_encryption().plain().mount().await;
+    server.mock_room_send().ok(ruma::event_id!("$sent")).mount().await;
+    client.was_away();
+    let began = Instant::now();
+    room.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2));
 }

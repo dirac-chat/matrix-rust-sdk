@@ -2297,6 +2297,15 @@ impl Room {
         Ok(())
     }
 
+    /// Added for Dirac: asks for the member list once, also when the one
+    /// stored is complete, for something that began at `since`.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) async fn load_members_again(&self, since: u64) -> Result<()> {
+        self.request_members_for(Some((since, &std::sync::atomic::AtomicU32::new(1)))).await?;
+        self.update_active_service_members().await?;
+        Ok(())
+    }
+
     /// Get a specific member of this room.
     ///
     /// _Note_: This method will fetch the members from the homeserver if the

@@ -115,6 +115,12 @@ impl Room {
         self.are_members_synced() || asked_at > since.max(self.members_gap_at())
     }
 
+    /// Added for Dirac: whether the newest member list taken in was asked for
+    /// after `moment` (see [`Room::members_moment`]).
+    pub fn members_list_asked_since(&self, moment: u64) -> bool {
+        self.members_list_asked_at.load(std::sync::atomic::Ordering::SeqCst) > moment
+    }
+
     /// Changed for Dirac: notes that a member list asked for at `moment` was
     /// taken in, see [`Room::members_usable_since`].
     pub(crate) fn note_members_list_asked(&self, moment: u64) {

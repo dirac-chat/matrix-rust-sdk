@@ -925,6 +925,8 @@ impl SlidingSync {
 
         // Prepare the request.
         let requested_required_states = RequestedRequiredStates::from(&request);
+        #[cfg(feature = "e2e-encryption")]
+        let asked = crate::client::absence::Asked::new(&request);
         #[cfg(not(target_family = "wasm"))]
         let request = self.inner.client.send(request).with_request_config(request_config);
         #[cfg(target_family = "wasm")]
@@ -1025,6 +1027,8 @@ impl SlidingSync {
         // be cancelled if this method is cancelled.
         let future = async move {
             debug!("Start handling response");
+            #[cfg(feature = "e2e-encryption")]
+            let told = crate::client::absence::Told::new(&response);
 
             // In case the task running this future is detached, we must ensure
             // responses are handled one at a time. At this point we still own
@@ -1045,6 +1049,8 @@ impl SlidingSync {
             // that went on meanwhile, with a request for something else, has
             // still heard from the homeserver.
             this.inner.client.inner.sync_beat.notify(usize::MAX);
+            #[cfg(feature = "e2e-encryption")]
+            this.inner.client.sync_told(asked, told);
             if driver.is_loop() {
                 this.inner.health.handled();
             }

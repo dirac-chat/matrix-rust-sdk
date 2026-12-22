@@ -680,6 +680,10 @@ async fn prepare_message_like_event<'a>(
                 return Err(crate::Error::EncryptionHeld(crate::EncryptionHold::Reattach));
             }
 
+            // Changed for Dirac: before the room's lock, see
+            // `Client::was_away()`.
+            room.catch_up_after_absence().await?;
+
             // Changed for Dirac: the room's lock is held from the check of
             // the room until the event is encrypted, and the event is
             // encrypted only with the key the check left, while what it went
@@ -1186,6 +1190,7 @@ async fn check_room_encryption_ready(
     if !message {
         room.wait_for_member_request().await;
     }
+    room.catch_up_after_absence().await?;
     // Changed for Dirac: one at a time per room, each doing all of it (see
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.

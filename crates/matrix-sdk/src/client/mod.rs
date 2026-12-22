@@ -155,6 +155,8 @@ use crate::{
     },
 };
 
+#[cfg(feature = "e2e-encryption")]
+pub(crate) mod absence;
 mod builder;
 pub(crate) mod caches;
 // Changed for Dirac: the rooms that never get plaintext from this client.
@@ -584,6 +586,9 @@ pub(crate) struct ClientInner {
     /// Changed for Dirac: whether the homeserver refuses the sliding sync that
     /// brings the rooms.
     pub(crate) rooms_sync_refused: Arc<std::sync::atomic::AtomicBool>,
+    /// Added for Dirac: see [`Client::was_away`].
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) absence: watch::Sender<absence::Absence>,
 
     /// A central cache for events.
     pub(crate) event_cache: OnceCell<EventCache>,
@@ -739,6 +744,8 @@ impl ClientInner {
             well_known_lookup_disabled: StdRwLock::new(well_known_lookup_disabled),
             sync_beat: event_listener::Event::new(),
             rooms_sync_refused: Arc::default(),
+            #[cfg(feature = "e2e-encryption")]
+            absence: Default::default(),
             event_cache: OnceCell::new(),
             send_queue_data: send_queue,
             latest_events: OnceCell::new(),
