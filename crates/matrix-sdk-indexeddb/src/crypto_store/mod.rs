@@ -2432,10 +2432,15 @@ mod wasm_unit_tests {
 
 #[cfg(all(test, target_family = "wasm"))]
 mod tests {
-    use matrix_sdk_crypto::{cryptostore_integration_tests, store::CryptoStore as _};
+    use indexed_db_futures::{prelude::*, transaction::TransactionMode};
+    use matrix_sdk_crypto::{
+        cryptostore_integration_tests, store::CryptoStore as _, vodozemac::Ed25519SecretKey,
+    };
     use matrix_sdk_test::async_test;
+    use ruma::{UserId, user_id};
+    use serde_json::json;
 
-    use super::IndexeddbCryptoStore;
+    use super::{IndexeddbCryptoStore, keys};
 
     wasm_bindgen_test::wasm_bindgen_test_configure!(run_in_browser);
 
@@ -2458,6 +2463,64 @@ mod tests {
     }
 
     cryptostore_integration_tests!();
+
+    /// Changed for Dirac: an identity stored with two master keys, as an
+    /// earlier version took one, counts as unknown, and does not keep those of
+    /// other users from being read. A valid one stored in its place is read.
+    #[async_test]
+    async fn test_an_identity_with_two_master_keys_counts_as_unknown() {
+        for passphrase in [None, Some("secret")] {
+            let name = format!("test_two_master_keys_{}", passphrase.is_some());
+            let store = get_store(&name, passphrase, true).await;
+            let (one, two) = (user_id!("@one:localhost"), user_id!("@two:localhost"));
+
+            put_identity(&store, one, 1).await;
+            put_identity(&store, two, 2).await;
+            assert!(store.get_user_identity(one).await.unwrap().is_some());
+            assert!(store.get_user_identity(two).await.unwrap().is_none());
+            let both = store.get_identities_of_users(&[one, two]).await.unwrap();
+            assert_eq!(both.keys().collect::<Vec<_>>(), [one]);
+
+            put_identity(&store, two, 1).await;
+            assert!(store.get_user_identity(two).await.unwrap().is_some());
+        }
+    }
+
+    /// Store an identity of `user_id` with `master_keys` master keys.
+    async fn put_identity(store: &IndexeddbCryptoStore, user_id: &UserId, master_keys: usize) {
+        let key = |usage: &str, count: usize| {
+            let keys: serde_json::Map<_, _> = (0..count)
+                .map(|_| {
+                    let key = Ed25519SecretKey::new().public_key().to_base64();
+                    (format!("ed25519:{key}"), key.into())
+                })
+                .collect();
+            json!({ "user_id": user_id, "usage": [usage], "keys": keys })
+        };
+        let master_key = key("master", master_keys);
+        let identity = json!({ "Other": {
+            "version": "2",
+            "user_id": user_id,
+            "master_key": master_key,
+            "self_signing_key": key("self_signing", 1),
+            "pinned_master_key": master_key,
+            "previously_verified": false,
+        }});
+
+        let tx = store
+            .inner
+            .transaction(keys::IDENTITIES)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .unwrap();
+        tx.object_store(keys::IDENTITIES)
+            .unwrap()
+            .put(&store.serializer.serialize_value(&identity).unwrap())
+            .with_key(store.serializer.encode_key(keys::IDENTITIES, user_id))
+            .build()
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
 
     /// A lease that was taken is in the database for whoever asks next, in this
     /// store or in another one opened on the same database.
