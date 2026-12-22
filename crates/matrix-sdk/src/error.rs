@@ -220,22 +220,32 @@ impl HttpError {
 
     /// Changed for Dirac: [`Self::HeldBack`], with `wait` left.
     pub(crate) fn held_back(wait: Duration) -> Self {
+        Self::held_back_after(StatusCode::TOO_MANY_REQUESTS, wait)
+    }
+
+    /// Changed for Dirac: [`Self::held_back`], after the homeserver answered
+    /// with `status`.
+    fn held_back_after(status: StatusCode, wait: Duration) -> Self {
         let mut limit = LimitExceededErrorData::new();
         limit.retry_after = Some(RetryAfter::Delay(wait));
         let body = ErrorBody::Standard(StandardErrorBody::new(
             ErrorKind::LimitExceeded(limit),
-            "Too many requests".to_owned(),
+            status.canonical_reason().unwrap_or_default().to_owned(),
         ));
-        let refusal = ruma::api::error::Error::new(StatusCode::TOO_MANY_REQUESTS, body);
+        let refusal = ruma::api::error::Error::new(status, body);
         Self::HeldBack(Box::new(UiaaResponse::MatrixError(refusal)))
     }
 
     /// Changed for Dirac: this error, or [`Self::HeldBack`] with the `wait`
     /// before the next try where that is the homeserver's trouble and not the
-    /// connection's.
+    /// connection's. It keeps the status: whether the homeserver is busy or
+    /// failed at this request.
     pub(crate) fn given_back(self, wait: Duration) -> Self {
         match self.retry_kind() {
-            RetryKind::Transient { .. } => Self::held_back(wait),
+            RetryKind::Transient { .. } => {
+                let answered = self.as_client_api_error().map(|answer| answer.status_code);
+                Self::held_back_after(answered.unwrap_or(StatusCode::TOO_MANY_REQUESTS), wait)
+            }
             _ => self,
         }
     }

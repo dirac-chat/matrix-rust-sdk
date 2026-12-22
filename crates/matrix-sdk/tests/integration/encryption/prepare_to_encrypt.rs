@@ -8,15 +8,21 @@ use std::{
     time::Duration,
 };
 
-use matrix_sdk::{Client, Room, config::RequestConfig, test_utils::mocks::MatrixMockServer};
+use matrix_sdk::{
+    Client, Room, config::RequestConfig, send_queue::RoomSendQueueUpdate,
+    test_utils::mocks::MatrixMockServer,
+};
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedDeviceId, OwnedUserId, RoomId, UserId, device_id,
-    events::room::{
-        history_visibility::HistoryVisibility, member::MembershipState,
-        message::RoomMessageEventContent,
+    events::{
+        poll::unstable_response::UnstablePollResponseEventContent,
+        room::{
+            history_visibility::HistoryVisibility, member::MembershipState,
+            message::RoomMessageEventContent,
+        },
     },
-    owned_device_id, room_id, user_id,
+    owned_device_id, owned_event_id, room_id, user_id,
 };
 use serde_json::{Value, json};
 use wiremock::{
@@ -905,6 +911,50 @@ async fn test_an_invited_user_who_gets_no_key_keeps_their_one_time_keys() {
         .filter(|request| request.url.path().ends_with("/keys/claim"))
         .any(|request| String::from_utf8_lossy(&request.body).contains(carl_id.as_str()));
     assert!(!claimed_for_carl, "no one-time key of Carl's is claimed");
+}
+
+/// A vote whose room key the homeserver keeps failing at does not stop the
+/// message sent after it, no more than one it fails at itself.
+#[async_test]
+async fn test_a_vote_whose_key_share_keeps_failing_lets_messages_pass() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let config = RequestConfig::new();
+    let (_alice, _bob, room) =
+        encrypted_room_asked_with(&server, room_id, &[alice_id, bob_id], config).await;
+    let failing = Arc::new(Mutex::new(usize::MAX));
+    let _shares = record_shares(&server, failing.clone()).await;
+    let messages = record_messages(&server).await;
+
+    let queue = room.send_queue();
+    let (_, mut updates) = queue.subscribe().await.unwrap();
+    let vote =
+        UnstablePollResponseEventContent::new(vec!["yes".to_owned()], owned_event_id!("$poll"));
+    let vote = queue.send(vote.into()).await.unwrap().transaction_id().to_owned();
+    let message = RoomMessageEventContent::text_plain("behind the vote");
+    let message = queue.send(message.into()).await.unwrap().transaction_id().to_owned();
+
+    let mut next = async || loop {
+        let update = tokio::time::timeout(Duration::from_secs(30), updates.recv()).await;
+        match update.expect("in time").unwrap() {
+            RoomSendQueueUpdate::SentEvent { transaction_id, .. } => return (transaction_id, true),
+            RoomSendQueueUpdate::SendError { transaction_id, is_recoverable, .. } => {
+                assert!(is_recoverable);
+                *failing.lock().unwrap() = 0;
+                return (transaction_id, false);
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(next().await, (vote.clone(), false));
+    assert_eq!(next().await, (message, true));
+    assert_eq!(messages.lock().unwrap().len(), 1);
+
+    // The vote is tried again when the queue is started.
+    assert!(queue.is_enabled() && queue.needs_restart());
+    queue.set_enabled(true);
+    assert_eq!(next().await, (vote, true));
 }
 
 /// Records the room key shares as `record_shares` does, answering the first
