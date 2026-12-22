@@ -673,7 +673,7 @@ async fn test_a_limited_sync_with_the_newest_event_held_skipped_nothing() {
     let events = vec![scene.message("$0"), root_message, scene.reply("$1"), scene.reply("$2")];
     scene.sync(&client, Some("subscription"), events).await;
     assert!(!event_cache.refresh_thread_summaries(room_id()).await.unwrap());
-    assert!(!event_cache.read_skipped_deletions(room_id()).await.unwrap());
+    assert!(!event_cache.read_skipped_deletions(room_id(), &mut None).await.unwrap());
     assert_eq!(open.gaps().await, gaps, "the thread has no other gap");
     assert_eq!(summary(&client).await, known(2, "$2"));
 
