@@ -891,11 +891,15 @@ impl LoginWithGeneratedQrCode {
         // Changed for Dirac: the rendezvous session ends with a wrong code, so
         // that the other device does not wait for what never comes.
         let session = channel.session();
-        let confirmed = unless_cancelled(&self.cancel, async {
-            let check_code = rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
-            trace!("Received check code.");
-            channel.confirm(check_code)
-        })
+        let confirmed = unless_cancelled(
+            &self.cancel,
+            channel.confirm_once_told(async {
+                let check_code =
+                    rx.await.map_err(|_| SecureChannelError::CannotReceiveCheckCode)?;
+                trace!("Received check code.");
+                Ok(check_code)
+            }),
+        )
         .await;
         if confirmed.is_err() {
             session.close().await;
@@ -2791,5 +2795,50 @@ mod test {
             );
             drop(closed);
         }
+    }
+
+    /// Changed for Dirac: the device that scanned the code gives up before
+    /// its first message came: this one learns it while it still asks for the
+    /// check code.
+    #[async_test]
+    async fn test_generated_qr_code_whose_session_ends_asks_for_no_check_code() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        let bob = rendezvous_server.unlogged_client().await;
+        let login = bob.oauth().login_with_qr_code(None).generate();
+        let mut progress = login.subscribe_to_progress();
+        let login = spawn(login.into_session(|_| async { Ok(()) }));
+        let qr_code = loop {
+            if let LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrReady(code)) =
+                progress.next().await.unwrap()
+            {
+                break code;
+            }
+        };
+        let _alice = EstablishedSecureChannel::from_qr_code(
+            reqwest::Client::new(),
+            &qr_code,
+            QrCodeIntent::Reciprocate,
+        )
+        .await
+        .unwrap();
+        let _asks = loop {
+            if let LoginProgress::EstablishingSecureChannel(GeneratedQrProgress::QrScanned(
+                sender,
+            )) = progress.next().await.unwrap()
+            {
+                break sender;
+            }
+        };
+        // Nothing is found there any more.
+        drop(rendezvous_server);
+
+        let ended = tokio::time::timeout(Duration::from_secs(10), login).await.unwrap().unwrap();
+        assert_matches!(
+            ended,
+            Err(QRCodeLoginError::NotFound
+                | QRCodeLoginError::SecureChannel(SecureChannelError::RendezvousChannel(_)))
+        );
     }
 }

@@ -31,7 +31,7 @@ use ruma::{
 use tracing::{debug, instrument, trace};
 use url::Url;
 
-use super::{Lull, Pace, Refusals};
+use super::{Lull, Pace, Refusals, refused_for_now};
 use crate::{
     Client, HttpError, RumaApiError,
     authentication::oauth::qrcode::{MessageDecodeError, SecureChannelError},
@@ -191,8 +191,10 @@ impl Channel {
             message,
         );
 
-        // Changed for Dirac: see `Refusals`.
+        // Changed for Dirac: see `Refusals` and `Lull`. Its answer may have
+        // been lost alone: the homeserver takes a transaction ID once.
         let refusals = Refusals::new();
+        let mut lull = Lull::default();
         let response = loop {
             let sent = self
                 .client
@@ -211,6 +213,10 @@ impl Channel {
                 .await;
             match sent {
                 Err(error) if refusals.waited_out(&error).await => {}
+                Err(error) if !refused_for_now(&error) && lull.goes_on(&error) => {
+                    debug!("The rendezvous session did not answer, sending again: {error}");
+                    self.pace.wait().await;
+                }
                 sent => break sent?,
             }
         };
@@ -741,5 +747,44 @@ mod test {
         assert_eq!(alice.receive().await.unwrap(), "Hello world");
         assert_eq!(alice.pace.0, Pace::SELDOM);
         Channel::close(&alice.client, &alice.base_url, &alice.rendezvous_id).await.unwrap();
+    }
+
+    /// Changed for Dirac: a message whose answer was lost is sent again,
+    /// under the same transaction ID.
+    #[async_test]
+    async fn test_a_message_whose_answer_was_lost_is_sent_again() {
+        let server = MockServer::start().await;
+        let rendezvous_id = RendezvousId::new("abcdEFG12345".to_owned()).unwrap();
+        mock_rendezvous_create(&server, &rendezvous_id).await.unwrap();
+        let client = MockClientBuilder::new(Some(&server.uri())).unlogged().build().await;
+        let mut alice = Channel::create_outbound(&client).await.unwrap();
+
+        // The connection dropped.
+        Mock::given(method("PUT"))
+            .respond_with_err(|_: &Request| std::io::Error::other("cut"))
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "sequence_token": "2",
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        alice.send("Hello".to_owned()).await.unwrap();
+
+        let sent: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|request| request.method.as_str() == "PUT")
+            .map(|request| request.url.path().to_owned())
+            .collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], sent[1], "the same transaction ID");
     }
 }

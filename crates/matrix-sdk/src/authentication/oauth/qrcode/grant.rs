@@ -108,6 +108,20 @@ async fn available_login_protocols(
     }
 }
 
+/// Changed for Dirac: tells the new device which homeserver to log in to and
+/// how. If that does not get through, the rendezvous session ends, so that
+/// the new device does not wait for it.
+async fn send_login_protocols(
+    channel: &mut EstablishedSecureChannel,
+    message: LoginProtocolsMessage,
+) -> Result<(), SecureChannelError> {
+    let sent = channel.send_json(QrAuthMessage::LoginProtocols(message)).await;
+    if sent.is_err() {
+        channel.session().close().await;
+    }
+    sent
+}
+
 /// Changed for Dirac: tells the other device why nothing more comes from this
 /// one, unless it knows or said so itself.
 async fn finish_login_grant<Q>(
@@ -468,21 +482,17 @@ impl IntoFuture for GrantLoginWithScannedQrCode {
             //
             // -- MSC4108 OAuth 2.0 login step 1
             let message = match channel.channel_variant() {
-                ChannelVariant::Msc4108 => {
-                    QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4108 {
-                        protocols: available_protocols,
-                        homeserver: self.client.homeserver(),
-                    })
-                }
+                ChannelVariant::Msc4108 => LoginProtocolsMessage::Msc4108 {
+                    protocols: available_protocols,
+                    homeserver: self.client.homeserver(),
+                },
                 #[cfg(feature = "unstable-msc4388")]
-                ChannelVariant::Msc4388 => {
-                    QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4388 {
-                        protocols: available_protocols,
-                        base_url: self.client.homeserver(),
-                    })
-                }
+                ChannelVariant::Msc4388 => LoginProtocolsMessage::Msc4388 {
+                    protocols: available_protocols,
+                    base_url: self.client.homeserver(),
+                },
             };
-            channel.send_json(message).await?;
+            send_login_protocols(&mut channel, message).await?;
 
             // Proceed with granting the login.
             //
@@ -659,11 +669,11 @@ impl IntoFuture for GrantLoginWithGeneratedQrCode {
                 ChannelVariant::Msc4108 => {}
                 #[cfg(feature = "unstable-msc4388")]
                 ChannelVariant::Msc4388 => {
-                    let message = QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4388 {
+                    let message = LoginProtocolsMessage::Msc4388 {
                         protocols: available_protocols,
                         base_url: self.client.homeserver(),
-                    });
-                    channel.send_json(message).await?;
+                    };
+                    send_login_protocols(&mut channel, message).await?;
                 }
             }
 
@@ -4630,5 +4640,43 @@ mod test {
             );
         })
         .await;
+    }
+
+    /// Changed for Dirac: the first message of the device that grants the
+    /// login does not get through: it ends the session, which the new device
+    /// is told by.
+    #[async_test]
+    async fn test_login_protocols_that_cannot_be_sent_end_the_session() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        let bob = rendezvous_server.unlogged_client().await;
+        let channel = SecureChannel::login(&bob, false).await.unwrap();
+        let qr_code_data = channel.qr_code_data().clone();
+        let bob_task = spawn(channel.connect());
+        let mut alice = EstablishedSecureChannel::from_qr_code(
+            reqwest::Client::new(),
+            &qr_code_data,
+            QrCodeIntent::Reciprocate,
+        )
+        .await
+        .unwrap();
+        bob_task.await.unwrap().unwrap();
+
+        drop(rendezvous_server);
+        let closed = server
+            .server()
+            .register_as_scoped(
+                wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                    .and(wiremock::matchers::path("/abcdEFG12345"))
+                    .respond_with(wiremock::ResponseTemplate::new(204))
+                    .expect(1)
+                    .named("the session is ended"),
+            )
+            .await;
+        let message =
+            LoginProtocolsMessage::Msc4108 { protocols: vec![], homeserver: bob.homeserver() };
+        send_login_protocols(&mut alice, message).await.unwrap_err();
+        drop(closed);
     }
 }
