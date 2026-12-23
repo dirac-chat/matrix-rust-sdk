@@ -194,6 +194,9 @@ pub struct SyncHealth {
     pub refused: Option<Instant>,
     /// By when the loop itself gives up what it waits for, or asks again.
     pub acts_by: Option<Instant>,
+    /// Whether it sends nothing because it has no position, and may not ask
+    /// without one ([`super::SlidingSync::may_start_over`]).
+    pub lacks_position: bool,
 }
 
 impl SyncHealth {
@@ -496,6 +499,7 @@ impl Health {
         inner.health.since = Some(now);
         inner.health.due = None;
         inner.health.acts_by = None;
+        inner.health.lacks_position = false;
         // Given up without an answer: the homeserver goes on with it.
         if let Some(sent) = inner.sent.take().filter(|sent| sent.first)
             && inner.continuous
@@ -689,7 +693,14 @@ impl Health {
             failure: None,
             refused: None,
             acts_by: None,
+            lacks_position: false,
         };
+    }
+
+    /// Whether the loop waits for a position
+    /// ([`SyncHealth::lacks_position`]).
+    pub(super) fn lacks_position(&self, lacks: bool) {
+        self.inner.lock().unwrap().health.lacks_position = lacks;
     }
 
     /// The answer is handled. Until the next request goes out there is

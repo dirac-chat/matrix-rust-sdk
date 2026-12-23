@@ -343,6 +343,7 @@ impl SlidingSyncBuilder {
             network_timeout: self.network_timeout,
             health,
             carried: Default::default(),
+            may_start_over: tokio::sync::watch::Sender::new(true),
         }))
     }
 }

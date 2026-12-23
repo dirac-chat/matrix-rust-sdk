@@ -416,6 +416,14 @@ impl RoomListService {
         self.sliding_sync.stop_sync().map_err(Error::SlidingSync)
     }
 
+    /// Changed for Dirac: whether the sync may ask without a position, see
+    /// [`SlidingSync::may_start_over`]. Whatever starts it again, as
+    /// [`SyncService`](crate::sync_service::SyncService) does by itself after
+    /// an expired session, it sends nothing until it may.
+    pub fn may_start_over(&self, may: bool) {
+        self.sliding_sync.may_start_over(may);
+    }
+
     /// Force the sliding sync session to expire.
     ///
     /// This is used by [`SyncService`](crate::sync_service::SyncService).

@@ -331,6 +331,10 @@ pub(super) struct SlidingSyncInner {
 
     /// Changed for Dirac: what the last request carried.
     carried: std::sync::Mutex<Carried>,
+
+    /// Changed for Dirac: whether the sync loop may ask without a position
+    /// ([`SlidingSync::may_start_over`]).
+    may_start_over: watch::Sender<bool>,
 }
 
 impl SlidingSync {
@@ -1279,6 +1283,7 @@ impl SlidingSync {
 
                 let update_summary = {
                     let mut iteration = pin!(async {
+                        self.until_it_may_ask().await;
                         hold_over(&self.inner.client, &self.inner.health).await;
                         self.sync_iteration(driver, handling).await
                     });
@@ -1481,10 +1486,37 @@ impl SlidingSync {
         }
     }
 
+    /// Changed for Dirac: whether the sync loop may ask without a position,
+    /// as it may by default: the homeserver then puts everything together
+    /// from the start. A loop that has none and may not sends nothing
+    /// ([`SyncHealth::lacks_position`]), until it may or is stopped.
+    pub fn may_start_over(&self, may: bool) {
+        self.inner.may_start_over.send_replace(may);
+    }
+
+    /// Changed for Dirac: waits until the loop has a position, or may ask
+    /// without one.
+    async fn until_it_may_ask(&self) {
+        let mut may = self.inner.may_start_over.subscribe();
+
+        while !*may.borrow_and_update() && self.position().await.is_none() {
+            self.inner.health.lacks_position(true);
+            // Never fails: `self` holds the sender.
+            let _ = may.changed().await;
+        }
+
+        self.inner.health.lacks_position(false);
+    }
+
     /// Changed for Dirac: whether the position is still the one the last
-    /// request was sent at, also in the store where that is shared: another
-    /// owner of it may have gone on meanwhile.
+    /// request was sent at.
     async fn stands_where_it_was_sent(&self) -> bool {
+        self.position().await == self.inner.carried.lock().unwrap().pos
+    }
+
+    /// Changed for Dirac: the position as it is now, also in the store where
+    /// that is shared: another owner of it may have gone on meanwhile.
+    async fn position(&self) -> Option<String> {
         let position = self.inner.position.lock().await;
         let stored = if self.inner.share_pos {
             restore_sliding_sync_state(&self.inner.client, &self.inner.storage_key)
@@ -1495,8 +1527,7 @@ impl SlidingSync {
         } else {
             None
         };
-        let current = stored.unwrap_or_else(|| position.pos.clone());
-        current == self.inner.carried.lock().unwrap().pos
+        stored.unwrap_or_else(|| position.pos.clone())
     }
 
     /// Changed for Dirac: [`Self::expire_session`], which fails when the reset
@@ -2791,6 +2822,82 @@ mod tests {
         assert_eq!(olm.store().next_batch_token().await.unwrap().as_deref(), Some("7"));
         let (next, ..) = sliding_sync.generate_sync_request().await?;
         assert_eq!(next.pos.as_deref(), Some("new"));
+        Ok(())
+    }
+
+    // Changed for Dirac: a loop that may not start over asks from the position
+    // it has, and sends nothing without one: neither once the homeserver knows
+    // it no more, nor when it is started without any. It goes on as soon as it
+    // may, and ends when it is stopped.
+    #[async_test]
+    async fn test_a_loop_that_may_not_start_over_never_asks_without_a_position() -> Result<()> {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let sliding_sync = client.sliding_sync("test")?.build().await?;
+        sliding_sync.inner.position.lock().await.pos = Some("old".to_owned());
+        sliding_sync.may_start_over(false);
+
+        Mock::given(SlidingSyncMatcher)
+            .and(wiremock::matchers::query_param("pos", "old"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "errcode": "M_UNKNOWN_POS",
+                "error": "unknown",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(SlidingSyncMatcher)
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "pos": "new" })))
+            .with_priority(10)
+            .mount(&server)
+            .await;
+        let asked = async || {
+            let requests = server.received_requests().await.unwrap();
+            let syncs = requests.iter().filter(|request| SlidingSyncMatcher.matches(request));
+            syncs
+                .map(|request| {
+                    let mut query = request.url.query_pairs();
+                    query.find(|(key, _)| key == "pos").map(|(_, pos)| pos.into_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let waits = async || {
+            while !sliding_sync.health().lacks_position {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        let old = Some("old".to_owned());
+
+        {
+            let mut stream = pin!(sliding_sync.sync());
+            stream.next().await.unwrap().unwrap_err();
+            assert!(stream.next().await.is_none());
+        }
+        // Started again and stopped.
+        {
+            let mut stream = pin!(sliding_sync.sync());
+            let stops = async {
+                waits().await;
+                sliding_sync.stop_sync()
+            };
+            let (answer, stopped) = tokio::join!(stream.next(), stops);
+            stopped?;
+            assert!(answer.is_none());
+        }
+        assert!(!sliding_sync.health().lacks_position);
+        assert_eq!(asked().await, [old.clone()]);
+
+        // And again, until it may.
+        let mut stream = pin!(sliding_sync.sync());
+        let may = async {
+            waits().await;
+            assert_eq!(asked().await, [old.clone()]);
+            sliding_sync.may_start_over(true);
+        };
+        let (answer, ()) = tokio::join!(stream.next(), may);
+        answer.unwrap()?;
+        assert_eq!(asked().await, [old, None]);
+        assert!(!sliding_sync.health().lacks_position);
         Ok(())
     }
 
