@@ -23,7 +23,8 @@ use matrix_sdk_base::crypto::vodozemac::{
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, test_json::keys_query_sets::sign_json};
 use ruma::{
-    CanonicalJsonValue, DeviceId, MilliSecondsSinceUnixEpoch, UserId, api::client::keys::get_keys,
+    CanonicalJsonValue, DeviceId, MilliSecondsSinceUnixEpoch, UserId,
+    api::client::keys::get_keys,
     events::{AnySyncMessageLikeEvent, key::verification::VerificationMethod},
     owned_device_id, owned_user_id, room_id, user_id,
 };
@@ -1688,10 +1689,7 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         !firsts_second_device.is_verified(),
         "The fake device keys injected by the homeserver should not be verified"
     );
-    assert!(
-        !firsts_sas.is_done(),
-        "The SAS verification with the homeserver should not succeed"
-    );
+    assert!(!firsts_sas.is_done(), "The SAS verification with the homeserver should not succeed");
 }
 
 /// The key ID of an Ed25519 cross-signing key.

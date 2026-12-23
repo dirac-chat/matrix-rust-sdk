@@ -941,9 +941,6 @@ impl BaseClient {
         let mut room_updates = RoomUpdates::default();
         let mut notifications = Default::default();
 
-        let mut updated_members_in_room: BTreeMap<OwnedRoomId, BTreeSet<OwnedUserId>> =
-            BTreeMap::new();
-
         #[cfg(feature = "e2e-encryption")]
         let e2ee_context = processors::e2ee::E2EE::new(
             olm_machine.as_ref(),
@@ -961,7 +958,6 @@ impl BaseClient {
                     &mut avatar_cache,
                 ),
                 joined_room,
-                &mut updated_members_in_room,
                 processors::notification::Notification::new(
                     &push_rules,
                     &mut notifications,
@@ -1036,6 +1032,9 @@ impl BaseClient {
             room_updates.knocked.insert(room_id, knocked_room_update);
         }
 
+        let members_updates =
+            processors::members_updates::collect(&context.state_changes, &self.state_store).await;
+
         global_account_data_processor.apply(&mut context, &self.state_store).await;
 
         context.state_changes.presence = response
@@ -1075,12 +1074,7 @@ impl BaseClient {
         // Save the new display name updates if any.
         processors::changes::save_only(context, &self.state_store, &state_store_guard).await?;
 
-        for (room_id, member_ids) in updated_members_in_room {
-            if let Some(room) = self.get_room(&room_id) {
-                let _ =
-                    room.room_member_updates_sender.send(RoomMembersUpdate::Partial(member_ids));
-            }
-        }
+        processors::members_updates::send(members_updates, &self.state_store);
 
         // Release the state store lock
         drop(state_store_guard);
@@ -1224,8 +1218,10 @@ impl BaseClient {
             let received = self.state_store.own_memberships.lock().tick();
             room.note_member_received(user_id, received);
         }
-        let user = BTreeSet::from([user_id.to_owned()]);
-        let _ = room.room_member_updates_sender.send(RoomMembersUpdate::Partial(user));
+        let _ = room.room_member_updates_sender.send(RoomMembersUpdate::Partial {
+            user_ids: BTreeSet::from([user_id.to_owned()]),
+            power_levels_changed: false,
+        });
         Ok(true)
     }
 
@@ -1374,23 +1370,29 @@ impl BaseClient {
                     let mut stored_memberships = BTreeMap::new();
                     for raw in stored {
                         let json = match &raw {
-                            crate::deserialized_responses::RawAnySyncOrStrippedState::Sync(raw) => raw.json().get(),
-                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(raw) => raw.json().get(),
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Sync(raw) => {
+                                raw.json().get()
+                            }
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(
+                                raw,
+                            ) => raw.json().get(),
                         };
                         let key = match &raw {
                             crate::deserialized_responses::RawAnySyncOrStrippedState::Sync(raw) => {
                                 raw.get_field::<String>("state_key").ok().flatten()
                             }
-                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(raw) => {
-                                raw.get_field::<String>("state_key").ok().flatten()
-                            }
+                            crate::deserialized_responses::RawAnySyncOrStrippedState::Stripped(
+                                raw,
+                            ) => raw.get_field::<String>("state_key").ok().flatten(),
                         };
                         if let (Some(key), Ok(event)) = (key, serde_json::from_str::<Stored>(json))
                         {
                             stored_memberships.insert(key, event.content.membership);
                         }
                     }
-                    if newer.iter().any(|key| stored_memberships.get(key) != listed_memberships.get(key))
+                    if newer
+                        .iter()
+                        .any(|key| stored_memberships.get(key) != listed_memberships.get(key))
                     {
                         debug!(
                             ?room_id,
@@ -1992,7 +1994,13 @@ impl BaseClient {
 
         let mut changes = StateChanges::default();
         changes.global_profiles.insert(own_user_id.clone(), update);
+
+        let members_updates =
+            processors::members_updates::collect(&changes, &self.state_store).await;
+
         self.state_store.save_changes_with_guard(&state_store_guard, &changes).await?;
+
+        processors::members_updates::send(members_updates, &self.state_store);
 
         self.notify_global_profile_updates(BTreeSet::from([own_user_id]), &state_store_guard)
     }
@@ -2024,7 +2032,13 @@ impl BaseClient {
             unavailable_global_profiles: unavailable_profiles,
             ..Default::default()
         };
+
+        let members_updates =
+            processors::members_updates::collect(&changes, &self.state_store).await;
+
         self.state_store.save_changes_with_guard(&state_store_guard, &changes).await?;
+
+        processors::members_updates::send(members_updates, &self.state_store);
 
         self.notify_global_profile_updates(user_ids, &state_store_guard)
     }
@@ -2046,13 +2060,11 @@ impl BaseClient {
 
         // Nudge `RoomInfo` so hero status/call fields are re-read.
         #[cfg(feature = "unstable-msc4426")]
-        for room in self.state_store.rooms() {
-            if room.hero_user_ids().iter().any(|hero| user_ids.contains(hero)) {
-                room.update_room_info_with_store_guard(state_store_guard, |room_info| {
-                    (room_info, RoomInfoNotableUpdateReasons::HEROES)
-                })
-                .map_err(crate::StoreError::from)?;
-            }
+        for room in self.state_store.rooms_matching(|room| room.has_hero_in(&user_ids)) {
+            room.update_room_info_with_store_guard(state_store_guard, |room_info| {
+                (room_info, RoomInfoNotableUpdateReasons::HEROES)
+            })
+            .map_err(crate::StoreError::from)?;
         }
 
         let _ = self.global_profile_updates_sender.send(user_ids);

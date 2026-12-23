@@ -690,8 +690,7 @@ impl VerificationRequest {
             // Changed for Dirac: only in place of a code that we show and
             // nobody scanned yet.
             InnerRequest::Transitioned(r) if r.open_to_another_method() => {
-                scan_qr_code(data, &r, &r.state.ready, self.we_started, self.timed_handle())
-                    .await?
+                scan_qr_code(data, &r, &r.state.ready, self.we_started, self.timed_handle()).await?
             }
             _ => return Ok(None),
         };
@@ -2285,13 +2284,6 @@ mod tests {
     use tokio::sync::Mutex;
 
     use super::{InnerRequest, Passive, RequestState, VerificationRequest};
-    #[cfg(feature = "qrcode")]
-    use crate::{
-        OwnUserIdentityData,
-        olm::Account,
-        store::{CryptoStoreWrapper, MemoryStore, types::Changes},
-        verification::qrcode::ScanError,
-    };
     use crate::{
         DeviceData, SasState, VerificationRequestState,
         olm::PrivateCrossSigningIdentity,
@@ -2304,6 +2296,13 @@ mod tests {
             },
             tests::{alice_id, bob_id, setup_stores},
         },
+    };
+    #[cfg(feature = "qrcode")]
+    use crate::{
+        OwnUserIdentityData,
+        olm::Account,
+        store::{CryptoStoreWrapper, MemoryStore, types::Changes},
+        verification::qrcode::ScanError,
     };
 
     #[async_test]

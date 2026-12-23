@@ -36,6 +36,7 @@ mod redaction_targets;
 #[cfg(feature = "state-store")]
 mod state_store;
 mod utils;
+mod vacuum;
 use std::{
     cmp::max,
     fmt,
@@ -305,6 +306,29 @@ impl SqliteStoreConfig {
         self
     }
 
+    /// Convert existing databases to [incremental auto-vacuum] when the stores
+    /// are opened.
+    ///
+    /// New databases always use incremental auto-vacuum, which lets the stores
+    /// give the space of deleted data back to the filesystem. Databases created
+    /// before that can only be converted by rewriting the whole database file,
+    /// which takes a while for a large database, and needs about as much free
+    /// disk space as the database. When this is enabled, this is done when a
+    /// store is opened, until it succeeds.
+    ///
+    /// Only enable this in a process that can afford to wait, e.g. the main
+    /// process of an app, not a push notification process, which could be
+    /// killed during the conversion, and would then do it again on its next
+    /// launch.
+    ///
+    /// The default value is `false`.
+    ///
+    /// [incremental auto-vacuum]: https://www.sqlite.org/pragma.html#pragma_auto_vacuum
+    pub fn convert_to_incremental_auto_vacuum(mut self, convert: bool) -> Self {
+        self.runtime_config.convert_to_incremental_auto_vacuum = convert;
+        self
+    }
+
     /// Returns the pool configuration.
     pub(crate) fn pool_config(&self) -> PoolConfig {
         self.pool_config
@@ -392,6 +416,10 @@ pub(crate) struct RuntimeConfig {
     /// SQLCipher's raw key, applied first on every connection
     /// ([`SqliteStoreConfig::database_key`]).
     database_key: Option<DatabaseKey>,
+
+    /// If `true`, [`vacuum::convert_to_incremental_auto_vacuum`] converts
+    /// existing databases when a store is opened.
+    convert_to_incremental_auto_vacuum: bool,
 }
 
 /// SQLCipher's raw key for the database files. Never printed.
@@ -457,6 +485,8 @@ impl Default for RuntimeConfig {
             journal_size_limit: 10_000_000,
             synchronous: Synchronous::default(),
             database_key: None,
+            // Converting existing databases is costly, it is opt-in.
+            convert_to_incremental_auto_vacuum: false,
         }
     }
 }
@@ -481,6 +511,10 @@ mod tests {
         assert_eq!(store_config.runtime_config.cache_size, 2_000_000);
         assert_eq!(store_config.runtime_config.journal_size_limit, 10_000_000);
         assert_eq!(store_config.runtime_config.synchronous, Synchronous::Full);
+        assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum.not());
+
+        let store_config = store_config.convert_to_incremental_auto_vacuum(true);
+        assert!(store_config.runtime_config.convert_to_incremental_auto_vacuum);
     }
 
     #[test]
@@ -590,6 +624,19 @@ mod tests {
         assert!(
             SqliteStateStore::open_with_config(&SqliteStoreConfig::new(dir.path())).await.is_err()
         );
+        let again = SqliteStateStore::open_with_config(&config).await.unwrap();
+        assert!(again.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap().is_some());
+
+        // Compacting the database replaces its file by a copy: encrypted with
+        // the same key as well.
+        again.optimize().await.unwrap();
+        assert!(again.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap().is_some());
+        again.close().await.unwrap();
+        drop(again);
+        let file = std::fs::read(dir.path().join("matrix-sdk-state.sqlite3")).unwrap();
+        assert!(!file.starts_with(b"SQLite format 3"));
+        assert!(!file.windows(16).any(|w| w == b"plain-text-token"));
+        assert!(SqliteStateStore::open_with_config(&wrong).await.is_err());
         let again = SqliteStateStore::open_with_config(&config).await.unwrap();
         assert!(again.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap().is_some());
     }

@@ -665,7 +665,7 @@ impl PaginatedCache for ThreadEventCacheWrapper {
             self.cache.tell_of_summary(summary);
         }
 
-        Ok(Some(BackPaginationOutcome { reached_start, events }))
+        Ok(Some(BackPaginationOutcome { reached_start, events, from_network: true }))
     }
 }
 

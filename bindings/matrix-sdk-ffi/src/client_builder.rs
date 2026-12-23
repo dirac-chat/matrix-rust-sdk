@@ -37,7 +37,7 @@ use matrix_sdk::{
     },
 };
 #[cfg(feature = "experimental-x509-identity-verification")]
-use matrix_sdk_base::crypto::x509::{RawX509Signature, ValidityError};
+use matrix_sdk_base::crypto::x509::ValidityError;
 use matrix_sdk_base::{
     DmRoomDefinition,
     crypto::{CollectStrategy, DecryptionSettings, TrustRequirement},
@@ -254,7 +254,10 @@ impl ClientBuilder {
     /// notification process for example.
     ///
     /// It disables the Event Cache and the Latest Events, see
-    /// [`matrix_sdk::ClientBuilder::with_event_cache`].
+    /// [`matrix_sdk::ClientBuilder::with_event_cache`]. With a SQLite store,
+    /// it also stops existing databases from being converted to incremental
+    /// auto-vacuum, see
+    /// `matrix_sdk_sqlite::SqliteStoreConfig::convert_to_incremental_auto_vacuum`.
     pub fn system_is_memory_constrained(self: Arc<Self>) -> Arc<Self> {
         let mut builder = unwrap_or_clone_arc(self);
         builder.system_is_memory_constrained = true;
@@ -486,8 +489,23 @@ impl ClientBuilder {
         let mut inner_builder = MatrixClient::builder()
             .cross_process_store_config(builder.cross_process_lock_config.into());
 
-        let (store_path, cache_path) = if let Some(store) = &builder.store {
-            match store.build()? {
+        let (store_path, cache_path) = if let Some(store_builder) = &builder.store {
+            let store = match store_builder {
+                #[cfg(feature = "sqlite")]
+                StoreBuilder::Sqlite(sqlite_config) => {
+                    // To avoid the case where the
+                    // `system_is_memory_constrained` fields between
+                    // `ClientBuilder` and `SqliteStoreBuilder` don't match,
+                    // we'll have the `ClientBuilder` one override the always
+                    // `false` by default value in `SqliteStoreBuilder` instead.
+                    let mut sqlite_config = sqlite_config.clone();
+                    sqlite_config.system_is_memory_constrained =
+                        builder.system_is_memory_constrained;
+                    StoreBuilder::Sqlite(sqlite_config).build()?
+                }
+                _ => store_builder.build()?,
+            };
+            match store {
                 #[cfg(feature = "sqlite")]
                 StoreBuilderOutcome::Sqlite { config, cache_path, store_path: data_path } => {
                     inner_builder = inner_builder
@@ -623,9 +641,8 @@ impl ClientBuilder {
 
         #[cfg(feature = "experimental-x509-identity-verification")]
         if let Some(x509_sign) = builder.raw_x509_signer {
-            use std::{future::ready, pin::Pin};
-
             use matrix_sdk_base::crypto::x509::X509SignatureSigningError;
+            use matrix_sdk_common::BoxFuture;
 
             // Wrap the provided RawX509Signer impl in a shim which converts the
             // arguments and results.
@@ -633,18 +650,26 @@ impl ClientBuilder {
             struct X509SignImpl(Arc<dyn RawX509Signer>);
 
             impl matrix_sdk_base::crypto::x509::RawX509Signer for X509SignImpl {
-                fn sign(
-                    &self,
+                fn sign<'a>(
+                    &'a self,
+                    signing_user_id: &'a UserId,
                     message: Vec<u8>,
-                ) -> Pin<Box<dyn Future<Output = Result<RawX509Signature, SignatureError>> + Send>>
-                {
-                    let result = self.0.sign(message.to_vec()).map_err(|e| {
-                        SignatureError::X509SigningError(X509SignatureSigningError::Custom(
-                            e.into(),
-                        ))
-                    });
-
-                    Box::pin(ready(result))
+                ) -> BoxFuture<
+                    'a,
+                    Result<matrix_sdk_base::crypto::x509::RawX509Signature, SignatureError>,
+                > {
+                    let inner = self.0.clone();
+                    Box::pin(async move {
+                        inner
+                            .sign(signing_user_id.to_string(), message)
+                            .await
+                            .map(Into::into)
+                            .map_err(|e| {
+                                SignatureError::X509SigningError(X509SignatureSigningError::Custom(
+                                    e.into(),
+                                ))
+                            })
+                    })
                 }
 
                 fn validity_not_after(&self) -> Result<Duration, ValidityError> {
@@ -671,9 +696,9 @@ impl ClientBuilder {
                 fn verify(
                     &self,
                     message: &[u8],
-                    sig: &RawX509Signature,
+                    sig: &matrix_sdk_base::crypto::x509::RawX509Signature,
                 ) -> Result<(), X509SignatureVerificationError> {
-                    if self.0.verify(message.to_vec(), sig.clone()) {
+                    if self.0.verify(message.to_vec(), sig.clone().into()) {
                         Ok(())
                     } else {
                         Err(X509SignatureVerificationError::Custom(

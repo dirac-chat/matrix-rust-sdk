@@ -247,13 +247,15 @@ impl SqliteEventCacheStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+
         let conn = pool.get().await?;
+
+        conn.enable_incremental_auto_vacuum().await?;
 
         let version = conn.db_version().await?;
 
         run_migrations(&conn, version).await?;
-
-        conn.wal_checkpoint().await;
 
         let cipher = match secret {
             Some(s) => Some(conn.get_or_create_store_cipher(s).await?),
@@ -1855,6 +1857,49 @@ impl EventCacheStore for SqliteEventCacheStore {
     }
 
     #[instrument(skip(self))]
+    async fn find_events_with_state_key_before_timestamp(
+        &self,
+        room_id: &RoomId,
+        state_key: Option<String>,
+        cutoff_ms: u64,
+    ) -> Result<Vec<Event>, Self::Error> {
+        let _timer = timer!(tracing::Level::TRACE, "find_events_with_state_key_before_timestamp");
+
+        let encryption = self.encryption.clone();
+        let hashed_room_id = self.encryption.encode_room_id(keys::EVENTS, room_id);
+        // Encoded the same way as when saving the events, see `encode_event`.
+        let hashed_state_key =
+            state_key.map(|state_key| self.encryption.encode_key(keys::EVENTS, state_key));
+
+        self.read()
+            .await?
+            .with_transaction(move |txn| -> Result<_> {
+                // `state_key IS ?` behaves like `state_key = ?` when the
+                // parameter is non-`NULL`, and like `state_key IS NULL` (i.e.
+                // non-state events) when it's `NULL`. Either way, the query
+                // uses the `events_state_key_timestamp_idx` index.
+                let mut statement = txn.prepare(
+                    "SELECT content \
+                    FROM events \
+                    WHERE room_id = ? AND state_key IS ? AND timestamp < ? \
+                    ORDER BY timestamp ASC",
+                )?;
+                let rows = statement
+                    .query_map((&hashed_room_id, &hashed_state_key, cutoff_ms), |row| {
+                        row.get::<_, Vec<u8>>(0)
+                    })?;
+
+                let mut results = Vec::new();
+                for row in rows {
+                    results.push(encryption.decode_event(&row?)?);
+                }
+
+                Ok(results)
+            })
+            .await
+    }
+
+    #[instrument(skip(self))]
     async fn get_room_events(
         &self,
         room_id: &RoomId,
@@ -1962,7 +2007,16 @@ impl EventCacheStore for SqliteEventCacheStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        Ok(self.vacuum().await?)
+        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
+        // the database in memory, or doubling the size of the WAL file.
+        Ok(crate::vacuum::compact_store(
+            &self.connections,
+            self.db_path.clone(),
+            self.pool_config,
+            self.runtime_config,
+            "Event cache store",
+        )
+        .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {

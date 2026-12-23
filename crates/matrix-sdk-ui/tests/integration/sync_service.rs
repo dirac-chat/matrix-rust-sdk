@@ -14,7 +14,10 @@
 // limitations under the License.
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -25,6 +28,7 @@ use matrix_sdk_ui::sync_service::{State, SyncService};
 use ruma::presence::PresenceState;
 use serde_json::json;
 use stream_assert::{assert_next_matches, assert_pending};
+use tokio::{sync::Notify, time::timeout};
 use wiremock::{Match as _, Mock, MockGuard, MockServer, Request, ResponseTemplate};
 
 use crate::sliding_sync::{
@@ -909,4 +913,119 @@ async fn test_sync_service_keeps_the_position_of_the_sync_the_homeserver_still_k
     let seen = seen.lock().unwrap().clone();
     assert_eq!(from_the_start(&seen, "room-list"), 1, "{seen:?}");
     sync_service.stop().await;
+}
+
+#[async_test]
+async fn test_sync_service_expired_room_list_session_restarts() {
+    assert_expired_session_restarts("room-list", false).await;
+}
+
+#[async_test]
+async fn test_sync_service_expired_encryption_session_restarts() {
+    assert_expired_session_restarts("encryption", false).await;
+}
+
+#[async_test]
+async fn test_sync_service_offline_mode_expired_session_restarts() {
+    assert_expired_session_restarts("room-list", true).await;
+}
+
+/// Fails the first request of the `expired_conn_id` connection with an expired
+/// session, and asserts the sync service restarts without changing its state.
+async fn assert_expired_session_restarts(expired_conn_id: &'static str, offline_mode: bool) {
+    let mock_server = MatrixMockServer::new().await;
+    let client = mock_server.client_builder().build().await;
+
+    let mut builder = SyncService::builder(client);
+    if offline_mode {
+        builder = builder.with_offline_mode();
+    }
+    let sync_service = builder.build().await.unwrap();
+    let mut states = sync_service.state();
+
+    let expired = AtomicBool::new(false);
+    let restarted = Arc::new(Notify::new());
+
+    Mock::given(SlidingSyncMatcher)
+        .respond_with({
+            let restarted = restarted.clone();
+            move |request: &Request| {
+                let partial_request: PartialSlidingSyncRequest = request.body_json().unwrap();
+                let conn_id = partial_request.conn_id.as_deref();
+                assert_matches!(conn_id, Some("room-list" | "encryption"));
+
+                if conn_id == Some(expired_conn_id) {
+                    if !expired.swap(true, Ordering::SeqCst) {
+                        return ResponseTemplate::new(400).set_body_json(json!({
+                            "errcode": "M_UNKNOWN_POS",
+                            "error": "Unknown position",
+                        }));
+                    }
+
+                    // The connection is back after the expired session.
+                    restarted.notify_one();
+                }
+
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "pos": "1" }))
+                    .set_delay(Duration::from_millis(50))
+            }
+        })
+        .mount(&mock_server)
+        .await;
+
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+
+    timeout(Duration::from_secs(2), restarted.notified()).await.expect("sync never restarted");
+
+    // The session restarted without ever leaving the running state.
+    assert_pending!(states);
+}
+
+// Changed for Dirac: each new session makes the homeserver put everything
+// together again, so a session that expires again before any response waits
+// before the next one, and says so.
+#[async_test]
+async fn test_sync_service_sessions_that_keep_expiring_wait() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let asked = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    let recorded = asked.clone();
+    Mock::given(SlidingSyncMatcher)
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = request.body_json().unwrap();
+            if body["conn_id"] == "room-list" {
+                recorded.lock().unwrap().push(Instant::now());
+                return ResponseTemplate::new(400).set_body_json(json!({
+                    "errcode": "M_UNKNOWN_POS",
+                    "error": "Unknown position",
+                }));
+            }
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "pos": "1" }))
+                .set_delay(Duration::from_millis(50))
+        })
+        .mount(server.server())
+        .await;
+    server.mock_versions().ok().mount().await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    let mut states = sync_service.state();
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    assert_next_matches_with_timeout!(states, 5000, State::Offline);
+
+    timeout(Duration::from_secs(30), async {
+        while asked.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the sync goes on asking");
+    sync_service.stop().await;
+
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked[2] - asked[1] >= Duration::from_millis(500), "{asked:?}");
+    assert!(asked[3] - asked[2] >= Duration::from_secs(1), "{asked:?}");
 }

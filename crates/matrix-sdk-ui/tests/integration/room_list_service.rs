@@ -2990,25 +2990,20 @@ async fn test_sync_indicator() -> Result<(), Error> {
         // `SyncIndicator` is forced to be hidden to begin with.
         assert_next_sync_indicator!(sync_indicator, SyncIndicator::Hide, now);
 
+        // The state is `Init`, nothing is happening yet. The `SyncIndicator`
+        // stays in `Hide`.
+        assert_next_sync_indicator!(
+            sync_indicator,
+            SyncIndicator::Hide,
+            under DELAY_BEFORE_HIDING + request_margin,
+        );
+
         barrier.wait().await;
 
         // Request 1.
         {
-            // The state transitions into `Init`. The `SyncIndicator` stays in
-            // `Hide` as nothing is happening yet.
-            assert_next_sync_indicator!(
-                sync_indicator,
-                SyncIndicator::Hide,
-                under DELAY_BEFORE_SHOWING + request_margin,
-            );
-        }
-
-        barrier.wait().await;
-
-        // Request 2.
-        {
-            // The state transitions into `SettingUp`. The `SyncIndicator` must
-            // be `Show` as the service has now been started.
+            // The syncing state is `SettingUp`: there are no rooms yet. The
+            // `SyncIndicator` must be `Show`.
             assert_next_sync_indicator!(
                 sync_indicator,
                 SyncIndicator::Show,
@@ -3018,9 +3013,9 @@ async fn test_sync_indicator() -> Result<(), Error> {
 
         barrier.wait().await;
 
-        // Request 3.
+        // Request 2.
         {
-            // The state transitions into `Running`. The `SyncIndicator` must be
+            // The syncing state is `Running`. The `SyncIndicator` must be
             // `Hide`.
             assert_next_sync_indicator!(
                 sync_indicator,
@@ -3031,10 +3026,24 @@ async fn test_sync_indicator() -> Result<(), Error> {
 
         barrier.wait().await;
 
+        // Request 3.
+        {
+            // The syncing state is `Running` again: it doesn't change, so the
+            // `SyncIndicator` stays `Hide` and nothing is emitted. The sync
+            // then fails: the `SyncIndicator` must be `Show`.
+            assert_next_sync_indicator!(
+                sync_indicator,
+                SyncIndicator::Show,
+                under request_delay + DELAY_BEFORE_SHOWING + request_margin,
+            );
+        }
+
+        barrier.wait().await;
+
         // Request 4.
         {
-            // The state transitions into `Error`. The `SyncIndicator` must be
-            // `Show`.
+            // The previous sync failed, and the syncing state is
+            // `Recovering`. The `SyncIndicator` must be `Show`.
             assert_next_sync_indicator!(
                 sync_indicator,
                 SyncIndicator::Show,
@@ -3046,8 +3055,8 @@ async fn test_sync_indicator() -> Result<(), Error> {
 
         // Request 5.
         {
-            // The state transitions into `Recovering`. The `SyncIndicator` must
-            // be `Hide`.
+            // The syncing state is `Running`. The `SyncIndicator` must be
+            // `Hide`.
             assert_next_sync_indicator!(
                 sync_indicator,
                 SyncIndicator::Hide,

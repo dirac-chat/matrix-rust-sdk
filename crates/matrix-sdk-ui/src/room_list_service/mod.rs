@@ -60,7 +60,7 @@ mod state;
 use std::{future::ready, pin::pin, sync::Arc, time::Duration};
 
 use async_stream::stream;
-use eyeball::Subscriber;
+use eyeball::{SharedObservable, Subscriber};
 use futures_util::{Stream, StreamExt};
 use matrix_sdk::{
     Client, Error as SlidingSyncError, Room, SlidingSync, SlidingSyncList, SlidingSyncMode,
@@ -157,6 +157,10 @@ pub struct RoomListService {
     ///
     /// `RoomListService` is a simple state-machine.
     state_machine: StateMachine,
+
+    /// The state of the ongoing sync, set when each sync starts. Used by
+    /// [`Self::sync_indicator`].
+    syncing_state: SharedObservable<State>,
 }
 
 impl RoomListService {
@@ -300,7 +304,12 @@ impl RoomListService {
             .map(Arc::new)
             .map_err(Error::SlidingSync)?;
 
-        Ok(Self { client, sliding_sync, state_machine })
+        Ok(Self {
+            client,
+            sliding_sync,
+            state_machine,
+            syncing_state: SharedObservable::new(State::Init),
+        })
     }
 
     /// Start to sync the room list.
@@ -328,6 +337,8 @@ impl RoomListService {
         stream! {
             let mut sync = pin!(sync);
 
+            let _syncing_state_guard = SyncingStateGuard(&self.syncing_state);
+
             // This is a state machine implementation. Things happen in this
             // order:
             //
@@ -340,6 +351,7 @@ impl RoomListService {
 
                 // Calculate the next state, and run the associated actions.
                 let next_state = self.state_machine.next(&self.sliding_sync).await?;
+                self.syncing_state.set_if_not_eq(next_state.clone());
 
                 // Do the sync.
                 match sync.next().await {
@@ -358,6 +370,7 @@ impl RoomListService {
                         debug!(expected_state = ?next_state, "New state is an error");
 
                         let next_state = State::Error { from: Box::new(next_state) };
+                        self.syncing_state.set(next_state.clone());
                         self.state_machine.set(next_state);
 
                         yield Err(Error::SlidingSync(error));
@@ -370,6 +383,7 @@ impl RoomListService {
                         debug!(expected_state = ?next_state, "New state is a termination");
 
                         let next_state = State::Terminated { from: Box::new(next_state) };
+                        self.syncing_state.set(next_state.clone());
                         self.state_machine.set(next_state);
 
                         break;
@@ -441,7 +455,7 @@ impl RoomListService {
         delay_before_showing: Duration,
         delay_before_hiding: Duration,
     ) -> impl Stream<Item = SyncIndicator> + use<> {
-        let mut state = self.state();
+        let mut state = self.syncing_state.subscribe();
 
         stream! {
             // Ensure the `SyncIndicator` is always hidden to start with.
@@ -453,11 +467,11 @@ impl RoomListService {
 
             loop {
                 let (sync_indicator, yield_delay) = match current_state {
-                    State::SettingUp | State::Error { .. } => {
+                    State::SettingUp | State::Recovering | State::Error { .. } => {
                         (SyncIndicator::Show, delay_before_showing)
                     }
 
-                    State::Init | State::Recovering | State::Running | State::Terminated { .. } => {
+                    State::Init | State::Running | State::Terminated { .. } => {
                         (SyncIndicator::Hide, delay_before_hiding)
                     }
                 };
@@ -698,12 +712,26 @@ pub enum SyncIndicator {
     Hide,
 }
 
+/// Marks the ongoing sync as stopped if the [`RoomListService::sync`] stream
+/// is dropped.
+struct SyncingStateGuard<'a>(&'a SharedObservable<State>);
+
+impl Drop for SyncingStateGuard<'_> {
+    fn drop(&mut self) {
+        let state = self.0.get();
+
+        if matches!(state, State::SettingUp | State::Recovering | State::Running) {
+            self.0.set(State::Terminated { from: Box::new(state) });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{future::ready, pin::pin};
+    use std::{future::ready, pin::pin, time::Duration};
 
     use futures_util::StreamExt;
-    use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk::{SlidingSyncMode, test_utils::mocks::MatrixMockServer, timeout::timeout};
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{api::client::sync::sync_events::msc4186, assign, uint};
 
@@ -778,6 +806,36 @@ mod tests {
 
         // State is `Error`, as a regular session expiration would generate!
         assert_eq!(room_list.state_machine.get(), State::Error { from: Box::new(State::Running) });
+
+        Ok(())
+    }
+
+    #[async_test]
+    async fn test_dropping_the_sync_stream_stops_the_syncing_state() -> Result<(), Error> {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_list = RoomListService::new(client).await?;
+
+        server
+            .mock_sliding_sync()
+            .with_delay(Duration::from_millis(200))
+            .ok(msc4186::Response::new("0".to_owned()))
+            .mount()
+            .await;
+
+        {
+            let sync = room_list.sync();
+            let mut sync = pin!(sync);
+
+            // Drop the stream while the first sync is ongoing.
+            assert!(timeout(sync.next(), Duration::from_millis(50)).await.is_err());
+            assert_eq!(room_list.syncing_state.get(), State::SettingUp);
+        }
+
+        assert_eq!(
+            room_list.syncing_state.get(),
+            State::Terminated { from: Box::new(State::SettingUp) }
+        );
 
         Ok(())
     }

@@ -22,6 +22,7 @@
 
 pub mod backups;
 mod ciphers;
+#[cfg(feature = "unstable-msc3814")]
 pub mod dehydrated_devices;
 mod error;
 mod file_encryption;

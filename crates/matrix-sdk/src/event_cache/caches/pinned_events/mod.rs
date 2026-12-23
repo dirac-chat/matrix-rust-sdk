@@ -485,7 +485,7 @@ impl<'a> StateLockWriteGuard<'a, PinnedEventsCacheState> {
                 Some(position) => self
                     .state
                     .chunk
-                    .insert_events_at(vec![event], position)
+                    .insert_events_at(position, vec![event])
                     .expect("failed to insert an event"),
                 None => self.state.chunk.push_live_events(None, &[event]),
             }

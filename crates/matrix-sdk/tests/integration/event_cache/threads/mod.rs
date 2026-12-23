@@ -16,16 +16,14 @@ use matrix_sdk::{
         mocks::{MatrixMockServer, RoomRelationsResponseTemplate},
     },
 };
-use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
+use matrix_sdk_test::{JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory};
 use ruma::{
     OwnedEventId, OwnedRoomId, event_id,
     events::{
         AnySyncTimelineEvent, Mentions, room::message::RoomMessageEventContentWithoutRelation,
     },
     push::{ConditionalPushRule, Ruleset},
-    room_id,
     serde::Raw,
-    user_id,
 };
 use strass::assert_let;
 use tokio::sync::broadcast;
@@ -76,7 +74,7 @@ async fn test_thread_contains_its_root_event() {
     let server = MatrixMockServer::new().await;
     let client = client_with_threading_support(&server).await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
 
     let event_cache = client.event_cache().unwrap();
 
@@ -97,7 +95,7 @@ async fn test_thread_contains_its_root_event() {
         .await;
 
     let (thread_event_cache, _drop_handles) =
-        event_cache.thread(room_id, thread_root_id).await.unwrap();
+        event_cache.thread(room_id.into(), thread_root_id).await.unwrap();
     let (thread_events, mut thread_stream) = thread_event_cache.subscribe().await.unwrap();
 
     // Sanity check: the event is added to the thread via the sync.
@@ -146,10 +144,10 @@ async fn test_ignored_user_empties_threads() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
-    let dexter = user_id!("@dexter:lab.org");
-    let ivan = user_id!("@ivan:lab.ch");
+    let alice = User::Alice;
+    let bob = User::Bob;
 
     let f = EventFactory::new();
 
@@ -164,12 +162,12 @@ async fn test_ignored_user_empties_threads() {
             &client,
             JoinedRoomBuilder::new(room_id).add_timeline_bulk(vec![
                 f.text_msg("hey there")
-                    .sender(dexter)
+                    .sender(alice)
                     .in_thread(thread_root, thread_root)
                     .event_id(first_reply_event_id)
                     .into_raw_sync(),
                 f.text_msg("hoy!")
-                    .sender(ivan)
+                    .sender(bob)
                     .in_thread(thread_root, first_reply_event_id)
                     .event_id(second_reply_event_id)
                     .into_raw_sync(),
@@ -179,7 +177,7 @@ async fn test_ignored_user_empties_threads() {
 
     // And we subscribe to the thread,
     let (thread_event_cache, _drop_handles) =
-        event_cache.thread(room_id, thread_root).await.unwrap();
+        event_cache.thread(room_id.into(), thread_root).await.unwrap();
     let (events, mut thread_stream) = thread_event_cache.subscribe().await.unwrap();
 
     // Then, at first, the thread contains the two initial events.
@@ -192,7 +190,7 @@ async fn test_ignored_user_empties_threads() {
     server
         .mock_sync()
         .ok_and_run(&client, |sync_builder| {
-            sync_builder.add_global_account_data(f.ignored_user_list([dexter.to_owned()]));
+            sync_builder.add_global_account_data(f.ignored_user_list([alice.into()]));
         })
         .await;
 
@@ -219,10 +217,10 @@ async fn test_ignored_user_empties_threads() {
         .ok_and_run(&client, |sync_builder| {
             sync_builder.add_joined_room(
                 JoinedRoomBuilder::new(room_id).add_timeline_event(
-                    f.text_msg("i don't like this dexter")
+                    f.text_msg("i don't like this alice")
                         .in_thread(thread_root, second_reply_event_id)
                         .event_id(third_reply_event_id)
-                        .sender(ivan),
+                        .sender(bob),
                 ),
             );
         })
@@ -238,7 +236,7 @@ async fn test_ignored_user_empties_threads() {
 
         assert_let!(VectorDiff::Append { values: events } = &diffs[0]);
         assert_eq!(events.len(), 1);
-        assert_event_matches_msg(&events[0], "i don't like this dexter");
+        assert_event_matches_msg(&events[0], "i don't like this alice");
 
         // The thread summary is updated.
         assert_let_timeout!(
@@ -259,7 +257,7 @@ async fn test_deduplication() {
 
     let event_cache = client.event_cache().unwrap();
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
     let f = EventFactory::new().room(room_id).sender(User::Alice);
 
@@ -288,7 +286,7 @@ async fn test_deduplication() {
 
     // And we subscribe to the thread,
     let (thread_event_cache, _drop_handles) =
-        event_cache.thread(room_id, thread_root).await.unwrap();
+        event_cache.thread(room_id.into(), thread_root).await.unwrap();
     let (events, mut thread_stream) = thread_event_cache.subscribe().await.unwrap();
 
     // Then, at first, the thread contains the two initial events.
@@ -376,12 +374,12 @@ async fn thread_subscription_test_setup() -> ThreadSubscriptionTestSetup {
         .build()
         .await;
 
-    let room_id = room_id!("!omelette:fromage.fr");
+    let room_id = TestRoom::Default;
 
     server.sync_joined_room(&client, room_id).await;
 
     let (room_event_cache, _drop_handles) =
-        client.event_cache().unwrap().room(room_id).await.unwrap();
+        client.event_cache().unwrap().room(room_id.into()).await.unwrap();
 
     let (initial_events, mut subscriber) = room_event_cache.subscribe().await.unwrap();
     assert!(initial_events.is_empty());
@@ -440,7 +438,7 @@ async fn thread_subscription_test_setup() -> ThreadSubscriptionTestSetup {
         events: vec![first_reply, second_reply, third_reply],
         mention_event_id: second_reply_event_id.to_owned(),
         thread_root: thread_root.to_owned(),
-        room_id: room_id.to_owned(),
+        room_id: room_id.into(),
     }
 }
 
@@ -1159,7 +1157,7 @@ async fn test_reaction_on_thread_root_reaches_thread_timeline() {
     let server = MatrixMockServer::new().await;
     let client = client_with_threading_support(&server).await;
 
-    let room_id = room_id!("!galette:saucisse.bzh");
+    let room_id = TestRoom::Default;
     let thread_root_id = event_id!("$thread_root");
     let thread_resp_id = event_id!("$thread_resp");
     let reaction_id = event_id!("$reaction");
@@ -1168,7 +1166,7 @@ async fn test_reaction_on_thread_root_reaches_thread_timeline() {
     server.sync_joined_room(&client, room_id).await;
 
     let (thread_event_cache, _drop_handles) =
-        event_cache.thread(room_id, thread_root_id).await.unwrap();
+        event_cache.thread(room_id.into(), thread_root_id).await.unwrap();
     let (thread_events, mut thread_stream) = thread_event_cache.subscribe().await.unwrap();
 
     // Receive the thread root and a threaded reply.

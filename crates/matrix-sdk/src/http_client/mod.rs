@@ -28,10 +28,13 @@ use std::{
     time::Duration,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use bytesize::ByteSize;
 use eyeball::SharedObservable;
-use futures_util::future::select;
+use futures_util::{
+    StreamExt,
+    future::{Either, select},
+};
 use http::Method;
 use matrix_sdk_base::SendOutsideWasm;
 use ruma::api::{
@@ -55,6 +58,12 @@ mod wasm;
 pub use native::HttpSettings;
 
 pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The minimum granularity of transfer progress updates emitted via the
+/// `RequestObserver`, in bytes.
+///
+/// Currently this is only used on sending.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const PROGRESS_GRANULARITY_BYTES: usize = 8192;
 
 /// Changed for Dirac: decides, synchronously and right before a request's
 /// body is handed to the transport, whether it may still go; `None` refuses
@@ -824,7 +833,7 @@ impl HttpClient {
         homeserver: String,
         access_token: Option<&str>,
         path_builder_input: <R::PathBuilder as path_builder::PathBuilder>::Input<'_>,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
         guard: Option<DispatchGuard>,
     ) -> impl Future<Output = Result<R::IncomingResponse, HttpError>>
     where
@@ -838,8 +847,7 @@ impl HttpClient {
             let request = self
                 .serialize_request(request, config, homeserver, access_token, path_builder_input)
                 .map_err(HttpError::IntoHttp)?;
-            self.send_http_request::<R::IncomingResponse>(request, config, send_progress, guard)
-                .await
+            self.send_http_request::<R::IncomingResponse>(request, config, observer, guard).await
         }
         .instrument(make_span(self, &config))
     }
@@ -880,7 +888,7 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
         guard: Option<DispatchGuard>,
     ) -> Result<R, HttpError>
     where
@@ -891,7 +899,7 @@ impl HttpClient {
             .send_http_request_raw(
                 request,
                 config,
-                send_progress,
+                observer,
                 guard,
                 check_endpoint_error::<R::EndpointError>,
             )
@@ -917,7 +925,7 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
         guard: Option<DispatchGuard>,
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
     ) -> Result<http::Response<Bytes>, HttpError> {
@@ -932,7 +940,7 @@ impl HttpClient {
             if config.again_when_silent {
                 self.send_until_answered(request, config, &sends, check_error).await
             } else {
-                self.send_request(request, config, send_progress, guard, &sends, check_error).await
+                self.send_request(request, config, observer, guard, &sends, check_error).await
             }
         };
 
@@ -1042,8 +1050,8 @@ where
         502..=504 | 520..=524 => Some(gate::LONGEST_ASKED),
         _ => None,
     };
-    let asked = longest
-        .and_then(|longest| Some(gate::asked_wait(retry_after, &body)?.min(longest)));
+    let asked =
+        longest.and_then(|longest| Some(gate::asked_wait(retry_after, &body)?.min(longest)));
     let response: http::Response<&[u8]> = http::Response::from_parts(parts, &body);
     let error = HttpError::from(FromHttpResponseError::Server(E::from_http_response(response)));
     Err(with_asked_wait(error, asked))
@@ -1092,12 +1100,29 @@ fn make_span(client: &HttpClient, config: &RequestConfig) -> tracing::Span {
     )
 }
 
+/// A way to observe an HTTP request's progress.
+///
+/// If a field is `Some`, periodic updates for its part of the request flow will
+/// be emitted.
+#[derive(Clone, Debug, Default)]
+pub struct RequestObserver {
+    /// An observer for the upload half of the request (sending the request body
+    /// to the server).
+    pub send: Option<SharedObservable<TransmissionProgress>>,
+    /// An observer for the download half of the request (receiving the response
+    /// body).
+    pub recv: Option<SharedObservable<TransmissionProgress>>,
+}
+
 /// Progress of sending or receiving a payload.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransmissionProgress {
     /// How many bytes were already transferred.
     pub current: usize,
     /// How many bytes there are in total.
+    ///
+    /// If the total size of the payload is not known or not yet known, this
+    /// will be 0.
     pub total: usize,
 }
 
@@ -1123,8 +1148,16 @@ fn parse_header_lines(lines: &str) -> http::HeaderMap {
 
 async fn response_to_http_response(
     mut response: reqwest::Response,
+    recv_progress: Option<SharedObservable<TransmissionProgress>>,
 ) -> Result<http::Response<Bytes>, reqwest::Error> {
     let status = response.status();
+    // Get the content length before the headers are drained below.
+    //
+    // We document that `0` means "unknown" for the total field of a
+    // `TransmissionProgress`, so this is fine for now. In future, we might
+    // want to expose the underlying `SizeHint` so e.g. compressed downloads
+    // don't have an unknown progress bar.
+    let content_length = response.content_length().unwrap_or(0);
 
     let mut http_builder = http::Response::builder().status(status);
     let headers = http_builder.headers_mut().expect("Can't get the response builder headers");
@@ -1135,7 +1168,28 @@ async fn response_to_http_response(
         }
     }
 
-    let body = response.bytes().await?;
+    let body = if let Some(observable) = recv_progress {
+        observable.update(|o| o.total = content_length as usize);
+
+        Either::Left(async move {
+            // Changed for Dirac: the length is only what the server says, and
+            // no reason to set aside more than a little at once.
+            let mut out = BytesMut::with_capacity(content_length.min(1024 * 1024) as usize);
+            let mut stream = response.bytes_stream();
+
+            while let Some(chunk) = stream.next().await.transpose()? {
+                // A chunk is probably big enough to send a progress update for
+                // each one.
+                observable.update(|o| o.current += chunk.len());
+                out.put(chunk);
+            }
+
+            Ok(out.freeze())
+        })
+    } else {
+        Either::Right(response.bytes())
+    }
+    .await?;
 
     Ok(http_builder.body(body).expect("Can't construct a response using the given body"))
 }
@@ -1355,7 +1409,9 @@ mod tests {
 
     use crate::{
         http_client::RequestConfig,
-        test_utils::{set_client_session, test_client_builder_with_server},
+        test_utils::{
+            mocks::MatrixMockServer, set_client_session, test_client_builder_with_server,
+        },
     };
 
     #[test]
@@ -1975,32 +2031,28 @@ mod tests {
 
     #[async_test]
     async fn test_ensure_concurrent_request_limit_is_observed() {
-        let (client_builder, server) = test_client_builder_with_server().await;
-        let client = client_builder
-            .request_config(RequestConfig::default().max_concurrent_requests(NonZeroUsize::new(5)))
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.request_config(
+                    RequestConfig::default().max_concurrent_requests(NonZeroUsize::new(5)),
+                )
+            })
             .build()
-            .await
-            .unwrap();
-
-        set_client_session(&client).await;
+            .await;
 
         let counter = Arc::new(AtomicU8::new(0));
         let inner_counter = counter.clone();
 
-        Mock::given(method("GET"))
-            .and(path("/_matrix/client/versions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::VERSIONS))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("_matrix/client/r0/account/whoami"))
+        server
+            .mock_who_am_i()
             .respond_with(move |_req: &Request| {
                 inner_counter.fetch_add(1, Ordering::SeqCst);
                 // we stall the requests
                 ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
             })
-            .mount(&server)
+            .mount()
             .await;
 
         let bg_task = spawn(async move {
@@ -2022,31 +2074,25 @@ mod tests {
 
     #[async_test]
     async fn test_ensure_no_max_concurrent_request_does_not_limit() {
-        let (client_builder, server) = test_client_builder_with_server().await;
-        let client = client_builder
-            .request_config(RequestConfig::default().max_concurrent_requests(None))
+        let server = MatrixMockServer::new().await;
+        let client = server
+            .client_builder()
+            .on_builder(|builder| {
+                builder.request_config(RequestConfig::default().max_concurrent_requests(None))
+            })
             .build()
-            .await
-            .unwrap();
-
-        set_client_session(&client).await;
+            .await;
 
         let counter = Arc::new(AtomicU8::new(0));
         let inner_counter = counter.clone();
 
-        Mock::given(method("GET"))
-            .and(path("/_matrix/client/versions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(&*test_json::VERSIONS))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("_matrix/client/r0/account/whoami"))
+        server
+            .mock_who_am_i()
             .respond_with(move |_req: &Request| {
                 inner_counter.fetch_add(1, Ordering::SeqCst);
                 ResponseTemplate::new(200).set_delay(Duration::from_secs(60))
             })
-            .mount(&server)
+            .mount()
             .await;
 
         let bg_task = spawn(async move {
@@ -2147,10 +2193,8 @@ mod tests {
             }))
         }
         // Refused with a wait, and failing without one.
-        let cases: [(fn() -> ResponseTemplate, _); 2] = [
-            (briefly, 2..=3),
-            (|| ResponseTemplate::new(500).set_body_string("no"), 2..=4),
-        ];
+        let cases: [(fn() -> ResponseTemplate, _); 2] =
+            [(briefly, 2..=3), (|| ResponseTemplate::new(500).set_body_string("no"), 2..=4)];
         for (refusal, sent) in cases {
             let until = ruma::time::Instant::now() + Duration::from_secs(2);
             let config = RequestConfig::default().waits_until(until);

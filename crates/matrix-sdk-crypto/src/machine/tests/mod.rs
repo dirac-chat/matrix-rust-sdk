@@ -1885,7 +1885,8 @@ async fn test_opening_a_store_withdraws_own_trust_nothing_proves() {
     // and not yet checked.
     let store = Arc::new(MemoryStore::new());
     let legacy = alice_without_keys_in(&alice, "LEGACY_MACHINE", store.clone()).await;
-    let identity = legacy.get_identity(legacy.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    let identity =
+        legacy.get_identity(legacy.user_id(), None).await.unwrap().unwrap().own().unwrap();
     identity.mark_as_verified();
     let mut changes = Changes::default();
     changes.identities.changed.push(crate::UserIdentityData::Own(identity.inner.clone()));

@@ -22,7 +22,10 @@ use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{ProgressEvent, XmlHttpRequest, XmlHttpRequestResponseType};
 
-use super::{HttpClient, TransmissionProgress, parse_header_lines, response_to_http_response};
+use super::{
+    HttpClient, RequestObserver, TransmissionProgress, parse_header_lines,
+    response_to_http_response,
+};
 use crate::{
     config::RequestConfig,
     error::{HttpError, RetryKind},
@@ -38,27 +41,20 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
         guard: Option<super::DispatchGuard>,
         sends: &super::Sends,
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
     ) -> Result<http::Response<Bytes>, HttpError> {
         sends.waiting.send_replace(false);
         let Some(patience) = super::browser_patience(&config, guard.is_some()) else {
-            return self.send_once(request, config, send_progress, guard, sends, check_error).await;
+            return self.send_once(request, config, observer, guard, sends, check_error).await;
         };
         let first_sent = ruma::time::Instant::now();
         let mut backoff = Duration::from_millis(500);
         loop {
             let error = match self
-                .send_once(
-                    request.clone(),
-                    config,
-                    send_progress.clone(),
-                    None,
-                    sends,
-                    check_error,
-                )
+                .send_once(request.clone(), config, observer.clone(), None, sends, check_error)
                 .await
             {
                 Ok(response) => {
@@ -90,7 +86,7 @@ impl HttpClient {
         &self,
         request: http::Request<Bytes>,
         config: RequestConfig,
-        send_progress: SharedObservable<TransmissionProgress>,
+        observer: RequestObserver,
         guard: Option<super::DispatchGuard>,
         sends: &super::Sends,
         check_error: fn(http::Response<Bytes>) -> Result<http::Response<Bytes>, HttpError>,
@@ -126,19 +122,23 @@ impl HttpClient {
         // Changed for Dirac: a deadline the browser's timer cannot hold, such
         // as the `Duration::MAX` media downloads give for "none", is none.
         let timeout = super::browser_deadline(config.timeout);
+        let RequestObserver { send, recv } = observer;
+        let send_progress = send.filter(|progress| progress.subscriber_count() > 0);
         let send = async {
-            if !request.body().is_empty() && send_progress.subscriber_count() > 0 {
+            if let Some(send_progress) =
+                send_progress.clone().filter(|_| !request.body().is_empty())
+            {
                 // `fetch` can't report how much of a request body was sent,
                 // so a request whose sending progress someone watches (a
                 // media upload) goes through `XMLHttpRequest` instead. It
                 // follows a redirect the homeserver answers with, within the
                 // same request: the upload goes where the homeserver points.
-                send_with_xhr(request, timeout, send_progress.clone()).await
+                send_with_xhr(request, timeout, send_progress).await
             } else if config.no_replay {
                 // Changed for Dirac: any other request sent once
                 // (`RequestConfig::no_replay`) goes through a `fetch` that
                 // refuses redirects, so that its body is never sent again.
-                send_without_redirects(request, &send_progress).await
+                send_without_redirects(request, send_progress).await
             } else {
                 let request = if config.uncached {
                     // Changed for Dirac: see `RequestConfig::uncached()`.
@@ -152,7 +152,7 @@ impl HttpClient {
                 } else {
                     reqwest::Request::try_from(request)?
                 };
-                Ok(response_to_http_response(self.raw().execute(request).await?).await?)
+                Ok(response_to_http_response(self.raw().execute(request).await?, recv).await?)
             }
         };
         // Changed for Dirac: the browser's `fetch` has no timeout of its own;
@@ -262,7 +262,7 @@ async fn answers_unreadably(uri: &http::Uri) -> bool {
 /// and when the answer arrives.
 async fn send_without_redirects(
     request: http::Request<Bytes>,
-    send_progress: &SharedObservable<TransmissionProgress>,
+    send_progress: Option<SharedObservable<TransmissionProgress>>,
 ) -> Result<http::Response<Bytes>, HttpError> {
     let total = request.body().len();
     let init = web_sys::RequestInit::new();
@@ -299,7 +299,7 @@ async fn send_without_redirects(
         .map_err(js_error)?
         .dyn_into()
         .map_err(js_error)?;
-    if send_progress.subscriber_count() > 0 {
+    if let Some(send_progress) = &send_progress {
         send_progress.set(TransmissionProgress { current: 0, total });
     }
     let promise: js_sys::Promise =
@@ -316,7 +316,7 @@ async fn send_without_redirects(
     let buffer =
         JsFuture::from(response.array_buffer().map_err(js_error)?).await.map_err(js_error)?;
     aborting.1 = true;
-    if send_progress.subscriber_count() > 0 {
+    if let Some(send_progress) = &send_progress {
         send_progress.set(TransmissionProgress { current: total, total });
     }
     let mut builder = http::Response::builder().status(response.status());

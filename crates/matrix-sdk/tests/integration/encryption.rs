@@ -1,6 +1,7 @@
 // Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 mod backups;
 mod cross_signing;
+#[cfg(feature = "unstable-msc3814")]
 mod dehydrated_devices;
 mod failing_store;
 mod prepare_to_encrypt;

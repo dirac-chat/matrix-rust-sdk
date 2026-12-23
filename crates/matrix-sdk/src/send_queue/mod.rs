@@ -906,6 +906,7 @@ impl RoomSendQueue {
     async fn send_serialized(
         &self,
         content: SerializableEventContent,
+        extra_content: Option<serde_json::Map<String, serde_json::Value>>,
         #[cfg(feature = "unstable-msc4354")] sticky_duration: Option<StickyDurationMs>,
         transaction_id: Option<OwnedTransactionId>,
         local_media: LocalMediaStatus,
@@ -917,8 +918,13 @@ impl RoomSendQueue {
             return Err(RoomSendQueueError::RoomNotJoined);
         }
 
+        // Merge before queueing: a request that can't be merged would be stored
+        // and then fail on every send.
+        let serialized_event = upload::merge_extra_content(content.clone(), extra_content.clone())?;
+
         let request = QueuedRequestKind::Event {
-            content: content.clone(),
+            content,
+            extra_content,
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration,
             local_media,
@@ -943,7 +949,7 @@ impl RoomSendQueue {
         self.send_update(RoomSendQueueUpdate::NewLocalEvent(LocalEcho {
             transaction_id,
             content: LocalEchoContent::Event {
-                serialized_event: content,
+                serialized_event,
                 send_handle: send_handle.clone(),
                 send_error: None,
             },
@@ -1557,11 +1563,14 @@ impl RoomSendQueue {
         match request.kind {
             QueuedRequestKind::Event {
                 content,
+                extra_content,
                 #[cfg(feature = "unstable-msc4354")]
                 sticky_duration,
                 local_media,
             } => {
-                let (event, event_type) = content.into_raw();
+                let (event, event_type) = upload::merge_extra_content(content, extra_content)
+                    .map_err(|err| crate::Error::UnknownError(Box::new(err)))?
+                    .into_raw();
 
                 // Changed for Dirac: waited for as long as a plain client
                 // waits, rather than the 30 seconds of other requests: a
@@ -2755,31 +2764,46 @@ impl QueueStorage {
     /// Replace an event that has been sent with [`Self::push`] with the given
     /// transaction id, before it's been actually sent.
     ///
-    /// Returns whether the given transaction has been effectively edited. If
-    /// false, this either means that the transaction id was unrelated to this
-    /// queue, or that the request was sent before we edited it.
+    /// Returns the new content of the local echo, with the extra content the
+    /// event was queued with, if the given transaction has been effectively
+    /// edited. If `None`, this either means that the transaction id was
+    /// unrelated to this queue, or that the request was sent before we edited
+    /// it.
     ///
-    /// Changed for Dirac: if the request is being sent, the edit is sent
-    /// once it's sent and `true` is returned when `edit_if_being_sent` is set;
-    /// otherwise nothing changes and `false` is returned.
+    /// Changed for Dirac: if the request is being sent, the edit is sent once
+    /// it's sent, and the new content is returned, when `edit_if_being_sent`
+    /// is set; otherwise nothing changes and `None` is returned.
     async fn replace_event(
         &self,
         transaction_id: &TransactionId,
         serializable: SerializableEventContent,
         edit_if_being_sent: bool,
-    ) -> Result<bool, RoomSendQueueStorageError> {
+    ) -> Result<Option<SerializableEventContent>, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
         let store = client.state_store();
 
         // Only an event the user composed has content to replace: a redaction
         // or a reaction has nothing to put the new content into.
-        let requests = store.load_send_queue_requests(&self.room_id).await?;
-        let Some(request) = requests.iter().find(|request| {
-            request.transaction_id == transaction_id && is_own_event_request(request)
-        }) else {
-            return Ok(false);
+        let Some(request) =
+            store.load_send_queue_requests(&self.room_id).await?.into_iter().find(|request| {
+                request.transaction_id == transaction_id && is_own_event_request(request)
+            })
+        else {
+            return Ok(None);
         };
+
+        // Only the content is replaced: the extra content is stored apart
+        // from it, and stays as it is. Changed for Dirac: so does what its
+        // media went up as.
+        let given_up = request.error.as_ref().is_some_and(was_given_up);
+        let mut kind = request.kind;
+        let QueuedRequestKind::Event { content, extra_content, .. } = &mut kind else {
+            return Ok(None);
+        };
+
+        let extra_content = extra_content.clone();
+        let local_echo = upload::merge_extra_content(serializable.clone(), extra_content.clone())?;
 
         // Changed for Dirac: an event with an edit waiting for it may have
         // reached the homeserver already (see
@@ -2796,7 +2820,7 @@ impl QueueStorage {
                 == Some(transaction_id)
         {
             if !edit_if_being_sent {
-                return Ok(false);
+                return Ok(None);
             }
 
             // Save the intent to edit the associated event.
@@ -2806,28 +2830,25 @@ impl QueueStorage {
                     transaction_id,
                     ChildTransactionId::new(),
                     MilliSecondsSinceUnixEpoch::now(),
-                    DependentQueuedRequestKind::EditEvent { new_content: serializable },
+                    DependentQueuedRequestKind::EditEvent {
+                        new_content: serializable,
+                        extra_content,
+                    },
                 )
                 .await?;
             // An edit by the user sends what failed again.
-            if request.error.as_ref().is_some_and(was_given_up) {
+            if given_up {
                 store.update_send_queue_request_status(&self.room_id, transaction_id, None).await?;
             }
 
-            return Ok(true);
+            return Ok(Some(local_echo));
         }
 
-        let request = QueuedRequestKind::Event {
-            content: serializable,
-            #[cfg(feature = "unstable-msc4354")]
-            sticky_duration: self.sticky_duration_of(store, transaction_id).await?,
-            local_media: self.local_media_of(store, transaction_id).await?,
-        };
+        *content = serializable;
 
-        let edited =
-            store.update_send_queue_request(&self.room_id, transaction_id, request).await?;
+        let edited = store.update_send_queue_request(&self.room_id, transaction_id, kind).await?;
 
-        Ok(edited)
+        Ok(edited.then_some(local_echo))
     }
 
     /// The sticky duration of the queued event `transaction_id`, if it is
@@ -3300,7 +3321,9 @@ impl QueueStorage {
             if dependent.parent_key.is_some() {
                 continue;
             }
-            let DependentQueuedRequestKind::EditEvent { new_content } = &dependent.kind else {
+            let DependentQueuedRequestKind::EditEvent { new_content, extra_content } =
+                &dependent.kind
+            else {
                 continue;
             };
             let newer = waiting_edits
@@ -3309,7 +3332,7 @@ impl QueueStorage {
             if newer {
                 waiting_edits.insert(
                     dependent.parent_transaction_id.clone(),
-                    (dependent.created_at, new_content.clone()),
+                    (dependent.created_at, (new_content.clone(), extra_content.clone())),
                 );
             }
         }
@@ -3318,18 +3341,24 @@ impl QueueStorage {
             Some(LocalEcho {
                 transaction_id: queued.transaction_id.clone(),
                 content: match queued.kind {
-                    QueuedRequestKind::Event { content, .. } => LocalEchoContent::Event {
-                        serialized_event: waiting_edits
+                    QueuedRequestKind::Event { content, extra_content, .. } => {
+                        // Changed for Dirac: an edit brings the extra content
+                        // of the event it edits.
+                        let (content, extra_content) = waiting_edits
                             .remove(&queued.transaction_id)
-                            .map_or(content, |(_, edited)| edited),
-                        send_handle: SendHandle {
-                            room: room.clone(),
-                            transaction_id: queued.transaction_id,
-                            media_handles: vec![],
-                            created_at: queued.created_at,
-                        },
-                        send_error: queued.error,
-                    },
+                            .map_or((content, extra_content), |(_, edited)| edited);
+                        LocalEchoContent::Event {
+                            serialized_event: upload::merge_extra_content(content, extra_content)
+                                .ok()?,
+                            send_handle: SendHandle {
+                                room: room.clone(),
+                                transaction_id: queued.transaction_id,
+                                media_handles: vec![],
+                                created_at: queued.created_at,
+                            },
+                            send_error: queued.error,
+                        }
+                    }
 
                     QueuedRequestKind::MediaUpload { .. } => {
                         // Don't return uploaded medias as their own things; the
@@ -3468,10 +3497,12 @@ impl QueueStorage {
         Some(LocalEcho {
             transaction_id: transaction_id.clone().into(),
             content: LocalEchoContent::Event {
-                serialized_event: upload::merge_gallery_extra_content(
+                serialized_event: upload::merge_extra_content(
                     SerializableEventContent::new(&(*local_echo).into()).ok()?,
-                    extra_content,
-                    item_infos.iter().map(|item| item.extra_content.clone()),
+                    upload::gallery_extra_content(
+                        extra_content,
+                        item_infos.iter().map(|item| item.extra_content.clone()),
+                    ),
                 )
                 .ok()?,
                 send_handle: SendHandle {
@@ -3511,7 +3542,7 @@ impl QueueStorage {
         let parent_key = dependent_request.parent_key;
 
         match dependent_request.kind {
-            DependentQueuedRequestKind::EditEvent { new_content } => {
+            DependentQueuedRequestKind::EditEvent { new_content, extra_content } => {
                 if let Some(parent_key) = parent_key {
                     let Some(event_id) = parent_key.into_event_id() else {
                         return Err(RoomSendQueueError::StorageError(
@@ -3527,8 +3558,9 @@ impl QueueStorage {
                     // Check the event is one we know how to edit with an edit
                     // event.
 
-                    // Fields the typed content doesn't know about, like an
-                    // attachment's extra content, to put back in the edit.
+                    // Changed for Dirac: fields the typed content doesn't know
+                    // about, to put back in the edit
+                    // (`upload::unknown_fields`).
                     let mut unknown_fields = None;
 
                     // It must be deserializable…
@@ -3580,15 +3612,18 @@ impl QueueStorage {
                     let mut edit_json = serde_json::to_value(&edit_event)
                         .map_err(RoomSendQueueStorageError::JsonSerialization)?;
 
-                    // Only in the new content: the top level is what push rules
-                    // see, and an edit mustn't notify again.
-                    if let Some(serde_json::Value::Object(mut unknown)) = unknown_fields
-                        && let Some(edited) = edit_json.get_mut("m.new_content")
+                    // The extra content only goes in the new content: the top
+                    // level is what push rules see, and an edit mustn't notify
+                    // again.
+                    if let Some(serde_json::Value::Object(edited)) =
+                        edit_json.get_mut("m.new_content")
                     {
-                        // The edit has its own relation and new content.
-                        unknown.remove("m.relates_to");
-                        unknown.remove("m.new_content");
-                        upload::restore_unknown_fields(edited, unknown.into());
+                        for mut fields in unknown_fields.into_iter().chain(extra_content) {
+                            // The edit has its own relation and new content.
+                            fields.remove("m.relates_to");
+                            fields.remove("m.new_content");
+                            upload::merge_missing_fields(edited, fields);
+                        }
                     }
 
                     // Queue the edit event in the send queue 🧠.
@@ -3647,6 +3682,7 @@ impl QueueStorage {
 
                     let request = QueuedRequestKind::Event {
                         content: new_content,
+                        extra_content,
                         #[cfg(feature = "unstable-msc4354")]
                         sticky_duration: self
                             .sticky_duration_of(store, parent_transaction_id)
@@ -4208,7 +4244,8 @@ pub struct SendEvent<'a> {
 impl<'a> SendEvent<'a> {
     /// Merge additional top-level fields into the outgoing event's content.
     ///
-    /// The event's own fields take precedence on conflicts.
+    /// The event's own fields take precedence on conflicts. The additional
+    /// fields stay with the event if it is edited before it is sent.
     pub fn with_extra_content(
         mut self,
         extra_content: serde_json::Map<String, serde_json::Value>,
@@ -4235,14 +4272,12 @@ impl<'a> IntoFuture for SendEvent<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let serialized = upload::merge_extra_content(
-                SerializableEventContent::new(&self.content)
-                    .map_err(RoomSendQueueStorageError::JsonSerialization)?,
-                self.extra_content,
-            )?;
+            let serialized = SerializableEventContent::new(&self.content)
+                .map_err(RoomSendQueueStorageError::JsonSerialization)?;
             self.queue
                 .send_serialized(
                     serialized,
+                    self.extra_content,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                     None,
@@ -4305,6 +4340,7 @@ impl<'a> IntoFuture for SendRawEvent<'a> {
             self.queue
                 .send_serialized(
                     self.content,
+                    None,
                     #[cfg(feature = "unstable-msc4354")]
                     self.sticky_duration,
                     self.transaction_id,
@@ -4550,11 +4586,11 @@ impl SendHandle {
 
         let serializable = SerializableEventContent::from_raw(new_content, event_type);
 
-        if self
+        if let Some(new_content) = self
             .room
             .inner
             .queue
-            .replace_event(&self.transaction_id, serializable.clone(), edit_if_being_sent)
+            .replace_event(&self.transaction_id, serializable, edit_if_being_sent)
             .await?
         {
             trace!("successful edit");
@@ -4565,7 +4601,7 @@ impl SendHandle {
             // Propagate a replaced update too.
             self.room.send_update(RoomSendQueueUpdate::ReplacedLocalEvent {
                 transaction_id: self.transaction_id.clone(),
-                new_content: serializable,
+                new_content,
             });
 
             Ok(true)
@@ -4907,13 +4943,13 @@ mod tests {
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind,
         SerializableEventContent,
     };
-    use matrix_sdk_test::{JoinedRoomBuilder, SyncResponseBuilder, async_test};
+    use matrix_sdk_test::{JoinedRoomBuilder, SyncResponseBuilder, TestRoom, User, async_test};
     use ruma::{
         MilliSecondsSinceUnixEpoch, TransactionId, UInt,
         api::error::UnknownTokenErrorData,
         event_id,
         events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
-        room_id, user_id,
+        room_id,
     };
     use strass::assert_let;
 
@@ -4923,14 +4959,14 @@ mod tests {
     };
     use crate::{
         SessionChange,
-        test_utils::{logged_in_client, mocks::MatrixMockServer},
+        test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
     };
 
     /// Dirac: a redaction depending on an event being sent is listed, and
     /// names the event once the event was sent.
     #[async_test]
     async fn test_waiting_redactions_include_dependent_ones() {
-        let client = logged_in_client(None).await;
+        let client = MockClientBuilder::new(None).build().await;
         let room_id = room_id!("!waiting:localhost");
         let store = client.state_store();
         let parent = TransactionId::new();
@@ -5019,6 +5055,7 @@ mod tests {
                     &RoomMessageEventContent::text_plain("edit").into(),
                 )
                 .unwrap(),
+                extra_content: None,
             },
             parent_key: None,
             created_at,
@@ -5027,7 +5064,7 @@ mod tests {
         let res = canonicalize_dependent_requests(&[edit]);
 
         assert_eq!(res.len(), 1);
-        assert_let!(DependentQueuedRequestKind::EditEvent { new_content } = &res[0].kind);
+        assert_let!(DependentQueuedRequestKind::EditEvent { new_content, .. } = &res[0].kind);
         assert_let!(
             AnyMessageLikeEventContent::RoomMessage(msg) = new_content.deserialize().unwrap()
         );
@@ -5039,13 +5076,13 @@ mod tests {
     #[async_test]
     async fn test_client_no_cycle_with_send_queue() {
         for enabled in [true, false] {
-            let client = logged_in_client(None).await;
+            let client = MockClientBuilder::new(None).build().await;
             let weak_client = client.downgrade();
 
             {
                 let mut sync_response_builder = SyncResponseBuilder::new();
 
-                let room_id = room_id!("!a:b.c");
+                let room_id = TestRoom::Default;
 
                 // Make sure the client knows about the room.
                 client
@@ -5058,7 +5095,7 @@ mod tests {
                     .await
                     .unwrap();
 
-                let room = client.get_room(room_id).unwrap();
+                let room = client.get_room(room_id.into()).unwrap();
                 let q = room.send_queue();
 
                 let _watcher = q.subscribe().await;
@@ -5094,6 +5131,7 @@ mod tests {
                     &RoomMessageEventContent::text_plain("edit").into(),
                 )
                 .unwrap(),
+                extra_content: None,
             },
             parent_key: None,
             created_at: MilliSecondsSinceUnixEpoch::now(),
@@ -5128,6 +5166,7 @@ mod tests {
                     &RoomMessageEventContent::text_plain("edit").into(),
                 )
                 .unwrap(),
+                extra_content: None,
             },
             parent_key: None,
             created_at: MilliSecondsSinceUnixEpoch::now(),
@@ -5168,6 +5207,7 @@ mod tests {
                         &RoomMessageEventContent::text_plain(format!("edit{i}")).into(),
                     )
                     .unwrap(),
+                    extra_content: None,
                 },
                 parent_key: None,
                 created_at: MilliSecondsSinceUnixEpoch::now(),
@@ -5179,7 +5219,7 @@ mod tests {
         let res = canonicalize_dependent_requests(&inputs);
 
         assert_eq!(res.len(), 1);
-        assert_let!(DependentQueuedRequestKind::EditEvent { new_content } = &res[0].kind);
+        assert_let!(DependentQueuedRequestKind::EditEvent { new_content, .. } = &res[0].kind);
         assert_let!(
             AnyMessageLikeEventContent::RoomMessage(msg) = new_content.deserialize().unwrap()
         );
@@ -5212,6 +5252,7 @@ mod tests {
                         &RoomMessageEventContent::text_plain("edit").into(),
                     )
                     .unwrap(),
+                    extra_content: None,
                 },
                 parent_transaction_id: txn2.clone(),
                 parent_key: None,
@@ -5260,6 +5301,7 @@ mod tests {
                     &RoomMessageEventContent::text_plain("edit").into(),
                 )
                 .unwrap(),
+                extra_content: None,
             },
             parent_transaction_id: txn,
             parent_key: None,
@@ -5277,7 +5319,7 @@ mod tests {
     async fn test_request_wedged_by_a_rejected_token_is_unwedged_on_lag() {
         let mock = MatrixMockServer::new().await;
         let client = mock.client_builder().build().await;
-        let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+        let room = mock.sync_default_joined_room(&client).await;
 
         let q = room.send_queue();
         let (_, mut watch) = q.subscribe().await.unwrap();
@@ -5317,14 +5359,14 @@ mod tests {
         let event = build_timeline_event(
             event_id!("$123"),
             now,
-            user_id!("@bob:matrix.org"),
+            User::Bob.into(),
             "m.room.message",
             content,
         );
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@bob:matrix.org");
+        assert_eq!(event["sender"], User::Bob);
         assert_eq!(event["type"], "m.room.message");
         assert_eq!(event["content"]["msgtype"], "m.text");
         assert_eq!(event["content"]["body"], "some text");
@@ -5337,7 +5379,7 @@ mod tests {
         let event = build_redaction_event(
             event_id!("$123"),
             now,
-            user_id!("@alice:matrix.org"),
+            User::Alice.into(),
             event_id!("$1234"),
             Some("reason"),
             false,
@@ -5345,7 +5387,7 @@ mod tests {
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@alice:matrix.org");
+        assert_eq!(event["sender"], User::Alice);
         assert_eq!(event["type"], "m.room.redaction");
         assert_eq!(event["redacts"], "$1234");
         assert_eq!(event["content"]["reason"], "reason");
@@ -5358,7 +5400,7 @@ mod tests {
         let event = build_redaction_event(
             event_id!("$123"),
             now,
-            user_id!("@alice:matrix.org"),
+            User::Alice.into(),
             event_id!("$1234"),
             Some("reason"),
             true,
@@ -5366,7 +5408,7 @@ mod tests {
 
         assert_eq!(event["event_id"], "$123");
         assert_eq!(event["origin_server_ts"].as_u64(), Some(now.into()));
-        assert_eq!(event["sender"], "@alice:matrix.org");
+        assert_eq!(event["sender"], User::Alice);
         assert_eq!(event["type"], "m.room.redaction");
         assert_eq!(event["content"]["redacts"], "$1234");
         assert_eq!(event["content"]["reason"], "reason");

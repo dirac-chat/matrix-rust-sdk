@@ -51,6 +51,14 @@ use super::{
 /// [`EventCacheStore::load_last_chunk`], [`EventCacheStore::filter_duplicated_events`]
 /// and [`EventCacheStore::find_event`] are affected. Other methods are
 /// forwarded to the inner [`MemoryStore`]. See [`Self::calls_to`] for counts.
+///
+/// Like the SQLite store, a closed store (see [`EventCacheStore::close`])
+/// rejects new linked chunk writes until it is reopened, while a write that
+/// was already in progress completes.
+///
+/// Unlike the SQLite store, [`EventCacheStore::close`] doesn't wait for a
+/// write in progress to finish: it returns at once, even while a write is
+/// blocked by [`Self::block_writes`].
 #[derive(Debug, Clone, Default)]
 pub struct ControlledMemoryStore {
     inner: MemoryStore,
@@ -59,6 +67,7 @@ pub struct ControlledMemoryStore {
     fail_last_chunk_load: Arc<AtomicBool>,
     fail_duplicate_lookups: Arc<AtomicBool>,
     fail_event_lookup: Arc<Mutex<Option<OwnedEventId>>>,
+    closed: Arc<AtomicBool>,
     write_started: Arc<Notify>,
     write_finished: Arc<Notify>,
     calls: Arc<Mutex<BTreeMap<&'static str, usize>>>,
@@ -161,6 +170,14 @@ impl EventCacheStore for ControlledMemoryStore {
     ) -> Result<(), Self::Error> {
         self.write_started.notify_one();
 
+        if self.closed.load(Ordering::SeqCst) {
+            self.write_finished.notify_one();
+
+            return Err(EventCacheStoreError::backend(std::io::Error::other(
+                "the event cache store is closed",
+            )));
+        }
+
         // Polling is good enough for tests, and simpler than a proper wake up.
         while self.writes_blocked.load(Ordering::SeqCst) {
             sleep(Duration::from_millis(10)).await;
@@ -180,10 +197,12 @@ impl EventCacheStore for ControlledMemoryStore {
     }
 
     async fn close(&self) -> Result<(), Self::Error> {
+        self.closed.store(true, Ordering::SeqCst);
         self.inner.close().await
     }
 
     async fn reopen(&self) -> Result<(), Self::Error> {
+        self.closed.store(false, Ordering::SeqCst);
         self.inner.reopen().await
     }
 
@@ -338,5 +357,14 @@ impl EventCacheStore for ControlledMemoryStore {
         cutoff_ms: u64,
     ) -> Result<Vec<Event>, Self::Error> {
         self.inner.find_events_before_timestamp(room_id, cutoff_ms).await
+    }
+
+    async fn find_events_with_state_key_before_timestamp(
+        &self,
+        room_id: &RoomId,
+        state_key: Option<String>,
+        cutoff_ms: u64,
+    ) -> Result<Vec<Event>, Self::Error> {
+        self.inner.find_events_with_state_key_before_timestamp(room_id, state_key, cutoff_ms).await
     }
 }

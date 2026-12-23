@@ -129,6 +129,7 @@ use crate::{
 };
 
 pub mod backups;
+#[cfg(feature = "unstable-msc3814")]
 pub mod dehydrated_devices;
 pub mod futures;
 pub mod identities;
@@ -245,6 +246,7 @@ pub(crate) struct EncryptionData {
 
     /// State for the dehydrated-devices manager (event channel, scheduled
     /// rotation task).
+    #[cfg(feature = "unstable-msc3814")]
     pub dehydrated_devices_state: dehydrated_devices::DehydratedDevicesState,
 
     /// Changed for Dirac: the key of the change of recovery key in progress,
@@ -376,6 +378,7 @@ impl EncryptionData {
             recovery_state: Default::default(),
             recovery_state_update: Default::default(),
             recovery_looks_asked: Default::default(),
+            #[cfg(feature = "unstable-msc3814")]
             dehydrated_devices_state: Default::default(),
             staged_recovery_key: StdMutex::new(None),
             reset_activity: Default::default(),
@@ -1107,10 +1110,7 @@ impl Client {
     /// Changed for Dirac: sends signatures of ours, made by a verification
     /// or a manual verification: they are kept in the store first, and go
     /// out through [`Client::flush_own_signatures()`].
-    pub(crate) async fn send_own_signatures(
-        &self,
-        request: UploadSignaturesRequest,
-    ) -> Result<()> {
+    pub(crate) async fn send_own_signatures(&self, request: UploadSignaturesRequest) -> Result<()> {
         {
             let olm = self.olm_machine().await;
             let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
@@ -1413,6 +1413,37 @@ impl Client {
         self.mark_request_as_sent(&request_id, &response).await?;
 
         Ok(true)
+    }
+
+    /// Push a secret to all of our other verified devices.
+    ///
+    /// The to-device requests go out with the next batch of outgoing requests.
+    /// A secret that can't be pushed is logged, only a failed key claim is
+    /// returned as an error.
+    #[cfg(feature = "experimental-push-secrets")]
+    pub(crate) async fn push_secret_to_verified_devices(
+        &self,
+        olm_machine: &OlmMachine,
+        secret_name: ruma::events::secret::request::SecretName,
+    ) -> Result<()> {
+        // The push only reaches devices we share an Olm session with, so
+        // claim one-time keys for any of our devices that lack one.
+        {
+            let _lock = self.locks().key_claim_lock.lock().await;
+
+            if let Some((request_id, request)) =
+                olm_machine.get_missing_sessions(iter::once(olm_machine.user_id())).await?
+            {
+                let response = self.send(request).await?;
+                olm_machine.mark_request_as_sent(&request_id, &response).await?;
+            }
+        }
+
+        if let Err(error) = olm_machine.push_secret_to_verified_devices(secret_name.clone()).await {
+            warn!(?secret_name, %error, "Failed to push a secret to our other devices");
+        }
+
+        Ok(())
     }
 
     /// Upload the E2E encryption keys.
@@ -1722,10 +1753,9 @@ impl std::fmt::Debug for CheckedRecipients {
 pub type RecipientCheck = Arc<
     dyn Fn(
             Vec<(OwnedUserId, OwnedDeviceId)>,
-        ) -> matrix_sdk_common::BoxFuture<
-            'static,
-            std::result::Result<CheckedRecipients, String>,
-        > + Send
+        )
+            -> matrix_sdk_common::BoxFuture<'static, std::result::Result<CheckedRecipients, String>>
+        + Send
         + Sync,
 >;
 /// Changed for Dirac: the devices, of those listed, that may get a
@@ -1735,10 +1765,8 @@ pub type RecipientCheck = Arc<
 pub type RecipientCheck = Arc<
     dyn Fn(
         Vec<(OwnedUserId, OwnedDeviceId)>,
-    ) -> matrix_sdk_common::BoxFuture<
-        'static,
-        std::result::Result<CheckedRecipients, String>,
-    >,
+    )
+        -> matrix_sdk_common::BoxFuture<'static, std::result::Result<CheckedRecipients, String>>,
 >;
 
 /// Changed for Dirac: what became of a checked to-device send
@@ -1954,9 +1982,7 @@ impl Client {
                     )
                     .await;
                 let Err(error) = sent else { break };
-                if matches!(error, HttpError::DispatchRefused)
-                    && refused < CHECKED_AGAIN_AT_ONCE
-                {
+                if matches!(error, HttpError::DispatchRefused) && refused < CHECKED_AGAIN_AT_ONCE {
                     refused += 1;
                     continue;
                 }
@@ -2869,11 +2895,7 @@ impl Encryption {
     /// `auth`, only while that attempt is still the open one, and never new
     /// keys. Returns `false` if nothing went out: the attempt was closed, or
     /// another one began.
-    pub async fn continue_cross_signing_setup(
-        &self,
-        attempt: u64,
-        auth: AuthData,
-    ) -> Result<bool> {
+    pub async fn continue_cross_signing_setup(&self, attempt: u64, auth: AuthData) -> Result<bool> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
         let activity = self.client.inner.e2ee.reset_activity.clone();
@@ -3460,9 +3482,7 @@ impl Encryption {
         // serves them, and otherwise only the user's own setup or reset
         // uploads keys, see `matrix_sdk_base::crypto::identities::kept`.
         if self.identity_archive_state().await?.attempt.is_some() {
-            info!(
-                "This device tried to upload an identity before: not setting one up on its own"
-            );
+            info!("This device tried to upload an identity before: not setting one up on its own");
             return Ok(());
         }
 
@@ -3873,6 +3893,7 @@ impl Encryption {
     /// user's behalf and that can receive end-to-end encrypted to-device events
     /// while the user is offline. See the [`dehydrated_devices`] module for the
     /// full lifecycle and an example.
+    #[cfg(feature = "unstable-msc3814")]
     pub fn dehydrated_devices(&self) -> dehydrated_devices::DehydratedDevices {
         dehydrated_devices::DehydratedDevices { client: self.client.to_owned() }
     }

@@ -156,12 +156,14 @@ impl SqliteMediaStore {
         runtime_config: RuntimeConfig,
         secret: Option<Secret>,
     ) -> Result<Self, OpenStoreError> {
+        crate::vacuum::convert_to_incremental_auto_vacuum(&pool, runtime_config).await;
+
         let conn = pool.get().await?;
+
+        conn.enable_incremental_auto_vacuum().await?;
 
         let version = conn.db_version().await?;
         run_migrations(&conn, version).await?;
-
-        conn.wal_checkpoint().await;
 
         let store_cipher = match &secret {
             Some(s) => Some(Arc::new(conn.get_or_create_store_cipher(s.clone()).await?)),
@@ -577,7 +579,16 @@ impl MediaStore for SqliteMediaStore {
     }
 
     async fn optimize(&self) -> Result<(), Self::Error> {
-        Ok(self.vacuum().await?)
+        // Use `VACUUM INTO` rather than `VACUUM`, to avoid holding a copy of
+        // the database in memory, or doubling the size of the WAL file.
+        Ok(crate::vacuum::compact_store(
+            &self.connections,
+            self.db_path.clone(),
+            self.pool_config,
+            self.runtime_config,
+            "Media store",
+        )
+        .await?)
     }
 
     async fn get_size(&self) -> Result<Option<usize>, Self::Error> {
@@ -863,10 +874,11 @@ impl MediaStoreInner for SqliteMediaStore {
             })
             .await?;
 
-        // If we removed media, defragment the database and free space on the
-        // filesystem.
+        // If we removed media, free space on the filesystem. An incremental
+        // vacuum avoids the temporary doubling of the storage used by a full
+        // `VACUUM`.
         if removed {
-            conn.vacuum().await?;
+            conn.incremental_vacuum().await?;
         }
 
         Ok(())
@@ -892,7 +904,9 @@ mod tests {
     use matrix_sdk_base::{
         media::{
             MediaFormat, MediaRequestParameters, MediaThumbnailSettings,
-            store::{IgnoreMediaRetentionPolicy, MediaStore, MediaStoreError},
+            store::{
+                IgnoreMediaRetentionPolicy, MediaRetentionPolicy, MediaStore, MediaStoreError,
+            },
         },
         media_store_inner_integration_tests, media_store_integration_tests,
         media_store_integration_tests_time,
@@ -1009,6 +1023,46 @@ mod tests {
         assert_eq!(contents.len(), 2, "media cache contents length is wrong");
         assert_eq!(contents[0], content, "file is not last access");
         assert_eq!(contents[1], thumbnail_content, "thumbnail is not second-to-last access");
+    }
+
+    /// Changed for Dirac: a database created before incremental auto-vacuum
+    /// was used still gives back the space of what is removed, and uses it from
+    /// then on.
+    #[async_test]
+    async fn test_an_older_database_still_shrinks_when_media_are_removed() {
+        let store = get_media_store().await.unwrap();
+        store
+            .write()
+            .await
+            .unwrap()
+            .execute_batch("PRAGMA auto_vacuum = NONE; VACUUM;")
+            .await
+            .unwrap();
+        store
+            .add_media_content(
+                &MediaRequestParameters {
+                    source: MediaSource::Plain(mxc_uri!("mxc://localhost/media").to_owned()),
+                    format: MediaFormat::File,
+                },
+                vec![42; 1_000_000],
+                IgnoreMediaRetentionPolicy::No,
+            )
+            .await
+            .unwrap();
+        let pragma = async |name: &'static str| {
+            let conn = store.write().await.unwrap();
+            conn.query_row(format!("PRAGMA {name}"), (), |row| row.get::<_, u64>(0)).await.unwrap()
+        };
+        assert_eq!(pragma("auto_vacuum").await, 0);
+        let pages = pragma("page_count").await;
+
+        let nothing = MediaRetentionPolicy::empty().with_max_cache_size(Some(1));
+        store.set_media_retention_policy(nothing).await.unwrap();
+        store.clean().await.unwrap();
+
+        assert!(pragma("page_count").await < pages / 2);
+        assert_eq!(pragma("freelist_count").await, 0);
+        assert_eq!(pragma("auto_vacuum").await, 2);
     }
 }
 

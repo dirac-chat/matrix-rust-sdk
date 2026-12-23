@@ -53,6 +53,7 @@ use crate::{
         qrcode::{
             CheckCodeSender, GeneratedQrProgress, LoginProtocolType, QrProgress,
             messages::LoginProtocolsMessage, secure_channel::ChannelVariant,
+            use_msc_4388_for_generated_qr_code,
         },
     },
 };
@@ -718,7 +719,7 @@ pub struct LoginWithGeneratedQrCode {
     client: Client,
     registration_data: Option<ClientRegistrationData>,
     state: SharedObservable<LoginProgress<GeneratedQrProgress>>,
-    msc_4388_support: bool,
+    msc_4388: Option<bool>,
     cancel: CancellationToken,
     code_lifetime: Arc<OnceLock<Duration>>,
 }
@@ -734,12 +735,14 @@ impl LoginWithGeneratedQrCode {
         self.state.subscribe()
     }
 
-    /// Enable and generate a QR code which supports [MSC4388].
+    /// Changed for Dirac: generate a code that supports [MSC4388], or not, as
+    /// the caller found out before: a login asks the homeserver itself
+    /// otherwise, again for each code shown.
     ///
     /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
     #[cfg(feature = "unstable-msc4388")]
-    pub fn with_msc4388_support(&mut self) -> &mut Self {
-        self.msc_4388_support = true;
+    pub fn with_msc4388(&mut self, supported: bool) -> &mut Self {
+        self.msc_4388 = Some(supported);
         self
     }
 
@@ -798,7 +801,7 @@ impl LoginWithGeneratedQrCode {
             client: client.clone(),
             registration_data: registration_data.cloned(),
             state: Default::default(),
-            msc_4388_support: false,
+            msc_4388: None,
             cancel: CancellationToken::new(),
             code_lifetime: Default::default(),
         }
@@ -840,12 +843,14 @@ impl LoginWithGeneratedQrCode {
         // login with.
         //
         // -- MSC4108 Secure channel setup steps 1 & 2
-        let secure_channel = unless_cancelled(
-            &self.cancel,
-            SecureChannel::login(&self.client, self.msc_4388_support),
-        )
-        .await?
-        .cancelled_by(&self.cancel);
+        let msc_4388 = match self.msc_4388 {
+            Some(msc_4388) => msc_4388,
+            None => use_msc_4388_for_generated_qr_code(&self.client).await?,
+        };
+        let secure_channel =
+            unless_cancelled(&self.cancel, SecureChannel::login(&self.client, msc_4388))
+                .await?
+                .cancelled_by(&self.cancel);
 
         // Extract the QR code data and emit a progress update so that the
         // caller can present the QR code for scanning by the other device.
@@ -1111,8 +1116,7 @@ mod test {
     async fn test_qr_login(msc_4388: bool) {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, msc_4388)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, msc_4388).await;
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
         let oauth_server = server.oauth();
@@ -1230,13 +1234,8 @@ mod test {
     #[cfg(feature = "unstable-msc4388")]
     async fn test_qr_login_with_homeserver_swap_msc_4388() {
         let initial_server = MatrixMockServer::new().await;
-        let rendezvous_server = MockedRendezvousServer::new(
-            initial_server.server(),
-            "abcdEFG12345",
-            Duration::MAX,
-            true,
-        )
-        .await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&initial_server, "abcdEFG12345", Duration::MAX, true).await;
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
         let login_server = MatrixMockServer::new().await;
@@ -1475,8 +1474,7 @@ mod test {
     async fn test_generated_qr_login(msc_4388: bool) {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, msc_4388)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, msc_4388).await;
         let (qr_sender, qr_receiver) = tokio::sync::oneshot::channel();
         let (cctx_sender, cctx_receiver) = tokio::sync::oneshot::channel();
 
@@ -1532,13 +1530,7 @@ mod test {
 
         let registration_data = mock_client_metadata().into();
         let bob_oauth = bob.oauth();
-        #[allow(unused_mut)]
-        let mut bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
-
-        #[cfg(feature = "unstable-msc4388")]
-        if msc_4388 {
-            bob_login.with_msc4388_support();
-        }
+        let bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
 
         let mut bob_updates = bob_login.subscribe_to_progress();
 
@@ -1606,13 +1598,9 @@ mod test {
 
     async fn test_generated_qr_login_with_homeserver_swap(msc_4388: bool) {
         let initial_server = MatrixMockServer::new().await;
-        let rendezvous_server = MockedRendezvousServer::new(
-            initial_server.server(),
-            "abcdEFG12345",
-            Duration::MAX,
-            msc_4388,
-        )
-        .await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&initial_server, "abcdEFG12345", Duration::MAX, msc_4388)
+                .await;
         let (qr_sender, qr_receiver) = tokio::sync::oneshot::channel();
         let (cctx_sender, cctx_receiver) = tokio::sync::oneshot::channel();
 
@@ -1687,13 +1675,7 @@ mod test {
 
         let registration_data = mock_client_metadata().into();
         let bob_oauth = bob.oauth();
-        #[allow(unused_mut)]
-        let mut bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
-
-        #[cfg(feature = "unstable-msc4388")]
-        if msc_4388 {
-            bob_login.with_msc4388_support();
-        }
+        let bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
 
         let mut bob_updates = bob_login.subscribe_to_progress();
 
@@ -1774,8 +1756,7 @@ mod test {
             _ => Duration::MAX,
         };
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", expiration, msc_4388)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", expiration, msc_4388).await;
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
         let oauth_server = server.oauth();
@@ -1923,8 +1904,7 @@ mod test {
             _ => Duration::MAX,
         };
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", expiration, msc_4388)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", expiration, msc_4388).await;
 
         let (qr_sender, qr_receiver) = tokio::sync::oneshot::channel();
         let (cctx_sender, cctx_receiver) = tokio::sync::oneshot::channel();
@@ -2002,13 +1982,7 @@ mod test {
 
         let registration_data = mock_client_metadata().into();
         let bob_oauth = bob.oauth();
-        #[allow(unused_mut)]
-        let mut bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
-
-        #[cfg(feature = "unstable-msc4388")]
-        if msc_4388 {
-            bob_login.with_msc4388_support();
-        }
+        let bob_login = bob_oauth.login_with_qr_code(Some(&registration_data)).generate();
 
         let mut bob_updates = bob_login.subscribe_to_progress();
 
@@ -2512,8 +2486,7 @@ mod test {
     async fn test_device_authorization_endpoint_missing() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         let (sender, receiver) = tokio::sync::oneshot::channel();
 
         let oauth_server = server.oauth();
@@ -2646,8 +2619,7 @@ mod test {
     async fn test_qr_session_comes_before_the_secrets() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         server.oauth().mock_token().ok().expect(1).mount().await;
         let (login, mut alice, bob) =
             other_device(&server, &rendezvous_server, &Default::default(), Ok(())).await;
@@ -2675,8 +2647,7 @@ mod test {
     async fn test_qr_session_at_a_refused_homeserver() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         let closed = mock_close(&server).await;
         let (login, _alice, _bob) =
             other_device(&server, &rendezvous_server, &Default::default(), Err("not this one"))
@@ -2691,8 +2662,7 @@ mod test {
     async fn test_qr_session_cancelled_here() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         server.oauth().mock_token().authorization_pending().mount().await;
         let cancel = CancellationToken::new();
         let (login, mut alice, _bob) =
@@ -2713,8 +2683,7 @@ mod test {
     async fn test_qr_session_cancelled_there() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         server.oauth().mock_token().authorization_pending().mount().await;
         let (login, mut alice, _bob) =
             other_device(&server, &rendezvous_server, &Default::default(), Ok(())).await;
@@ -2745,8 +2714,7 @@ mod test {
     async fn test_qr_session_that_fails_is_ended_on_the_server() {
         let server = MatrixMockServer::new().await;
         let rendezvous_server =
-            MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                .await;
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
         server.oauth().mock_token().ok().expect(1).mount().await;
         server.oauth().mock_revocation().ok().expect(2).named("revocation").mount().await;
         let closed = mock_close(&server).await;
@@ -2779,8 +2747,7 @@ mod test {
         for scanned in [false, true] {
             let server = MatrixMockServer::new().await;
             let rendezvous_server =
-                MockedRendezvousServer::new(server.server(), "abcdEFG12345", Duration::MAX, false)
-                    .await;
+                MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
             let closed = mock_close(&server).await;
             let bob = rendezvous_server.unlogged_client().await;
             let cancel = CancellationToken::new();

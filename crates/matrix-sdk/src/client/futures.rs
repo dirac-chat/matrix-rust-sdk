@@ -33,7 +33,7 @@ use crate::{
     Error, RefreshTokenError, TransmissionProgress,
     config::RequestConfig,
     error::{HttpError, HttpResult},
-    http_client::{DispatchGuard, SupportedAuthScheme, SupportedPathBuilder},
+    http_client::{DispatchGuard, RequestObserver, SupportedAuthScheme, SupportedPathBuilder},
     media::MediaError,
 };
 
@@ -43,7 +43,7 @@ pub struct SendRequest<R> {
     pub(crate) client: Client,
     pub(crate) request: R,
     pub(crate) config: Option<RequestConfig>,
-    pub(crate) send_progress: SharedObservable<TransmissionProgress>,
+    pub(crate) observer: RequestObserver,
     /// Changed for Dirac: whether the request is sent again after an
     /// access token refresh.
     pub(crate) replay: bool,
@@ -73,17 +73,47 @@ impl<R> SendRequest<R> {
         self
     }
 
-    /// Replace the default `SharedObservable` used for tracking upload
-    /// progress.
+    /// Add an observable to track upload progress.
     ///
-    /// Note that any subscribers obtained from
-    /// [`subscribe_to_send_progress`][Self::subscribe_to_send_progress]
-    /// will be invalidated by this.
+    /// The observable value will be periodically updated as the request
+    /// progresses.
     pub fn with_send_progress_observable(
         mut self,
         send_progress: SharedObservable<TransmissionProgress>,
     ) -> Self {
-        self.send_progress = send_progress;
+        self.observer.send = Some(send_progress);
+        self
+    }
+
+    /// Add an observable to track download progress.
+    ///
+    /// The observable value will be periodically updated as the request
+    /// progresses.
+    pub fn with_recv_progress_observable(
+        mut self,
+        recv_progress: SharedObservable<TransmissionProgress>,
+    ) -> Self {
+        self.observer.recv = Some(recv_progress);
+        self
+    }
+
+    /// Convenience function to call `with_send_progress_observable` with an
+    /// `Option`.
+    pub fn with_send_progress_observable_opt(
+        mut self,
+        send_progress: Option<SharedObservable<TransmissionProgress>>,
+    ) -> Self {
+        self.observer.send = send_progress;
+        self
+    }
+
+    /// Convenience function to call `with_recv_progress_observable` with an
+    /// `Option`.
+    pub fn with_recv_progress_observable_opt(
+        mut self,
+        recv_progress: Option<SharedObservable<TransmissionProgress>>,
+    ) -> Self {
+        self.observer.recv = recv_progress;
         self
     }
 
@@ -95,8 +125,20 @@ impl<R> SendRequest<R> {
     }
 
     /// Get a subscriber to observe the progress of sending the request body.
-    pub fn subscribe_to_send_progress(&self) -> Subscriber<TransmissionProgress> {
-        self.send_progress.subscribe()
+    ///
+    /// If an observable was not added with `with_send_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_send_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.observer.send.get_or_insert_default().subscribe()
+    }
+
+    /// Get a subscriber to observe the progress of downloading the server's
+    /// response.
+    ///
+    /// If an observable was not added with `with_recv_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_recv_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.observer.recv.get_or_insert_default().subscribe()
     }
 }
 
@@ -213,13 +255,13 @@ where
             true
         }
 
-        let Self { client, request, config, send_progress, replay, guard } = self;
+        let Self { client, request, config, observer, replay, guard } = self;
 
         Box::pin(async move {
             let res = Box::pin(client.send_inner(
                 request.clone(),
                 config,
-                send_progress.clone(),
+                observer.clone(),
                 guard.clone(),
             ))
             .await;
@@ -238,7 +280,7 @@ where
                 if config.is_some_and(|config| config.no_replay) {
                     return res;
                 }
-                return Box::pin(client.send_inner(request, config, send_progress, guard)).await;
+                return Box::pin(client.send_inner(request, config, observer, guard)).await;
             }
 
             res
@@ -265,12 +307,10 @@ impl SendMediaUploadRequest {
         Self { send_request: request }
     }
 
-    /// Replace the default `SharedObservable` used for tracking upload
-    /// progress.
+    /// Add an observable to track upload progress.
     ///
-    /// Note that any subscribers obtained from
-    /// [`subscribe_to_send_progress`][Self::subscribe_to_send_progress]
-    /// will be invalidated by this.
+    /// The observable value will be periodically updated as the request
+    /// progresses.
     pub fn with_send_progress_observable(
         mut self,
         send_progress: SharedObservable<TransmissionProgress>,
@@ -279,9 +319,22 @@ impl SendMediaUploadRequest {
         self
     }
 
+    /// Convenience function to call `with_send_progress_observable` with an
+    /// `Option`.
+    pub fn with_send_progress_observable_opt(
+        mut self,
+        send_progress: Option<SharedObservable<TransmissionProgress>>,
+    ) -> Self {
+        self.send_request = self.send_request.with_send_progress_observable_opt(send_progress);
+        self
+    }
+
     /// Get a subscriber to observe the progress of sending the request body.
-    pub fn subscribe_to_send_progress(&self) -> Subscriber<TransmissionProgress> {
-        self.send_request.send_progress.subscribe()
+    ///
+    /// If an observable was not added with `with_send_progress_observable`, one
+    /// is added to the request.
+    pub fn subscribe_to_send_progress(&mut self) -> Subscriber<TransmissionProgress> {
+        self.send_request.subscribe_to_send_progress()
     }
 }
 

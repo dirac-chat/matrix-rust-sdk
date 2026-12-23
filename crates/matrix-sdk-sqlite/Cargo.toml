@@ -1,7 +1,7 @@
 # Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 [package]
 name = "matrix-sdk-sqlite"
-version = "0.20.0"
+version = "0.21.0"
 edition = "2024"
 repository = "https://github.com/matrix-org/matrix-rust-sdk"
 description = "Sqlite storage backend for matrix-sdk"
@@ -19,7 +19,7 @@ bundled = ["rusqlite/bundled"]
 # SQLite built as SQLCipher, with its own OpenSSL, so that
 # `SqliteStoreConfig::database_key` can encrypt the files.
 sqlcipher = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
-crypto-store = ["dep:matrix-sdk-base", "dep:matrix-sdk-crypto"]
+crypto-store = ["dep:matrix-sdk-common", "dep:matrix-sdk-crypto"]
 event-cache-store = ["dep:matrix-sdk-base"]
 media-store = ["dep:matrix-sdk-base"]
 state-store = ["dep:matrix-sdk-base"]
@@ -36,16 +36,18 @@ experimental-push-secrets = [
 as_variant.workspace = true
 async-trait.workspace = true
 base64.workspace = true
-deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
-deadpool-sync = { version = "0.2", default-features = false }
+deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
+deadpool-sync = { version = "0.2.0", default-features = false }
+fs4 = { version = "1.1.1", default-features = false }
 itertools.workspace = true
 matrix-sdk-base = { workspace = true, optional = true }
 matrix-sdk-crypto = { workspace = true, optional = true }
+matrix-sdk-common = { workspace = true, optional = true }
 matrix-sdk-store-encryption.workspace = true
 num_cpus = { version = "1.17.0", default-features = false }
 rmp-serde.workspace = true
 ruma.workspace = true
-rusqlite = { version = "0.41.1", default-features = false, features = ["limits", "fallible_uint", "cache"] }
+rusqlite = { version = "0.43.0", default-features = false, features = ["limits", "fallible_uint", "cache"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = { version = "0.1.20", default-features = false }

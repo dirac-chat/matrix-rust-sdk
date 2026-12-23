@@ -288,7 +288,7 @@ impl EventFocusedCacheState {
                         last.increment_index();
                         last
                     });
-                    self.chunk.insert_events_at(vec![event], position).expect("known position");
+                    self.chunk.insert_events_at(position, vec![event]).expect("known position");
                     next = self.chunk.find_event(&id).map(|(position, _)| position);
                 }
             }

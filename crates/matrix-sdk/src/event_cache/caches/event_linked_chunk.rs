@@ -172,16 +172,6 @@ impl EventLinkedChunk {
         Ok(())
     }
 
-    /// Changed for Dirac: inserts `events` at `position`, before the event
-    /// there.
-    pub fn insert_events_at(
-        &mut self,
-        events: Vec<Event>,
-        position: Position,
-    ) -> Result<(), Error> {
-        self.chunks.insert_items_at(position, events)
-    }
-
     /// Replace event at a specified position.
     ///
     /// `position` must point to a valid item, otherwise the method returns an
@@ -189,6 +179,15 @@ impl EventLinkedChunk {
     #[instrument(err, skip_all, fields(position, sentry = true))]
     pub fn replace_event_at(&mut self, position: Position, event: Event) -> Result<(), Error> {
         self.chunks.replace_item_at(position, event)
+    }
+
+    /// Insert events before the event at the specified position.
+    pub fn insert_events_at(
+        &mut self,
+        position: Position,
+        events: Vec<Event>,
+    ) -> Result<(), Error> {
+        self.chunks.insert_items_at(position, events)
     }
 
     /// Search for a chunk, and return its identifier.
@@ -805,8 +804,8 @@ pub(in super::super) fn sort_positions_descending(positions: &mut [Position]) {
 mod tests {
     use assert_matches::assert_matches;
     use matrix_sdk_base::linked_chunk::Update;
-    use matrix_sdk_test::{DEFAULT_TEST_ROOM_ID, User, event_factory::EventFactory};
-    use ruma::{EventId, OwnedEventId, event_id, user_id};
+    use matrix_sdk_test::{User, event_factory::EventFactory};
+    use ruma::{EventId, OwnedEventId, event_id};
     use strass::assert_let;
 
     use super::*;
@@ -830,11 +829,8 @@ mod tests {
 
     fn new_event(event_id: &str) -> (OwnedEventId, Event) {
         let event_id = EventId::parse(event_id).unwrap();
-        let event = EventFactory::new()
-            .text_msg("")
-            .sender(user_id!("@mnt_io:matrix.org"))
-            .event_id(&event_id)
-            .into_event();
+        let event =
+            EventFactory::new().text_msg("").sender(User::Alice).event_id(&event_id).into_event();
 
         (event_id, event)
     }
@@ -1047,7 +1043,7 @@ mod tests {
 
     #[test]
     fn test_debug_string() {
-        let event_factory = EventFactory::new().room(*DEFAULT_TEST_ROOM_ID).sender(User::Alice);
+        let event_factory = EventFactory::new().default_room().sender(User::Alice);
 
         let mut linked_chunk = EventLinkedChunk::new();
         linked_chunk.chunks.push_items_back(vec![

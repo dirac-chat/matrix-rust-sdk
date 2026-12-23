@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashSet, iter::empty, sync::Arc};
+use std::{collections::HashSet, iter::empty, mem, sync::Arc};
 
 use eyeball::SharedObservable;
 use eyeball_im::VectorDiff;
@@ -124,6 +124,10 @@ pub struct RoomEventCacheState {
     /// we try to run backward pagination. We reset that upon clearing the
     /// timeline events.
     waited_for_initial_prev_token: bool,
+
+    /// Our sent events that sync hasn't returned yet, and that the last sync
+    /// missed.
+    send_queue_events_missed_by_sync: Vec<OwnedEventId>,
 
     /// A handle for subscribers.
     subscribers_handle: SubscribersHandle,
@@ -264,6 +268,7 @@ impl RoomEventCacheState {
             linked_chunk_update_sender,
             room_version_rules,
             waited_for_initial_prev_token: false,
+            send_queue_events_missed_by_sync: Vec::new(),
             subscribers_handle: Default::default(),
             holds_handle: Default::default(),
             stale_until_released: false,
@@ -892,9 +897,9 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             || (self.state.in_step_with_store && self.state.room_linked_chunk.holds_nothing());
 
         let DeduplicationOutcome {
-            all_events: events,
-            in_memory_duplicated_event_ids,
-            in_store_duplicated_event_ids,
+            all_events: mut events,
+            mut in_memory_duplicated_event_ids,
+            mut in_store_duplicated_event_ids,
             non_empty_all_duplicates: all_duplicates,
             media_of_redacted,
         } = if held_nothing {
@@ -912,6 +917,22 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // Changed for Dirac: a deleted copy brought by this sync takes the
         // media of the copy it replaces out of the media store.
         forget_media_in(&self.state.weak_room, media_of_redacted).await;
+
+        let from_send_queue = events.iter().any(|event| event.waiting_on_remote_echo);
+
+        // Sync was faster than the send response: keep its copy, which is the
+        // authoritative one.
+        events.retain(|event| {
+            !event.waiting_on_remote_echo
+                || !in_memory_duplicated_event_ids
+                    .iter()
+                    .chain(&in_store_duplicated_event_ids)
+                    .any(|(event_id, _)| event.event_id() == Some(event_id))
+        });
+        let is_in_batch =
+            |event_id: &OwnedEventId| events.iter().any(|event| event.event_id() == Some(event_id));
+        in_memory_duplicated_event_ids.retain(|(event_id, _)| is_in_batch(event_id));
+        in_store_duplicated_event_ids.retain(|(event_id, _)| is_in_batch(event_id));
 
         // If the timeline isn't limited, and we already knew about some past
         // events, then this definitely knows what the timeline head is (either
@@ -956,9 +977,57 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             self.state.room_linked_chunk.remove_gaps_after(position);
         }
 
-        if all_duplicates {
-            // No new events and no gap (per the previous check), thus no need
-            // to change the room state. We're done!
+        let has_new_gap = prev_batch_token.is_some();
+
+        // Our sent events that sync hasn't returned yet are replaced in place
+        // below instead of being removed.
+        let mut send_queue_events = if has_new_gap || from_send_queue {
+            Vec::new()
+        } else {
+            self.send_queue_events_after_last_gap()
+        };
+
+        // A sync built before the send response may miss our sent events, but
+        // the next one can't, since syncs are handled one after the other. Stop
+        // waiting for the ones missed twice: sync won't return them, e.g. they
+        // were skipped by a gappy sync.
+        let mut missed_twice = Vec::new();
+
+        if !from_send_queue {
+            let missed_once = mem::take(&mut self.state.send_queue_events_missed_by_sync);
+
+            send_queue_events.retain(|(position, event_id, event)| {
+                if events.iter().any(|event| event.event_id() == Some(event_id)) {
+                    true
+                } else if missed_once.contains(event_id) {
+                    missed_twice.push((*position, event.clone()));
+                    false
+                } else {
+                    self.state.send_queue_events_missed_by_sync.push(event_id.clone());
+                    true
+                }
+            });
+
+            for (position, mut event) in missed_twice.iter().cloned() {
+                event.waiting_on_remote_echo = false;
+                self.state
+                    .room_linked_chunk
+                    .replace_event_at(position, event)
+                    .expect("a send queue event must exist at its position");
+            }
+        }
+
+        let is_send_queue_event =
+            |event_id: &OwnedEventId| send_queue_events.iter().any(|(_, id, _)| id == event_id);
+        let sync_has_send_queue_events = in_memory_duplicated_event_ids
+            .iter()
+            .any(|(event_id, _)| is_send_queue_event(event_id));
+        in_memory_duplicated_event_ids.retain(|(event_id, _)| !is_send_queue_event(event_id));
+
+        if all_duplicates && !sync_has_send_queue_events && missed_twice.is_empty() {
+            // No new events, none of our sent events returned or given up on,
+            // and no gap (per the previous check), thus no need to change the
+            // room state. We're done!
             //
             // We might have a new read receipt, though! If that's the case,
             // handle it for unread counts tracking.
@@ -968,8 +1037,6 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
 
             return Ok((None, Vec::new()));
         }
-
-        let has_new_gap = prev_batch_token.is_some();
 
         // Changed for Dirac: the threads that are not loaded learn of the gap
         // by this record, kept before the gap is stored. A room that held
@@ -1019,7 +1086,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         //
         // We don't have to worry the removals can change the position of the
         // existing events, because we are pushing all _new_ `events` at the
-        // back.
+        // back, or before our send queue events.
         self.remove_events(in_memory_duplicated_event_ids, in_store_duplicated_event_ids).await?;
 
         // Changed for Dirac: with no event loaded, the gap of this sync comes
@@ -1034,10 +1101,14 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             self.load_stored_gap_before_first_chunk().await?;
         }
 
-        self.state.room_linked_chunk.push_live_events(
-            prev_batch_token.map(|prev_token| Gap { token: prev_token }),
-            &events,
-        );
+        if send_queue_events.is_empty() {
+            self.state.room_linked_chunk.push_live_events(
+                prev_batch_token.map(|prev_token| Gap { token: prev_token }),
+                &events,
+            );
+        } else {
+            self.insert_live_events_before_send_queue_events(&events);
+        }
         // Changed for Dirac: the gap of this sync makes one before it, with
         // nothing in between (its events were all in this sync), useless.
         if has_new_gap {
@@ -1087,6 +1158,90 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     // --------------------------------------------
     //
     // ## Utility methods
+
+    /// Our sent events that sync hasn't returned yet, oldest first.
+    ///
+    /// Only the ones after the last gap count: sync won't return the ones
+    /// before it. And since events from sync go before them, there are none
+    /// before an event from someone else.
+    fn send_queue_events_after_last_gap(&self) -> Vec<(Position, OwnedEventId, Event)> {
+        let own_user_id = &self.state.own_user_id;
+
+        let mut send_queue_events = self
+            .state
+            .room_linked_chunk
+            .rchunks()
+            .map_while(|chunk| match chunk.content() {
+                ChunkContent::Items(events) => Some((chunk.identifier(), events)),
+                ChunkContent::Gap(_) => None,
+            })
+            .flat_map(|(chunk_identifier, events)| {
+                events
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(move |(index, event)| (Position::new(chunk_identifier, index), event))
+            })
+            .take_while(|(_, event)| event.sender().as_ref() == Some(own_user_id))
+            .filter(|(_, event)| event.waiting_on_remote_echo)
+            .filter_map(|(position, event)| {
+                Some((position, event.event_id()?.to_owned(), event.clone()))
+            })
+            .collect::<Vec<_>>();
+
+        send_queue_events.reverse();
+        send_queue_events
+    }
+
+    /// Insert events from sync while some of our sent events haven't been
+    /// returned by sync yet.
+    ///
+    /// The ones sync returns are replaced in place. The others go before the
+    /// first one sync hasn't returned yet, so they stay at the back.
+    fn insert_live_events_before_send_queue_events(&mut self, events: &[Event]) {
+        // Positions may have changed since the duplicated events were removed.
+        let mut send_queue_events = self.send_queue_events_after_last_gap();
+        let mut replacements = Vec::new();
+        let mut insertions: Vec<(Option<Position>, Vec<Event>)> = Vec::new();
+
+        for event in events {
+            if let Some(index) = send_queue_events
+                .iter()
+                .position(|(_, event_id, _)| event.event_id() == Some(event_id))
+            {
+                let (position, ..) = send_queue_events.remove(index);
+                replacements.push((position, event.clone()));
+            } else {
+                let anchor = send_queue_events.first().map(|(position, ..)| *position);
+
+                match insertions.last_mut() {
+                    Some((last_anchor, group)) if *last_anchor == anchor => {
+                        group.push(event.clone())
+                    }
+                    _ => insertions.push((anchor, vec![event.clone()])),
+                }
+            }
+        }
+
+        let linked_chunk = &mut self.state.room_linked_chunk;
+
+        // Replacing doesn't move any event.
+        for (position, event) in replacements {
+            linked_chunk
+                .replace_event_at(position, event)
+                .expect("a send queue event must exist at its position");
+        }
+
+        // Insert from the back, so that the positions before stay valid.
+        for (anchor, group) in insertions.into_iter().rev() {
+            match anchor {
+                Some(position) => linked_chunk
+                    .insert_events_at(position, group)
+                    .expect("a send queue event must exist at its position"),
+                None => linked_chunk.push_live_events(None, &group),
+            }
+        }
+    }
 
     /// Post-process newly inserted or updated events.
     pub(super) async fn post_process_upserted_events<'i, I>(
@@ -1479,10 +1634,12 @@ mod tests {
     use matrix_sdk_base::RoomState;
     #[cfg(not(target_family = "wasm"))]
     use matrix_sdk_test::JoinedRoomBuilder;
-    use matrix_sdk_test::{async_test, event_factory::EventFactory};
-    use ruma::{event_id, room_id, user_id};
+    use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
+    use ruma::event_id;
+    #[cfg(not(target_family = "wasm"))]
+    use ruma::{room_id, user_id};
 
-    use crate::test_utils::logged_in_client;
+    use crate::test_utils::client::MockClientBuilder;
     #[cfg(not(target_family = "wasm"))]
     use crate::test_utils::mocks::MatrixMockServer;
 
@@ -1852,16 +2009,16 @@ mod tests {
 
     #[async_test]
     async fn test_save_event() {
-        let client = logged_in_client(None).await;
-        let room_id = room_id!("!galette:saucisse.bzh");
+        let client = MockClientBuilder::new(None).build().await;
+        let room_id = TestRoom::Default;
 
-        let f = EventFactory::new().room(room_id).sender(user_id!("@ben:saucisse.bzh"));
+        let f = EventFactory::new().room(room_id).sender(User::Default);
         let event_id = event_id!("$1");
 
-        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
         let event_cache = client.event_cache().unwrap();
 
-        let (room_event_cache, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
         room_event_cache
             .inner
             .state

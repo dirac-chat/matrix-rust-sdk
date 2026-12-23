@@ -68,11 +68,15 @@ use ruma::{
     media::Method,
     presence::PresenceState,
     profile::{ProfileFieldName, ProfileFieldValue},
-    push::RuleKind,
+    push::{
+        PredefinedContentRuleId, PredefinedOverrideRuleId, PredefinedRuleId,
+        PredefinedUnderrideRuleId, RuleKind,
+    },
+    room::{AllowRule, JoinRule},
     serde::{JsonObject, Raw},
     time::Duration,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, ser::SerializeStruct as _};
 use serde_json::{Value, from_value, json};
 use tokio::sync::oneshot::{self, Receiver};
 use wiremock::{
@@ -1220,6 +1224,18 @@ impl MatrixMockServer {
         self.mock_endpoint(mock, ReportRoomEndpoint)
     }
 
+    /// Creates a prebuilt mock for reporting a user.
+    pub fn mock_report_user(&self) -> MockEndpoint<'_, ReportUserEndpoint> {
+        let mock = Mock::given(method("POST"));
+        self.mock_endpoint(mock, ReportUserEndpoint::default())
+    }
+
+    /// Creates a prebuilt mock for getting the rooms shared with another user.
+    pub fn mock_get_mutual_rooms(&self) -> MockEndpoint<'_, GetMutualRoomsEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v1/mutual_rooms"));
+        self.mock_endpoint(mock, GetMutualRoomsEndpoint).expect_default_access_token()
+    }
+
     /// Creates a prebuilt mock for the `/_matrix/client/versions` endpoint.
     pub fn mock_versions(&self) -> MockEndpoint<'_, VersionsEndpoint> {
         let mock = Mock::given(method("GET")).and(path_regex(r"^/_matrix/client/versions"));
@@ -1294,7 +1310,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the
     /// currently stored dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_get_dehydrated_device(&self) -> MockEndpoint<'_, GetDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1303,7 +1319,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that uploads a fresh
     /// dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_put_dehydrated_device(&self) -> MockEndpoint<'_, PutDehydratedDeviceEndpoint> {
         let mock = Mock::given(method("PUT"))
             .and(path_regex(r"^/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device$"));
@@ -1312,7 +1328,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that deletes the
     /// current dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_delete_dehydrated_device(
         &self,
     ) -> MockEndpoint<'_, DeleteDehydratedDeviceEndpoint> {
@@ -1323,7 +1339,7 @@ impl MatrixMockServer {
 
     /// Creates a prebuilt mock for the MSC3814 endpoint that fetches the queued
     /// to-device events for a dehydrated device.
-    #[cfg(feature = "e2e-encryption")]
+    #[cfg(feature = "unstable-msc3814")]
     pub fn mock_dehydrated_device_events(
         &self,
     ) -> MockEndpoint<'_, DehydratedDeviceEventsEndpoint> {
@@ -1799,50 +1815,54 @@ impl MatrixMockServer {
     }
 
     /// Create a prebuilt mock for the endpoint used to enable a push rule.
-    pub fn mock_enable_push_rule(
+    pub fn mock_enable_push_rule<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: impl AsRef<str>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, EnablePushRuleEndpoint> {
-        let rule_id = rule_id.as_ref();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT")).and(path_regex(format!(
-            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/enabled",
+            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/enabled$",
         )));
         self.mock_endpoint(mock, EnablePushRuleEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to set push rules actions.
-    pub fn mock_set_push_rules_actions(
+    pub fn mock_set_push_rules_actions<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, SetPushRulesActionsEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT")).and(path_regex(format!(
-            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/actions",
+            "^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}/actions$",
         )));
         self.mock_endpoint(mock, SetPushRulesActionsEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to set push rules.
-    pub fn mock_set_push_rules(
+    pub fn mock_set_push_rules<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, SetPushRulesEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("PUT"))
             .and(path_regex(format!("^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}$",)));
         self.mock_endpoint(mock, SetPushRulesEndpoint).expect_default_access_token()
     }
 
     /// Create a prebuilt mock for the endpoint used to delete push rules.
-    pub fn mock_delete_push_rules(
+    pub fn mock_delete_push_rules<'b>(
         &self,
-        kind: RuleKind,
-        rule_id: PushRuleIdSpec<'_>,
+        kind: impl Into<PushRuleKindSpec>,
+        rule_id: impl Into<PushRuleIdSpec<'b>>,
     ) -> MockEndpoint<'_, DeletePushRulesEndpoint> {
-        let rule_id = rule_id.to_path();
+        let kind = kind.into();
+        let rule_id = rule_id.into();
         let mock = Mock::given(method("DELETE"))
             .and(path_regex(format!("^/_matrix/client/v3/pushrules/global/{kind}/{rule_id}$",)));
         self.mock_endpoint(mock, DeletePushRulesEndpoint).expect_default_access_token()
@@ -2066,9 +2086,28 @@ impl MatrixMockServer {
     /// Create a prebuilt mock for the endpoint used to discover the MatrixRTC
     /// transports.
     pub fn mock_get_rtc_transports(&self) -> MockEndpoint<'_, GetRtcTransportsEndpoint> {
+        let mock = Mock::given(method("GET")).and(path("/_matrix/client/v1/rtc/transports"));
+        self.mock_endpoint(mock, GetRtcTransportsEndpoint)
+    }
+
+    /// Create a prebuilt mock for the unstable endpoint used to discover the
+    /// MatrixRTC transports.
+    pub fn mock_get_rtc_transports_unstable(
+        &self,
+    ) -> MockEndpoint<'_, GetRtcTransportsEndpointUnstable> {
         let mock = Mock::given(method("GET"))
             .and(path("/_matrix/client/unstable/org.matrix.msc4143/rtc/transports"));
-        self.mock_endpoint(mock, GetRtcTransportsEndpoint)
+        self.mock_endpoint(mock, GetRtcTransportsEndpointUnstable)
+    }
+
+    /// Creates a prebuilt mock for the endpoint used to discover whether the
+    /// homeserver supports creating rendezvous sessions with [MSC4388].
+    ///
+    /// [MSC4388]: https://github.com/matrix-org/matrix-spec-proposals/pull/4388
+    pub fn mock_rendezvous_discovery(&self) -> MockEndpoint<'_, RendezvousDiscoveryEndpoint> {
+        let mock = Mock::given(method("GET"))
+            .and(path("/_matrix/client/unstable/io.element.msc4388/rendezvous"));
+        self.mock_endpoint(mock, RendezvousDiscoveryEndpoint)
     }
 
     /// Creates a prebuilt mock for getting global account data.
@@ -2094,23 +2133,88 @@ impl MatrixMockServer {
         )));
         self.mock_endpoint(mock, SetGlobalAccountDataEndpoint).expect_default_access_token()
     }
+
+    /// Creates a prebuilt mock for setting a pusher.
+    pub fn mock_set_pusher(&self) -> MockEndpoint<'_, SetPusherEndpoint> {
+        let mock = Mock::given(method("POST")).and(path("/_matrix/client/v3/pushers/set"));
+        self.mock_endpoint(mock, SetPusherEndpoint).expect_default_access_token()
+    }
+}
+
+/// A specification for a push rule kind.
+pub enum PushRuleKindSpec {
+    /// A precise rule kind.
+    Some(RuleKind),
+    /// Any rule kind should match.
+    Any,
+}
+
+impl fmt::Display for PushRuleKindSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Some(kind) => kind.as_str(),
+            Self::Any => "[^/]*",
+        };
+
+        f.write_str(s)
+    }
+}
+
+impl From<RuleKind> for PushRuleKindSpec {
+    fn from(v: RuleKind) -> Self {
+        Self::Some(v)
+    }
 }
 
 /// A specification for a push rule ID.
 pub enum PushRuleIdSpec<'a> {
-    /// A precise rule ID.
-    Some(&'a str),
+    /// A precise predefined rule ID.
+    Predefined(PredefinedRuleId),
+    /// A precise custom rule ID.
+    Custom(&'a str),
     /// Any rule ID should match.
     Any,
 }
 
-impl<'a> PushRuleIdSpec<'a> {
-    /// Convert this [`PushRuleIdSpec`] to a path.
-    pub fn to_path(&self) -> &str {
-        match self {
-            PushRuleIdSpec::Some(id) => id,
-            PushRuleIdSpec::Any => "[^/]*",
-        }
+impl<'a> fmt::Display for PushRuleIdSpec<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let s = match self {
+            Self::Predefined(id) => id.as_str(),
+            Self::Custom(id) => *id,
+            Self::Any => "[^/]*",
+        };
+
+        f.write_str(s)
+    }
+}
+
+impl<'a> From<&'a str> for PushRuleIdSpec<'a> {
+    fn from(value: &'a str) -> Self {
+        Self::Custom(value)
+    }
+}
+
+impl<'a> From<PredefinedRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedRuleId) -> Self {
+        Self::Predefined(v)
+    }
+}
+
+impl<'a> From<PredefinedOverrideRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedOverrideRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Override(v))
+    }
+}
+
+impl<'a> From<PredefinedUnderrideRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedUnderrideRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Underride(v))
+    }
+}
+
+impl<'a> From<PredefinedContentRuleId> for PushRuleIdSpec<'a> {
+    fn from(v: PredefinedContentRuleId) -> Self {
+        Self::Predefined(PredefinedRuleId::Content(v))
     }
 }
 
@@ -2350,6 +2454,20 @@ impl<'a, T> MockEndpoint<'a, T> {
     /// parameter.
     pub fn body_json(self, body: impl Serialize) -> Self {
         Self { mock: self.mock.and(body_json(body)), ..self }
+    }
+
+    /// Inspect the request without any effect on the mock.
+    pub fn inspect<F>(self, f: F) -> Self
+    where
+        F: Send + Sync + Fn(&Request) + 'static,
+    {
+        Self {
+            mock: self.mock.and(move |req: &Request| {
+                f(req);
+                true
+            }),
+            ..self
+        }
     }
 
     /// Specify how to respond to a query (viz., like
@@ -3868,6 +3986,11 @@ impl<'a> MockEndpoint<'a, RemoveRoomAliasEndpoint> {
 pub struct PublicRoomsEndpoint;
 
 impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
+    /// Expect the body to match exactly the given parameters.
+    pub fn match_body(self, body: PublicRoomsBody) -> Self {
+        self.body_json(body)
+    }
+
     /// Returns a data endpoint for paginating the public room list.
     pub fn ok(
         self,
@@ -3914,9 +4037,66 @@ impl<'a> MockEndpoint<'a, PublicRoomsEndpoint> {
         })
     }
 
-    /// Returns an endpoint with a default successful response.
+    /// Returns an endpoint with a default successful response with a next batch
+    /// token.
     pub fn ok_default(self) -> MatrixMock<'a> {
         self.ok_json(&*test_json::PUBLIC_ROOMS)
+    }
+
+    /// Returns an endpoint with a default successful response with no next
+    /// batch token.
+    pub fn ok_final_page(self) -> MatrixMock<'a> {
+        self.ok_json(&*test_json::PUBLIC_ROOMS_FINAL_PAGE)
+    }
+}
+
+/// Simplified structure to match the body of the [`PublicRoomsEndpoint`].
+pub struct PublicRoomsBody {
+    since: Option<String>,
+    filter_term: Option<String>,
+    limit: u32,
+}
+
+impl PublicRoomsBody {
+    /// Construct a `PublicRoomsBody` with the given limit.
+    pub fn new(limit: u32) -> Self {
+        Self { since: None, filter_term: None, limit }
+    }
+
+    /// Set the `since` token of the `PublicRoomsBody`.
+    pub fn since(mut self, since: impl Into<String>) -> Self {
+        self.since = Some(since.into());
+        self
+    }
+
+    /// Set the `filter_term` of the `PublicRoomsBody`.
+    pub fn filter_term(mut self, term: impl Into<String>) -> Self {
+        self.filter_term = Some(term.into());
+        self
+    }
+}
+
+impl Serialize for PublicRoomsBody {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let Self { since, filter_term, limit } = self;
+
+        let len = 1 + since.is_some() as usize + filter_term.is_some() as usize;
+        let mut s = serializer.serialize_struct("PublicRoomsBody", len)?;
+
+        if let Some(since) = since {
+            s.serialize_field("since", since)?;
+        }
+
+        if let Some(filter_term) = filter_term {
+            s.serialize_field("filter", &json!({ "generic_search_term": filter_term }))?;
+        }
+
+        s.serialize_field("limit", limit)?;
+
+        s.end()
     }
 }
 
@@ -4123,6 +4303,64 @@ impl<'a> MockEndpoint<'a, ReportRoomEndpoint> {
     }
 }
 
+/// A prebuilt mock for a `POST /_matrix/client/v3/users/{userId}/report`
+/// request.
+#[derive(Default)]
+pub struct ReportUserEndpoint {
+    unstable_path: bool,
+}
+
+impl<'a> MockEndpoint<'a, ReportUserEndpoint> {
+    /// Expects the unstable MSC4260 path instead of the stable v3 one.
+    pub fn match_unstable_path(mut self) -> Self {
+        self.endpoint.unstable_path = true;
+        self
+    }
+
+    /// Looks for the given reason in the body.
+    pub fn with_reason(self, reason: &str) -> Self {
+        Self { mock: self.mock.and(body_partial_json(json!({ "reason": reason }))), ..self }
+    }
+
+    /// Returns a successful user report request.
+    pub fn ok(mut self) -> MatrixMock<'a> {
+        let prefix = if self.endpoint.unstable_path { "unstable/org.matrix.msc4260" } else { "v3" };
+        self.mock =
+            self.mock.and(path_regex(format!(r"^/_matrix/client/{prefix}/users/[^/]+/report$")));
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for a `GET /_matrix/client/v1/mutual_rooms` request.
+pub struct GetMutualRoomsEndpoint;
+
+impl<'a> MockEndpoint<'a, GetMutualRoomsEndpoint> {
+    /// Expects the given `user_id` to be set on the request.
+    pub fn match_user_id(self, user_id: &UserId) -> Self {
+        Self { mock: self.mock.and(query_param("user_id", user_id.as_str())), ..self }
+    }
+
+    /// Expects an optional `from` to be set on the request.
+    pub fn match_from(self, from: &str) -> Self {
+        Self { mock: self.mock.and(query_param("from", from)), ..self }
+    }
+
+    /// Returns a successful response with the given count, rooms and optional
+    /// `next_batch` token.
+    pub fn ok(
+        self,
+        count: u64,
+        joined: Vec<OwnedRoomId>,
+        next_batch: Option<&str>,
+    ) -> MatrixMock<'a> {
+        let mut body = json!({ "count": count, "joined": joined });
+        if let Some(next_batch) = next_batch {
+            body["next_batch"] = next_batch.into();
+        }
+        self.ok_json(body)
+    }
+}
+
 /// A prebuilt mock for `GET /versions` request.
 pub struct VersionsEndpoint {
     versions: Vec<&'static str>,
@@ -4203,52 +4441,93 @@ impl<'a> MockEndpoint<'a, VersionsEndpoint> {
     }
 }
 
+/// A successful response for a [`RoomSummaryEndpoint`] mock.
+pub struct RoomSummaryResponseBuilder {
+    /// The room id of the room for which we're giving a summary.
+    pub room_id: OwnedRoomId,
+    /// Can guests join the room?
+    pub guest_can_join: bool,
+    /// How many joined members are there, to the knowledge of the homeserver?
+    pub num_joined_members: u64,
+    /// Is the room world readable? (i.e. its history is public)
+    pub world_readable: bool,
+    /// What's the join rule for the room?
+    pub join_rule: JoinRule,
+    /// What's the current user's membership to the room, if known?
+    pub membership: Option<MembershipState>,
+}
+
+impl RoomSummaryResponseBuilder {
+    /// Create a new room summary response for the target room, with sensible
+    /// defaults.
+    pub fn new(room_id: impl Into<OwnedRoomId>) -> Self {
+        Self {
+            room_id: room_id.into(),
+            guest_can_join: true,
+            num_joined_members: 1,
+            world_readable: true,
+            join_rule: JoinRule::Public,
+            membership: None,
+        }
+    }
+
+    /// Set the membership of the client's user to the given room.
+    pub fn membership(mut self, membership: MembershipState) -> Self {
+        self.membership = Some(membership);
+        self
+    }
+
+    /// Set the room's join rule.
+    pub fn join_rule(mut self, join_rule: JoinRule) -> Self {
+        self.join_rule = join_rule;
+        self
+    }
+}
+
 /// A prebuilt mock for the room summary endpoint.
 pub struct RoomSummaryEndpoint;
 
 impl<'a> MockEndpoint<'a, RoomSummaryEndpoint> {
-    /// Returns a successful response with some default data and the given
-    /// custom fields for the given room id.
-    ///
-    /// The custom fields may override the default data.
-    fn ok_with_custom_fields<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        fields: Vec<(String, Value)>,
-    ) -> MatrixMock<'a> {
-        let mut body = as_variant!(
-            json!({
-                "room_id": room_id.into(),
-                "guest_can_join": true,
-                "num_joined_members": 1,
-                "world_readable": true,
-                "join_rule": "public",
-            }),
-            Value::Object
-        )
-        .unwrap();
-        body.extend(fields);
+    /// Returns a successful response, given the expected response builder.
+    pub fn ok(self, response: RoomSummaryResponseBuilder) -> MatrixMock<'a> {
+        let mut json_value = json!({
+            "room_id": response.room_id,
+            "guest_can_join": response.guest_can_join,
+            "num_joined_members": response.num_joined_members,
+            "world_readable": response.world_readable,
+            "join_rule": response.join_rule.as_str()
+        });
 
-        self.ok_json(body)
-    }
+        let map = json_value.as_object_mut().unwrap();
 
-    /// Returns a successful response with some default data for the given room
-    /// id.
-    pub fn ok<'b>(self, room_id: impl Into<&'b RoomId>) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(room_id, vec![])
-    }
+        if let Some(membership) = response.membership {
+            map.insert("membership".to_owned(), membership.as_str().into());
+        }
 
-    /// Returns a successful response with some default data and the given
-    /// membership for the given room id.
-    pub fn ok_with_membership<'b>(
-        self,
-        room_id: impl Into<&'b RoomId>,
-        membership: MembershipState,
-    ) -> MatrixMock<'a> {
-        self.ok_with_custom_fields(
-            room_id,
-            vec![("membership".to_owned(), membership.as_str().into())],
-        )
+        // Insert `allowed_room_ids` if the join rule is restricted or
+        // knock-restricted, per MSC3266's specification.
+        if let JoinRule::Restricted(restricted) | JoinRule::KnockRestricted(restricted) =
+            response.join_rule
+        {
+            map.insert(
+                "allowed_room_ids".to_owned(),
+                restricted
+                    .allow
+                    .into_iter()
+                    .map(|rule| match rule {
+                        AllowRule::RoomMembership(room_membership) => {
+                            json!(room_membership.room_id)
+                        }
+                        _ => {
+                            panic!("unexpected allow rule in test");
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+            );
+        }
+
+        self.ok_json(json_value)
     }
 }
 
@@ -4466,10 +4745,10 @@ impl<'a> MockEndpoint<'a, UploadCrossSigningSignaturesEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `GET /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct GetDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
     /// Returns a successful response carrying the given dehydrated device.
     pub fn ok(self, device_id: &DeviceId, device_data: Value) -> MatrixMock<'a> {
@@ -4493,10 +4772,10 @@ impl<'a> MockEndpoint<'a, GetDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `PUT /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct PutDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the supplied device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4521,10 +4800,10 @@ impl<'a> MockEndpoint<'a, PutDehydratedDeviceEndpoint> {
 }
 
 /// A prebuilt mock for the MSC3814 `DELETE /dehydrated_device` request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DeleteDehydratedDeviceEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
     /// Returns a successful response echoing the deleted device ID.
     pub fn ok(self, device_id: &DeviceId) -> MatrixMock<'a> {
@@ -4547,10 +4826,10 @@ impl<'a> MockEndpoint<'a, DeleteDehydratedDeviceEndpoint> {
 
 /// A prebuilt mock for the MSC3814 `POST /dehydrated_device/{device_id}/events`
 /// request.
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 pub struct DehydratedDeviceEventsEndpoint;
 
-#[cfg(feature = "e2e-encryption")]
+#[cfg(feature = "unstable-msc3814")]
 impl<'a> MockEndpoint<'a, DehydratedDeviceEventsEndpoint> {
     /// Returns a successful response with the supplied events array and an
     /// optional pagination cursor.
@@ -6085,11 +6364,25 @@ impl<'a> MockEndpoint<'a, GetPresenceEndpoint> {
     }
 }
 
-/// A prebuilt mock for `GET
-/// /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+/// A prebuilt mock for `GET /_matrix/client/v1/rtc/transports`.
 pub struct GetRtcTransportsEndpoint;
 
 impl<'a> MockEndpoint<'a, GetRtcTransportsEndpoint> {
+    /// Returns a successful response with a single `m.livekit` transport.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "transports": [
+                { "type": "m.livekit", "url": "wss://livekit.example.com" }
+            ]
+        })))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/org.matrix.msc4143/rtc/transports`.
+pub struct GetRtcTransportsEndpointUnstable;
+
+impl<'a> MockEndpoint<'a, GetRtcTransportsEndpointUnstable> {
     /// Returns a successful response with a single `m.livekit` transport.
     pub fn ok(self) -> MatrixMock<'a> {
         self.respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -6097,6 +6390,18 @@ impl<'a> MockEndpoint<'a, GetRtcTransportsEndpoint> {
                 { "type": "m.livekit", "url": "wss://livekit.example.com" }
             ]
         })))
+    }
+}
+
+/// A prebuilt mock for `GET
+/// /_matrix/client/unstable/io.element.msc4388/rendezvous`.
+pub struct RendezvousDiscoveryEndpoint;
+
+impl<'a> MockEndpoint<'a, RendezvousDiscoveryEndpoint> {
+    /// Returns a successful response with the given value for
+    /// `create_available`.
+    pub fn ok(self, create_available: bool) -> MatrixMock<'a> {
+        self.ok_json(json!({ "create_available": create_available }))
     }
 }
 
@@ -6124,6 +6429,16 @@ impl<'a> MockEndpoint<'a, SetGlobalAccountDataEndpoint> {
         self.body_json(account_data.into())
     }
 
+    /// Returns a successful empty response.
+    pub fn ok(self) -> MatrixMock<'a> {
+        self.ok_empty_json()
+    }
+}
+
+/// A prebuilt mock for `POST /_matrix/client/v3/pushers/set`.
+pub struct SetPusherEndpoint;
+
+impl<'a> MockEndpoint<'a, SetPusherEndpoint> {
     /// Returns a successful empty response.
     pub fn ok(self) -> MatrixMock<'a> {
         self.ok_empty_json()
