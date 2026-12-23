@@ -1,3 +1,4 @@
+# Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 [package]
 name = "matrix-sdk-ui"
 description = "GUI-centric utilities on top of matrix-rust-sdk (experimental)."

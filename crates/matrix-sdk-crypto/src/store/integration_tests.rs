@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 /// A macro which will run the CryptoStore integration test suite.
 ///
 /// You need to provide a `async fn get_store() -> StoreResult<impl StateStore>`

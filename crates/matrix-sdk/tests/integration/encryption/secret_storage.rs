@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use std::sync::{Arc, Mutex};
 
 use assert_matches::assert_matches;

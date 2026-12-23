@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 /*
 Copyright 2022-2026 The Matrix.org Foundation C.I.C.
 

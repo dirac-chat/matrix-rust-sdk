@@ -1,3 +1,4 @@
+# Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 [package]
 authors = ["Damir Jelić <poljar@termina.org.uk>"]
 description = "The base component to build a Matrix client library."

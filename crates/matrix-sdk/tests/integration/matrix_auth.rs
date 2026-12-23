@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 use assert_matches::assert_matches;
 use matrix_sdk::{
     AuthApi, AuthSession, SessionTokens,

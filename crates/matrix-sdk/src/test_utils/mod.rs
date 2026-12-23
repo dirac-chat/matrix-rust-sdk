@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! Testing utilities - DO NOT USE IN PRODUCTION.
 
 #![allow(dead_code)]

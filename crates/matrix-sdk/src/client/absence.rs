@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! Added for Dirac: what a room key goes by after this client was away.
 //!
 //! A member list stays complete while there is no connection, but whoever was
