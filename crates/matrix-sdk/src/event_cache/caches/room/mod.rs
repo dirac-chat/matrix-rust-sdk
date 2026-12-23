@@ -1762,6 +1762,57 @@ mod timed_tests {
         assert_eq!(event_ids(&room_event_cache).await, ["$y", "$w", "$v", "$b", "$u"]);
     }
 
+    /// Changed for Dirac: a limited sync that starts with a loaded event of
+    /// someone else leaves no gap, and closes one after that event. What it
+    /// brings goes before the events we sent that it does not return yet, and
+    /// the one it returns stays in place.
+    #[async_test]
+    async fn test_limited_sync_that_joins_goes_before_unsynced_sent_events() {
+        let room_id = TestRoom::Default;
+        let client = MockClientBuilder::new(None).build().await;
+        let own_user_id = client.user_id().unwrap().to_owned();
+
+        let event_cache = client.event_cache().unwrap();
+        client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+        let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+
+        let f = EventFactory::new().room(room_id);
+        let theirs = |id: &str| {
+            f.text_msg(id).sender(User::Alice).event_id(EventId::parse(id).unwrap()).into_event()
+        };
+        let ours = |id: &str| {
+            f.text_msg(id).sender(&own_user_id).event_id(EventId::parse(id).unwrap()).into_event()
+        };
+        let limited = async |events: Vec<Event>| {
+            room_event_cache
+                .handle_joined_room_update(
+                    Timeline { limited: true, prev_batch: Some("gap".to_owned()), events },
+                    MaybeReceiptEventContent::none(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+        };
+
+        sync_events(&room_event_cache, vec![theirs("$x")]).await;
+        for id in ["$a", "$b"] {
+            room_event_cache.insert_sent_event_from_send_queue(ours(id)).await.unwrap();
+        }
+
+        // The sync started again: it repeats `$x`, and returns `$a` only.
+        limited(vec![theirs("$x"), theirs("$m"), ours("$a")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$b"]);
+        let state = room_event_cache.inner.state.read().await.unwrap();
+        assert!(state.room_linked_chunk().rchunks().all(|chunk| chunk.is_items()));
+        drop(state);
+
+        // The next one returns `$b`, after one more by someone else.
+        limited(vec![theirs("$m"), ours("$a"), theirs("$n"), ours("$b"), theirs("$o")]).await;
+        assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$n", "$b", "$o"]);
+    }
+
     #[async_test]
     async fn test_reload_forgets_unsynced_sent_events() {
         let room_id = TestRoom::Default;
