@@ -627,6 +627,9 @@ mod tests {
         let again = SqliteStateStore::open_with_config(&config).await.unwrap();
         assert!(again.get_kv_data(StateStoreDataKey::SyncToken).await.unwrap().is_some());
 
+        // Its size can be told.
+        assert!(again.get_size().await.unwrap().is_some_and(|size| size > 0));
+
         // Compacting the database replaces its file by a copy: encrypted with
         // the same key as well.
         again.optimize().await.unwrap();

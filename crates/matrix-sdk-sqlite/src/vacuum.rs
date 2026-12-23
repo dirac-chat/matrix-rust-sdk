@@ -40,7 +40,7 @@ use crate::{
     DatabaseKey, RuntimeConfig,
     connection::{self, Pool, SqliteConnections},
     error::{Error, Result},
-    utils::SqliteAsyncConnExt as _,
+    utils::{SqliteAsyncConnExt as _, pragma_number},
 };
 
 /// The value of `PRAGMA auto_vacuum` for `INCREMENTAL`.
@@ -389,8 +389,7 @@ fn ensure_enough_disk_space(
     db_path: &Path,
     available_disk_space: impl FnOnce(&Path) -> io::Result<u64>,
 ) -> Result<()> {
-    let pragma =
-        |name: &str| conn.query_row(&format!("PRAGMA {name}"), (), |row| row.get::<_, u64>(0));
+    let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), (), pragma_number);
 
     // The compacted copy contains all the pages of the database, except the
     // free ones. Add 5% for the pointer-map pages that incremental

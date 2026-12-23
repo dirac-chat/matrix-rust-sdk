@@ -70,6 +70,19 @@ impl rusqlite::ToSql for Key {
     }
 }
 
+/// Changed for Dirac: the number a pragma answers with. SQLCipher answers
+/// `PRAGMA page_size` with its own `cipher_page_size`, as text.
+pub(crate) fn pragma_number(row: &Row<'_>) -> rusqlite::Result<u64> {
+    use rusqlite::types::{Type, Value};
+
+    match row.get(0)? {
+        Value::Text(number) => number.parse().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(error))
+        }),
+        _ => row.get(0),
+    }
+}
+
 #[async_trait]
 pub(crate) trait SqliteAsyncConnExt {
     async fn execute<P>(
@@ -341,8 +354,7 @@ pub(crate) trait SqliteAsyncConnExt {
     }
 
     async fn get_db_size(&self) -> Result<usize> {
-        let page_size =
-            self.query_row("PRAGMA page_size;", (), |row| row.get::<_, usize>(0)).await?;
+        let page_size = self.query_row("PRAGMA page_size;", (), pragma_number).await? as usize;
         let total_pages =
             self.query_row("PRAGMA page_count;", (), |row| row.get::<_, usize>(0)).await?;
 
