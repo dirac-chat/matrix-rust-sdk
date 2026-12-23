@@ -263,8 +263,22 @@ pub async fn update_any_room(
         .map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
         .collect();
     let last_synced = room.last_synced_among(&timeline_ids);
+    // For the memberships, only an event of this run will do.
     let skipped_events = room_response.limited && last_synced.is_none();
     let new_from = last_synced.map_or(0, |last| last + 1);
+    // Added for Dirac: also after a restart, for the timeline alone.
+    let goes_on = last_synced.is_some() || room.stored_among(&timeline_ids).is_some();
+    // Added for Dirac: a list or a subscription that asks for more events of a
+    // room than before gets known ones again. Synapse sorts such a timeline by
+    // the room's history and not by when the events came, so that a membership
+    // that is new here may be too far back to be in it. It then sends the count
+    // of the members, which an answer that is not a room's first on a
+    // connection has only when a membership changed. The other homeservers
+    // always send the count, but no such answer, or call it a first one.
+    let membership_may_be_missing = room_response.limited
+        && goes_on
+        && room_response.initial != Some(true)
+        && room_response.joined_count.is_some();
 
     // Added for Dirac: who left by the timeline alone is stored as gone. Not
     // where events were skipped, or where nothing tells the new events from old
@@ -336,6 +350,12 @@ pub async fn update_any_room(
     if skipped_events || leave_missing || leave_not_taken {
         room.note_members_gap();
         room_info.mark_members_missing();
+    } else if membership_may_be_missing {
+        // The list is loaded again before a room key goes out.
+        room_info.mark_members_missing();
+    }
+    if let Some(newest) = timeline_ids.into_iter().flatten().next_back() {
+        room_info.last_synced_event = Some(newest);
     }
 
     if membership_untold(&room, room_response).await? {
@@ -385,20 +405,18 @@ pub async fn update_any_room(
             // a room subsection in the response, yet we may have receipts for
             // that room.
             let ephemeral = Vec::new();
+            let mut update = JoinedRoomUpdate::new(
+                timeline,
+                state,
+                room_account_data.cloned().unwrap_or_default(),
+                ephemeral,
+                notification_count,
+                ambiguity_changes,
+                avatar_changes,
+            );
+            update.goes_on = goes_on;
 
-            Ok(Some((
-                room_info,
-                RoomUpdateKind::Joined(JoinedRoomUpdate::new(
-                    timeline,
-                    state,
-                    room_account_data.cloned().unwrap_or_default(),
-                    ephemeral,
-                    notification_count,
-                    ambiguity_changes,
-                    avatar_changes,
-                )),
-                None,
-            )))
+            Ok(Some((room_info, RoomUpdateKind::Joined(update), None)))
         }
 
         (RoomState::Left, None) | (RoomState::Banned, None) => Ok(Some((

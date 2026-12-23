@@ -695,6 +695,11 @@ pub struct RoomInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) first_seen_ms: Option<u64>,
 
+    /// Added for Dirac: the event the last synced timeline ended with, for a
+    /// timeline after a restart to go on from (see `Room::stored_among`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_synced_event: Option<OwnedEventId>,
+
     /// The latest event value of this room.
     #[serde(default)]
     pub(crate) latest_event_value: LatestEventValue,
@@ -782,6 +787,7 @@ impl RoomInfo {
             recency_stamp: None,
             membership_doubt: None,
             membership_action: None,
+            last_synced_event: None,
         }
     }
 
@@ -1804,6 +1810,7 @@ mod tests {
             recency_stamp: Some(42.into()),
             membership_doubt: None,
             membership_action: None,
+            last_synced_event: None,
         };
 
         let info_json = json!({

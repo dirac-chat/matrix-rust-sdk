@@ -491,6 +491,10 @@ impl Caches {
             account_data,
             ambiguity_changes,
             avatar_changes,
+
+            // The room cache looks for itself where the timeline joins what it
+            // holds.
+            goes_on: _,
         } = updates;
 
         self.evict_idle_event_focused(None).await;

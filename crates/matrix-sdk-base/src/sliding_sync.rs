@@ -1644,6 +1644,77 @@ mod tests {
         assert!(client_room.are_members_synced(), "the ban is stored");
     }
 
+    /// Added for Dirac: a timeline that brings known events again goes on from
+    /// them, also after a restart. The member list goes by an event of this run
+    /// only, and with a count of the members in an answer that is not a room's
+    /// first, a membership changed that may not be in the timeline.
+    #[async_test]
+    async fn test_a_timeline_with_known_events_goes_on_after_a_restart() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let answer = |event_ids: &[&str], count: Option<u32>, initial: Option<bool>| {
+            let mut room = http::response::Room::new();
+            room.limited = true;
+            room.initial = initial;
+            room.joined_count = count.map(Into::into);
+            room.timeline = event_ids
+                .iter()
+                .map(|event_id| {
+                    let event = json!({
+                        "type": "m.room.message", "event_id": event_id, "sender": "@alice:e.uk",
+                        "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "x" },
+                    });
+                    Raw::from_json_string(event.to_string()).unwrap()
+                })
+                .collect();
+            room
+        };
+        // Whether the answer skipped events, for the timeline.
+        let skipped = |room: http::response::Room| {
+            let client = &client;
+            async move {
+                let response = client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+                response.rooms.joined[room_id].skipped_events()
+            }
+        };
+
+        assert!(skipped(answer(&["$1"], Some(2), Some(true))).await, "nothing was known before");
+        let room = client.get_room(room_id).expect("No room found");
+
+        for (event_ids, count, initial, restarted, members, what) in [
+            (["$0", "$1", "$2"], None, None, false, true, "no membership changed"),
+            (["$1", "$2", "$3"], None, None, true, false, "not known after a restart"),
+            (["$2", "$3", "$4"], Some(2), None, false, false, "one changed, and is not told"),
+            (["$3", "$4", "$5"], Some(2), None, true, false, "the same after a restart"),
+            (["$4", "$5", "$6"], Some(2), Some(true), false, true, "counts always sent"),
+            (["$5", "$6", "$7"], Some(2), Some(true), true, false, "nor with counts"),
+        ] {
+            room.mark_members_synced();
+            if restarted {
+                room.forget_synced_events();
+            }
+            assert!(!skipped(answer(&event_ids, count, initial)).await, "{what}");
+            assert_eq!(room.are_members_synced(), members, "{what}");
+        }
+
+        for restarted in [false, true] {
+            room.mark_members_synced();
+            if restarted {
+                room.forget_synced_events();
+            }
+            let far = if restarted { ["$20", "$21"] } else { ["$10", "$11"] };
+            assert!(skipped(answer(&far, None, None)).await, "events were skipped");
+            assert!(!room.are_members_synced(), "events were skipped");
+        }
+    }
+
     /// Changed for Dirac: the account's own member event that a sync brings
     /// again, the one already stored, is no change of its membership: a member
     /// list asked for meanwhile is not refused for it.
