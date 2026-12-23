@@ -17,7 +17,7 @@
 //! automatically connected to that server, for the purpose of integration
 //! tests.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     sync::{
         Arc, Mutex,
@@ -64,6 +64,16 @@ pub enum UnheardAnswer {
     ServerError,
     /// Only after ten minutes: the app stops before it.
     Late,
+}
+
+/// Changed for Dirac: what of a send is lost, see
+/// [`MatrixMockServer::capture_put_to_device_traffic_losing`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// The message: the homeserver did not take it.
+    Message,
+    /// Its answer alone: the homeserver took the message.
+    Answer,
 }
 
 /// Changed for Dirac: a mock that answers until this is dropped.
@@ -614,6 +624,20 @@ impl MatrixMockServer {
         &self,
         to_device_queue: Arc<Mutex<PendingToDeviceMessages>>,
     ) -> MockGuard {
+        self.capture_put_to_device_traffic_losing(to_device_queue, |_, _| None).await
+    }
+
+    /// Changed for Dirac: [`Self::capture_put_to_device_traffic`], where
+    /// `loses` decides, by the type and the content of each message, whether
+    /// its sender gets an error instead of the answer, see [`Lost`]. As a
+    /// homeserver does, a transaction ID it took before is answered and not
+    /// taken again.
+    pub async fn capture_put_to_device_traffic_losing(
+        &self,
+        to_device_queue: Arc<Mutex<PendingToDeviceMessages>>,
+        loses: impl Fn(&str, &serde_json::Value) -> Option<Lost> + Send + Sync + 'static,
+    ) -> MockGuard {
+        let taken: Mutex<BTreeSet<String>> = Default::default();
         let token_to_user_id_map = self.token_to_user_id_map.clone();
 
         Mock::given(method("PUT"))
@@ -646,6 +670,24 @@ impl MatrixMockServer {
                     .and_then(|segments| segments.rev().nth(1))
                     .expect("Event type should be captured in the path");
 
+                let refusal = || {
+                    ResponseTemplate::new(403)
+                        .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "lost" }))
+                };
+                let content = messages
+                    .values()
+                    .flat_map(|devices| devices.values())
+                    .next()
+                    .map(|content| serde_json::from_str(content.json().get()).unwrap())
+                    .unwrap_or_default();
+                let lost = loses(event_type, &content);
+                if lost == Some(Lost::Message) {
+                    return refusal();
+                }
+                if !taken.lock().unwrap().insert(req.url.path().to_owned()) {
+                    return ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY);
+                }
+
                 let mut to_device_queue = to_device_queue.lock().unwrap();
                 for (user_id, device_map) in messages.iter() {
                     for (device_id, content) in device_map.iter() {
@@ -667,6 +709,9 @@ impl MatrixMockServer {
                     }
                 }
 
+                if lost == Some(Lost::Answer) {
+                    return refusal();
+                }
                 ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY)
             })
             .mount_as_scoped(self.server())

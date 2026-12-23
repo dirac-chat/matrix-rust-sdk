@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use as_variant::as_variant;
 use futures_util::{Stream, StreamExt};
 use matrix_sdk_base::crypto::{
-    CancelInfo, DeviceData, EndedElsewhere, VerificationRequest as BaseVerificationRequest,
-    types::requests::OutgoingVerificationRequest,
+    CancelInfo, DeviceData, EndedElsewhere, SasState,
+    VerificationRequest as BaseVerificationRequest, types::requests::OutgoingVerificationRequest,
 };
 use ruma::{RoomId, events::key::verification::VerificationMethod};
 use tracing::debug;
@@ -28,7 +29,7 @@ use ruma::events::key::verification::cancel::CancelCode;
 
 #[cfg(feature = "qrcode")]
 use super::{QrVerification, QrVerificationData};
-use super::{SasVerification, Verification};
+use super::{SasVerification, Verification, unsent::Step};
 use crate::{Client, Result};
 
 /// An object controlling the interactive verification flow.
@@ -155,6 +156,59 @@ impl VerificationRequest {
         self.inner.their_supported_methods()
     }
 
+    /// Changed for Dirac: keeps what this request has to send until
+    /// [`VerificationRequest::send_unsent()`] sent it.
+    fn keep(&self, step: Step, request: OutgoingVerificationRequest) {
+        self.client.keep_verification(self.other_user_id(), self.flow_id(), step, request);
+    }
+
+    /// Changed for Dirac: sends what this side made in this verification and
+    /// could not send yet: an acceptance, the start of a comparison, or what
+    /// goes on with one. It goes out in order, with the same transaction IDs,
+    /// after the room was made ready as for the first send. What the
+    /// verification has no more use for is dropped: everything once it is
+    /// cancelled, and a start once a comparison goes on with another one or
+    /// was accepted. Returns whether there was anything to send.
+    ///
+    /// Our done, which waits for our MAC, goes out only by the comparison's
+    /// own [`SasVerification::send_unsent()`].
+    pub async fn send_unsent(&self) -> Result<bool> {
+        if !self.client.has_unsent_verification(self.other_user_id(), self.flow_id()) {
+            return Ok(false);
+        }
+        if !self.ended_here() {
+            self.prepare_room().await?;
+        }
+        self.send_kept().await?;
+        Ok(true)
+    }
+
+    async fn send_kept(&self) -> Result<()> {
+        self.client
+            .send_unsent_verification(self.other_user_id(), self.flow_id(), |step| match step {
+                Step::Start => self
+                    .comparison()
+                    .is_some_and(|sas| matches!(sas.state(), SasState::Created { .. })),
+                Step::GoOn => !self.ended_here(),
+            })
+            .await
+    }
+
+    /// Changed for Dirac: the comparison the request goes by now.
+    fn comparison(&self) -> Option<SasVerification> {
+        let verification = as_variant!(
+            self.state(),
+            VerificationRequestState::Transitioned { verification } => verification
+        )?;
+        verification.sas()
+    }
+
+    /// Changed for Dirac: whether the request was cancelled, or taken up by
+    /// another device of ours.
+    fn ended_here(&self) -> bool {
+        self.is_cancelled() || self.is_passive()
+    }
+
     /// Changed for Dirac: sends what answers this request or begins a method
     /// of it, unless the request ended for this device meanwhile, for example
     /// because another device of ours answered it first. Returns whether it
@@ -164,9 +218,18 @@ impl VerificationRequest {
     /// after that, and the send finds the room ready: what is left is the
     /// time to encrypt and send, and to share the room key with a device that
     /// turned up meanwhile.
+    #[cfg(feature = "qrcode")]
     async fn send_unless_ended(&self, request: OutgoingVerificationRequest) -> Result<bool> {
         self.prepare_room().await?;
-        self.send_prepared_unless_ended(request).await
+        if self.inner.is_cancelled() || self.inner.is_done() {
+            debug!(
+                flow_id = self.inner.flow_id().as_str(),
+                "The verification request ended before what continues it went out, not sending it"
+            );
+            return Ok(false);
+        }
+        self.client.send_verification_request(request).await?;
+        Ok(true)
     }
 
     async fn prepare_room(&self) -> Result<()> {
@@ -178,21 +241,6 @@ impl VerificationRequest {
             Box::pin(crate::room::futures::ensure_room_encryption_ready(&room, true)).await?;
         }
         Ok(())
-    }
-
-    async fn send_prepared_unless_ended(
-        &self,
-        request: OutgoingVerificationRequest,
-    ) -> Result<bool> {
-        if self.inner.is_cancelled() || self.inner.is_done() {
-            debug!(
-                flow_id = self.inner.flow_id().as_str(),
-                "The verification request ended before what continues it went out, not sending it"
-            );
-            return Ok(false);
-        }
-        self.client.send_verification_request(request).await?;
-        Ok(true)
     }
 
     /// Accept the verification request.
@@ -213,6 +261,9 @@ impl VerificationRequest {
     /// Accept the verification request signaling that our client supports the
     /// given verification methods.
     ///
+    /// Changed for Dirac: called again after the acceptance could not be sent,
+    /// sends it again, as it was; so does [`VerificationRequest::accept()`].
+    ///
     /// # Arguments
     ///
     /// - `methods` - The methods that we should advertise as supported by us.
@@ -224,16 +275,19 @@ impl VerificationRequest {
         &self,
         accept: impl FnOnce() -> Option<OutgoingVerificationRequest>,
     ) -> Result<()> {
+        // Changed for Dirac: accepted before, but the acceptance may not have
+        // gone out.
         if !matches!(self.state(), VerificationRequestState::Requested { .. }) {
+            self.send_unsent().await?;
             return Ok(());
         }
         // Readiness can fail without an acceptance going out. Keep showing
         // the request in that case, so the user can decide to act again.
         self.prepare_room().await?;
         if let Some(request) = accept() {
-            self.send_prepared_unless_ended(request).await?;
+            self.keep(Step::GoOn, request);
         }
-        Ok(())
+        self.send_kept().await
     }
 
     /// Generate a QR code
@@ -259,6 +313,8 @@ impl VerificationRequest {
     /// ended before the reciprocation went out, which is then not sent.
     #[cfg(feature = "qrcode")]
     pub async fn scan_qr_code(&self, data: QrVerificationData) -> Result<Option<QrVerification>> {
+        // Changed for Dirac: our acceptance first, if it did not go out yet.
+        self.send_unsent().await?;
         let qr = match self.inner.scan_qr_code(data).await {
             Ok(Some(qr)) => qr,
             Ok(None) => return Ok(None),
@@ -291,16 +347,21 @@ impl VerificationRequest {
     /// Transition from this verification request into a SAS verification flow.
     ///
     /// Changed for Dirac: `None` also if the request ended before the start
-    /// went out, which is then not sent.
+    /// went out, which is then not sent. Called again after the start could
+    /// not be sent, sends it again, and gives the comparison the request goes
+    /// by.
     pub async fn start_sas(&self) -> Result<Option<SasVerification>> {
-        let Some((sas, request)) = self.inner.start_sas().await? else { return Ok(None) };
+        let started = self.inner.start_sas().await?.map(|(sas, request)| {
+            self.keep(Step::Start, request);
+            SasVerification { inner: Box::new(sas), client: self.client.clone() }
+        });
         // Changed for Dirac: none if the request ended meanwhile, and the
         // other side was told nothing.
-        if !self.send_unless_ended(request).await? {
+        if !self.send_unsent().await? || self.is_cancelled() || self.is_done() {
             return Ok(None);
         }
 
-        Ok(Some(SasVerification { inner: Box::new(sas), client: self.client.clone() }))
+        Ok(started.or_else(|| self.comparison()))
     }
 
     /// Cancel the verification request

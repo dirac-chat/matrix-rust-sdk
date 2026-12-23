@@ -267,6 +267,8 @@ pub(crate) struct EncryptionData {
     /// verified under an identity it verified itself, see
     /// `Encryption::note_trusted_verification()`.
     pub trusted_verification: std::sync::atomic::AtomicBool,
+    /// Changed for Dirac: what verifications have to send and did not yet.
+    pub unsent_verifications: verification::Unsent,
 }
 
 /// Changed for Dirac: the identity resets and setups on this device, see
@@ -384,6 +386,7 @@ impl EncryptionData {
             reset_activity: Default::default(),
             secrets_retry_cap: StdMutex::new(Duration::MAX),
             trusted_verification: Default::default(),
+            unsent_verifications: Default::default(),
         }
     }
 

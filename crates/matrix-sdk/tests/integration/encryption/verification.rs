@@ -15,7 +15,10 @@ use matrix_sdk::{
     },
     test_utils::{
         logged_in_client_with_server,
-        mocks::{MatrixMockServer, encryption::PendingToDeviceMessages},
+        mocks::{
+            MatrixMockServer,
+            encryption::{Lost, PendingToDeviceMessages},
+        },
     },
 };
 use matrix_sdk_base::crypto::vodozemac::{
@@ -1943,5 +1946,225 @@ async fn test_sas_verification_does_not_trust_additional_master_keys() {
             !fake_device.is_verified(),
             "The device signed by the additional master key should not be verified"
         );
+    }
+}
+
+/// Changed for Dirac: each message this side sends once in a comparison is
+/// lost, or its answer is, and the call that made it is repeated, or
+/// `send_unsent()` called. It goes out again, under the transaction ID it had
+/// (the server takes no message twice), and both sides finish.
+#[async_test]
+async fn test_a_message_that_was_lost_is_sent_again() {
+    let mut cases = Vec::new();
+    for kind in ["ready", "start", "accept", "mac", "done"] {
+        for lost in [Lost::Message, Lost::Answer] {
+            for by_repeating in [true, false] {
+                cases.push(finishes_after_losing(kind, lost, by_repeating));
+            }
+        }
+    }
+    // Side by side: each has a server and two devices of its own.
+    futures_util::future::join_all(cases).await;
+}
+
+async fn finishes_after_losing(kind: &'static str, what: Lost, by_repeating: bool) {
+    let case = format!("{kind}, {what:?}, by repeating: {by_repeating}");
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+    let left = Arc::new(Mutex::new(Some(what)));
+    let to_lose = left.clone();
+    let _guard = server
+        .capture_put_to_device_traffic_losing(queue.clone(), move |sent, _| {
+            (sent == format!("m.key.verification.{kind}"))
+                .then(|| to_lose.lock().unwrap().take())
+                .flatten()
+        })
+        .await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let alice_id = alice.user_id().unwrap().to_owned();
+    let bob_id = bob.user_id().unwrap().to_owned();
+
+    let alices = alice
+        .encryption()
+        .get_device(&bob_id, bob.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .request_verification_with_methods(vec![VerificationMethod::SasV1])
+        .await
+        .unwrap();
+    let flow_id = alices.flow_id().to_owned();
+    deliver_to_device_events(&server, &queue, &bob).await;
+    let bobs = bob.encryption().get_verification_request(&alice_id, &flow_id).await.unwrap();
+
+    // Bob accepts and starts; Alice accepts the comparison.
+    if bobs.accept().await.is_err() {
+        assert_eq!(kind, "ready", "{case}");
+        if by_repeating {
+            bobs.accept().await.unwrap();
+        } else {
+            assert!(bobs.send_unsent().await.unwrap(), "{case}");
+        }
+    }
+    deliver_to_device_events(&server, &queue, &alice).await;
+    let bobs_sas = match bobs.start_sas().await {
+        Ok(sas) => sas.unwrap(),
+        Err(_) => {
+            assert_eq!(kind, "start", "{case}");
+            if !by_repeating {
+                assert!(bobs.send_unsent().await.unwrap(), "{case}");
+            } else {
+                assert!(bobs.start_sas().await.unwrap().is_some(), "{case}");
+            }
+            assert_let!(
+                VerificationRequestState::Transitioned { verification: Verification::SasV1(sas) } =
+                    bobs.state()
+            );
+            sas
+        }
+    };
+    deliver_to_device_events(&server, &queue, &alice).await;
+    assert_let!(
+        VerificationRequestState::Transitioned { verification: Verification::SasV1(alices_sas) } =
+            alices.state()
+    );
+    if alices_sas.accept().await.is_err() {
+        assert_eq!(kind, "accept", "{case}");
+        if by_repeating {
+            alices_sas.accept().await.unwrap();
+        } else {
+            assert!(alices_sas.send_unsent().await.unwrap(), "{case}");
+        }
+    }
+    for client in [&bob, &alice, &bob] {
+        deliver_to_device_events(&server, &queue, client).await;
+    }
+    assert_eq!(bobs_sas.emoji().expect(&case), alices_sas.emoji().expect(&case));
+
+    // Bob confirms first. Alice's confirmation then holds her MAC and her
+    // done, of which the done never goes out before the MAC.
+    if bobs_sas.confirm().await.is_err() {
+        assert_eq!(kind, "mac", "{case}");
+        bobs_sas.confirm().await.unwrap();
+    }
+    deliver_to_device_events(&server, &queue, &alice).await;
+    if alices_sas.confirm().await.is_err() {
+        if by_repeating {
+            alices_sas.confirm().await.unwrap();
+        } else {
+            assert!(alices_sas.send_unsent().await.unwrap(), "{case}");
+        }
+    }
+    for client in [&bob, &alice, &bob] {
+        deliver_to_device_events(&server, &queue, client).await;
+    }
+
+    assert!(left.lock().unwrap().is_none(), "{case}: it was lost");
+    assert!(bobs_sas.is_done() && alices_sas.is_done(), "{case}");
+    assert!(!bobs_sas.send_unsent().await.unwrap(), "{case}: nothing is left");
+    assert!(!alices_sas.send_unsent().await.unwrap(), "{case}: nothing is left");
+}
+
+/// Changed for Dirac: what could not be sent in a verification that is
+/// cancelled meanwhile is not sent any more.
+#[async_test]
+async fn test_what_a_cancelled_verification_had_to_send_is_dropped() {
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+    let _guard = server
+        .capture_put_to_device_traffic_losing(queue.clone(), |sent, _| {
+            (sent == "m.key.verification.ready").then_some(Lost::Message)
+        })
+        .await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let alices = alice
+        .encryption()
+        .get_device(bob.user_id().unwrap(), bob.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .request_verification()
+        .await
+        .unwrap();
+    deliver_to_device_events(&server, &queue, &bob).await;
+    let bobs = bob
+        .encryption()
+        .get_verification_request(alice.user_id().unwrap(), alices.flow_id())
+        .await
+        .unwrap();
+
+    bobs.accept().await.unwrap_err();
+    bobs.accept().await.unwrap_err();
+    bobs.cancel().await.unwrap();
+    // The server would refuse it still.
+    assert!(bobs.send_unsent().await.unwrap());
+    assert!(!bobs.send_unsent().await.unwrap());
+}
+
+/// Changed for Dirac: in a verification by QR code, the word of the side
+/// that showed the code is lost, or its answer is: confirming again sends it
+/// again, and both sides finish.
+#[async_test]
+async fn test_a_lost_confirmation_of_a_scan_is_sent_again() {
+    use matrix_sdk::encryption::verification::QrVerificationData;
+
+    for what in [Lost::Message, Lost::Answer] {
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+        let left = Arc::new(Mutex::new(Some(what)));
+        let to_lose = left.clone();
+        let _guard = server
+            .capture_put_to_device_traffic_losing(queue.clone(), move |sent, _| {
+                (sent == "m.key.verification.done")
+                    .then(|| to_lose.lock().unwrap().take())
+                    .flatten()
+            })
+            .await;
+        let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+        let alice_id = alice.user_id().unwrap().to_owned();
+        let bob_id = bob.user_id().unwrap().to_owned();
+        for client in [&alice, &bob] {
+            bootstrap_cross_signing(client).await;
+        }
+        for (client, other) in [(&alice, &bob_id), (&bob, &alice_id)] {
+            assert!(client.encryption().request_user_identity(other).await.unwrap().is_some());
+        }
+
+        let methods = vec![
+            VerificationMethod::QrCodeShowV1,
+            VerificationMethod::QrCodeScanV1,
+            VerificationMethod::ReciprocateV1,
+        ];
+        let alices = alice
+            .encryption()
+            .get_device(&bob_id, bob.device_id().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .request_verification_with_methods(methods.clone())
+            .await
+            .unwrap();
+        deliver_to_device_events(&server, &queue, &bob).await;
+        let bobs =
+            bob.encryption().get_verification_request(&alice_id, alices.flow_id()).await.unwrap();
+        bobs.accept_with_methods(methods).await.unwrap();
+        deliver_to_device_events(&server, &queue, &alice).await;
+
+        let shown = alices.generate_qr_code().await.unwrap().expect("a code to show");
+        let code = QrVerificationData::from_bytes(shown.to_bytes().unwrap()).unwrap();
+        let scanned = bobs.scan_qr_code(code).await.unwrap().expect("the code is taken");
+        deliver_to_device_events(&server, &queue, &alice).await;
+        assert!(shown.has_been_scanned());
+
+        shown.confirm().await.unwrap_err();
+        shown.confirm().await.unwrap();
+        for client in [&bob, &alice, &bob] {
+            deliver_to_device_events(&server, &queue, client).await;
+        }
+        assert!(left.lock().unwrap().is_none());
+        assert!(shown.is_done() && scanned.is_done(), "{what:?}");
     }
 }

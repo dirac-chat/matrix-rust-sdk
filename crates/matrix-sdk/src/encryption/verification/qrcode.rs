@@ -21,6 +21,7 @@ use matrix_sdk_base::crypto::{
 };
 use ruma::{RoomId, UserId};
 
+use super::unsent::Step;
 use crate::{Client, Result};
 
 /// An object controlling QR code style key verification flows.
@@ -98,12 +99,15 @@ impl QrVerification {
     }
 
     /// Confirm that the other side has scanned our QR code.
+    ///
+    /// Changed for Dirac: called again after the confirmation could not be
+    /// sent, sends it again, with the same transaction ID.
     pub async fn confirm(&self) -> Result<()> {
+        let (user, flow) = (self.other_user_id(), self.inner.flow_id().as_str());
         if let Some(request) = self.inner.confirm_scanning() {
-            self.client.send_verification_request(request).await?;
+            self.client.keep_verification(user, flow, Step::GoOn, request);
         }
-
-        Ok(())
+        self.client.send_unsent_verification(user, flow, |_| !self.is_cancelled()).await
     }
 
     /// Changed for Dirac: sends the answer to the other side's code, which
