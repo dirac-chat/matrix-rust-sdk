@@ -60,6 +60,7 @@ use tracing::{debug, info, instrument, trace, warn};
 use crate::{
     DEFAULT_SANITIZER_MODE,
     encryption_sync_service::{EncryptionSyncPermit, EncryptionSyncService},
+    html::keep_parsable,
     sync_service::SyncService,
 };
 
@@ -1470,6 +1471,7 @@ impl NotificationItem {
                     SyncRoomMessageEvent::Original(ev),
                 )) = &mut event
                 {
+                    keep_parsable(&mut ev.content.msgtype);
                     ev.content.sanitize(DEFAULT_SANITIZER_MODE, RemoveReplyFallback::Yes);
                 }
                 NotificationEvent::Timeline(Box::new(event))

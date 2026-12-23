@@ -22,6 +22,7 @@ use ruma::html::HtmlSanitizerMode;
 
 pub mod emoji;
 pub mod encryption_sync_service;
+pub mod html;
 pub mod image_packs;
 pub mod notification_client;
 pub mod room_list_service;
