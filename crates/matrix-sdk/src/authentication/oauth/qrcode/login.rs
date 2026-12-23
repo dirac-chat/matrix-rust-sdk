@@ -933,7 +933,10 @@ mod test {
             secure_channel::{ChannelVariant, SecureChannel, test::MockedRendezvousServer},
         },
         config::RequestConfig,
-        test_utils::{client::oauth::mock_client_metadata, mocks::MatrixMockServer},
+        test_utils::{
+            client::oauth::mock_client_metadata,
+            mocks::{MatrixMockServer, encryption::MockSwitch},
+        },
     };
 
     enum AliceBehaviour {
@@ -2840,5 +2843,50 @@ mod test {
             Err(QRCodeLoginError::NotFound
                 | QRCodeLoginError::SecureChannel(SecureChannelError::RendezvousChannel(_)))
         );
+    }
+
+    /// Changed for Dirac: the homeserver is out of reach while the user reads
+    /// the check code off the other device: the sign-in goes on once it was
+    /// entered.
+    #[async_test]
+    async fn test_a_homeserver_out_of_reach_leaves_time_for_the_check_code() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        let bob = rendezvous_server.unlogged_client().await;
+        let channel = SecureChannel::login(&bob, false).await.unwrap();
+        let qr_code = channel.qr_code_data().clone();
+        let connecting = spawn(channel.connect());
+        let mut alice = EstablishedSecureChannel::from_qr_code(
+            reqwest::Client::new(),
+            &qr_code,
+            QrCodeIntent::Reciprocate,
+        )
+        .await
+        .unwrap();
+        let bobs = connecting.await.unwrap().unwrap();
+
+        let out_of_reach = MockSwitch::new();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/abcdEFG12345"))
+            .and(out_of_reach.matcher())
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let (tell, told) = tokio::sync::oneshot::channel();
+        let confirming = spawn(bobs.confirm_once_told(async { Ok(told.await.unwrap()) }));
+        // Longer than a session may be out of reach.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        drop(out_of_reach);
+        tell.send(alice.check_code()).unwrap();
+        let mut bobs = confirming.await.unwrap().unwrap();
+
+        let message = QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4108 {
+            protocols: vec![],
+            homeserver: bob.homeserver(),
+        });
+        alice.send_json(message).await.unwrap();
+        assert_matches!(bobs.receive_json().await.unwrap(), QrAuthMessage::LoginProtocols(_));
     }
 }

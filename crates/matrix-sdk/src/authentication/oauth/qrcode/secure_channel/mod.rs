@@ -20,6 +20,7 @@ use futures_util::future::{Either, select};
 use matrix_sdk_base::crypto::types::qr_login::{
     Msc4108IntentData, QrCodeData, QrCodeIntent, QrCodeIntentData,
 };
+use matrix_sdk_common::timeout::timeout;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace};
@@ -40,6 +41,7 @@ use crate::{
     Client,
     authentication::oauth::qrcode::{DecryptionError, MessageDecodeError},
     config::RequestConfig,
+    error::RetryKind,
     http_client::HttpClient,
 };
 mod crypto_channel;
@@ -55,6 +57,10 @@ pub(super) enum ChannelVariant {
     #[cfg(feature = "unstable-msc4388")]
     Msc4388,
 }
+
+/// Changed for Dirac: how long the other device is told of a cancel before the
+/// session ends instead: whoever cancelled waits for it.
+const TELL_FOR: Duration = Duration::from_secs(5);
 
 /// Changed for Dirac: what `future` gives, or [`Error::Cancelled`] as soon as
 /// `cancel` is.
@@ -275,7 +281,8 @@ impl AlmostEstablishedSecureChannel {
     /// if the other device gives up before it got it through, it ends the
     /// session, and the user is not left with a question for a number that is
     /// no longer shown anywhere. The message is not opened before the code is
-    /// confirmed.
+    /// confirmed. A homeserver that stays out of reach meanwhile ends nothing:
+    /// it is asked again once the code is confirmed.
     pub(super) async fn confirm_once_told(
         mut self,
         told: impl Future<Output = Result<u8, Error>>,
@@ -288,8 +295,16 @@ impl AlmostEstablishedSecureChannel {
             match select(pin!(told), receiving).await {
                 Either::Left((check_code, _)) => (check_code?, None),
                 Either::Right((message, told)) => {
-                    let message = message?;
-                    (told.await?, Some((message, aad)))
+                    let early = match message {
+                        Ok(message) => Some((message, aad)),
+                        Err(Error::RendezvousChannel(error))
+                            if !matches!(error.retry_kind(), RetryKind::Permanent) =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    (told.await?, early)
                 }
             }
         };
@@ -511,13 +526,15 @@ impl EstablishedSecureChannel {
     }
 
     /// Changed for Dirac: tells the other device that this one's user
-    /// cancelled, or ends the rendezvous session if that does not get through.
+    /// cancelled, or ends the rendezvous session if that does not get through
+    /// at once.
     pub(super) async fn tell_cancelled(&mut self) {
         let message = QrAuthMessage::LoginFailure {
             reason: LoginFailureReason::UserCancelled,
             homeserver: None,
         };
-        if self.send_json(message).await.is_err() {
+        let told = timeout(self.send_json(message), TELL_FOR).await;
+        if !matches!(told, Ok(Ok(()))) {
             self.session().close().await;
         }
     }
