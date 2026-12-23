@@ -69,7 +69,7 @@ use vodozemac::{
 use super::CrossSigningBootstrapRequests;
 use crate::{
     Account, DecryptionSettings, Device, DeviceData, EncryptionSettings, LocalTrust, MegolmError,
-    OlmError, OlmMachineBuilder, RoomEventDecryptionResult, TrustRequirement,
+    NoAppDataKey, OlmError, OlmMachineBuilder, RoomEventDecryptionResult, TrustRequirement,
     error::{EventError, OlmResult},
     machine::{
         EncryptionSyncChanges, OlmMachine,
@@ -3003,4 +3003,87 @@ async fn test_a_device_whose_key_changed_is_forgotten_when_asked() {
             .unwrap()
     );
     assert!(alice.get_device(alice.user_id(), alice.device_id(), None).await.unwrap().is_some());
+}
+
+/// Changed for Dirac: signs a machine with the identity it holds the keys
+/// of, as its own store then has it.
+async fn sign_own_device(machine: &OlmMachine) {
+    let device = DeviceData::from_machine_test_helper(machine).await.unwrap();
+    let mut keys = device.as_device_keys().to_owned();
+    let private = machine.store().private_identity().lock().await.clone();
+    private.sign_device_keys(&mut keys).await.unwrap();
+    machine.store().save_device_data(&[DeviceData::try_from(&keys).unwrap()]).await.unwrap();
+}
+
+/// Changed for Dirac: all verified devices of an account derive the same key
+/// for application data, and no other: not a device the user did not verify,
+/// one that has no private keys, or one whose keys are those of an identity
+/// the account does not have anymore.
+#[async_test]
+async fn test_app_data_keys_are_the_same_on_verified_devices_alone() {
+    const EVENT: &str = "org.example.settings";
+    let (alice, bob) =
+        get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
+    let nobody = OlmMachine::new(alice.user_id(), "NEW_MACHINE".into()).await;
+    assert_eq!(
+        nobody.app_data_key(EVENT, 1).await.unwrap().unwrap_err(),
+        NoAppDataKey::NoIdentity
+    );
+
+    setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
+    sign_own_device(&alice).await;
+    sign_own_device(&bob).await;
+    let key = alice.app_data_key(EVENT, 1).await.unwrap().unwrap();
+    assert_eq!(key.secret(), alice.app_data_key(EVENT, 1).await.unwrap().unwrap().secret());
+    let own = alice.get_identity(alice.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    let public = own.self_signing_key().get_first_key().unwrap().to_base64();
+    assert_eq!(key.identity(), public);
+    assert!(!format!("{key:?}").contains(&format!("{:?}", key.secret())), "{key:?}");
+    for (machine, event, version) in [(&alice, EVENT, 2), (&alice, "other", 1), (&bob, EVENT, 1)]
+    {
+        let other = machine.app_data_key(event, version).await.unwrap().unwrap();
+        assert_ne!(other.secret(), key.secret());
+    }
+
+    // Another device of hers: first it knows the identity alone, then it has
+    // the subkeys without a verification, then all of it, and then it is
+    // signed.
+    let second = alice_without_keys(&alice, "ADDITIONAL_MACHINE").await;
+    let why = async || second.app_data_key(EVENT, 1).await.unwrap().unwrap_err();
+    assert_eq!(why().await, NoAppDataKey::Unverified);
+    let all = alice.export_cross_signing_keys().await.unwrap().unwrap();
+    let subkeys = CrossSigningKeyExport {
+        master_key: None,
+        self_signing_key: all.self_signing_key.clone(),
+        user_signing_key: all.user_signing_key.clone(),
+    };
+    second.import_cross_signing_keys(subkeys).await.unwrap();
+    sign_own_device(&second).await;
+    assert_eq!(why().await, NoAppDataKey::Unverified, "whoever made the identity signed it");
+    second.import_cross_signing_keys(all).await.unwrap();
+    assert_eq!(second.app_data_key(EVENT, 1).await.unwrap().unwrap().secret(), key.secret());
+    let unsigned = DeviceData::from_machine_test_helper(&second).await.unwrap();
+    second.store().save_device_data(&[unsigned]).await.unwrap();
+    assert_eq!(why().await, NoAppDataKey::Unverified, "not signed by it");
+
+    // Verified by the user, before the private keys came.
+    let third = alice_without_keys(&alice, "THIRD_MACHINE").await;
+    let own = third.get_identity(third.user_id(), None).await.unwrap().unwrap().own().unwrap();
+    own.mark_as_verified();
+    let mut changes = Changes::default();
+    changes.identities.changed.push(crate::UserIdentityData::Own(own.inner.clone()));
+    third.store().save_changes(changes).await.unwrap();
+    let device = DeviceData::from_machine_test_helper(&third).await.unwrap();
+    let mut keys = device.as_device_keys().to_owned();
+    let private = alice.store().private_identity().lock().await.clone();
+    private.sign_device_keys(&mut keys).await.unwrap();
+    third.store().save_device_data(&[DeviceData::try_from(&keys).unwrap()]).await.unwrap();
+    assert_eq!(third.app_data_key(EVENT, 1).await.unwrap().unwrap_err(), NoAppDataKey::MissingKey);
+
+    // A reset gives another key, and the old one is no key anymore.
+    alice.bootstrap_cross_signing(true).await.unwrap();
+    sign_own_device(&alice).await;
+    let new = alice.app_data_key(EVENT, 1).await.unwrap().unwrap();
+    assert_ne!(new.secret(), key.secret());
+    assert_ne!(new.identity(), key.identity());
 }

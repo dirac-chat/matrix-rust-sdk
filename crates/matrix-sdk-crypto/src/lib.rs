@@ -20,6 +20,7 @@
 #![cfg_attr(target_family = "wasm", allow(clippy::arc_with_non_send_sync))]
 #![recursion_limit = "256"]
 
+mod app_data;
 pub mod backups;
 mod ciphers;
 #[cfg(feature = "unstable-msc3814")]
@@ -95,6 +96,7 @@ impl RoomKeyImportResult {
     }
 }
 
+pub use app_data::{AppDataKey, NoAppDataKey};
 pub use error::{
     EventError, MegolmError, OlmError, SessionCreationError, SessionRecipientCollectionError,
     SetRoomSettingsError, SignatureError,

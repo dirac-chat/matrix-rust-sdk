@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Error as JsonError;
 use thiserror::Error;
 use vodozemac::{DecodeError, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, KeyError};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     OtherUserIdentityData,
@@ -267,6 +267,15 @@ impl UserSigning {
 }
 
 impl SelfSigning {
+    /// Changed for Dirac: the seed, for a key derived from it and nothing
+    /// else, see `app_data`.
+    pub(crate) fn seed(&self) -> Zeroizing<[u8; 32]> {
+        let mut bytes = self.inner.inner.to_bytes();
+        let seed = Zeroizing::new(*bytes);
+        bytes.zeroize();
+        seed
+    }
+
     pub(crate) fn pickle(&self) -> PickledSelfSigning {
         let pickle = self.inner.pickle();
         let public_key = self.public_key.clone();

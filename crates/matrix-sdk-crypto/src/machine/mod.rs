@@ -81,8 +81,9 @@ use crate::session_manager::split_devices_for_share_strategy;
 #[cfg(feature = "experimental-x509-identity-verification")]
 use crate::x509::{RawX509Signer, RawX509Verifier, X509Signer, X509Verifier};
 use crate::{
-    CollectStrategy, CryptoStoreError, DecryptionSettings, DeviceData, LocalTrust,
-    OwnUserIdentityData, RoomEventDecryptionResult, SignatureError, TrustRequirement,
+    AppDataKey, CollectStrategy, CryptoStoreError, DecryptionSettings, DeviceData, LocalTrust,
+    NoAppDataKey, OwnUserIdentityData, RoomEventDecryptionResult, SignatureError, TrustRequirement,
+    app_data,
     backups::{BackupMachine, MegolmV1BackupKey},
     error::{EventError, MegolmError, MegolmResult, OlmError, OlmResult, SetRoomSettingsError},
     gossiping::GossipMachine,
@@ -3934,6 +3935,23 @@ impl OlmMachine {
     /// stored locally.
     pub async fn cross_signing_status(&self) -> CrossSigningStatus {
         self.inner.user_identity.lock().await.status().await
+    }
+
+    /// Changed for Dirac: a key for what an application keeps encrypted in
+    /// the account data event `event_type`, whose form is `version`. Every
+    /// device this holds for derives the same one; nothing is asked of the
+    /// homeserver.
+    ///
+    /// There is one only while this device holds the private self-signing
+    /// key of the account's current identity, that identity is verified, and
+    /// it signed this device: a homeserver can make up an identity, or sign
+    /// ours with a master key of its own.
+    pub async fn app_data_key(
+        &self,
+        event_type: &str,
+        version: u64,
+    ) -> StoreResult<Result<AppDataKey, NoAppDataKey>> {
+        app_data::app_data_key(&self.inner.store, event_type, version).await
     }
 
     /// Export all the private cross signing keys we have.

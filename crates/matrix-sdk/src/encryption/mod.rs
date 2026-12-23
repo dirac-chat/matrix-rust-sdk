@@ -140,9 +140,9 @@ pub mod verification;
 
 use matrix_sdk_base::crypto::OlmMachineBuilder;
 pub use matrix_sdk_base::crypto::{
-    CrossSigningStatus, CryptoStoreError, DecryptorError, EventError, KeyExportError, LocalTrust,
-    MediaEncryptionInfo, MegolmError, OlmError, RoomKeyImportResult, SessionCreationError,
-    SignatureError, VERSION, identity_archive,
+    AppDataKey, CrossSigningStatus, CryptoStoreError, DecryptorError, EventError, KeyExportError,
+    LocalTrust, MediaEncryptionInfo, MegolmError, NoAppDataKey, OlmError, RoomKeyImportResult,
+    SessionCreationError, SignatureError, VERSION, identity_archive,
     olm::{
         SessionCreationError as MegolmSessionCreationError,
         SessionExportError as OlmSessionExportError,
@@ -2176,6 +2176,20 @@ impl Encryption {
         let olm = self.client.olm_machine().await;
         let machine = olm.as_ref()?;
         Some(machine.cross_signing_status().await)
+    }
+
+    /// Changed for Dirac: a key for what an application keeps encrypted in
+    /// the account data event `event_type`, see
+    /// `OlmMachine::app_data_key()`. `None` before the client is logged
+    /// in.
+    pub async fn app_data_key(
+        &self,
+        event_type: &str,
+        version: u64,
+    ) -> Result<Option<std::result::Result<AppDataKey, NoAppDataKey>>, CryptoStoreError> {
+        let olm = self.client.olm_machine().await;
+        let Some(machine) = olm.as_ref() else { return Ok(None) };
+        Ok(Some(machine.app_data_key(event_type, version).await?))
     }
 
     /// Does the user have devices, other than the current one, that the
