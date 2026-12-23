@@ -460,7 +460,7 @@ impl Backups {
             // Changed for Dirac: the key is kept before the version is
             // published. Without it, a version the server took but whose
             // answer was lost would collect room keys from other devices that
-            // nobody could read; with it, the next start adopts that version.
+            // nobody could read; with it, the next try or start adopts it.
             let mut pending = decryption_key.to_base64();
             let saved = olm_machine
                 .store()
@@ -2268,10 +2268,37 @@ impl Backups {
             return Ok(());
         }
         let _guard = self.client.locks().backup_modify_lock.lock().await;
+        self.adopt_pending_backup_with_lock_held(olm_machine).await?;
+        Ok(())
+    }
+
+    /// Changed for Dirac: takes up the version a creation published in this
+    /// run if its answer was lost, so that trying again goes on with that
+    /// version instead of finding a backup nobody has the key of. For a
+    /// caller that holds the `backup_modify_lock`. Returns whether there was
+    /// one, which is enabled then.
+    pub(crate) async fn resume_created_with_lock_held(&self) -> Result<bool, Error> {
+        let olm_machine = self.client.olm_machine().await;
+        let olm_machine = olm_machine.as_ref().ok_or(Error::NoOlmMachine)?;
+        if !self.adopt_pending_backup_with_lock_held(olm_machine).await? {
+            return Ok(false);
+        }
+        // As for one just created.
+        olm_machine.store().remove_custom_value(BACKUP_DELETED_HERE).await?;
+        self.resume_backup_from_stored_backup_key(olm_machine).await
+    }
+
+    /// [`Backups::adopt_pending_backup`], for a caller that holds the
+    /// `backup_modify_lock`. Returns whether it adopted a version.
+    async fn adopt_pending_backup_with_lock_held(
+        &self,
+        olm_machine: &OlmMachine,
+    ) -> Result<bool, Error> {
         let Some(mut pending) = olm_machine.store().get_custom_value(PENDING_BACKUP_KEY).await?
         else {
-            return Ok(());
+            return Ok(false);
         };
+        let mut adopted = false;
         let decryption_key = std::str::from_utf8(&pending)
             .ok()
             .and_then(|pending| BackupDecryptionKey::from_base64(pending).ok());
@@ -2286,10 +2313,11 @@ impl Backups {
             let backup_machine = olm_machine.backup_machine();
             backup_machine.disable_backup().await?;
             backup_machine.save_decryption_key(Some(decryption_key), Some(current.version)).await?;
+            adopted = true;
         }
         olm_machine.store().remove_custom_value(PENDING_BACKUP_KEY).await?;
 
-        Ok(())
+        Ok(adopted)
     }
 
     /// Check and re-enable a backup if we have a backup recovery key locally.

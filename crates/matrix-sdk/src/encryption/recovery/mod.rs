@@ -329,6 +329,10 @@ impl Recovery {
         if backups.are_enabled().await {
             return Ok(BackupCreation::AlreadyEnabled);
         }
+        // The version of an earlier try whose answer was lost is ours.
+        if backups.resume_created_with_lock_held().await? {
+            return Ok(BackupCreation::Created);
+        }
         if backups.fetch_exists_on_server().await? {
             return Ok(BackupCreation::ExistsOnServer);
         }
