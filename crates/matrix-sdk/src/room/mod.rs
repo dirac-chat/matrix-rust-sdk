@@ -4394,7 +4394,7 @@ impl Room {
             let config = request_config.unwrap_or_else(|| self.client.request_config());
             let mut unsent = futures::Unsent::new(&self.client, &config);
             let plain_config = config.no_replay();
-            let file_config = plain_config.timeout(Media::reasonable_upload_timeout(&data));
+            let file_config = Media::upload_config(plain_config, &data);
             // Kept while the file is tried again.
             let mut plain_thumbnail = None;
             loop {

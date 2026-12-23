@@ -1665,9 +1665,8 @@ impl RoomSendQueue {
                         // goes back through the decision above before the
                         // next attempt, which is checked once more right
                         // before it goes.
-                        let request_config = RequestConfig::short_retry()
-                            .no_replay()
-                            .timeout(Media::reasonable_upload_timeout(&data));
+                        let request_config =
+                            Media::upload_config(RequestConfig::short_retry().no_replay(), &data);
                         room.check_plain_dispatch()?;
                         let mut req = room
                             .client()
@@ -1684,8 +1683,8 @@ impl RoomSendQueue {
 
                     #[cfg(not(feature = "e2e-encryption"))]
                     let media_source = {
-                        let request_config = RequestConfig::short_retry()
-                            .timeout(Media::reasonable_upload_timeout(&data));
+                        let request_config =
+                            Media::upload_config(RequestConfig::short_retry(), &data);
                         let mut req =
                             room.client().media().upload(&mime, data, Some(request_config));
                         if let Some(progress) = progress {

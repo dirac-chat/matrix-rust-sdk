@@ -54,8 +54,10 @@ use crate::{
     client::futures::SendMediaUploadRequest, config::RequestConfig,
 };
 
-/// A conservative upload speed of 1Mbps
-const DEFAULT_UPLOAD_SPEED: u64 = 125_000;
+/// Changed for Dirac: a slow upload speed, in bytes a second, as on a plane:
+/// for an upload of which nothing is seen on its way
+/// ([`RequestConfig::ended_when_still`]).
+const DEFAULT_UPLOAD_SPEED: u64 = 2_000;
 /// 5 min minimal upload request timeout, used to clamp the request timeout.
 const MIN_UPLOAD_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 /// The server name used to generate local MXC URIs.
@@ -238,9 +240,8 @@ impl Media {
         data: Vec<u8>,
         request_config: Option<RequestConfig>,
     ) -> SendMediaUploadRequest {
-        let request_config = request_config.unwrap_or_else(|| {
-            self.client.request_config().timeout(Self::reasonable_upload_timeout(&data))
-        });
+        let request_config = request_config
+            .unwrap_or_else(|| Self::upload_config(self.client.request_config(), &data));
 
         let request = assign!(media::create_content::v3::Request::new(data), {
             content_type: Some(content_type.essence_str().to_owned()),
@@ -250,13 +251,12 @@ impl Media {
         SendMediaUploadRequest::new(request)
     }
 
-    /// Returns a reasonable upload timeout for an upload, based on the size of
-    /// the data to be uploaded.
-    pub(crate) fn reasonable_upload_timeout(data: &[u8]) -> Duration {
-        std::cmp::max(
-            Duration::from_secs(data.len() as u64 / DEFAULT_UPLOAD_SPEED),
-            MIN_UPLOAD_REQUEST_TIMEOUT,
-        )
+    /// Changed for Dirac: `config` for an upload of `data`: it ends when
+    /// nothing of it moves anymore, or, where that is not seen, after a time
+    /// that follows from its size.
+    pub(crate) fn upload_config(config: RequestConfig, data: &[u8]) -> RequestConfig {
+        let timeout = Duration::from_secs(data.len() as u64 / DEFAULT_UPLOAD_SPEED);
+        config.timeout(timeout.max(MIN_UPLOAD_REQUEST_TIMEOUT)).ended_when_still()
     }
 
     /// Preallocates an MXC URI for a media that will be uploaded soon.
@@ -318,16 +318,11 @@ impl Media {
             return Err(Error::Media(MediaError::ExpiredPreallocatedMxcUri));
         }
 
-        let timeout = std::cmp::max(
-            Duration::from_secs(data.len() as u64 / DEFAULT_UPLOAD_SPEED),
-            MIN_UPLOAD_REQUEST_TIMEOUT,
-        );
+        let request_config = Self::upload_config(self.client.request_config(), &data);
 
         let request = assign!(media::create_content_async::v3::Request::from_url(&uri.uri, data)?, {
             content_type: Some(content_type.as_ref().to_owned()),
         });
-
-        let request_config = self.client.request_config().timeout(timeout);
 
         if let Err(err) = self.client.send(request).with_request_config(request_config).await {
             match err.client_api_error_kind() {
@@ -811,8 +806,7 @@ impl Media {
             self.upload_thumbnail(thumbnail, send_progress.clone(), request_config, None);
 
         let upload_attachment = async move {
-            let request_config =
-                request_config.map(|config| config.timeout(Self::reasonable_upload_timeout(&data)));
+            let request_config = request_config.map(|config| Self::upload_config(config, &data));
             self.upload(content_type, data, request_config)
                 .with_send_progress_observable(send_progress)
                 .await
@@ -839,8 +833,7 @@ impl Media {
 
         let (data, content_type, thumbnail_info) = thumbnail.into_parts();
 
-        let request_config =
-            request_config.map(|config| config.timeout(Self::reasonable_upload_timeout(&data)));
+        let request_config = request_config.map(|config| Self::upload_config(config, &data));
         let response = self
             .upload(&content_type, data, request_config)
             .with_send_progress_observable(send_progress)

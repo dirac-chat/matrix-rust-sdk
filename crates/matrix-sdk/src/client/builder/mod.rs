@@ -123,6 +123,7 @@ pub struct ClientBuilder {
     sliding_sync_version_builder: SlidingSyncVersionBuilder,
     http_cfg: Option<HttpConfig>,
     http_client_for_bodies: Option<reqwest::Client>,
+    http_client_for_uploads: Option<reqwest::Client>,
     #[cfg(not(target_family = "wasm"))]
     make_http_clients: Option<crate::http_client::MakeClients>,
     store_config: BuilderStoreConfig,
@@ -164,6 +165,7 @@ impl ClientBuilder {
             sliding_sync_version_builder: SlidingSyncVersionBuilder::Unstable,
             http_cfg: None,
             http_client_for_bodies: None,
+            http_client_for_uploads: None,
             #[cfg(not(target_family = "wasm"))]
             make_http_clients: None,
             store_config: BuilderStoreConfig::Custom(StoreConfig::new(
@@ -520,19 +522,35 @@ impl ClientBuilder {
         self
     }
 
+    /// Changed for Dirac: a third [`reqwest::Client`] for uploads of media,
+    /// which otherwise go like any other request that carries a body.
+    ///
+    /// A large file over a slow link fills the connection it goes over: what
+    /// else goes there waits behind it, and so does the answer to a ping that
+    /// is to show whether the connection still works. A client of their own
+    /// can be more patient with that than one for messages.
+    pub fn http_client_for_uploads(mut self, client: reqwest::Client) -> Self {
+        self.http_client_for_uploads = Some(client);
+        self
+    }
+
     /// Changed for Dirac: how to make the clients given to
-    /// [`Self::http_client`] and [`Self::http_client_for_bodies`] anew, in
-    /// that order, for [`HttpClient::renew_if_silent`]. They must be the
-    /// same in everything but their open connections; `None` keeps the ones
-    /// in use.
+    /// [`Self::http_client`], [`Self::http_client_for_bodies`] and
+    /// [`Self::http_client_for_uploads`] anew, in that order, for
+    /// [`HttpClient::renew_if_silent`]. They must be the same in everything
+    /// but their open connections; `None` keeps the ones in use.
     #[cfg(not(target_family = "wasm"))]
     pub fn renew_http_clients_with(
         mut self,
-        make: impl Fn() -> Option<(reqwest::Client, reqwest::Client)> + Send + Sync + 'static,
+        make: impl Fn() -> Option<(reqwest::Client, reqwest::Client, reqwest::Client)>
+        + Send
+        + Sync
+        + 'static,
     ) -> Self {
         self.make_http_clients = Some(crate::http_client::MakeClients(Arc::new(move || {
-            let (inner, bodies) = make()?;
-            Some(crate::http_client::Clients { inner, bodies: Some(bodies) })
+            let (inner, bodies, uploads) = make()?;
+            let (bodies, uploads) = (Some(bodies), Some(uploads));
+            Some(crate::http_client::Clients { inner, bodies, uploads })
         })));
         self
     }
@@ -784,7 +802,7 @@ impl ClientBuilder {
             },
             self.request_config,
         )
-        .with_client_for_bodies(self.http_client_for_bodies);
+        .with_clients_for_bodies(self.http_client_for_bodies, self.http_client_for_uploads);
         #[cfg(not(target_family = "wasm"))]
         let http_client = http_client.renewed_by(self.make_http_clients);
 
