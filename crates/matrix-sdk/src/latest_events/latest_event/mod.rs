@@ -611,6 +611,7 @@ mod tests_latest_event {
         latest_event
             .update(LatestEventValue::RemoteInvite {
                 event_id: None,
+                timestamp: MilliSecondsSinceUnixEpoch::now(),
                 inviter: Some(owned_user_id!("@mnt_io:matrix.org")),
             })
             .await;

@@ -195,7 +195,7 @@ impl Builder {
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {
-        let (event_id, inviter_id) = room
+        let (event_id, timestamp, inviter_id) = room
             .invite_details()
             .await
             .map(|Invite { invitee, inviter_id, .. }| {
@@ -205,12 +205,17 @@ impl Builder {
                     // If the event is a stripped state event, it has no event
                     // ID. This is acceptable.
                     event.event_id().map(ToOwned::to_owned),
+                    event.timestamp().map(MilliSecondsSinceUnixEpoch),
                     Some(inviter_id),
                 )
             })
-            .unwrap_or_else(|_| (None, None));
+            .unwrap_or_else(|_| (None, None, None));
 
-        LatestEventValue::RemoteInvite { event_id, inviter: inviter_id }
+        LatestEventValue::RemoteInvite {
+            event_id,
+            timestamp: timestamp.unwrap_or_else(MilliSecondsSinceUnixEpoch::now),
+            inviter: inviter_id,
+        }
     }
 
     /// Create a new [`LatestEventValue::LocalIsSending`] or

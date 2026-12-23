@@ -1481,7 +1481,7 @@ mod tests {
             // latest event value.
             assert_matches!(
                 latest_event_stream.next().await,
-                Some(LatestEventValue::RemoteInvite { event_id, inviter }) => {
+                Some(LatestEventValue::RemoteInvite { event_id, inviter, .. }) => {
                     // It's a stripped state event: they don't have an event ID.
                     assert!(event_id.is_none());
                     assert_eq!(inviter.as_deref(), Some(other_user_id));

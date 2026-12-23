@@ -654,6 +654,7 @@ mod tests {
             .update_room_info(|mut room_info| {
                 room_info.set_latest_event(LatestEventValue::RemoteInvite {
                     event_id: None,
+                    timestamp: ruma::MilliSecondsSinceUnixEpoch::now(),
                     inviter: None,
                 });
                 room_info.update_recency_stamp(20.into());

@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 //! The Latest Event basic types.
 
 use matrix_sdk_common::deserialized_responses::TimelineEvent;
@@ -21,6 +22,13 @@ pub enum LatestEventValue {
     RemoteInvite {
         /// The ID of the invite event.
         event_id: Option<OwnedEventId>,
+
+        /// Changed for Dirac: when this device first saw the invite, or the
+        /// time of its event if that has one. For showing, never for sorting
+        /// ([`LatestEventValue::timestamp`]): upstream has dropped it. Earlier
+        /// versions can't read a stored room whose invite has none.
+        #[serde(default = "MilliSecondsSinceUnixEpoch::now")]
+        timestamp: MilliSecondsSinceUnixEpoch,
 
         /// The user ID of the inviter.
         inviter: Option<OwnedUserId>,
@@ -171,6 +179,23 @@ mod tests_latest_event_value {
         ));
 
         assert_eq!(value.timestamp(), Some(MilliSecondsSinceUnixEpoch(uint!(42))));
+    }
+
+    /// Changed for Dirac: an invite keeps the time it was seen for showing,
+    /// is not sorted by it, and is stored as earlier versions read it.
+    #[test]
+    fn test_timestamp_with_invite() {
+        let stored = json!({
+            "RemoteInvite": { "event_id": null, "timestamp": 42, "inviter": "@mnt_io:matrix.org" }
+        });
+        let value: LatestEventValue = serde_json::from_value(stored.clone()).unwrap();
+
+        assert_eq!(value.timestamp(), None);
+        assert_eq!(serde_json::to_value(&value).unwrap(), stored);
+
+        // Without the time, as upstream stores it.
+        let stored = json!({ "RemoteInvite": { "event_id": null, "inviter": null } });
+        serde_json::from_value::<LatestEventValue>(stored).unwrap();
     }
 
     #[test]

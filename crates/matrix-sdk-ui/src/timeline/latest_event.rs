@@ -248,6 +248,7 @@ mod tests {
 
         let base_value = BaseLatestEventValue::RemoteInvite {
             event_id: None,
+            timestamp: ruma::MilliSecondsSinceUnixEpoch::now(),
             inviter: Some(user_id.to_owned()),
         };
         let value =
