@@ -268,6 +268,7 @@ pub async fn update_any_room(
     let new_from = last_synced.map_or(0, |last| last + 1);
     // Added for Dirac: also after a restart, for the timeline alone.
     let goes_on = last_synced.is_some() || room.stored_among(&timeline_ids).is_some();
+    let goes_on_from = last_synced.and_then(|at| timeline_ids[at].clone());
     // Added for Dirac: a list or a subscription that asks for more events of a
     // room than before gets known ones again. Synapse sorts such a timeline by
     // the room's history and not by when the events came, so that a membership
@@ -415,6 +416,7 @@ pub async fn update_any_room(
                 avatar_changes,
             );
             update.goes_on = goes_on;
+            update.goes_on_from = goes_on_from;
 
             Ok(Some((room_info, RoomUpdateKind::Joined(update), None)))
         }

@@ -165,6 +165,8 @@ pub struct JoinedRoomUpdate {
     /// with, so that it goes on from there also where it is limited (see
     /// [`Self::skipped_events`]).
     pub goes_on: bool,
+    /// Added for Dirac: that event, if this run synced it.
+    pub goes_on_from: Option<OwnedEventId>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -178,6 +180,7 @@ impl fmt::Debug for JoinedRoomUpdate {
             .field("ephemeral", &self.ephemeral)
             .field("ambiguity_changes", &self.ambiguity_changes)
             .field("goes_on", &self.goes_on)
+            .field("goes_on_from", &self.goes_on_from)
             .finish()
     }
 }
@@ -210,6 +213,7 @@ impl JoinedRoomUpdate {
             ambiguity_changes,
             avatar_changes,
             goes_on: false,
+            goes_on_from: None,
         }
     }
 }

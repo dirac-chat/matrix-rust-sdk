@@ -491,6 +491,7 @@ impl Caches {
             account_data,
             ambiguity_changes,
             avatar_changes,
+            goes_on_from,
 
             // The room cache looks for itself where the timeline joins what it
             // holds.
@@ -516,6 +517,7 @@ impl Caches {
         {
             let new_gap = room
                 .handle_joined_room_update(
+                    goes_on_from,
                     original_timeline.clone(),
                     own_room_read_receipts,
                     account_data,
