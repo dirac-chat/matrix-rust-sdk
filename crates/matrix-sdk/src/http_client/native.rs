@@ -465,7 +465,11 @@ pub(super) async fn execute_request(
 
     let request = request.clone();
     let request = {
-        let mut request = if let Some(send_progress) = observer.send {
+        // Changed for Dirac: in chunks only while someone watches: a body handed
+        // over whole can be sent again by the HTTP client itself, when the kept
+        // connection it took turns out to be closed.
+        let watched = observer.send.filter(|progress| progress.subscriber_count() > 0);
+        let mut request = if let Some(send_progress) = watched {
             let content_length = request.body().len();
             send_progress.update(|p| p.total += content_length);
 
