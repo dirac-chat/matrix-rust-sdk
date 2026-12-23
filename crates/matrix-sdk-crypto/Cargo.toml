@@ -121,6 +121,7 @@ tokio.workspace = true
 anyhow.workspace = true
 assert_matches.workspace = true
 futures-executor.workspace = true
+futures-util = { workspace = true, features = ["async-await-macro"] }
 http.workspace = true
 insta.workspace = true
 matrix-sdk-test.workspace = true
