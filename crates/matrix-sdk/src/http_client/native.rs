@@ -16,27 +16,32 @@
 use std::{
     fmt::Debug,
     mem,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use bytesize::ByteSize;
+use eyeball::SharedObservable;
 use http::header::CONTENT_LENGTH;
 #[cfg(not(target_family = "wasm"))]
 use reqwest::Certificate;
 use reqwest::tls;
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use super::{
-    DEFAULT_REQUEST_TIMEOUT, HttpClient, PROGRESS_GRANULARITY_BYTES, RequestObserver,
-    response_to_http_response,
+    DEFAULT_REQUEST_TIMEOUT, HttpClient, PROGRESS_GRANULARITY_BYTES, Renewals, RequestObserver,
+    TransmissionProgress, movement::Movement, response_to_http_response,
 };
 use crate::{
     HttpResult,
     config::RequestConfig,
-    error::{HttpError, RetryKind},
+    error::{HttpError, REQUEST_TIMED_OUT, RetryKind},
 };
 
 /// Changed for Dirac: what a request sent with patience with refusals
@@ -105,12 +110,14 @@ impl HttpClient {
             retry_count: &AtomicU64,
             observer: RequestObserver,
             guard: Option<super::DispatchGuard>,
+            renewals: Option<watch::Receiver<Renewals>>,
         ) -> HttpResult<http::Response<Bytes>> {
             let num_attempt = retry_count.fetch_add(1, Ordering::SeqCst);
             debug!(num_attempt, "Sending request");
             let before = ruma::time::Instant::now();
 
-            let response = execute_request(http_client, request, timeout, observer, guard).await?;
+            let response =
+                execute_request(http_client, request, timeout, observer, guard, renewals).await?;
 
             let request_duration = ruma::time::Instant::now().saturating_duration_since(before);
 
@@ -239,8 +246,8 @@ impl HttpClient {
                         }
                     }
                     sent = ruma::time::Instant::now();
-                    let super::Renewals { all, moved } = *renewals.borrow_and_update();
-                    let client = self.client_for(&request);
+                    let Renewals { all, moved } = *renewals.borrow_and_update();
+                    let client = self.client_for(&request, &config);
                     let sending = send_request_inner(
                         &client,
                         &request,
@@ -248,6 +255,7 @@ impl HttpClient {
                         &retry_count,
                         observer.clone(),
                         guard.clone(),
+                        config.ended_when_still.then(|| renewals.clone()),
                     );
                     tokio::select! {
                         response = sending => {
@@ -452,36 +460,52 @@ impl HttpSettings {
     }
 }
 
-pub(super) async fn execute_request(
+/// Changed for Dirac: with `renewals`, those of the connections, the request
+/// ends when nothing of it moves ([`RequestConfig::ended_when_still`]), and
+/// `timeout` is only for a body handed over whole, of which nothing is seen.
+async fn execute_request(
     client: &reqwest::Client,
     request: &http::Request<Bytes>,
     timeout: Option<Duration>,
     observer: RequestObserver,
     guard: Option<super::DispatchGuard>,
+    renewals: Option<watch::Receiver<Renewals>>,
 ) -> Result<http::Response<Bytes>, HttpError> {
     use std::convert::Infallible;
 
     use futures_util::stream;
 
     let request = request.clone();
+    let movement;
+    let mut shown = None;
     let request = {
         // Changed for Dirac: in chunks only while someone watches: a body handed
         // over whole can be sent again by the HTTP client itself, when the kept
         // connection it took turns out to be closed.
         let watched = observer.send.filter(|progress| progress.subscriber_count() > 0);
+        movement = renewals
+            .filter(|_| watched.is_some() && !request.body().is_empty())
+            .map(|renewals| (Movement::new(), renewals));
         let mut request = if let Some(send_progress) = watched {
             let content_length = request.body().len();
-            send_progress.update(|p| p.total += content_length);
+            let share = Arc::new(Share::new(send_progress, content_length));
+            shown = Some(share.clone());
 
             // Make sure any concurrent futures in the same task get a chance to
             // also add to the progress total before the first chunks are pulled
             // out of the body stream.
             tokio::task::yield_now().await;
 
+            let moves = movement.as_ref().map(|(movement, _)| movement.clone());
+            let mut left = content_length;
             let mut req = reqwest::Request::try_from(request.map(|body| {
                 let chunks = stream::iter(BytesChunks::new(body, PROGRESS_GRANULARITY_BYTES).map(
                     move |chunk| -> Result<_, Infallible> {
-                        send_progress.update(|p| p.current += chunk.len());
+                        share.sent(chunk.len());
+                        left -= chunk.len();
+                        if let Some(moves) = &moves {
+                            moves.taken(left == 0);
+                        }
                         Ok(chunk)
                     },
                 ));
@@ -498,7 +522,8 @@ pub(super) async fn execute_request(
             reqwest::Request::try_from(request)?
         };
 
-        *request.timeout_mut() = timeout;
+        // The client has a timeout of its own for a request that has none.
+        *request.timeout_mut() = if movement.is_some() { Some(Duration::MAX) } else { timeout };
         request
     };
 
@@ -508,8 +533,68 @@ pub(super) async fn execute_request(
         Some(guard) => Some(guard().ok_or(HttpError::DispatchRefused)?),
         None => None,
     };
-    let response = client.execute(request).await?;
-    Ok(response_to_http_response(response, observer.recv).await?)
+    let answered = async {
+        let response = client.execute(request).await?;
+        Ok(response_to_http_response(response, observer.recv).await?)
+    };
+    let shown = |answered: Result<http::Response<Bytes>, HttpError>| {
+        let refused = |response: &http::Response<Bytes>| response.status().as_u16() >= 400;
+        if let Some(share) = &shown
+            && answered.as_ref().map_or(true, refused)
+        {
+            share.take_back();
+        }
+        answered
+    };
+    let Some((movement, mut renewals)) = movement else { return shown(answered.await) };
+    let network_changes = async {
+        let mut moved = renewals.borrow_and_update().moved;
+        while let Ok(now) = renewals.wait_for(|now| now.moved != moved).await {
+            moved = now.moved;
+            movement.network_changed();
+        }
+        std::future::pending::<()>().await
+    };
+    shown(tokio::select! {
+        answered = answered => answered,
+        () = movement.stopped() => {
+            debug!("Nothing of the upload moved anymore, giving it up");
+            Err(HttpError::Transport(REQUEST_TIMED_OUT.to_owned()))
+        }
+        () = network_changes => unreachable!("never ends"),
+    })
+}
+
+/// Changed for Dirac: what one send of a request adds to the progress that is
+/// shown, and takes back when it fails: the body starts over with the next.
+struct Share {
+    progress: SharedObservable<TransmissionProgress>,
+    total: usize,
+    /// What was sent so far, until it is taken back.
+    current: Mutex<Option<usize>>,
+}
+
+impl Share {
+    fn new(progress: SharedObservable<TransmissionProgress>, total: usize) -> Self {
+        progress.update(|p| p.total += total);
+        Self { progress, total, current: Mutex::new(Some(0)) }
+    }
+
+    fn sent(&self, bytes: usize) {
+        if let Some(current) = &mut *self.current.lock().unwrap() {
+            *current += bytes;
+            self.progress.update(|p| p.current += bytes);
+        }
+    }
+
+    fn take_back(&self) {
+        if let Some(current) = self.current.lock().unwrap().take() {
+            self.progress.update(|p| {
+                p.total -= self.total;
+                p.current -= current;
+            });
+        }
+    }
 }
 
 struct BytesChunks {

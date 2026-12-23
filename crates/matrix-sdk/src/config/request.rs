@@ -65,6 +65,8 @@ pub struct RequestConfig {
     pub(crate) again_when_silent: bool,
     /// Changed for Dirac: see [`RequestConfig::waits_until()`].
     pub(crate) waits_until: Option<Instant>,
+    /// Changed for Dirac: see [`RequestConfig::ended_when_still()`].
+    pub(crate) ended_when_still: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -85,6 +87,7 @@ impl Debug for RequestConfig {
             renewed_by_caller,
             again_when_silent,
             waits_until,
+            ended_when_still,
         } = self;
 
         let waits = waits_until.map(|until| until.saturating_duration_since(Instant::now()));
@@ -125,6 +128,10 @@ impl Debug for RequestConfig {
             res.field("again_when_silent", &true);
         }
 
+        if *ended_when_still {
+            res.field("ended_when_still", &true);
+        }
+
         res.finish()
     }
 }
@@ -146,6 +153,7 @@ impl Default for RequestConfig {
             renewed_by_caller: false,
             again_when_silent: false,
             waits_until: None,
+            ended_when_still: false,
         }
     }
 }
@@ -252,6 +260,20 @@ impl RequestConfig {
     #[must_use]
     pub(crate) fn waits_until(mut self, until: Instant) -> Self {
         self.waits_until = Some(until);
+        self
+    }
+
+    /// Changed for Dirac: for an upload of media: it ends when nothing of it
+    /// moves for a while, however long it takes in all, and goes over the
+    /// client for uploads, if there is one
+    /// ([`ClientBuilder::http_client_for_uploads`]). The [`Self::timeout()`]
+    /// is only for a body handed over whole, of which nothing is seen: one
+    /// whose progress nobody watches.
+    ///
+    /// [`ClientBuilder::http_client_for_uploads`]: crate::ClientBuilder::http_client_for_uploads
+    #[must_use]
+    pub(crate) fn ended_when_still(mut self) -> Self {
+        self.ended_when_still = true;
         self
     }
 

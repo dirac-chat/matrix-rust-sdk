@@ -23,12 +23,12 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{ProgressEvent, XmlHttpRequest, XmlHttpRequestResponseType};
 
 use super::{
-    HttpClient, RequestObserver, TransmissionProgress, parse_header_lines,
+    HttpClient, RequestObserver, TransmissionProgress, movement::Movement, parse_header_lines,
     response_to_http_response,
 };
 use crate::{
     config::RequestConfig,
-    error::{HttpError, RetryKind},
+    error::{HttpError, REQUEST_TIMED_OUT, RetryKind},
 };
 
 impl HttpClient {
@@ -124,6 +124,11 @@ impl HttpClient {
         let timeout = super::browser_deadline(config.timeout);
         let RequestObserver { send, recv } = observer;
         let send_progress = send.filter(|progress| progress.subscriber_count() > 0);
+        // Changed for Dirac: see `RequestConfig::ended_when_still`. Only an
+        // `XMLHttpRequest` tells what was sent of a body.
+        let seen = send_progress.is_some() && !request.body().is_empty();
+        let movement = (config.ended_when_still && seen).then(Movement::new);
+        let timeout = timeout.filter(|_| movement.is_none());
         let send = async {
             if let Some(send_progress) =
                 send_progress.clone().filter(|_| !request.body().is_empty())
@@ -133,7 +138,7 @@ impl HttpClient {
                 // media upload) goes through `XMLHttpRequest` instead. It
                 // follows a redirect the homeserver answers with, within the
                 // same request: the upload goes where the homeserver points.
-                send_with_xhr(request, timeout, send_progress).await
+                send_with_xhr(request, timeout, send_progress, movement.clone()).await
             } else if config.no_replay {
                 // Changed for Dirac: any other request sent once
                 // (`RequestConfig::no_replay`) goes through a `fetch` that
@@ -157,12 +162,17 @@ impl HttpClient {
         };
         // Changed for Dirac: the browser's `fetch` has no timeout of its own;
         // the request's is applied here (dropping it aborts it).
-        let response = match timeout {
-            Some(limit) => matrix_sdk_common::timeout::timeout(send, limit)
+        let timed_out = || HttpError::Transport(REQUEST_TIMED_OUT.to_owned());
+        let response = match (timeout, &movement) {
+            (Some(limit), _) => matrix_sdk_common::timeout::timeout(send, limit)
                 .await
-                .map_err(|_| HttpError::Transport(crate::error::REQUEST_TIMED_OUT.to_owned()))
+                .map_err(|_| timed_out())
                 .flatten(),
-            None => send.await,
+            (None, Some(movement)) => tokio::select! {
+                response = send => response,
+                () = movement.stopped() => Err(timed_out()),
+            },
+            (None, None) => send.await,
         };
         let response = match response {
             Ok(response) => response,
@@ -350,6 +360,7 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         if let Ok(upload) = self.xhr.upload() {
             upload.set_onprogress(None);
+            upload.set_onload(None);
         }
         if !self.ended {
             let _ = self.xhr.abort();
@@ -362,11 +373,12 @@ fn js_error(error: JsValue) -> HttpError {
 }
 
 /// Sends the request with an `XMLHttpRequest`, reporting the progress of
-/// sending its body to `send_progress`.
+/// sending its body to `send_progress`, and to `movement`.
 async fn send_with_xhr(
     request: http::Request<Bytes>,
     timeout: Option<Duration>,
     send_progress: SharedObservable<TransmissionProgress>,
+    movement: Option<Movement>,
 ) -> Result<http::Response<Bytes>, HttpError> {
     let xhr = XmlHttpRequest::new().map_err(js_error)?;
     let mut guard = AbortOnDrop { xhr: xhr.clone(), ended: false };
@@ -385,7 +397,11 @@ async fn send_with_xhr(
         }
     }
 
+    let sent = movement.clone();
     let on_progress = Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
+        if let Some(movement) = &movement {
+            movement.taken(false);
+        }
         if event.length_computable() {
             send_progress.set(TransmissionProgress {
                 current: event.loaded() as usize,
@@ -393,7 +409,14 @@ async fn send_with_xhr(
             });
         }
     });
-    xhr.upload().map_err(js_error)?.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
+    let on_sent = Closure::<dyn FnMut()>::new(move || {
+        if let Some(movement) = &sent {
+            movement.taken(true);
+        }
+    });
+    let upload = xhr.upload().map_err(js_error)?;
+    upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
+    upload.set_onload(Some(on_sent.as_ref().unchecked_ref()));
 
     // The request ends in exactly one of these events; `load` means a
     // response came back, whatever its status.
@@ -408,12 +431,12 @@ async fn send_with_xhr(
     let outcome = JsFuture::from(ended).await;
     guard.ended = true;
     drop(guard);
-    drop(on_progress);
+    drop((on_progress, on_sent));
 
     if let Err(event) = outcome {
         let kind = event.dyn_ref::<web_sys::Event>().map(|event| event.type_());
         return Err(HttpError::Transport(match kind.as_deref() {
-            Some("timeout") => "the request timed out".to_owned(),
+            Some("timeout") => REQUEST_TIMED_OUT.to_owned(),
             Some("abort") => "the request was aborted".to_owned(),
             _ => "the request failed at the network level".to_owned(),
         }));

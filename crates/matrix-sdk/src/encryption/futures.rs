@@ -89,10 +89,8 @@ where
             let mut buf = Vec::new();
             encryptor.read_to_end(&mut buf)?;
 
-            // Override the reasonable upload timeout value, based on the size
-            // of the encrypted payload.
-            let request_config =
-                request_config.map(|config| config.timeout(Media::reasonable_upload_timeout(&buf)));
+            // Override the timeout, based on the size of the encrypted payload.
+            let request_config = request_config.map(|config| Media::upload_config(config, &buf));
 
             let response = client
                 .media()

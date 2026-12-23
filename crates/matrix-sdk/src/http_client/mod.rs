@@ -49,6 +49,7 @@ use tracing::{Instrument, debug, error, field::debug, trace, warn};
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
 
 pub(crate) mod gate;
+mod movement;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(target_family = "wasm")]
@@ -237,6 +238,8 @@ pub(crate) struct Clients {
     pub(crate) inner: reqwest::Client,
     /// The client for requests that carry a body, when one was given.
     pub(crate) bodies: Option<reqwest::Client>,
+    /// The client for uploads of media, when one was given.
+    pub(crate) uploads: Option<reqwest::Client>,
 }
 
 /// Changed for Dirac: the clients in use, and when the homeserver was last
@@ -388,9 +391,9 @@ impl Debug for Connections {
 }
 
 impl Connections {
-    fn new(inner: reqwest::Client, bodies: Option<reqwest::Client>) -> Self {
+    fn new(clients: Clients) -> Self {
         Self {
-            clients: std::sync::RwLock::new(Clients { inner, bodies }),
+            clients: std::sync::RwLock::new(clients),
             #[cfg(not(target_family = "wasm"))]
             heard: std::sync::Mutex::new(std::time::SystemTime::now()),
             #[cfg(not(target_family = "wasm"))]
@@ -426,7 +429,7 @@ impl Refusals {
 impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
         HttpClient {
-            connections: Arc::new(Connections::new(inner, None)),
+            connections: Arc::new(Connections::new(Clients { inner, bodies: None, uploads: None })),
             request_config,
             concurrent_request_semaphore: MaybeSemaphore::new(
                 request_config.max_concurrent_requests,
@@ -630,9 +633,15 @@ impl HttpClient {
         clients.bodies.as_ref().unwrap_or(&clients.inner).clone()
     }
 
-    /// Sends the requests that carry a body over `bodies`, when given.
-    pub(crate) fn with_client_for_bodies(mut self, bodies: Option<reqwest::Client>) -> Self {
-        self.connections = Arc::new(Connections::new(self.raw(), bodies));
+    /// Sends the requests that carry a body over `bodies`, when given, and
+    /// uploads of media over `uploads`.
+    pub(crate) fn with_clients_for_bodies(
+        mut self,
+        bodies: Option<reqwest::Client>,
+        uploads: Option<reqwest::Client>,
+    ) -> Self {
+        let inner = self.raw();
+        self.connections = Arc::new(Connections::new(Clients { inner, bodies, uploads }));
         self
     }
 
@@ -640,8 +649,8 @@ impl HttpClient {
     /// the clients anew.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn renewed_by(mut self, make: Option<MakeClients>) -> Self {
-        let Clients { inner, bodies } = self.connections.clients.read().unwrap().clone();
-        self.connections = Arc::new(Connections { make, ..Connections::new(inner, bodies) });
+        let clients = self.connections.clients.read().unwrap().clone();
+        self.connections = Arc::new(Connections { make, ..Connections::new(clients) });
         self
     }
 
@@ -779,11 +788,23 @@ impl HttpClient {
         }
     }
 
-    /// The client that sends `request`: the one for bodies when it carries
-    /// one and that client was given, else the underlying one.
+    /// The client that sends `request` with `config`: the one for bodies when
+    /// it carries one and that client was given, else the underlying one; for
+    /// an upload its own, when given.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    pub(crate) fn client_for(&self, request: &http::Request<Bytes>) -> reqwest::Client {
-        if request.body().is_empty() { self.raw() } else { self.raw_for_bodies() }
+    pub(crate) fn client_for(
+        &self,
+        request: &http::Request<Bytes>,
+        config: &RequestConfig,
+    ) -> reqwest::Client {
+        if request.body().is_empty() {
+            return self.raw();
+        }
+        let uploads = config
+            .ended_when_still
+            .then(|| self.connections.clients.read().unwrap().uploads.clone())
+            .flatten();
+        uploads.unwrap_or_else(|| self.raw_for_bodies())
     }
 
     fn get_request_id(&self) -> String {
@@ -1417,15 +1438,18 @@ mod tests {
     #[test]
     fn a_request_with_a_body_goes_over_the_client_for_bodies() {
         let client = super::HttpClient::new(named("plain"), RequestConfig::default())
-            .with_client_for_bodies(Some(named("bodies")));
+            .with_clients_for_bodies(Some(named("bodies")), Some(named("uploads")));
         let with_body = http::Request::new(bytes::Bytes::from_static(b"{\"password\":\"x\"}"));
         let without = http::Request::new(bytes::Bytes::new());
-        assert!(is(&client.client_for(&with_body), "bodies"));
-        assert!(is(&client.client_for(&without), "plain"));
+        let config = RequestConfig::default();
+        assert!(is(&client.client_for(&with_body, &config), "bodies"));
+        assert!(is(&client.client_for(&without, &config), "plain"));
+        assert!(is(&client.client_for(&with_body, &config.ended_when_still()), "uploads"));
         assert!(is(&client.raw_for_bodies(), "bodies"));
         // Without a client for bodies, everything goes over the one client.
         let one = super::HttpClient::new(named("one"), RequestConfig::default());
-        assert!(is(&one.client_for(&with_body), "one"));
+        assert!(is(&one.client_for(&with_body, &config), "one"));
+        assert!(is(&one.client_for(&with_body, &config.ended_when_still()), "one"));
     }
 
     /// A client recognized by its user agent ([`is`]).
@@ -1442,12 +1466,13 @@ mod tests {
         let made = Arc::new(AtomicU8::new(0));
         let count = made.clone();
         let client = super::HttpClient::new(named("first"), RequestConfig::default())
-            .with_client_for_bodies(Some(named("first bodies")))
+            .with_clients_for_bodies(Some(named("first bodies")), None)
             .renewed_by(Some(super::MakeClients(Arc::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Some(super::Clients {
                     inner: named("second"),
                     bodies: Some(named("second bodies")),
+                    uploads: None,
                 })
             }))));
         let clone = client.clone();
@@ -1488,7 +1513,7 @@ mod tests {
         let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
             Some(super::MakeClients(Arc::new(move || {
                 count.fetch_add(1, Ordering::SeqCst);
-                Some(super::Clients { inner: named("second"), bodies: None })
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
             }))),
         );
         // Whatever was heard a moment ago.
@@ -1664,7 +1689,7 @@ mod tests {
         });
         let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
             Some(super::MakeClients(Arc::new(|| {
-                Some(super::Clients { inner: named("second"), bodies: None })
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
             }))),
         );
         let asking = {
@@ -1712,7 +1737,7 @@ mod tests {
         });
         let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
             Some(super::MakeClients(Arc::new(|| {
-                Some(super::Clients { inner: named("second"), bodies: None })
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
             }))),
         );
         let asking = {
@@ -1778,7 +1803,7 @@ mod tests {
     fn renewable() -> super::HttpClient {
         super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(Some(
             super::MakeClients(Arc::new(|| {
-                Some(super::Clients { inner: named("second"), bodies: None })
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
             })),
         ))
     }
@@ -1980,7 +2005,7 @@ mod tests {
         });
         let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
             Some(super::MakeClients(Arc::new(|| {
-                Some(super::Clients { inner: named("second"), bodies: None })
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
             }))),
         );
         let ask = || {
@@ -2370,6 +2395,139 @@ mod tests {
         let (answered, _) =
             ended("/v3/refresh", slow(), |client| client.end_requests(patience)).await;
         answered.expect("the refresh goes on");
+    }
+
+    /// How a homeserver takes an upload.
+    #[derive(Clone, Copy)]
+    struct Taking {
+        /// How many bytes it takes, and between how many of them it pauses.
+        most: usize,
+        pause: Duration,
+        /// How long it takes to answer once it has them all.
+        answer_after: Duration,
+    }
+
+    /// What the system holds of a body on its way is far less than this.
+    const LARGE: usize = 24 * 1024 * 1024;
+
+    /// Uploads [`LARGE`] to a homeserver that takes it so, `watched` or not,
+    /// with a `timeout` in all, and says what came of it and when.
+    async fn upload(
+        taking: Taking,
+        watched: bool,
+        timeout: Duration,
+        meanwhile: impl Fn(&super::HttpClient) + Send + 'static,
+    ) -> (Result<(), crate::HttpError>, Duration) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut part = vec![0; 1024 * 1024];
+            let (mut taken, mut paused) = (0, 0);
+            while taken < taking.most.min(LARGE) {
+                taken += stream.read(&mut part).await.unwrap();
+                if taken - paused >= part.len() {
+                    paused = taken;
+                    tokio::time::sleep(taking.pause).await;
+                }
+            }
+            if taken < LARGE {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(taking.answer_after).await;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").await;
+            let _ = stream.read(&mut part).await;
+        });
+        let client = super::HttpClient::new(named("first"), RequestConfig::default()).renewed_by(
+            Some(super::MakeClients(Arc::new(|| {
+                Some(super::Clients { inner: named("second"), bodies: None, uploads: None })
+            }))),
+        );
+        let request = http::Request::post(format!("http://{address}/_matrix/media/v3/upload"))
+            .body(bytes::Bytes::from(vec![7; LARGE]))
+            .unwrap();
+        let progress = eyeball::SharedObservable::new(super::TransmissionProgress::default());
+        let _watcher = watched.then(|| progress.subscribe());
+        let observer = super::RequestObserver { send: Some(progress.clone()), recv: None };
+        let config = RequestConfig::default().disable_retry().timeout(timeout).ended_when_still();
+        let of = client.clone();
+        let meanwhile = spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            meanwhile(&of);
+        });
+        let started = std::time::Instant::now();
+        let check = super::check_endpoint_error::<ruma::api::error::Error>;
+        let answered =
+            client.send_http_request_raw(request, config, observer, None, check).await.map(|_| ());
+        let took = started.elapsed();
+        meanwhile.await.unwrap();
+        // What was shown of one that failed is taken back.
+        let shown = if watched && answered.is_ok() { LARGE } else { 0 };
+        assert_eq!((progress.get().current, progress.get().total), (shown, shown));
+        (answered, took)
+    }
+
+    #[async_test]
+    async fn test_an_upload_takes_as_long_as_it_moves() {
+        use super::movement::{ANSWER_WAIT, STILL};
+
+        // Longer than nothing may move, and than its timeout.
+        let slow =
+            Taking { most: LARGE, pause: Duration::from_millis(100), answer_after: Duration::ZERO };
+        let short = Duration::from_millis(200);
+        let (answered, took) = upload(slow, true, short, |_| {}).await;
+        answered.expect("the upload goes on while it moves");
+        assert!(took > STILL * 2, "{took:?}");
+
+        // A homeserver may take longer to answer than nothing may move.
+        let thinks = STILL + Duration::from_millis(700);
+        let late = Taking { most: LARGE, pause: Duration::ZERO, answer_after: thinks };
+        let (answered, took) = upload(late, true, short, |_| {}).await;
+        answered.expect("the answer is waited for");
+        assert!(took >= thinks, "{took:?}");
+
+        // But not for ever.
+        let never = Taking { answer_after: Duration::from_secs(60), ..late };
+        let (answered, took) = upload(never, true, Duration::MAX, |_| {}).await;
+        assert!(answered.unwrap_err().is_unanswered());
+        assert!(took >= ANSWER_WAIT && took < ANSWER_WAIT * 2, "{took:?}");
+    }
+
+    #[async_test]
+    async fn test_an_upload_ends_once_nothing_of_it_moves() {
+        use super::movement::STILL;
+
+        let stops = Taking { most: LARGE / 3, pause: Duration::ZERO, answer_after: Duration::ZERO };
+        let (answered, took) = upload(stops, true, Duration::MAX, |_| {}).await;
+        assert!(answered.unwrap_err().is_unanswered());
+        assert!(took >= STILL && took < STILL * 2, "{took:?}");
+
+        // Sooner when the device's network changed.
+        let (answered, sooner) = upload(stops, true, Duration::MAX, |client| {
+            assert!(client.renew_connections(true));
+        })
+        .await;
+        assert!(answered.unwrap_err().is_unanswered());
+        assert!(sooner < STILL, "{sooner:?}");
+
+        // One of which nothing is seen has a time in all.
+        let timeout = Duration::from_millis(300);
+        let (answered, took) = upload(stops, false, timeout, |_| {}).await;
+        assert!(answered.unwrap_err().is_unanswered());
+        assert!(took >= timeout && took < STILL, "{took:?}");
+    }
+
+    #[async_test]
+    async fn test_an_upload_goes_on_after_the_network_changed_if_it_can() {
+        let slow =
+            Taking { most: LARGE, pause: Duration::from_millis(60), answer_after: Duration::ZERO };
+        let (answered, _) = upload(slow, true, Duration::MAX, |client| {
+            assert!(client.renew_connections(true));
+        })
+        .await;
+        answered.expect("its connection still works");
     }
 
     #[test]
