@@ -27,8 +27,9 @@ use matrix_sdk::{
 use matrix_sdk_base::{
     media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
     store::{
-        ChildTransactionId, DependentQueuedRequestKind, DynStateStore, IntoStateStore as _,
-        SentMediaInfo, SentRequestKey, SerializableEventContent, StateStore as _,
+        ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore,
+        IntoStateStore as _, SentMediaInfo, SentRequestKey, SerializableEventContent,
+        StateStore as _,
     },
 };
 use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
@@ -1464,6 +1465,69 @@ async fn test_edit_keeps_extra_content() {
     assert_eq!(sent_body["com.example.key"], "kept");
 
     assert!(watch.is_empty());
+}
+
+/// Changed for Dirac: a raw content is all of what the event is to say. What
+/// it leaves out of the extra content the event was queued with is gone, also
+/// where the event is being sent and the edit waits for it.
+#[async_test]
+async fn test_a_raw_edit_replaces_the_extra_content_too() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_default_joined_room(&client).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send()
+        .with_delay(Duration::from_secs(1))
+        .ok(event_id!("$1"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let q = room.send_queue();
+    let (_, mut watch) = q.subscribe().await.unwrap();
+    q.set_enabled(false);
+    let handle = q
+        .send(RoomMessageEventContent::text_plain("a secret").into())
+        .with_extra_content(serde_json::Map::from_iter([
+            ("format".to_owned(), json!("org.matrix.custom.html")),
+            ("formatted_body".to_owned(), json!("<b>a secret</b>")),
+        ]))
+        .await
+        .unwrap();
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::NewLocalEvent(_)) = watch.recv());
+
+    let edited = |body: &str| {
+        let content = json!({ "msgtype": "m.text", "body": body, "com.example.key": body });
+        Raw::new(&content).unwrap().cast_unchecked()
+    };
+    for body in ["taken back", "said again"] {
+        assert!(handle.edit_raw(edited(body), "m.room.message".to_owned()).await.unwrap());
+        assert_let_timeout!(
+            Ok(RoomSendQueueUpdate::ReplacedLocalEvent { new_content, .. }) = watch.recv()
+        );
+        let shown: serde_json::Value = new_content.raw().0.deserialize_as().unwrap();
+        assert_eq!(shown, json!({ "msgtype": "m.text", "body": body, "com.example.key": body }));
+
+        // The second time, the event is being sent.
+        q.set_enabled(true);
+        sleep(Duration::from_millis(250)).await;
+    }
+
+    let waiting = client.state_store().load_dependent_queued_requests(room.room_id()).await;
+    let waiting = waiting.unwrap();
+    assert_let!(
+        [
+            DependentQueuedRequest {
+                kind: DependentQueuedRequestKind::EditEvent { extra_content: None, .. },
+                ..
+            }
+        ] = waiting.as_slice()
+    );
+    let requests = mock.server().received_requests().await.unwrap();
+    let sent = requests.iter().find(|request| request.url.path().contains("/send/")).unwrap();
+    let sent: serde_json::Value = sent.body_json().unwrap();
+    assert_eq!(sent["body"], "taken back");
+    assert_eq!(sent.get("formatted_body"), None);
 }
 
 #[async_test]

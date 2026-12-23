@@ -2778,6 +2778,7 @@ impl QueueStorage {
         transaction_id: &TransactionId,
         serializable: SerializableEventContent,
         edit_if_being_sent: bool,
+        keep_extra_content: bool,
     ) -> Result<Option<SerializableEventContent>, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
         let client = guard.client()?;
@@ -2795,13 +2796,17 @@ impl QueueStorage {
 
         // Only the content is replaced: the extra content is stored apart
         // from it, and stays as it is. Changed for Dirac: so does what its
-        // media went up as.
+        // media went up as; and the extra content goes too where the new
+        // content is all of what the event is to say (`keep_extra_content`).
         let given_up = request.error.as_ref().is_some_and(was_given_up);
         let mut kind = request.kind;
         let QueuedRequestKind::Event { content, extra_content, .. } = &mut kind else {
             return Ok(None);
         };
 
+        if !keep_extra_content {
+            *extra_content = None;
+        }
         let extra_content = extra_content.clone();
         let local_echo = upload::merge_extra_content(serializable.clone(), extra_content.clone())?;
 
@@ -4538,6 +4543,10 @@ impl SendHandle {
 
     /// Edits the content of a local echo with a raw event content.
     ///
+    /// Changed for Dirac: the raw content is all of what the event is to say:
+    /// it replaces the extra content the event was queued with too, where
+    /// [`Self::edit`] keeps that. A field left out of it is gone.
+    ///
     /// Returns true if the event to be sent was replaced, false if not (i.e.
     /// the event had already been sent).
     ///
@@ -4554,7 +4563,7 @@ impl SendHandle {
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
     ) -> Result<bool, RoomSendQueueStorageError> {
-        self.edit_raw_impl(new_content, event_type, true).await
+        self.edit_raw_impl(new_content, event_type, true, false).await
     }
 
     /// Changed for Dirac: edits the content of a local echo with a raw event
@@ -4572,7 +4581,7 @@ impl SendHandle {
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
     ) -> Result<bool, RoomSendQueueStorageError> {
-        self.edit_raw_impl(new_content, event_type, false).await
+        self.edit_raw_impl(new_content, event_type, false, false).await
     }
 
     async fn edit_raw_impl(
@@ -4580,6 +4589,7 @@ impl SendHandle {
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
         edit_if_being_sent: bool,
+        keep_extra_content: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         trace!("received an edit request");
         self.nyi_for_uploads()?;
@@ -4590,7 +4600,12 @@ impl SendHandle {
             .room
             .inner
             .queue
-            .replace_event(&self.transaction_id, serializable, edit_if_being_sent)
+            .replace_event(
+                &self.transaction_id,
+                serializable,
+                edit_if_being_sent,
+                keep_extra_content,
+            )
             .await?
         {
             trace!("successful edit");
@@ -4627,9 +4642,11 @@ impl SendHandle {
         &self,
         new_content: AnyMessageLikeEventContent,
     ) -> Result<bool, RoomSendQueueStorageError> {
-        self.edit_raw(
+        self.edit_raw_impl(
             Raw::new(&new_content).map_err(RoomSendQueueStorageError::JsonSerialization)?,
             new_content.event_type().to_string(),
+            true,
+            true,
         )
         .await
     }
