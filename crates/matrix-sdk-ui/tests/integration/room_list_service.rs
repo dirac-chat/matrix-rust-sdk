@@ -13,7 +13,8 @@ use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::{
     RoomListService,
     room_list_service::{
-        ALL_ROOMS_LIST_NAME as ALL_ROOMS, Error, RoomListLoadingState, State, SyncIndicator,
+        ALL_ROOMS_LIST_NAME as ALL_ROOMS, Error, NEWEST_ROOMS_LIST_NAME as NEWEST_ROOMS,
+        RoomListLoadingState, State, SyncIndicator,
         filters::{new_filter_fuzzy_match_room_name, new_filter_non_left, new_filter_none},
     },
     timeline::{LatestEventValue, RoomExt as _, TimelineItemKind, VirtualTimelineItem},
@@ -355,6 +356,41 @@ macro_rules! assert_entries_batch {
     };
 }
 
+/// The state both lists ask for.
+fn expected_required_state() -> Value {
+    json!([
+        ["m.room.name", ""],
+        ["m.room.encryption", ""],
+        ["m.room.member", "$LAZY"],
+        ["m.room.member", "$ME"],
+        ["m.room.topic", ""],
+        ["m.room.avatar", ""],
+        ["m.room.canonical_alias", ""],
+        ["m.room.power_levels", ""],
+        ["org.matrix.msc3401.call.member", "*"],
+        ["m.room.join_rules", ""],
+        ["m.room.tombstone", ""],
+        ["m.room.create", ""],
+        ["m.room.history_visibility", ""],
+        ["io.element.functional_members", ""],
+        ["m.space.parent", "*"],
+        ["m.space.child", "*"],
+        ["org.matrix.msc3672.beacon_info", "*"],
+        ["org.matrix.msc1763.retention", ""],
+        ["m.room.image_pack", "*"],
+        ["in.cinny.room.power_level_tags", ""],
+    ])
+}
+
+/// More events of the few rooms with the newest messages.
+fn expected_newest_rooms() -> Value {
+    json!({
+        "ranges": [[0, 9]],
+        "required_state": expected_required_state(),
+        "timeline_limit": 10,
+    })
+}
+
 #[async_test]
 async fn test_sync_all_states() -> Result<(), Error> {
     let (_, server, room_list) = new_room_list_service().await?;
@@ -374,31 +410,11 @@ async fn test_sync_all_states() -> Result<(), Error> {
             "lists": {
                 ALL_ROOMS: {
                     "ranges": [[0, 19]],
-                    "required_state": [
-                        ["m.room.name", ""],
-                        ["m.room.encryption", ""],
-                        ["m.room.member", "$LAZY"],
-                        ["m.room.member", "$ME"],
-                        ["m.room.topic", ""],
-                        ["m.room.avatar", ""],
-                        ["m.room.canonical_alias", ""],
-                        ["m.room.power_levels", ""],
-                        ["org.matrix.msc3401.call.member", "*"],
-                        ["m.room.join_rules", ""],
-                        ["m.room.tombstone", ""],
-                        ["m.room.create", ""],
-                        ["m.room.history_visibility", ""],
-                        ["io.element.functional_members", ""],
-                        ["m.space.parent", "*"],
-                        ["m.space.child", "*"],
-                        ["org.matrix.msc3672.beacon_info", "*"],
-                        ["org.matrix.msc1763.retention", ""],
-                        ["m.room.image_pack", "*"],
-                        ["in.cinny.room.power_level_tags", ""],
-                    ],
+                    "required_state": expected_required_state(),
                     "filters": {},
                     "timeline_limit": 1,
                 },
+                NEWEST_ROOMS: expected_newest_rooms(),
             },
             "extensions": expected_extensions(),
         },
@@ -2286,6 +2302,7 @@ async fn test_room_subscription() -> Result<(), Error> {
         assert request = {
             "conn_id": "room-list",
             "lists": {
+                NEWEST_ROOMS: expected_newest_rooms(),
                 ALL_ROOMS: {
                     "ranges": [[0, 2]],
                     "required_state": [
@@ -2371,6 +2388,7 @@ async fn test_room_subscription() -> Result<(), Error> {
         assert request = {
             "conn_id": "room-list",
             "lists": {
+                NEWEST_ROOMS: expected_newest_rooms(),
                 ALL_ROOMS: {
                     "ranges": [[0, 2]],
                     "required_state": [
@@ -2532,6 +2550,7 @@ async fn test_remove_and_reset_room_subscriptions() -> Result<(), Error> {
         assert request = {
             "conn_id": "room-list",
             "lists": {
+                NEWEST_ROOMS: expected_newest_rooms(),
                 ALL_ROOMS: {
                     "ranges": [[0, 1]],
                     "required_state": [
@@ -2615,6 +2634,7 @@ async fn test_remove_and_reset_room_subscriptions() -> Result<(), Error> {
         assert request = {
             "conn_id": "room-list",
             "lists": {
+                NEWEST_ROOMS: expected_newest_rooms(),
                 ALL_ROOMS: {
                     "ranges": [[0, 1]],
                     "required_state": [
@@ -3255,6 +3275,7 @@ async fn test_thread_subscriptions_extension_enabled_only_if_server_advertises_i
                 "conn_id": "room-list",
                 "extensions": expected_extensions(),
                 "lists": {
+                    NEWEST_ROOMS: expected_newest_rooms(),
                     "all_rooms": {
                         "filters": {},
                         "ranges": [ [ 0, 19, ], ],
@@ -3343,6 +3364,7 @@ async fn test_thread_subscriptions_extension_enabled_only_if_server_advertises_i
                 "io.element.msc4308.thread_subscriptions": { "enabled": true, "limit": 10 },
             })),
             "lists": {
+                NEWEST_ROOMS: expected_newest_rooms(),
                 "all_rooms": {
                     "filters": {},
                     "ranges": [ [ 0, 19, ], ],

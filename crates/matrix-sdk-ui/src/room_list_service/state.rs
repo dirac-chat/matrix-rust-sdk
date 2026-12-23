@@ -24,6 +24,13 @@ use super::Error;
 
 pub const ALL_ROOMS_LIST_NAME: &str = "all_rooms";
 
+/// Added for Dirac: the list of the rooms with the newest messages, see the
+/// module's documentation.
+pub const NEWEST_ROOMS_LIST_NAME: &str = "newest_rooms";
+
+/// Added for Dirac: the rooms of the [`NEWEST_ROOMS_LIST_NAME`] list.
+pub(super) const NEWEST_ROOMS_RANGE: Range = 0..=9;
+
 /// The state of the [`super::RoomList`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
