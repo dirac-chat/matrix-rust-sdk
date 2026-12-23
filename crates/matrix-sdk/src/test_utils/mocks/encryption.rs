@@ -74,6 +74,10 @@ pub enum Lost {
     Message,
     /// Its answer alone: the homeserver took the message.
     Answer,
+    /// The message, as the homeserver was not up to it.
+    Failed,
+    /// The message, as the homeserver limits its requests, for a moment.
+    Limited,
 }
 
 /// Changed for Dirac: a mock that answers until this is dropped.
@@ -681,8 +685,20 @@ impl MatrixMockServer {
                     .map(|content| serde_json::from_str(content.json().get()).unwrap())
                     .unwrap_or_default();
                 let lost = loses(event_type, &content);
-                if lost == Some(Lost::Message) {
-                    return refusal();
+                match lost {
+                    Some(Lost::Message) => return refusal(),
+                    Some(Lost::Failed) => {
+                        return ResponseTemplate::new(500)
+                            .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "failed" }));
+                    }
+                    Some(Lost::Limited) => {
+                        return ResponseTemplate::new(429).set_body_json(json!({
+                            "errcode": "M_LIMIT_EXCEEDED",
+                            "error": "limited",
+                            "retry_after_ms": 10,
+                        }));
+                    }
+                    Some(Lost::Answer) | None => {}
                 }
                 if !taken.lock().unwrap().insert(req.url.path().to_owned()) {
                     return ResponseTemplate::new(200).set_body_json(&*test_json::EMPTY);

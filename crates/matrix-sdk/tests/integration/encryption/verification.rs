@@ -4,11 +4,13 @@ use std::{
     assert_matches,
     collections::BTreeMap,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::FutureExt;
 use matrix_sdk::{
     Client,
+    config::RequestConfig,
     encryption::{
         VerificationState,
         verification::{Verification, VerificationRequestState},
@@ -28,6 +30,7 @@ use matrix_sdk_test::{JoinedRoomBuilder, async_test, test_json::keys_query_sets:
 use ruma::{
     CanonicalJsonValue, DeviceId, MilliSecondsSinceUnixEpoch, UserId,
     api::client::keys::get_keys,
+    device_id,
     events::{AnySyncMessageLikeEvent, key::verification::VerificationMethod},
     owned_device_id, owned_user_id, room_id, user_id,
 };
@@ -2099,8 +2102,216 @@ async fn test_what_a_cancelled_verification_had_to_send_is_dropped() {
     bobs.accept().await.unwrap_err();
     bobs.cancel().await.unwrap();
     // The server would refuse it still.
-    assert!(bobs.send_unsent().await.unwrap());
     assert!(!bobs.send_unsent().await.unwrap());
+}
+
+/// Changed for Dirac: Bob's acceptance waits to go out again, as the server
+/// was busy, when he cancels: it does not go out after the cancel, whenever
+/// the server takes messages again.
+#[async_test]
+async fn test_nothing_waits_to_go_out_after_a_cancel() {
+    for what in [Lost::Failed, Lost::Limited] {
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+        let left = Arc::new(Mutex::new(Some(what)));
+        let to_lose = left.clone();
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let seen = sent.clone();
+        let _guard = server
+            .capture_put_to_device_traffic_losing(queue.clone(), move |kind, _| {
+                seen.lock().unwrap().push(kind.to_owned());
+                (kind == "m.key.verification.ready")
+                    .then(|| to_lose.lock().unwrap().take())
+                    .flatten()
+            })
+            .await;
+        let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+        // Bob's app, whose requests are sent again as they are by default.
+        let bob = server
+            .client_builder_for_crypto_end_to_end(bob.user_id().unwrap(), device_id!("PATIENT"))
+            .on_builder(|builder| builder.request_config(RequestConfig::new()))
+            .build()
+            .await;
+        server.mock_sync().ok_and_run(&bob, |_| {}).await;
+        for (client, other) in [(&alice, &bob), (&bob, &alice)] {
+            client.encryption().request_user_identity(other.user_id().unwrap()).await.unwrap();
+        }
+        let alices = alice
+            .encryption()
+            .get_device(bob.user_id().unwrap(), bob.device_id().unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .request_verification()
+            .await
+            .unwrap();
+        deliver_to_device_events(&server, &queue, &bob).await;
+        let bobs = bob
+            .encryption()
+            .get_verification_request(alice.user_id().unwrap(), alices.flow_id())
+            .await
+            .unwrap();
+
+        let accepting = tokio::spawn({
+            let bobs = bobs.clone();
+            async move {
+                // As an app does that goes on trying.
+                while bobs.accept().await.is_err() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        });
+        while left.lock().unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bobs.cancel().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let sent = sent.lock().unwrap().clone();
+        let after = sent.iter().skip_while(|kind| *kind != "m.key.verification.cancel").count();
+        assert_eq!(after, 1, "{what:?}: {sent:?}");
+        accepting.await.unwrap();
+    }
+}
+
+/// Changed for Dirac: Bob's acceptance is unsent when he leaves the room of
+/// the verification, and forgets it: that fails, and nothing is left to send.
+#[async_test]
+async fn test_a_verification_in_a_room_that_was_left_sends_nothing() {
+    for forgets in [false, true] {
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let alice_id = owned_user_id!("@alice:example.org");
+        let bob_id = owned_user_id!("@bob:example.org");
+        let alice_device_id = owned_device_id!("4L1C3");
+        let alice =
+            server.client_builder_for_crypto_end_to_end(&alice_id, &alice_device_id).build().await;
+        let bob = server
+            .client_builder_for_crypto_end_to_end(&bob_id, &owned_device_id!("B0B0B0B0B"))
+            .build()
+            .await;
+        for client in [&alice, &bob] {
+            bootstrap_cross_signing(client).await;
+        }
+        bob.encryption().request_user_identity(&alice_id).await.unwrap().unwrap();
+
+        let room_id = room_id!("!direct:example.org");
+        server.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+        let members: Vec<Value> = [&alice_id, &bob_id]
+            .into_iter()
+            .map(|user| {
+                json!({
+                    "type": "m.room.member", "event_id": format!("${}", user.localpart()),
+                    "sender": user, "state_key": user, "origin_server_ts": 1,
+                    "content": { "membership": "join" },
+                })
+            })
+            .collect();
+        let state = |event: &Value| serde_json::from_value(event.clone()).unwrap();
+        let joined = JoinedRoomBuilder::new(room_id)
+            .add_state_bulk(members.iter().map(state))
+            .set_joined_members_count(2);
+        let members =
+            members.into_iter().map(|event| serde_json::from_value(event).unwrap()).collect();
+        server.mock_get_members().ok(members).mount().await;
+        let room = server.sync_room(&bob, joined).await;
+        let asked: AnySyncMessageLikeEvent = serde_json::from_value(json!({
+            "type": "m.room.message", "event_id": "$asked", "sender": alice_id,
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": {
+                "msgtype": "m.key.verification.request", "body": "Verify?",
+                "from_device": alice_device_id, "methods": ["m.sas.v1"], "to": bob_id,
+            },
+        }))
+        .unwrap();
+        bob.encryption().receive_room_verification_event(room_id, &asked, None).await.unwrap();
+        let bobs =
+            bob.encryption().get_verification_request(&alice_id, "$asked").await.expect("known");
+
+        Mock::given(method("PUT"))
+            .and(path_regex(r"^/_matrix/client/.*/rooms/.*/send/.*"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "no" })),
+            )
+            .expect(1)
+            .mount(server.server())
+            .await;
+        bobs.accept().await.unwrap_err();
+
+        server.mock_room_leave().expect_any_access_token().ok(room_id).mount().await;
+        server.mock_room_forget().expect_any_access_token().ok().mount().await;
+        room.leave().await.unwrap();
+        if forgets {
+            room.forget().await.unwrap();
+            assert!(bob.get_room(room_id).is_none());
+        }
+        assert_matches!(bobs.send_unsent().await, Err(matrix_sdk::Error::WrongRoomState(_)));
+        assert!(!bobs.send_unsent().await.unwrap());
+        // The cancel cannot be sent either, and ends it here.
+        assert_matches!(bobs.cancel().await, Err(matrix_sdk::Error::WrongRoomState(_)));
+        assert!(bobs.is_cancelled());
+    }
+}
+
+/// Changed for Dirac: Alice's word that her code was scanned is unsent when
+/// she cancels: it is not sent any more.
+#[async_test]
+async fn test_a_cancelled_scan_is_not_confirmed() {
+    use matrix_sdk::encryption::verification::QrVerificationData;
+
+    let server = MatrixMockServer::new().await;
+    server.mock_crypto_endpoints_preset().await;
+    let queue = Arc::new(Mutex::new(PendingToDeviceMessages::default()));
+    let left = Arc::new(Mutex::new(Some(Lost::Message)));
+    let to_lose = left.clone();
+    let _guard = server
+        .capture_put_to_device_traffic_losing(queue.clone(), move |sent, _| {
+            (sent == "m.key.verification.done").then(|| to_lose.lock().unwrap().take()).flatten()
+        })
+        .await;
+    let (alice, bob) = server.set_up_alice_and_bob_for_encryption().await;
+    let (alice_id, bob_id) = (alice.user_id().unwrap(), bob.user_id().unwrap());
+    for client in [&alice, &bob] {
+        bootstrap_cross_signing(client).await;
+    }
+    for (client, other) in [(&alice, bob_id), (&bob, alice_id)] {
+        client.encryption().request_user_identity(other).await.unwrap().unwrap();
+    }
+    let methods = vec![
+        VerificationMethod::QrCodeShowV1,
+        VerificationMethod::QrCodeScanV1,
+        VerificationMethod::ReciprocateV1,
+    ];
+    let alices = alice
+        .encryption()
+        .get_device(bob_id, bob.device_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .request_verification_with_methods(methods.clone())
+        .await
+        .unwrap();
+    deliver_to_device_events(&server, &queue, &bob).await;
+    let bobs = bob.encryption().get_verification_request(alice_id, alices.flow_id()).await.unwrap();
+    bobs.accept_with_methods(methods).await.unwrap();
+    deliver_to_device_events(&server, &queue, &alice).await;
+    let shown = alices.generate_qr_code().await.unwrap().expect("a code to show");
+    let code = QrVerificationData::from_bytes(shown.to_bytes().unwrap()).unwrap();
+    let scanned = bobs.scan_qr_code(code).await.unwrap().expect("the code is taken");
+    deliver_to_device_events(&server, &queue, &alice).await;
+
+    shown.confirm().await.unwrap_err();
+    assert!(shown.has_been_confirmed());
+    alices.cancel().await.unwrap();
+    assert!(shown.is_cancelled());
+    shown.confirm().await.unwrap();
+    assert!(!alices.send_unsent().await.unwrap());
+    let waiting = take_to_device_events(&queue, bob_id, bob.device_id().unwrap());
+    let kinds: Vec<_> = waiting.iter().map(|event| event["type"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["m.key.verification.cancel"]);
+    deliver_events(&server, &bob, waiting).await;
+    assert!(scanned.is_cancelled());
 }
 
 /// Changed for Dirac: in a verification by QR code, the word of the side

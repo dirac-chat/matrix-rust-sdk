@@ -654,6 +654,11 @@ impl VerificationMachine {
         self.verifications.mark_request_as_sent(request_id);
     }
 
+    /// Changed for Dirac: see `OlmMachine::comparison_going_on_with()`.
+    pub fn comparison_going_on_with(&self, request_id: &TransactionId) -> Option<Sas> {
+        self.verifications.going_on_with(request_id)
+    }
+
     pub fn outgoing_messages(&self) -> Vec<OutgoingRequest> {
         self.verifications.outgoing_requests()
     }
@@ -1046,12 +1051,9 @@ impl VerificationMachine {
                     return Ok(());
                 };
 
-                self.queue_up_content(
-                    sas.other_user_id(),
-                    sas.other_device_id(),
-                    content,
-                    request_info,
-                );
+                // Changed for Dirac: dropped if the comparison is cancelled
+                // before it went out.
+                self.verifications.queue_up_for(&sas, content, request_info);
             }
             AnyVerificationContent::Mac(_) => {
                 let Some(s) = self.get_sas(event.sender(), flow_id.as_str()) else { return Ok(()) };
@@ -1082,12 +1084,8 @@ impl VerificationMachine {
                     // not yet sent their "done".
                     let Some((content, request_id)) = content else { return Ok(()) };
 
-                    self.queue_up_content(
-                        s.other_user_id(),
-                        s.other_device_id(),
-                        content,
-                        request_id,
-                    );
+                    // Changed for Dirac: as above.
+                    self.verifications.queue_up_for(&s, content, request_id);
                 }
             }
             #[cfg_attr(not(feature = "qrcode"), allow(unused_variables))]
@@ -1591,7 +1589,8 @@ mod tests {
         let (machine, bob_store) = verification_machine().await;
         let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
 
-        let mac = alice_sas.confirm_holding_done().await.unwrap().0;
+        let mut mac = Vec::new();
+        alice_sas.confirm_holding_done(|kept| mac = kept).await.unwrap();
         for request in bob_sas.confirm().await.unwrap().0 {
             let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
             machine.receive_any_event(&event).await.unwrap();
@@ -1608,10 +1607,56 @@ mod tests {
         }
         assert!(alice_sas.is_done() && request.is_done());
 
-        let done = OutgoingContent::try_from(alice_sas.release_done().unwrap()).unwrap();
+        let done = OutgoingContent::try_from(alice_sas.release_done(|| true).unwrap()).unwrap();
         bob_sas.receive_any_event(alice_id(), &DoneContent::try_from(&done).unwrap().into());
         assert!(bob_sas.reached_done());
-        assert!(alice_sas.release_done().is_none(), "said once");
+        assert!(alice_sas.release_done(|| true).is_none(), "said once");
+    }
+
+    /// Changed for Dirac: Alice cancels while an answer of her machine waits
+    /// to go out: of the two, the other side is sent the cancel alone.
+    #[async_test]
+    async fn test_what_waits_to_go_out_is_dropped_with_a_cancel() {
+        let (machine, bob_store) = verification_machine().await;
+        let (_request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        assert_eq!(machine.outgoing_messages().len(), 1, "her done");
+
+        assert!(alice_sas.cancel().is_some());
+        assert!(machine.outgoing_messages().is_empty());
+    }
+
+    /// Changed for Dirac: a message of the other side that does not fit makes
+    /// us cancel the comparison: its request ends with it, and the cancel goes
+    /// out.
+    #[async_test]
+    async fn test_a_request_ends_with_the_comparison_we_cancelled() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for mac in bob_sas.confirm().await.unwrap().0 {
+            let OutgoingVerificationRequest::ToDevice(mac) = mac else { panic!("to a device") };
+            let content = mac.messages.values().next().unwrap().values().next().unwrap();
+            let mut content: serde_json::Value =
+                serde_json::from_str(content.json().get()).unwrap();
+            content["keys"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+            let content = serde_json::from_value(content).unwrap();
+            let content = AnyToDeviceEventContent::KeyVerificationMac(content).into();
+            let event = wrap_any_to_device_content(bob_id(), content);
+            machine.receive_any_event(&event).await.unwrap();
+        }
+
+        assert!(alice_sas.is_cancelled());
+        assert!(request.is_cancelled());
+        assert_eq!(
+            request.cancel_info().unwrap().cancel_code(),
+            alice_sas.cancel_info().unwrap().cancel_code()
+        );
+        assert_eq!(machine.outgoing_messages().len(), 1, "the cancel");
     }
 
     /// Changed for Dirac: a done in a room, for an event whose ID is the

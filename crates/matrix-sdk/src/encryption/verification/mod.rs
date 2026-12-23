@@ -54,7 +54,7 @@ pub use qrcode::QrVerification;
 pub use requests::{VerificationRequest, VerificationRequestState};
 use ruma::RoomId;
 pub use sas::SasVerification;
-pub(crate) use unsent::Unsent;
+pub(crate) use unsent::{Of, Unsent};
 
 /// An enum over the different verification types the SDK supports.
 #[derive(Debug, Clone)]

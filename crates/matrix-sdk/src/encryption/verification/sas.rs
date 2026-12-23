@@ -20,7 +20,7 @@ use matrix_sdk_base::crypto::{
 };
 use ruma::{RoomId, UserId, events::key::verification::cancel::CancelCode};
 
-use super::unsent::Step;
+use super::unsent::{Of, Step};
 use crate::{Client, error::Result};
 
 /// An object controlling the short auth string verification flow.
@@ -87,12 +87,11 @@ impl SasVerification {
     /// Changed for Dirac: keeps what this comparison has to send until
     /// [`SasVerification::send_unsent()`] sent it.
     fn keep(&self, request: OutgoingVerificationRequest) {
-        self.client.keep_verification(
-            self.other_user_id(),
-            self.inner.flow_id().as_str(),
-            Step::GoOn,
-            request,
-        );
+        self.client.keep_verification(&self.of(), Step::GoOn, request);
+    }
+
+    fn of(&self) -> Of<'_> {
+        Of::Sas(&self.inner)
     }
 
     /// Changed for Dirac: sends what this side made in this verification and
@@ -103,19 +102,7 @@ impl SasVerification {
     /// Our done is among it once our MAC went out: the other side cannot take
     /// them in the other order.
     pub async fn send_unsent(&self) -> Result<bool> {
-        let (user, flow) = (self.other_user_id(), self.inner.flow_id().as_str());
-        let mut any = false;
-        loop {
-            any |= self.client.has_unsent_verification(user, flow);
-            self.client
-                .send_unsent_verification(user, flow, |step| match step {
-                    Step::Start => matches!(self.state(), SasState::Created { .. }),
-                    Step::GoOn => !self.is_cancelled(),
-                })
-                .await?;
-            let Some(done) = self.inner.release_done() else { return Ok(any) };
-            self.keep(done);
-        }
+        self.client.send_unsent_verification(&self.of()).await
     }
 
     /// Confirm that the short auth strings match on both sides.
@@ -124,9 +111,18 @@ impl SasVerification {
     /// sent, sends it again, see [`SasVerification::send_unsent()`].
     pub async fn confirm(&self) -> Result<()> {
         // Changed for Dirac: our done waits for our MAC to be sent.
-        let (requests, signature) = self.inner.confirm_holding_done().await?;
+        let (requests, signature) = self
+            .inner
+            .confirm_holding_done(|macs| macs.into_iter().for_each(|mac| self.keep(mac)))
+            .await?;
         for request in requests {
-            self.keep(request);
+            if self.is_cancelled() {
+                // What was compared could not be stored: this says so.
+                self.client.forget_verification(&self.of());
+                self.client.send_verification_request(request).await?;
+            } else {
+                self.keep(request);
+            }
         }
         self.send_unsent().await?;
 
@@ -150,7 +146,14 @@ impl SasVerification {
     /// not have reached the other side, sends that cancel again, see
     /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn mismatch(&self) -> Result<()> {
-        let cancel = self.inner.cancel_with_code(CancelCode::MismatchedSas);
+        self.cancel_with_code(CancelCode::MismatchedSas).await
+    }
+
+    async fn cancel_with_code(&self, code: CancelCode) -> Result<()> {
+        let cancel = self.inner.cancel_with_code(code);
+        if cancel.is_some() {
+            self.client.forget_verification(&self.of());
+        }
         if let Some(request) = cancel.or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
@@ -164,11 +167,7 @@ impl SasVerification {
     /// not have reached the other side, sends that cancel again, see
     /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
-            self.client.send_verification_request(request).await?;
-        }
-
-        Ok(())
+        self.cancel_with_code(CancelCode::User).await
     }
 
     /// Get the emoji version of the short auth string.

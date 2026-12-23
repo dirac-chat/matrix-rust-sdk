@@ -532,11 +532,14 @@ impl Sas {
         &self,
     ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
     {
-        self.confirm_with(false).await
+        self.confirm_with(None::<fn(Vec<OutgoingVerificationRequest>)>).await
     }
 
     /// Changed for Dirac: as [`Sas::confirm()`], for a caller that calls
-    /// [`Sas::release_done()`] once the requests returned were sent, or failed.
+    /// [`Sas::release_done()`] once our MAC was sent. `keep` is given the
+    /// requests that carry it, in the step that begins to hold our done, so
+    /// that nothing can release the done before they are kept; what is
+    /// returned is to be sent beside them.
     ///
     /// The other side's MAC can come while ours is on its way, and our done
     /// is due then. Sent at once it can overtake our MAC, and the other side,
@@ -544,16 +547,23 @@ impl Sas {
     /// Until the release our done is held.
     pub async fn confirm_holding_done(
         &self,
+        keep: impl FnOnce(Vec<OutgoingVerificationRequest>),
     ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
     {
-        self.confirm_with(true).await
+        self.confirm_with(Some(keep)).await
     }
 
-    /// Changed for Dirac: our MAC is no longer on its way, see
-    /// [`Sas::confirm_holding_done()`]. Returns our done if it was due
-    /// meanwhile, to be sent now.
-    pub fn release_done(&self) -> Option<OutgoingVerificationRequest> {
+    /// Changed for Dirac: if `sent` says that our MAC is no longer on its way,
+    /// see [`Sas::confirm_holding_done()`], stops holding our done, and
+    /// returns it if it was due meanwhile, to be sent now.
+    pub fn release_done(
+        &self,
+        sent: impl FnOnce() -> bool,
+    ) -> Option<OutgoingVerificationRequest> {
         let guard = self.inner.read();
+        if !sent() {
+            return None;
+        }
         let held = std::mem::take(&mut *self.held_done.lock());
         let content = as_variant!(held, HeldDone::Held)?;
         if guard.is_cancelled() {
@@ -569,41 +579,45 @@ impl Sas {
 
     async fn confirm_with(
         &self,
-        hold_done: bool,
+        keep: Option<impl FnOnce(Vec<OutgoingVerificationRequest>)>,
     ) -> Result<(Vec<OutgoingVerificationRequest>, Option<SignatureUploadRequest>), CryptoStoreError>
     {
-        let (contents, done) = {
+        let (mac_requests, done) = {
             let mut guard = self.inner.write();
 
             let sas: InnerSas = (*guard).clone();
             let (sas, contents) = sas.confirm();
 
-            if hold_done && !contents.is_empty() && matches!(sas, InnerSas::Confirmed(_)) {
+            let mut mac_requests = contents
+                .into_iter()
+                .map(|c| match c {
+                    OutgoingContent::ToDevice(c) => self.content_to_request(&c).into(),
+                    OutgoingContent::Room(r, c) => {
+                        RoomMessageRequest { room_id: r, txn_id: TransactionId::new(), content: c }
+                            .into()
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            if !mac_requests.is_empty() {
+                trace!(
+                    user_id = ?self.other_user_id(),
+                    device_id = ?self.other_device_id(),
+                    "Confirming SAS verification"
+                )
+            }
+
+            if let Some(keep) = keep
+                && !mac_requests.is_empty()
+                && matches!(sas, InnerSas::Confirmed(_))
+            {
                 *self.held_done.lock() = HeldDone::Holding;
+                keep(std::mem::take(&mut mac_requests));
             }
 
             ObservableWriteGuard::set(&mut guard, sas);
-            (contents, guard.is_done())
+            (mac_requests, guard.is_done())
         };
-
-        let mac_requests = contents
-            .into_iter()
-            .map(|c| match c {
-                OutgoingContent::ToDevice(c) => self.content_to_request(&c).into(),
-                OutgoingContent::Room(r, c) => {
-                    RoomMessageRequest { room_id: r, txn_id: TransactionId::new(), content: c }
-                        .into()
-                }
-            })
-            .collect::<Vec<_>>();
-
-        if !mac_requests.is_empty() {
-            trace!(
-                user_id = ?self.other_user_id(),
-                device_id = ?self.other_device_id(),
-                "Confirming SAS verification"
-            )
-        }
 
         if done {
             match self.mark_as_done().await? {
@@ -1038,6 +1052,16 @@ impl Sas {
             ?new_state,
             "SAS received an event and changed its state"
         );
+
+        // Changed for Dirac: the request ends with a comparison this message
+        // made us cancel: nothing more goes on with it.
+        if let Some(info) = self.cancel_info()
+            && content.is_some()
+            && info.cancelled_by_us()
+            && let Some(handle) = &self.request_handle
+        {
+            handle.cancel_with_method(info.cancel_code(), || true);
+        }
 
         content
     }

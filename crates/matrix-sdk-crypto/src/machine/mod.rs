@@ -771,6 +771,13 @@ impl OlmMachine {
         self.inner.verification_machine.outgoing_messages()
     }
 
+    /// Changed for Dirac: the comparison that a queued request goes on with,
+    /// if it is one that is of no use once the comparison is cancelled: it is
+    /// dropped from the queue then, and a send of it is to be given up.
+    pub fn comparison_going_on_with(&self, request_id: &TransactionId) -> Option<crate::Sas> {
+        self.inner.verification_machine.comparison_going_on_with(request_id)
+    }
+
     /// Generate an "out-of-band" key query request for the given set of users.
     ///
     /// This can be useful if we need the results from [`get_identity`] or

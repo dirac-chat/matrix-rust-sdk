@@ -117,14 +117,14 @@ use self::{
     recovery::{Recovery, RecoveryState},
     secret_storage::SecretStorage,
     tasks::{BackupDownloadTask, BackupUploadingTask, ClientTasks, share_setup_task},
-    verification::{SasVerification, Verification, VerificationRequest},
+    verification::{Of, SasVerification, Verification, VerificationRequest},
 };
 use crate::{
     Client, Error, HttpError, Result, Room, RoomMemberships, RoomState, TransmissionProgress,
     attachment::Thumbnail,
     client::{ClientInner, WeakClient},
     cross_process_lock::CrossProcessLockGuard,
-    error::HttpResult,
+    error::{HttpResult, WrongRoomState},
     http_client::LONGEST_LOCKED_WAIT,
 };
 
@@ -1476,25 +1476,40 @@ impl Client {
         Ok(response)
     }
 
+    // Changed for Dirac: with a request config, and without a panic for a room
+    // that was forgotten meanwhile.
     pub(crate) async fn room_send_helper(
         &self,
         request: &RoomMessageRequest,
+        config: Option<RequestConfig>,
     ) -> Result<send_message_event::v3::Response> {
         let content = request.content.clone();
-        let txn_id = request.txn_id.clone();
-        let room_id = &request.room_id;
-
-        self.get_room(room_id)
-            .expect("Can't send a message to a room that isn't known to the store")
-            .send(*content)
-            .with_transaction_id(txn_id)
-            .await
-            .map(|result| result.response)
+        let Some(room) = self.get_room(&request.room_id) else {
+            return Err(Error::WrongRoomState(Box::new(WrongRoomState::new(
+                "Joined",
+                RoomState::Left,
+            ))));
+        };
+        let send = room.send(*content).with_transaction_id(request.txn_id.clone());
+        let send = match config {
+            Some(config) => send.with_request_config(config),
+            None => send,
+        };
+        Ok(send.await?.response)
     }
 
     pub(crate) async fn send_to_device(
         &self,
         request: &ToDeviceRequest,
+    ) -> HttpResult<ToDeviceResponse> {
+        self.send_to_device_with(request, None).await
+    }
+
+    /// Changed for Dirac: [`Self::send_to_device`], with a request config.
+    async fn send_to_device_with(
+        &self,
+        request: &ToDeviceRequest,
+        config: Option<RequestConfig>,
     ) -> HttpResult<ToDeviceResponse> {
         let request = RumaToDeviceRequest::new_raw(
             request.event_type.clone(),
@@ -1502,28 +1517,61 @@ impl Client {
             request.messages.clone(),
         );
 
-        self.send(request).await
+        self.send(request).with_request_config(config).await
     }
 
     pub(crate) async fn send_verification_request(
         &self,
         request: OutgoingVerificationRequest,
     ) -> Result<()> {
+        self.send_verification_request_with(request, None).await
+    }
+
+    /// Changed for Dirac: [`Self::send_verification_request`], sent once: a
+    /// failure is the caller's to send it again after.
+    pub(crate) async fn send_verification_request_once(
+        &self,
+        request: OutgoingVerificationRequest,
+    ) -> Result<()> {
+        let config = self.request_config().disable_retry();
+        self.send_verification_request_with(request, Some(config)).await
+    }
+
+    async fn send_verification_request_with(
+        &self,
+        request: OutgoingVerificationRequest,
+        config: Option<RequestConfig>,
+    ) -> Result<()> {
         use matrix_sdk_base::crypto::types::requests::OutgoingVerificationRequest::*;
 
         match request {
             ToDevice(t) => {
-                self.send_to_device(&t).await?;
+                self.send_to_device_with(&t, config).await?;
             }
             InRoom(r) => {
-                self.room_send_helper(&r).await?;
+                self.room_send_helper(&r, config).await?;
             }
         }
 
         Ok(())
     }
 
+    // Changed for Dirac: what goes on with a comparison is sent only until that
+    // is cancelled.
     async fn send_outgoing_request(&self, r: OutgoingRequest) -> Result<()> {
+        let comparison = self
+            .olm_machine()
+            .await
+            .as_ref()
+            .and_then(|machine| machine.comparison_going_on_with(r.request_id()));
+        let sending = self.send_outgoing_request_inner(r);
+        match comparison {
+            Some(comparison) => Client::unless_over(&Of::Sas(&comparison), sending).await.map(drop),
+            None => sending.await,
+        }
+    }
+
+    async fn send_outgoing_request_inner(&self, r: OutgoingRequest) -> Result<()> {
         use matrix_sdk_base::crypto::types::requests::AnyOutgoingRequest;
 
         match r.request() {
@@ -1610,7 +1658,7 @@ impl Client {
                 self.flush_own_signatures().await?;
             }
             AnyOutgoingRequest::RoomMessage(request) => {
-                let response = self.room_send_helper(request).await?;
+                let response = self.room_send_helper(request, None).await?;
                 self.mark_request_as_sent(r.request_id(), &response).await?;
             }
             AnyOutgoingRequest::KeysClaim(request) => {
