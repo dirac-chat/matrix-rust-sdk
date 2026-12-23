@@ -1296,7 +1296,7 @@ mod tests {
         is_gap(&client, start).await;
         let room = client.get_room(room_id!("!r:e.uk")).unwrap();
         let stored = async |user: &str| {
-            let user = ruma::UserId::parse(format!("@{user}:e.uk")).unwrap();
+            let user = UserId::parse(format!("@{user}:e.uk")).unwrap();
             room.get_member(&user).await.unwrap().unwrap().membership().as_str().to_owned()
         };
 
@@ -1597,6 +1597,51 @@ mod tests {
         timeline.extend([member(carol, "join", "$carol"), message("$2")]);
         process(whole(timeline)).await;
         assert!(!client_room.are_members_synced(), "a join came late");
+
+        // A ban before the join that is stored, whatever the count says.
+        for (what, count) in
+            [("fell", Some(uint!(1))), ("is the same", Some(uint!(2))), ("is not given", None)]
+        {
+            let mut room = whole(vec![message("$2")]);
+            room.required_state =
+                vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+            process(room).await;
+            client_room.mark_members_synced();
+            let mut room = whole(vec![
+                member(bob, "ban", "$bobs_ban"),
+                member(bob, "join", "$bob"),
+                message("$2"),
+            ]);
+            room.joined_count = count;
+            process(room).await;
+            assert!(!client_room.are_members_synced(), "a ban came late, and the count {what}");
+        }
+
+        // Known memberships without a count.
+        let mut room = whole(vec![message("$2")]);
+        room.required_state = vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+        process(room).await;
+        client_room.mark_members_synced();
+        let mut timeline = known();
+        timeline.push(message("$2"));
+        let mut room = whole(timeline);
+        process(room.clone()).await;
+        assert!(client_room.are_members_synced(), "nothing of it is new");
+        room.joined_count = None;
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "nothing says how many there are");
+
+        // A departure that is stored is known.
+        let mut room = whole(vec![message("$2")]);
+        room.joined_count = Some(uint!(1));
+        room.required_state = vec![member(alice, "join", "$alice"), member(bob, "ban", "$ban")];
+        process(room).await;
+        client_room.mark_members_synced();
+        let mut room =
+            whole(vec![member(bob, "join", "$bob"), member(bob, "ban", "$ban"), message("$2")]);
+        room.joined_count = Some(uint!(1));
+        process(room).await;
+        assert!(client_room.are_members_synced(), "the ban is stored");
     }
 
     /// Changed for Dirac: the account's own member event that a sync brings

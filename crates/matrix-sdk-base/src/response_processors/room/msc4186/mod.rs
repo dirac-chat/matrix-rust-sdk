@@ -830,16 +830,26 @@ fn leaves_only_in_timeline(
 /// its timeline then has memberships known long ago. They are told by the
 /// store, not by their place before the last event synced: Synapse sorts such a
 /// timeline by the room's history and not by when the events came, so that a
-/// leave that is new here may stand before that event. A user's stored event
-/// has to be the last of theirs in the timeline: what came before it is over.
+/// leave that is new here may stand before that event, and before a join of the
+/// same user that it undoes. So a user's stored event has to be the last of
+/// theirs in the timeline, and every departure in it has to be a stored event.
+/// An answer without the count of the members has less to go by: no membership
+/// counts as told then.
 async fn membership_untold(room: &Room, room_response: &http::response::Room) -> Result<bool> {
     let mut last = BTreeMap::new();
+    let mut departures = Vec::new();
     for told in memberships_only_in_timeline(room_response, 0) {
         let Ok(user) = OwnedUserId::try_from(told.user) else { return Ok(true) };
+        if is_departure(told.membership.as_deref()) {
+            departures.push((user.clone(), told.event_id.clone()));
+        }
         last.insert(user, told.event_id);
     }
     if last.is_empty() {
         return Ok(false);
+    }
+    if room_response.joined_count.is_none() {
+        return Ok(true);
     }
     let stored = room
         .store
@@ -850,11 +860,16 @@ async fn membership_untold(room: &Room, room_response: &http::response::Room) ->
         .await?;
     for member in stored.iter().filter_map(|raw| raw.deserialize().ok()) {
         let known = member.event_id().map(|event_id| event_id.as_str());
-        if known.is_some() && last.get(member.user_id()).map(Option::as_deref) == Some(known) {
-            last.remove(member.user_id());
+        if known.is_some() {
+            if last.get(member.user_id()).map(Option::as_deref) == Some(known) {
+                last.remove(member.user_id());
+            }
+            departures.retain(|(user, event_id)| {
+                user != member.user_id() || event_id.as_deref() != known
+            });
         }
     }
-    Ok(!last.is_empty())
+    Ok(!last.is_empty() || !departures.is_empty())
 }
 
 /// Added for Dirac: a membership event of a timeline.
