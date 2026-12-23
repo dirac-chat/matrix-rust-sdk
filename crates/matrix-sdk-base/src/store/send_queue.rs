@@ -664,9 +664,13 @@ mod tests {
         let legacy = serde_json::json!({ "Event": { "content": content } });
         let kind: QueuedRequestKind = serde_json::from_value(legacy.clone()).unwrap();
         assert_matches!(&kind, QueuedRequestKind::Event { extra_content: None, .. });
-        assert_eq!(serde_json::to_value(&kind).unwrap(), legacy);
+        // Changed for Dirac: what its media went up as is always stored; not
+        // known for one stored before that.
+        let mut stored = legacy;
+        stored["Event"]["local_media"] = "Unknown".into();
+        assert_eq!(serde_json::to_value(&kind).unwrap(), stored);
 
-        let mut with_extra = legacy;
+        let mut with_extra = stored;
         with_extra["Event"]["extra_content"] = extra_content.clone();
         let kind: QueuedRequestKind = serde_json::from_value(with_extra.clone()).unwrap();
         assert_matches!(&kind, QueuedRequestKind::Event { extra_content: Some(_), .. });
