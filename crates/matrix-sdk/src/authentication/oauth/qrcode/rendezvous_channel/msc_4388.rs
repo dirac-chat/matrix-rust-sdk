@@ -712,9 +712,17 @@ mod test {
                 "error": "Rate limit exceeded.",
             }))
         };
-        for verb in ["GET", "PUT", "DELETE"] {
+        // A look is held for two seconds after a refusal that names no time
+        // (`http_client::gate`), longer than a lull may take in tests.
+        let limited_briefly = ResponseTemplate::new(429).set_body_json(json!({
+            "errcode": "M_LIMIT_EXCEEDED",
+            "error": "Rate limit exceeded.",
+            "retry_after_ms": 10,
+        }));
+        for (verb, refusal) in [("GET", limited_briefly), ("PUT", limited()), ("DELETE", limited())]
+        {
             Mock::given(method(verb))
-                .respond_with(limited())
+                .respond_with(refusal)
                 .up_to_n_times(2)
                 .expect(2)
                 .mount(&server)
