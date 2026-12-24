@@ -246,14 +246,14 @@ impl FailedRuns {
     }
 
     /// Whether the position is to be left now.
-    fn must_leave(&mut self, now: Instant) -> bool {
+    fn must_leave(&mut self, went_on: bool, now: Instant) -> bool {
         let Some((answered, _, runs, since)) = self.position else { return false };
         if runs < RUNS_FAILED_BEFORE_NEW_POSITION
             || now.saturating_duration_since(since) < FAILED_BEFORE_NEW_POSITION
         {
             return false;
         }
-        let Some(next) = self.next(answered, now) else { return false };
+        let Some(next) = self.next(answered, went_on, now) else { return false };
         self.leave(now, next);
         true
     }
@@ -264,10 +264,11 @@ impl FailedRuns {
         &mut self,
         restarts: &mut Restarts,
         answered: Option<Instant>,
+        went_on: bool,
         now: Instant,
     ) -> bool {
         // Asked first: `restarts` says so once.
-        let Some(next) = self.next(answered, now) else { return false };
+        let Some(next) = self.next(answered, went_on, now) else { return false };
         if !restarts.must_leave_encryption_position() {
             return false;
         }
@@ -276,9 +277,11 @@ impl FailedRuns {
     }
 
     /// How long no other position is left once this one, last answered then,
-    /// is left now; `None` where it may not be left yet.
-    fn next(&self, answered: Option<Instant>, now: Instant) -> Option<Duration> {
+    /// is left now; `None` where it may not be left yet. One that `went_on`
+    /// before it failed was good: it is the first again.
+    fn next(&self, answered: Option<Instant>, went_on: bool, now: Instant) -> Option<Duration> {
         match self.left {
+            _ if went_on => Some(NEXT_NEW_POSITION),
             Some((at, wait)) if now.saturating_duration_since(at) < wait => None,
             Some((at, wait)) if answered.is_none_or(|answered| answered < at + wait) => {
                 Some((wait * 2).min(NEXT_NEW_POSITION_MAX))
@@ -572,7 +575,7 @@ impl SyncTaskSupervisor {
             let (health, now) = (encryption_sync.health(), Instant::now());
             let mut failed_runs = failed_runs.lock().unwrap();
             failed_runs.note(health.answered, health.server_errors, now);
-            !alone.load(Ordering::SeqCst) && failed_runs.must_leave(now)
+            !alone.load(Ordering::SeqCst) && failed_runs.must_leave(health.went_on, now)
         };
         if leaves {
             warn!("The encryption sync met only server errors at its position; leaving it");
@@ -685,9 +688,14 @@ impl SyncTaskSupervisor {
                 // Both syncs are stopped: the encryption sync can leave its
                 // position.
                 let leaves = !alone.load(Ordering::SeqCst) && {
-                    let answered = encryption_sync.health().answered;
+                    let health = encryption_sync.health();
                     let mut failed_runs = failed_runs.lock().unwrap();
-                    failed_runs.must_leave_in_run(&mut restarts, answered, Instant::now())
+                    failed_runs.must_leave_in_run(
+                        &mut restarts,
+                        health.answered,
+                        health.went_on,
+                        Instant::now(),
+                    )
                 };
                 if leaves {
                     warn!(
@@ -1584,27 +1592,27 @@ mod restarts_tests {
         // One short disturbance, however many errors and runs.
         for errors in 1..=12 {
             failed.note(Some(now), errors, now);
-            assert!(!failed.must_leave(now));
+            assert!(!failed.must_leave(false, now));
         }
         // One long run.
         let mut failed = FailedRuns::default();
         let answered = Some(now);
         failed.note(answered, 5, now);
         failed.note(answered, 5, now + minutes(30));
-        assert!(!failed.must_leave(now + minutes(30)));
+        assert!(!failed.must_leave(false, now + minutes(30)));
         // An answer in between is another position.
         failed.note(Some(now + minutes(31)), 1, now + minutes(32));
-        assert!(!failed.must_leave(now + minutes(32)));
+        assert!(!failed.must_leave(false, now + minutes(32)));
         failed.note(None, 0, now + minutes(33));
-        assert!(!failed.must_leave(now + minutes(60)));
+        assert!(!failed.must_leave(false, now + minutes(60)));
 
         // Failures that lie apart.
         let mut failed = FailedRuns::default();
         failed.note(answered, 1, now);
         failed.note(answered, 2, now + minutes(9));
-        assert!(!failed.must_leave(now + minutes(9)));
-        assert!(failed.must_leave(now + minutes(10)));
-        assert!(!failed.must_leave(now + minutes(10)), "once");
+        assert!(!failed.must_leave(false, now + minutes(9)));
+        assert!(failed.must_leave(false, now + minutes(10)));
+        assert!(!failed.must_leave(false, now + minutes(10)), "once");
 
         // Each new position fails as well: an opening every ten minutes for
         // three days.
@@ -1614,7 +1622,7 @@ mod restarts_tests {
             let at = now + minutes(10 * opening);
             position.1 += 1;
             failed.note(Some(position.0), position.1, at);
-            if failed.must_leave(at) {
+            if failed.must_leave(false, at) {
                 left.push(opening / 6);
                 position = (at, 0);
             }

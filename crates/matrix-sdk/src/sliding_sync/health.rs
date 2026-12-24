@@ -181,6 +181,8 @@ pub struct SyncHealth {
     pub since: Option<Instant>,
     /// When the homeserver last answered a request of it.
     pub answered: Option<Instant>,
+    /// Whether that request had a position: the position before it was good.
+    pub went_on: bool,
     /// When it should be done with its phase at the latest. While the
     /// homeserver does not answer this stays at the time the first answer
     /// was due, however often the request is sent again.
@@ -667,6 +669,7 @@ impl Health {
         self.note_rooms(false);
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
+        let went_on = inner.sent.is_some_and(|sent| !sent.first);
         if let Some(Sent { at, poll, first }) = inner.sent.take() {
             let took = now.saturating_duration_since(at);
             // The slowest of late, forgotten bit by bit.
@@ -690,6 +693,7 @@ impl Health {
             phase: SyncPhase::Handling,
             since: Some(now),
             answered: Some(now),
+            went_on,
             due: Some(now + HANDLING_MARGIN),
             failed: 0,
             server_errors: 0,

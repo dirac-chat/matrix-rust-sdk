@@ -924,6 +924,33 @@ async fn test_sync_service_takes_one_new_position_in_a_long_run() {
     sync_service.stop().await;
 }
 
+// Added for Dirac: a position that was good for a while before the homeserver
+// failed at it is left as the first was, also soon after that one: a homeserver
+// can fail at a position for good and be well otherwise.
+#[async_test]
+async fn test_sync_service_leaves_a_second_position_that_was_good_at_once() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let requests = mock_encryption_sync(&server, |request, before| {
+        let given = before.iter().filter(|r| r.pos.is_none()).count();
+        let asked = before.iter().filter(|r| r.pos == request.pos).count();
+        match &request.pos {
+            None => encryption_response(&format!("p{given}"), "td"),
+            // Each is good for three answers.
+            Some(_) if asked >= 3 => server_error(),
+            Some(pos) => encryption_response(pos, "td"),
+        }
+    })
+    .await;
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+    let began = Instant::now();
+    requests_until(&requests, |requests| requests.iter().any(|r| r.pos.as_deref() == Some("p2")))
+        .await;
+    assert!(began.elapsed() < Duration::from_secs(25), "{:?}", began.elapsed());
+    sync_service.stop().await;
+}
+
 // Added for Dirac: a homeserver that no longer knows a position is asked for a new
 // one at once, also right after one was left for its failures.
 #[async_test]
