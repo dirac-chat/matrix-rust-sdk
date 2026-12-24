@@ -160,7 +160,10 @@ impl Room {
         #[cfg(not(feature = "unstable-msc4426"))]
         let (member_events, mut profiles) = future::try_join(member_events, profiles).await?;
 
-        let display_names = member_events.iter().map(|e| e.display_name()).collect::<Vec<_>>();
+        let display_names = member_events
+            .iter()
+            .map(|event| shown_name(event, profiles.get(event.user_id())))
+            .collect::<Vec<_>>();
         let room_info = self.member_room_info(&display_names).await?;
 
         let mut members = Vec::with_capacity(member_events.len());
@@ -246,7 +249,7 @@ impl Room {
             return Ok(None);
         };
 
-        let display_name = event.display_name();
+        let display_name = shown_name(&event, profile.as_ref());
         let room_info = self.member_room_info(slice::from_ref(&display_name)).await?;
 
         Ok(Some(RoomMember::from_parts(
@@ -295,6 +298,18 @@ impl Room {
     }
 }
 
+/// Added for Dirac: the name a member is compared by with others. That of one
+/// who joined is the one they are shown with: their profile can be newer than
+/// their member event.
+fn shown_name(event: &MemberEvent, profile: Option<&MinimalRoomMemberEvent>) -> DisplayName {
+    match profile {
+        Some(profile) if *event.membership() == MembershipState::Join => DisplayName::new(
+            profile.content.displayname.as_deref().unwrap_or_else(|| event.user_id().localpart()),
+        ),
+        _ => event.display_name(),
+    }
+}
+
 /// A member of a room.
 #[derive(Clone, Debug)]
 pub struct RoomMember {
@@ -319,8 +334,9 @@ pub struct RoomMember {
 impl RoomMember {
     /// Build a member from its parts.
     ///
-    /// `display_name` must be the value returned by
-    /// [`MemberEvent::display_name`] for this `event`.
+    /// `display_name` must be the name the member is compared by: the value
+    /// returned by [`MemberEvent::display_name`] for this `event`, or that of
+    /// a newer `profile`.
     pub(crate) fn from_parts(
         event: MemberEvent,
         profile: Option<MinimalRoomMemberEvent>,

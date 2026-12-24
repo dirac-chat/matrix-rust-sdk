@@ -901,6 +901,10 @@ impl_state_store!({
             ]);
         }
 
+        if !changes.profiles_told.is_empty() {
+            stores.insert(keys::PROFILES);
+        }
+
         if !changes.redactions.is_empty() {
             stores.extend([keys::ROOM_STATE, keys::ROOM_INFOS]);
         }
@@ -1079,6 +1083,18 @@ impl_state_store!({
                         }
                     }
                 }
+            }
+        }
+
+        // Added for Dirac: the profiles whose member event stays as it is
+        // stored.
+        for (room, told) in &changes.profiles_told {
+            let Some(profiles) = changes.profiles.get(room) else { continue };
+            for (user_id, profile) in profiles.iter().filter(|(user, _)| told.contains_key(*user)) {
+                tx.object_store(keys::PROFILES)?
+                    .put(&self.serialize_value(profile)?)
+                    .with_key(self.encode_key(keys::PROFILES, (room, user_id)))
+                    .build()?;
             }
         }
 

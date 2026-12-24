@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use as_variant::as_variant;
 use matrix_sdk_common::timer;
 use ruma::{
-    JsOption, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
+    EventId, JsOption, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UserId,
     api::client::sync::sync_events::{
         msc4186 as http,
         v3::{InviteState, InvitedRoom, KnockState, KnockedRoom},
@@ -28,7 +28,7 @@ use ruma::{
     assign,
     events::{
         AnyRoomAccountDataEvent, AnyStrippedStateEvent, AnySyncStateEvent, StateEventType,
-        room::member::{MembershipState, RoomMemberEventContent},
+        room::member::{MembershipState, RoomMemberEventContent, SyncRoomMemberEvent},
     },
     serde::Raw,
 };
@@ -80,8 +80,8 @@ pub async fn update_any_room(
     //
     // Don't read state events from the `timeline` field, because they might be
     // incomplete or staled already. We must only read state events from
-    // `required_state`. Changed for Dirac: but for leaves, see
-    // `leaves_only_in_timeline`.
+    // `required_state`. Changed for Dirac: but for leaves and names, see
+    // `leaves_only_in_timeline` and `names_only_in_timeline`.
     let mut state = State::from_msc4186(room_response.required_state.clone());
     let mut raw_state_events = state.collect(&[]);
 
@@ -289,6 +289,18 @@ pub async fn update_any_room(
         raw_state_events.extend(leaves);
     } else {
         leave_not_taken |= !leaves.is_empty();
+    }
+
+    // Added for Dirac: a new name or picture that came by the timeline alone
+    // is stored beside the member event, which stays. Before the leaves are,
+    // which end it.
+    for event in names_only_in_timeline(&room, room_response, new_from).await? {
+        ambiguity_cache.handle_event(&context.state_changes, room_id, &event).await?;
+        avatar_cache.handle_event(&context.state_changes, room_id, &event).await?;
+        let (user, sent) = (event.state_key().clone(), event.origin_server_ts());
+        let changes = &mut context.state_changes;
+        changes.profiles_told.entry(room_id.to_owned()).or_default().insert(user.clone(), sent);
+        changes.profiles.entry(room_id.to_owned()).or_default().insert(user, event.into());
     }
 
     // A sync already in flight when /members, or one member's event, landed
@@ -897,6 +909,93 @@ struct ToldMembership {
     user: String,
     event_id: Option<String>,
     membership: Option<String>,
+}
+
+/// Added for Dirac: the last member event the response's timeline has, from its
+/// event `from` on, in which each user gave themself a name and a picture,
+/// where its required state says nothing of them, and who is stored as joined
+/// or not at all, as where a homeserver sends no state for them. Only one that
+/// is no older than what is stored: all are the user's own, by the clock
+/// of their homeserver, so this also holds where events were skipped or
+/// nothing tells the new events from old ones. When a name was sent that was
+/// stored before this start is not known: then an event that replaced the
+/// stored member event, as that name did, is an old one that comes late.
+async fn names_only_in_timeline(
+    room: &Room,
+    room_response: &http::response::Room,
+    from: usize,
+) -> Result<Vec<SyncRoomMemberEvent>> {
+    #[derive(serde::Deserialize)]
+    struct Replacing {
+        unsigned: Option<Replaced>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Replaced {
+        replaces_state: Option<OwnedEventId>,
+    }
+    let replaced =
+        |raw: &Raw<_>| raw.deserialize_as_unchecked::<Replacing>().ok()?.unsigned?.replaces_state;
+
+    let member = StateEventType::RoomMember;
+    let mut last = BTreeMap::new();
+    for raw in room_response.timeline.iter().skip(from) {
+        let Some(event) = RawStateEventWithKeys::try_from_raw_timeline_event(raw)
+            .filter(|event| event.event_type == member)
+            .and_then(|mut event| {
+                event.deserialize_as(|e| as_variant!(e, AnySyncStateEvent::RoomMember)).cloned()
+            })
+        else {
+            continue;
+        };
+        match event.membership() {
+            MembershipState::Join if event.sender() == event.state_key() => {
+                last.insert(event.state_key().clone(), (event, replaced(raw)));
+            }
+            // Who left keeps the name they had.
+            MembershipState::Leave => {}
+            _ => {
+                last.remove(event.state_key());
+            }
+        }
+    }
+    for raw in &room_response.required_state {
+        if let Some(event) = RawStateEventWithKeys::try_from_raw_state_event(raw.clone())
+            && event.event_type == member
+        {
+            last.retain(|user, _| user.as_str() != event.state_key);
+        }
+    }
+    if last.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let users: Vec<_> = last.keys().cloned().collect();
+    let stored = room
+        .store
+        .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(room.room_id(), &users)
+        .await?;
+    let profiles = room.store.get_profiles(room.room_id(), &users).await?;
+    let mut members = BTreeMap::new();
+    for raw in stored {
+        let member = raw.deserialize()?;
+        members.insert(member.user_id().to_owned(), member);
+    }
+    let is_news = |user: &UserId, event: &SyncRoomMemberEvent, replaced: Option<&EventId>| {
+        let named_by = profiles.get(user).and_then(|profile| profile.event_id.as_deref());
+        if named_by == Some(event.event_id()) {
+            return false;
+        }
+        let told = room.store.profile_told(room.room_id(), user);
+        if told.is_some_and(|(_, sent)| sent > event.origin_server_ts()) {
+            return false;
+        }
+        let Some(stored) = members.get(user) else { return true };
+        *stored.membership() == MembershipState::Join
+            && stored.origin_server_ts().is_some_and(|sent| sent <= event.origin_server_ts())
+            && (told.is_some() || named_by == stored.event_id() || replaced != stored.event_id())
+    };
+    last.retain(|user, (event, replaced)| is_news(user, event, replaced.as_deref()));
+    Ok(last.into_values().map(|(event, _)| event).collect())
 }
 
 /// Changed for Dirac: the membership events the response's timeline has, from

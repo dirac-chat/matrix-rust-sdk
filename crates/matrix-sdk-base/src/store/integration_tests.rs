@@ -117,6 +117,8 @@ pub trait StateStoreIntegrationTests {
     async fn test_rooms_removal(&self) -> TestResult;
     /// Test profile removal.
     async fn test_profile_removal(&self) -> TestResult;
+    /// Test saving a profile without the member event.
+    async fn test_profile_saved_alone(&self) -> TestResult;
     /// Test presence saving.
     async fn test_presence_saving(&self) -> TestResult;
     /// Test display names saving.
@@ -1589,6 +1591,48 @@ impl StateStoreIntegrationTests for DynStateStore {
         assert!(self.get_profile(room_id, user_id).await?.is_none());
         // What isn't a room's is kept.
         assert_eq!(self.get_custom_value(b"kept").await?, Some(b"value".to_vec()));
+        Ok(())
+    }
+
+    async fn test_profile_saved_alone(&self) -> TestResult {
+        let room_id = room_id();
+        self.populate().await?;
+        let unknown = user_id!("@unknown:localhost");
+        let sent = MilliSecondsSinceUnixEpoch(uint!(1432735824));
+        for user_id in [user_id(), unknown] {
+            let before = self.get_member_event(room_id, user_id).await?;
+            let event = |name: Option<&str>| {
+                serde_json::from_value::<SyncRoomMemberEvent>(json!({
+                    "content": { "displayname": name, "membership": "join" },
+                    "event_id": "$told:localhost",
+                    "origin_server_ts": sent,
+                    "sender": user_id,
+                    "state_key": user_id,
+                    "type": "m.room.member",
+                }))
+            };
+            for name in [Some("Told"), None] {
+                let mut changes = StateChanges::default();
+                let profiles = [(user_id.to_owned(), event(name)?.into())].into();
+                changes.profiles.insert(room_id.to_owned(), profiles);
+                let told = [(user_id.to_owned(), sent)].into();
+                changes.profiles_told.insert(room_id.to_owned(), told);
+                self.save_changes(&changes).await?;
+
+                let profile = self.get_profile(room_id, user_id).await?.expect("the profile");
+                assert_eq!(profile.content.displayname.as_deref(), name);
+                assert_eq!(profile.event_id.as_deref(), Some(event_id!("$told:localhost")));
+            }
+            use crate::deserialized_responses::RawMemberEvent;
+            let raw = |event: Option<RawMemberEvent>| {
+                event.map(|event| match event {
+                    RawMemberEvent::Sync(raw) => raw.json().get().to_owned(),
+                    RawMemberEvent::Stripped(raw) => raw.json().get().to_owned(),
+                })
+            };
+            let after = self.get_member_event(room_id, user_id).await?;
+            assert_eq!(raw(after), raw(before), "the member event stays");
+        }
         Ok(())
     }
 
@@ -3293,6 +3337,12 @@ macro_rules! statestore_integration_tests {
             async fn test_rooms_removal() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_rooms_removal().await
+            }
+
+            #[async_test]
+            async fn test_profile_saved_alone() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_profile_saved_alone().await
             }
 
             #[async_test]

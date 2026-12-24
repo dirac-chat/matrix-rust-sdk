@@ -1433,6 +1433,7 @@ impl StateStore for SqliteStateStore {
                     presence,
                     profiles,
                     profiles_to_delete,
+                    profiles_told,
                     members_to_remove,
                     stripped_state_to_remove,
                     state,
@@ -1539,6 +1540,19 @@ impl StateStore for SqliteStateStore {
                     for user_id in user_ids {
                         let user_id = this.encode_key(keys::PROFILE, user_id);
                         txn.remove_room_profile(&room_id, &user_id)?;
+                    }
+                }
+
+                // Added for Dirac: the profiles whose member event stays as it
+                // is stored.
+                for (room_id, told) in &profiles_told {
+                    let Some(profiles) = profiles.get(room_id) else { continue };
+                    let room_id = this.encode_key(keys::PROFILE, room_id);
+                    for user_id in told.keys() {
+                        if let Some(profile) = profiles.get(user_id) {
+                            let user_id = this.encode_key(keys::PROFILE, user_id);
+                            txn.set_profile(&room_id, &user_id, &this.serialize_json(profile)?)?;
+                        }
                     }
                 }
 

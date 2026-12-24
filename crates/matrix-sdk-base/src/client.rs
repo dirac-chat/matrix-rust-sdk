@@ -1193,10 +1193,15 @@ impl BaseClient {
             }
             let event_type = member.event_type();
             let member: SyncRoomMemberEvent = member.into();
-            let mut ambiguity_cache = AmbiguityCache::new(self.state_store.inner.clone());
-            ambiguity_cache.handle_event(&context.state_changes, room_id, &member).await?;
-            context.state_changes.ambiguity_maps = ambiguity_cache.cache;
-            processors::profiles::upsert_or_delete(&mut context, room_id, &member);
+            // Changed for Dirac: a newer name a sync told since stays.
+            let sent = member.origin_server_ts();
+            let joined = *member.membership() == ruma::events::room::member::MembershipState::Join;
+            if !(joined && self.state_store.keeps_profile(room_id, user_id, asked_at, sent)) {
+                let mut ambiguity_cache = AmbiguityCache::new(self.state_store.inner.clone());
+                ambiguity_cache.handle_event(&context.state_changes, room_id, &member).await?;
+                context.state_changes.ambiguity_maps = ambiguity_cache.cache;
+                processors::profiles::upsert_or_delete(&mut context, room_id, &member);
+            }
             context
                 .state_changes
                 .state
@@ -1261,6 +1266,7 @@ impl BaseClient {
         // membership, see below.
         let mut named: BTreeSet<OwnedUserId> = BTreeSet::new();
         let mut listed_memberships: BTreeMap<String, Membership> = BTreeMap::new();
+        let mut joined_at = BTreeMap::new();
 
         for raw_event in &response.chunk {
             let member = match raw_event.deserialize() {
@@ -1279,6 +1285,9 @@ impl BaseClient {
             };
             named.insert(member.state_key().to_owned());
             listed_memberships.insert(member.state_key().to_string(), member.membership().clone());
+            if *member.membership() == Membership::Join {
+                joined_at.insert(member.state_key().to_owned(), member.origin_server_ts());
+            }
 
             // TODO: All the actions in this loop used to be done only when the
             // membership event was not in the store before. This was changed
@@ -1418,6 +1427,39 @@ impl BaseClient {
                         context.state_changes.profiles_to_delete.get_mut(room_id)
                     {
                         profiles.retain(|user| !newer.contains(&user.to_string()));
+                    }
+                }
+
+                // Added for Dirac: so does a newer name or picture a timeline
+                // alone told since. Whose profile stays is compared with the
+                // others by the name in it, not by the one in the list.
+                joined_at.retain(|user, sent| {
+                    newer.contains(&user.to_string())
+                        || self.state_store.keeps_profile(room_id, user, asked_at, *sent)
+                });
+                if !joined_at.is_empty() {
+                    if let Some(profiles) = context.state_changes.profiles.get_mut(room_id) {
+                        profiles.retain(|user, _| !joined_at.contains_key(user));
+                    }
+                    let kept: Vec<OwnedUserId> = joined_at.into_keys().collect();
+                    let kept = self.state_store.get_profiles(room_id, &kept).await?;
+                    let names =
+                        context.state_changes.ambiguity_maps.entry(room_id.to_owned()).or_default();
+                    names.retain(|_, users| {
+                        users.retain(|user| !kept.contains_key(&**user));
+                        !users.is_empty()
+                    });
+                    for (user, profile) in kept {
+                        let name = profile.content.displayname;
+                        let name = DisplayName::new(name.as_deref().unwrap_or(user.localpart()));
+                        if !names.contains_key(&name) {
+                            let stored = self
+                                .state_store
+                                .get_users_with_display_name(room_id, &name)
+                                .await?;
+                            names.insert(name.clone(), stored);
+                        }
+                        names.entry(name).or_default().insert(user.to_owned());
                     }
                 }
 

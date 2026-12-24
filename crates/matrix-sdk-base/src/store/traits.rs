@@ -1753,6 +1753,9 @@ pub struct SaveLockedStateStore<T = Arc<DynStateStore>> {
 struct MemberSaves {
     counter: u64,
     rooms: HashMap<OwnedRoomId, HashMap<String, u64>>,
+    /// The profiles a timeline alone told, newer than the member event stored
+    /// with them: the save at which each was written, and when it was sent.
+    profiles_told: HashMap<OwnedRoomId, HashMap<OwnedUserId, (u64, MilliSecondsSinceUnixEpoch)>>,
 }
 
 /// An error type that represents a scenario where a [`MutexGuard`] provided to
@@ -1844,6 +1847,50 @@ impl<T> SaveLockedStateStore<T> {
                 room.insert(key, counter);
             }
         }
+
+        let replaced = changes
+            .profiles
+            .iter()
+            .flat_map(|(room_id, profiles)| profiles.keys().map(move |user| (room_id, user)));
+        let removed = [&changes.profiles_to_delete, &changes.members_to_remove]
+            .into_iter()
+            .flatten()
+            .flat_map(|(room_id, users)| users.iter().map(move |user| (room_id, user)));
+        for (room_id, user) in replaced.chain(removed) {
+            if let Some(told) = saves.profiles_told.get_mut(room_id) {
+                told.remove(user);
+            }
+        }
+        for (room_id, profiles) in &changes.profiles_told {
+            let told = saves.profiles_told.entry(room_id.clone()).or_default();
+            told.extend(profiles.iter().map(|(user, sent)| (user.clone(), (counter, *sent))));
+        }
+    }
+
+    /// Added for Dirac: when the profile was sent that is stored of the user
+    /// in the room, if a timeline alone told it and no member event was stored
+    /// with it, and the save that wrote it (see
+    /// [`SaveLockedStateStore::save_counter`]).
+    pub(crate) fn profile_told(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+    ) -> Option<(u64, MilliSecondsSinceUnixEpoch)> {
+        self.member_saves.lock().unwrap().profiles_told.get(room_id)?.get(user_id).copied()
+    }
+
+    /// Added for Dirac: whether the profile stored of the user stays where a
+    /// member event is taken in that was sent at `sent` and asked for at
+    /// `asked_at`: a sync told a newer one since.
+    pub(crate) fn keeps_profile(
+        &self,
+        room_id: &RoomId,
+        user_id: &UserId,
+        asked_at: u64,
+        sent: MilliSecondsSinceUnixEpoch,
+    ) -> bool {
+        self.profile_told(room_id, user_id)
+            .is_some_and(|(saved, told)| saved > asked_at && told > sent)
     }
 
     /// Changed for Dirac: the number of saves of state so far. A member list

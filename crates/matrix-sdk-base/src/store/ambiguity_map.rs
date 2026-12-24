@@ -205,23 +205,28 @@ impl AmbiguityCache {
             self.store.get_member_event(room_id, user_id).await?.and_then(|r| r.deserialize().ok())
         };
 
-        let Some(old_event) = old_event else { return Ok(None) };
+        let Some(old_event) = old_event else {
+            // Changed for Dirac: a timeline alone may have told their name.
+            let profile = match new_to_store {
+                true => None,
+                false => self.store.get_profile(room_id, user_id).await?,
+            };
+            return Ok(profile.map(|profile| {
+                profile.content.displayname.unwrap_or_else(|| user_id.localpart().to_owned())
+            }));
+        };
 
         if is_member_active(old_event.membership()) {
-            let display_name = if let Some(d) = changes
-                .profiles
-                .get(room_id)
-                .and_then(|p| p.get(user_id)?.content.displayname.as_deref())
+            // Changed for Dirac: a profile without a name counts too: the
+            // member event stored with it may be older, and have one.
+            let display_name = if let Some(profile) =
+                changes.profiles.get(room_id).and_then(|profiles| profiles.get(user_id))
             {
-                Some(d.to_owned())
+                profile.content.displayname.clone()
             } else if !new_to_store
-                && let Some(d) = self
-                    .store
-                    .get_profile(room_id, user_id)
-                    .await?
-                    .and_then(|p| p.content.displayname)
+                && let Some(profile) = self.store.get_profile(room_id, user_id).await?
             {
-                Some(d)
+                profile.content.displayname
             } else {
                 old_event.displayname_value().map(ToOwned::to_owned)
             };

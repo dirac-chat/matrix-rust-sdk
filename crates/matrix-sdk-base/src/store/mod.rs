@@ -694,6 +694,11 @@ pub struct StateChanges {
     /// These are deleted *before* other room profiles are inserted.
     pub profiles_to_delete: BTreeMap<OwnedRoomId, Vec<OwnedUserId>>,
 
+    /// Added for Dirac: which of [`Self::profiles`] a timeline alone told, so
+    /// that the member event stays as it is stored, and when they were sent.
+    /// Not stored itself.
+    pub profiles_told: BTreeMap<OwnedRoomId, BTreeMap<OwnedUserId, MilliSecondsSinceUnixEpoch>>,
+
     /// Changed for Dirac: member events to remove, stripped or not, with
     /// their entries in the member lists and their profiles: an answer of the
     /// homeserver's about the account's own membership contradicts them and
