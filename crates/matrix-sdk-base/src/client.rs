@@ -1267,6 +1267,8 @@ impl BaseClient {
         let mut named: BTreeSet<OwnedUserId> = BTreeSet::new();
         let mut listed_memberships: BTreeMap<String, Membership> = BTreeMap::new();
         let mut joined_at = BTreeMap::new();
+        // Who goes by the first part of their ID.
+        let mut nameless: BTreeSet<OwnedUserId> = BTreeSet::new();
 
         for raw_event in &response.chunk {
             let member = match raw_event.deserialize() {
@@ -1313,6 +1315,12 @@ impl BaseClient {
             {
                 let display_name = DisplayName::new(d);
                 ambiguity_map.entry(display_name).or_default().insert(member.state_key().clone());
+            }
+
+            if is_member_active(member.membership())
+                && !matches!(&member, StateEvent::Original(e) if e.content.displayname.is_some())
+            {
+                nameless.insert(member.state_key().clone());
             }
 
             let event_type = member.event_type();
@@ -1449,17 +1457,19 @@ impl BaseClient {
                         users.retain(|user| !kept.contains_key(&**user));
                         !users.is_empty()
                     });
+                    nameless.retain(|user| !kept.contains_key(&**user));
                     for (user, profile) in kept {
                         let name = profile.content.displayname;
                         let name = DisplayName::new(name.as_deref().unwrap_or(user.localpart()));
-                        if !names.contains_key(&name) {
-                            let stored = self
-                                .state_store
-                                .get_users_with_display_name(room_id, &name)
-                                .await?;
-                            names.insert(name.clone(), stored);
-                        }
-                        names.entry(name).or_default().insert(user.to_owned());
+                        // The set replaces the stored one: it has everyone.
+                        let same = nameless
+                            .iter()
+                            .filter(|user| DisplayName::new(user.localpart()) == name)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let users = names.entry(name).or_default();
+                        users.insert(user.to_owned());
+                        users.extend(same);
                     }
                 }
 

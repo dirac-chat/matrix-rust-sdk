@@ -207,9 +207,11 @@ impl AmbiguityCache {
 
         let Some(old_event) = old_event else {
             // Changed for Dirac: a timeline alone may have told their name.
-            let profile = match new_to_store {
-                true => None,
-                false => self.store.get_profile(room_id, user_id).await?,
+            let told = changes.profiles.get(room_id).and_then(|profiles| profiles.get(user_id));
+            let profile = match told {
+                Some(profile) => Some(profile.clone()),
+                None if new_to_store => None,
+                None => self.store.get_profile(room_id, user_id).await?,
             };
             return Ok(profile.map(|profile| {
                 profile.content.displayname.unwrap_or_else(|| user_id.localpart().to_owned())

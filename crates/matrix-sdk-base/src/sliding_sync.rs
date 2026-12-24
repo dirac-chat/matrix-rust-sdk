@@ -1468,6 +1468,95 @@ mod tests {
         assert_eq!((now.0.as_str(), now.2.as_deref()), ("leave", Some("Rob")));
     }
 
+    /// Added for Dirac: a new name comes in beside a stored member event that
+    /// cannot be read, and who took a name and left in one answer does not
+    /// share it with the next to take it: whether the room is new, nothing tells
+    /// that the leave is, or it is taken in.
+    #[async_test]
+    async fn test_a_new_name_of_someone_not_stored() {
+        let (bob, frank, gail) = ("@bob:e.uk", "@frank:e.uk", "@gail:e.uk");
+        for (new_room, sure) in [(true, false), (false, false), (false, true)] {
+            let what = format!("new room {new_room}, sure {sure}");
+            let client = logged_in_base_client(None).await;
+            let mut start = counted(3, &[]);
+            start.required_state.push(named("$b", bob, "join", Some("Bob"), 10));
+            let mut unreadable = named::<serde_json::Value>("$f", frank, "join", None, 10)
+                .deserialize_as_unchecked::<serde_json::Value>()
+                .unwrap();
+            unreadable["content"] = json!({ "membership": 5 });
+            start.required_state.push(Raw::new(&unreadable).unwrap().cast_unchecked());
+            let left = vec![
+                named("$1", gail, "join", Some("Same"), 20),
+                named("$2", gail, "leave", None, 21),
+            ];
+            if sure {
+                start.timeline = vec![named("$b", bob, "join", Some("Bob"), 10)];
+            }
+            if new_room {
+                start.timeline = left;
+                is_gap(&client, start).await;
+            } else {
+                is_gap(&client, start).await;
+                let mut news = counted(2, &[]);
+                news.timeline = left;
+                is_gap(&client, news).await;
+            }
+            let mut news = counted(2, &[]);
+            news.timeline = vec![
+                named("$3", frank, "join", Some("Frank"), 30),
+                named("$4", bob, "join", Some("Same"), 30),
+            ];
+            is_gap(&client, news).await;
+
+            let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+            let user = UserId::parse(frank).unwrap();
+            let profile = client.state_store().get_profile(room.room_id(), &user).await.unwrap();
+            assert_eq!(profile.unwrap().content.displayname.as_deref(), Some("Frank"));
+            let now = stored(&room, bob).await;
+            assert_eq!((now.2.as_deref(), now.3), (Some("Same"), false), "{what}");
+            let gail = UserId::parse(gail).unwrap();
+            assert_eq!(room.get_member(&gail).await.unwrap().is_some(), sure, "{what}");
+        }
+    }
+
+    /// Added for Dirac: a name that is kept beside a member list is compared
+    /// with the names in that list, not with those it replaces, and with the
+    /// first part of the ID of who has none.
+    #[async_test]
+    async fn test_a_kept_name_is_compared_with_the_names_of_the_list() {
+        use ruma::api::client::membership::get_member_events::v3 as members;
+
+        let (alice, bob) = ("@alice:e.uk", "@bob:e.uk");
+        for (listed, shared) in [(Some("Robert"), false), (Some("bob"), true), (None, true)] {
+            let client = logged_in_base_client(None).await;
+            let mut start = counted(2, &[]);
+            start.required_state.push(named("$a", alice, "join", Some("Al"), 5));
+            start.required_state.push(named("$b", bob, "join", Some("bob"), 5));
+            is_gap(&client, start).await;
+            let room = client.get_room(room_id!("!r:e.uk")).unwrap();
+            let (ticket, saves, moment) =
+                (client.own_membership_ticket(), room.state_save_counter(), room.members_moment());
+            let mut news = counted(2, &[]);
+            news.timeline = vec![named("$1", alice, "join", Some("bob"), 20)];
+            is_gap(&client, news).await;
+            assert!(stored(&room, alice).await.3);
+
+            let list = vec![
+                named("$a", alice, "join", Some("Al"), 5),
+                named("$c", bob, "join", listed, 15),
+            ];
+            let request = members::Request::new(room.room_id().to_owned());
+            let list = members::Response::new(list);
+            client
+                .receive_all_members_since(&room, ticket, saves, moment, &request, &list)
+                .await
+                .unwrap();
+            let now = stored(&room, alice).await;
+            assert_eq!((now.2.as_deref(), now.3), (Some("bob"), shared), "{listed:?}");
+            assert_eq!(stored(&room, bob).await.3, shared, "{listed:?}");
+        }
+    }
+
     /// Added for Dirac: a new name is there after a restart or a new sign-in on
     /// the same store, and an old one that comes late does not win over it.
     #[async_test]

@@ -294,13 +294,17 @@ pub async fn update_any_room(
     // Added for Dirac: a new name or picture that came by the timeline alone
     // is stored beside the member event, which stays. Before the leaves are,
     // which end it.
-    for event in names_only_in_timeline(&room, room_response, new_from).await? {
+    for (event, left) in names_only_in_timeline(&room, room_response, new_from).await? {
         ambiguity_cache.handle_event(&context.state_changes, room_id, &event).await?;
         avatar_cache.handle_event(&context.state_changes, room_id, &event).await?;
         let (user, sent) = (event.state_key().clone(), event.origin_server_ts());
         let changes = &mut context.state_changes;
         changes.profiles_told.entry(room_id.to_owned()).or_default().insert(user.clone(), sent);
         changes.profiles.entry(room_id.to_owned()).or_default().insert(user, event.into());
+        // Nobody shares the name with who has left, stored as gone or not.
+        if let Some(left) = left {
+            ambiguity_cache.handle_event(&context.state_changes, room_id, &left).await?;
+        }
     }
 
     // A sync already in flight when /members, or one member's event, landed
@@ -920,11 +924,13 @@ struct ToldMembership {
 /// nothing tells the new events from old ones. When a name was sent that was
 /// stored before this start is not known: then an event that replaced the
 /// stored member event, as that name did, is an old one that comes late.
+///
+/// With it comes the leave that follows it there, of a user who is not stored.
 async fn names_only_in_timeline(
     room: &Room,
     room_response: &http::response::Room,
     from: usize,
-) -> Result<Vec<SyncRoomMemberEvent>> {
+) -> Result<Vec<(SyncRoomMemberEvent, Option<SyncRoomMemberEvent>)>> {
     #[derive(serde::Deserialize)]
     struct Replacing {
         unsigned: Option<Replaced>,
@@ -949,10 +955,14 @@ async fn names_only_in_timeline(
         };
         match event.membership() {
             MembershipState::Join if event.sender() == event.state_key() => {
-                last.insert(event.state_key().clone(), (event, replaced(raw)));
+                last.insert(event.state_key().clone(), (event, replaced(raw), None));
             }
             // Who left keeps the name they had.
-            MembershipState::Leave => {}
+            MembershipState::Leave => {
+                if let Some((_, _, left)) = last.get_mut(event.state_key()) {
+                    *left = Some(event);
+                }
+            }
             _ => {
                 last.remove(event.state_key());
             }
@@ -977,7 +987,8 @@ async fn names_only_in_timeline(
     let profiles = room.store.get_profiles(room.room_id(), &users).await?;
     let mut members = BTreeMap::new();
     for raw in stored {
-        let member = raw.deserialize()?;
+        // One that cannot be read counts as none, as where names are compared.
+        let Ok(member) = raw.deserialize() else { continue };
         members.insert(member.user_id().to_owned(), member);
     }
     let is_news = |user: &UserId, event: &SyncRoomMemberEvent, replaced: Option<&EventId>| {
@@ -994,8 +1005,12 @@ async fn names_only_in_timeline(
             && stored.origin_server_ts().is_some_and(|sent| sent <= event.origin_server_ts())
             && (told.is_some() || named_by == stored.event_id() || replaced != stored.event_id())
     };
-    last.retain(|user, (event, replaced)| is_news(user, event, replaced.as_deref()));
-    Ok(last.into_values().map(|(event, _)| event).collect())
+    last.retain(|user, (event, replaced, _)| is_news(user, event, replaced.as_deref()));
+    let names = last.into_iter().map(|(user, (event, _, left))| {
+        let stored = members.contains_key(&user);
+        (event, left.filter(|_| !stored))
+    });
+    Ok(names.collect())
 }
 
 /// Changed for Dirac: the membership events the response's timeline has, from
