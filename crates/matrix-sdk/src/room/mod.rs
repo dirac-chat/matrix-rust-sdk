@@ -4161,6 +4161,25 @@ impl Room {
         Ok(())
     }
 
+    /// Changed for Dirac: the users a message to this room goes to whose
+    /// identity was verified and has been replaced since, as far as is known
+    /// here. While there are any, [`Self::send()`] and the send queue refuse
+    /// what would be encrypted, with
+    /// [`SessionRecipientCollectionError::VerifiedUserChangedIdentity`]: until
+    /// each is verified again, or their verification is given up
+    /// ([`UserIdentity::withdraw_verification()`]).
+    ///
+    /// [`SessionRecipientCollectionError::VerifiedUserChangedIdentity`]: matrix_sdk_base::crypto::SessionRecipientCollectionError::VerifiedUserChangedIdentity
+    /// [`UserIdentity::withdraw_verification()`]: crate::encryption::identities::UserIdentity::withdraw_verification
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn recipients_replaced_after_verification(&self) -> Result<Vec<OwnedUserId>> {
+        let olm = self.client.olm_machine().await.clone();
+        let Some(olm) = olm.as_ref() else { return Ok(Vec::new()) };
+        let recipients = self.client.base_client().room_key_recipients(&self.inner).await?;
+        let recipients: Vec<&UserId> = recipients.iter().map(Deref::deref).collect();
+        Ok(olm.users_replaced_after_verification(&recipients).await?)
+    }
+
     /// Changed for Dirac: the users the room key goes to whose devices are
     /// not known or are out of date now, see
     /// `BaseClient::room_key_recipients()`.

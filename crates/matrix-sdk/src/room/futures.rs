@@ -51,6 +51,8 @@ use ruma::{
     serde::Raw,
     time::Instant,
 };
+#[cfg(feature = "e2e-encryption")]
+use tracing::warn;
 use tracing::{Instrument, Span, info, trace};
 
 use super::Room;
@@ -691,6 +693,9 @@ async fn prepare_message_like_event<'a>(
             // runs again. A key changed or invalidated meanwhile, or a member,
             // device or setting that changed, is never encrypted for.
             let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+            // What a verification goes by reaches also someone whose identity
+            // was replaced: it is the way to verify the new one.
+            let verifies = continues_verification(event_type, &content);
             // The crypto store's lease, checked against the store's
             // generation, is held from the check through the encryption: no
             // other owner of the store changes the key or the devices in
@@ -706,7 +711,7 @@ async fn prepare_message_like_event<'a>(
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
-                let readiness = match ensure_ready_locked(room, &budget).await {
+                let readiness = match ensure_ready_locked(room, &budget, verifies).await {
                     Ok(Some(readiness)) => readiness,
                     Ok(None) | Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => {
                         continue;
@@ -1201,7 +1206,8 @@ async fn check_room_encryption_ready(
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
     let budget = CheckBudget::new(room, waits_until);
     for _ in 0..3 {
-        if ensure_ready_locked(room, &budget).await?.is_some() {
+        // Only what continues a verification comes here as a `message`.
+        if ensure_ready_locked(room, &budget, message).await?.is_some() {
             return Ok(());
         }
         // A newer room or device state superseded the share. Collect the
@@ -1233,10 +1239,15 @@ async fn check_room_encryption_ready(
 /// (see `Room::sync_members()`). A kept result went by a list asked for
 /// before the next check began: it is kept only if that list was complete,
 /// and holds only while it still is.
+///
+/// Nothing is shared, and nothing kept is used, while the key would go to
+/// someone whose identity was verified and has been replaced since
+/// (`refuse_replaced()`), except for what verifies them (`verifies`).
 #[cfg(feature = "e2e-encryption")]
 pub(crate) async fn ensure_ready_locked(
     room: &Room,
     budget: &CheckBudget,
+    verifies: bool,
 ) -> Result<Option<Readiness>> {
     // Another process may have changed the crypto store: taking its lock
     // builds the Olm machine again then, which no kept result was made with.
@@ -1248,6 +1259,10 @@ pub(crate) async fn ensure_ready_locked(
     if let Some(kept) = kept {
         // Not one that went by a list from before an absence.
         if kept.holds(room, olm).await && room.members_known_since(kept.since) {
+            // One that was made for a verification asked nobody.
+            if !verifies && kept.verifies {
+                refuse_replaced(room).await?;
+            }
             return Ok(Some(kept));
         }
         room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
@@ -1280,6 +1295,10 @@ pub(crate) async fn ensure_ready_locked(
         }
     }
 
+    if !verifies {
+        refuse_replaced(room).await?;
+    }
+
     // What the recipients are collected from, as it is before they are: a
     // change while they are (a sync, a key query) leaves no result to keep.
     // One during the query above leaves its user out of date, checked again
@@ -1309,7 +1328,7 @@ pub(crate) async fn ensure_ready_locked(
     // shared: a change during the share, or while the room is read again
     // after it, makes the room differ from it, and the send checks again.
     let unchanged = before == after;
-    let readiness = Readiness { snapshot: before, session_id, olm: olm.clone(), since };
+    let readiness = Readiness { snapshot: before, session_id, olm: olm.clone(), since, verifies };
     // Kept for later checks only if the list was complete, and as holding
     // only while it is: `u64::MAX` takes no list asked for since.
     // Nor one that went without news of the members' devices it could not wait
@@ -1388,6 +1407,36 @@ pub(crate) struct Readiness {
     /// When the check began, see `Room::members_usable_since()`: `u64::MAX`
     /// for a result kept for later checks, which needs a complete list.
     since: u64,
+    /// Made for what continues a verification: nobody was asked whether the
+    /// key goes to someone whose identity was replaced.
+    verifies: bool,
+}
+
+/// Changed for Dirac: whether an event asks for a verification, or continues
+/// one.
+#[cfg(feature = "e2e-encryption")]
+fn continues_verification(event_type: &str, content: &Raw<AnyMessageLikeEventContent>) -> bool {
+    event_type.starts_with("m.key.verification.")
+        || (event_type == "m.room.message"
+            && content.get_field::<String>("msgtype").ok().flatten().as_deref()
+                == Some("m.key.verification.request"))
+}
+
+/// Changed for Dirac: fails while the room's key would go to someone whose
+/// identity was verified and has been replaced since. A change of anybody's
+/// identity ends a kept [`Readiness`], and comes here again.
+#[cfg(feature = "e2e-encryption")]
+async fn refuse_replaced(room: &Room) -> Result<()> {
+    use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
+
+    let replaced = room.recipients_replaced_after_verification().await?;
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    warn!(users = replaced.len(), "Not encrypting: identities that were verified were replaced");
+    Err(crate::Error::OlmError(Box::new(OlmError::SessionRecipientCollectionError(
+        SessionRecipientCollectionError::VerifiedUserChangedIdentity(replaced),
+    ))))
 }
 
 #[cfg(feature = "e2e-encryption")]
@@ -1456,5 +1505,31 @@ pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
     match kept {
         Some(kept) => kept.holds(room, olm).await,
         None => false,
+    }
+}
+
+#[cfg(all(test, feature = "e2e-encryption"))]
+mod tests {
+    use ruma::serde::Raw;
+    use serde_json::{Value, json};
+
+    use super::continues_verification;
+
+    /// Changed for Dirac: what verifies somebody whose identity was replaced
+    /// reaches them, and nothing else does.
+    #[test]
+    fn test_only_a_verification_continues_one() {
+        let is = |event_type: &str, content: Value| {
+            let content = Raw::new(&content).unwrap().cast_unchecked();
+            continues_verification(event_type, &content)
+        };
+        assert!(is("m.room.message", json!({ "msgtype": "m.key.verification.request" })));
+        for step in ["ready", "start", "accept", "key", "mac", "done", "cancel"] {
+            assert!(is(&format!("m.key.verification.{step}"), json!({})), "{step}");
+        }
+        assert!(!is("m.room.message", json!({ "msgtype": "m.text", "body": "hello" })));
+        assert!(!is("m.room.message", json!({})));
+        assert!(!is("m.sticker", json!({ "msgtype": "m.key.verification.request" })));
+        assert!(!is("m.key.verification", json!({})));
     }
 }

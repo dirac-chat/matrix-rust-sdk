@@ -438,6 +438,15 @@ impl UserIdentity {
         self.inner.withdraw_verification().await
     }
 
+    /// Changed for Dirac: whether another identity took the place of the one
+    /// that was verified, and was not verified since. Never our own.
+    pub fn was_replaced_after_verification(&self) -> bool {
+        match &self.inner {
+            CryptoUserIdentity::Own(_) => false,
+            CryptoUserIdentity::Other(identity) => identity.was_replaced_after_verification(),
+        }
+    }
+
     /// Was this identity previously verified, and is no longer?
     pub fn has_verification_violation(&self) -> bool {
         self.inner.has_verification_violation()

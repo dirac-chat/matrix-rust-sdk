@@ -837,6 +837,23 @@ impl OlmMachine {
         self.inner.store.crypto_store().recipients_epoch()
     }
 
+    /// Changed for Dirac: which of `users` have another identity than the one
+    /// that was verified, in their order. Not where only a device of theirs is
+    /// not verified, nor users who never were.
+    pub async fn users_replaced_after_verification(
+        &self,
+        users: &[&UserId],
+    ) -> StoreResult<Vec<OwnedUserId>> {
+        let store = self.inner.store.crypto_store();
+        let identities = store.get_identities_of_users(users).await?;
+        let own = store.get_user_identity(self.user_id()).await?.and_then(|own| own.into_own());
+        let replaced = |user: &&UserId| {
+            let identity = identities.get(*user).and_then(|identity| identity.other());
+            identity.is_some_and(|identity| identity.was_replaced_after_verification(own.as_ref()))
+        };
+        Ok(users.iter().copied().filter(replaced).map(ToOwned::to_owned).collect())
+    }
+
     /// Changed for Dirac: the id of the room's current room key, if the next
     /// message can be encrypted with it as it is: shared, not expired, not
     /// invalidated.
