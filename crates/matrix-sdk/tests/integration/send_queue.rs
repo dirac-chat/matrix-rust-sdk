@@ -2055,7 +2055,7 @@ async fn test_abort_with_reason_while_being_sent_then_sent() {
 // Changed for Dirac: an edit that leaves an event being sent alone changes
 // nothing: the event goes out as it was, and no edit follows it.
 #[async_test]
-async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
+async fn test_edit_in_place_leaves_an_event_being_sent_alone() {
     let mock = MatrixMockServer::new().await;
 
     // Mark the room as joined.
@@ -2087,7 +2087,7 @@ async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
     sleep(Duration::from_millis(250)).await;
 
     let edited = handle
-        .edit_raw_unless_being_sent(
+        .edit_raw_in_place(
             Raw::new(&RoomMessageEventContent::text_plain("hey here")).unwrap().cast_unchecked(),
             "m.room.message".to_owned(),
         )
@@ -7438,6 +7438,8 @@ enum EditedWhen {
     DuringTheTry,
     AfterIt,
     AfterARestart,
+    /// The next try found that the sign-in had expired.
+    AfterTheSignInExpired,
 }
 
 /// Added for Dirac: a message is edited while it is unknown whether its first
@@ -7445,7 +7447,12 @@ enum EditedWhen {
 /// replaced; and the edit follows, for a homeserver that has the first.
 #[async_test]
 async fn test_an_edit_after_a_lost_answer_goes_into_the_message_and_follows_it() {
-    for when in [EditedWhen::DuringTheTry, EditedWhen::AfterIt, EditedWhen::AfterARestart] {
+    for when in [
+        EditedWhen::DuringTheTry,
+        EditedWhen::AfterIt,
+        EditedWhen::AfterARestart,
+        EditedWhen::AfterTheSignInExpired,
+    ] {
         let store = MemoryStore::new().into_state_store();
         let media_store = Arc::new(MemoryMediaStore::new());
         let mock = MatrixMockServer::new().await;
@@ -7479,18 +7486,23 @@ async fn test_an_edit_after_a_lost_answer_goes_into_the_message_and_follows_it()
             assert_let!(LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content);
             handle = send_handle;
         }
+        if when == EditedWhen::AfterTheSignInExpired {
+            let txn = &store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id;
+            let expired = Some(QueueWedgeError::ExpiredAccessToken);
+            store.update_send_queue_request_status(room_id, txn, expired).await.unwrap();
+        }
         let edited = |body: &str| {
             Raw::new(&RoomMessageEventContent::text_plain(body)).unwrap().cast_unchecked()
         };
         let event_type = || "m.room.message".to_owned();
-        let taken = handle.edit_raw_unless_being_sent(edited("second"), event_type()).await;
-        assert_eq!(taken.unwrap(), !during_the_try);
+        // It cannot only be replaced: an edit has to follow.
+        assert!(!handle.edit_raw_in_place(edited("second"), event_type()).await.unwrap());
+        assert!(handle.edit_raw(edited("second"), event_type()).await.unwrap());
         if during_the_try {
-            assert!(handle.edit_raw(edited("second"), event_type()).await.unwrap());
             sleep(Duration::from_millis(800)).await;
         }
         // Edited once more: the newest counts, in the message and after it.
-        assert!(handle.edit_raw_unless_being_sent(edited("third"), event_type()).await.unwrap());
+        assert!(handle.edit_raw(edited("third"), event_type()).await.unwrap());
         assert_eq!(texts_sent(&mock).await.0, ["first"]);
         drop(lost);
 
@@ -7532,7 +7544,7 @@ async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
     client.send_queue().set_enabled(false).await;
     let queue = room.send_queue();
     let handle = queue.send(text("offline").into()).await.unwrap();
-    assert!(handle.edit_raw_unless_being_sent(edited("offline 2"), event_type()).await.unwrap());
+    assert!(handle.edit_raw_in_place(edited("offline 2"), event_type()).await.unwrap());
 
     // Online, and asked to wait.
     let busy = mock
@@ -7546,7 +7558,7 @@ async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
     queue.set_enabled(true);
     sleep(Duration::from_millis(500)).await;
     let last = edited("offline 3");
-    while !handle.edit_raw_unless_being_sent(last.clone(), event_type()).await.unwrap() {
+    while !handle.edit_raw_in_place(last.clone(), event_type()).await.unwrap() {
         sleep(Duration::from_millis(50)).await;
     }
     let tried = texts_sent(&mock).await.0;
@@ -7587,7 +7599,7 @@ async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
     }
     assert!(!queue.is_enabled(), "it was tried");
     let last = edited("unreachable 2");
-    assert!(handle.edit_raw_unless_being_sent(last, event_type()).await.unwrap());
+    assert!(handle.edit_raw_in_place(last, event_type()).await.unwrap());
     let (echoes, _) = queue.subscribe().await.unwrap();
     assert_let!(LocalEchoContent::Event { serialized_event, .. } = &echoes[0].content);
     assert_let!(

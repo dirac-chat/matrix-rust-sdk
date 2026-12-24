@@ -2890,14 +2890,15 @@ impl QueueStorage {
     /// unrelated to this queue, or that the request was sent before we edited
     /// it.
     ///
-    /// Changed for Dirac: if the request is being sent, the edit is sent once
-    /// it's sent, and the new content is returned, when `edit_if_being_sent`
-    /// is set; otherwise nothing changes and `None` is returned.
+    /// Changed for Dirac: if the request is being sent, or may have reached the
+    /// homeserver before, the edit is sent once it's sent, and the new content
+    /// is returned, when `may_follow` is set; otherwise nothing changes and
+    /// `None` is returned.
     async fn replace_event(
         &self,
         transaction_id: &TransactionId,
         serializable: SerializableEventContent,
-        edit_if_being_sent: bool,
+        may_follow: bool,
         keep_extra_content: bool,
     ) -> Result<Option<SerializableEventContent>, RoomSendQueueStorageError> {
         let guard = self.store.lock().await;
@@ -2951,7 +2952,7 @@ impl QueueStorage {
         let takes_it = !refused && !being_sent;
 
         if edit_waits || may_have_left || being_sent {
-            if !edit_if_being_sent && !takes_it {
+            if !may_follow {
                 return Ok(None);
             }
 
@@ -4711,16 +4712,16 @@ impl SendHandle {
     }
 
     /// Changed for Dirac: edits the content of a local echo with a raw event
-    /// content, if it wasn't sent yet and isn't being sent.
+    /// content, if that is all there is to do: the homeserver surely does not
+    /// have the event, and it isn't being sent.
     ///
-    /// Unlike [`Self::edit_raw`], an event whose request is being sent is
-    /// left alone instead of being edited once it's sent: the caller learns
-    /// that the event goes out as it is, and can edit it once it has its
-    /// event ID, answering for that edit itself.
+    /// Unlike [`Self::edit_raw`], any other event is left alone: the caller
+    /// learns that an edit would follow it as an event of its own, and can
+    /// take note of that before it calls [`Self::edit_raw`].
     ///
     /// Returns true if the event to be sent was replaced, false if not.
     #[instrument(skip(self, new_content), fields(room_id = %self.room.inner.room.room_id(), txn_id = %self.transaction_id))]
-    pub async fn edit_raw_unless_being_sent(
+    pub async fn edit_raw_in_place(
         &self,
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
@@ -4732,7 +4733,7 @@ impl SendHandle {
         &self,
         new_content: Raw<AnyMessageLikeEventContent>,
         event_type: String,
-        edit_if_being_sent: bool,
+        may_follow: bool,
         keep_extra_content: bool,
     ) -> Result<bool, RoomSendQueueStorageError> {
         trace!("received an edit request");
@@ -4744,12 +4745,7 @@ impl SendHandle {
             .room
             .inner
             .queue
-            .replace_event(
-                &self.transaction_id,
-                serializable,
-                edit_if_being_sent,
-                keep_extra_content,
-            )
+            .replace_event(&self.transaction_id, serializable, may_follow, keep_extra_content)
             .await?
         {
             trace!("successful edit");
@@ -5005,9 +5001,11 @@ fn was_given_up(error: &QueueWedgeError) -> bool {
 }
 
 /// Added for Dirac: whether a request failed for good, so that the homeserver
-/// does not have it.
+/// does not have it. An expired sign-in says nothing of an earlier try.
 fn was_refused(error: &QueueWedgeError) -> bool {
-    !was_given_up(error) && !is_held_here(error)
+    !was_given_up(error)
+        && !is_held_here(error)
+        && !matches!(error, QueueWedgeError::ExpiredAccessToken)
 }
 
 /// From a given source of [`DependentQueuedRequest`], return only the most
