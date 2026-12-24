@@ -122,6 +122,10 @@ where
 /// Represents a request that the widget API state machine can send.
 pub(crate) trait MatrixDriverRequest: Into<MatrixDriverRequestData> {
     type Response: FromMatrixDriverResponse;
+
+    /// Changed for Dirac: whether the answer is dropped when it comes later
+    /// than the limits of the requests allow.
+    const EXPIRES: bool = true;
 }
 
 pub(crate) trait FromMatrixDriverResponse: Sized {
@@ -295,6 +299,11 @@ impl From<ReadStateRequest> for MatrixDriverRequestData {
 
 impl MatrixDriverRequest for ReadStateRequest {
     type Response = Vec<Raw<AnyStateEvent>>;
+
+    // Every later change of the state waits for this answer. The driver always
+    // gives one, but it can lie behind slower requests for longer than the
+    // limit.
+    const EXPIRES: bool = false;
 }
 
 impl FromMatrixDriverResponse for Vec<Raw<AnyStateEvent>> {

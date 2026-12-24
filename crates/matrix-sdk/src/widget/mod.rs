@@ -34,7 +34,7 @@ use self::{
         Action, IncomingMessage, MatrixDriverRequestData, MatrixDriverResponse, SendEventRequest,
         WidgetMachine,
     },
-    matrix::MatrixDriver,
+    matrix::{MatrixDriver, StateUpdate},
 };
 use crate::{Result, room::Room, widget::machine::DownloadFileResponse};
 
@@ -476,9 +476,12 @@ impl WidgetDriver {
                                 let _ = incoming_msg_tx.send(IncomingMessage::MatrixEventReceived(event));
                             }
 
-                            Ok(state) = state_updates.recv() => {
+                            Ok(update) = state_updates.recv() => {
                                 // Forward all state updates to the incoming messages stream.
-                                let _ = incoming_msg_tx.send(IncomingMessage::StateUpdateReceived(state));
+                                let _ = incoming_msg_tx.send(match update {
+                                    StateUpdate::Changed(state) => IncomingMessage::StateUpdateReceived(state),
+                                    StateUpdate::Missed => IncomingMessage::StateUpdatesMissed,
+                                });
                             }
 
                             Some(event) = to_device_events.next() => {
@@ -549,6 +552,9 @@ impl<'de> Deserialize<'de> for StateKeySelector {
         deserializer.deserialize_any(StateKeySelectorVisitor)
     }
 }
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod missed_state_tests;
 
 #[cfg(test)]
 mod tests {

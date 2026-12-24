@@ -65,6 +65,11 @@ pub(crate) enum IncomingMessage {
     /// ([`crate::widget::Action::Subscribe`] request).
     StateUpdateReceived(Vec<Raw<AnyStateEvent>>),
 
+    /// Changed for Dirac: the `MatrixDriver` could not tell the
+    /// `WidgetMachine` of some changes in room state, because they came faster
+    /// than they were taken. The state the widget may read is read again.
+    StateUpdatesMissed,
+
     /// The `MatrixDriver` notified the `WidgetMachine` of a new to-device
     /// event.
     ToDeviceReceived(Raw<AnyToDeviceEvent>),
