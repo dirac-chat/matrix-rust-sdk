@@ -96,10 +96,18 @@ const OFFLINE_MODE_SHORT_CHECK: Duration = Duration::from_secs(10);
 /// meet at one position before it leaves that position for a new one.
 const ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION: u32 = 3;
 
-/// Changed for Dirac: how many requests in a row the homeserver may fail over
-/// at the encryption sync's position before the syncs are started: with more,
-/// it leaves that position first.
-const REQUESTS_FAILED_BEFORE_NEW_POSITION: u32 = 3;
+/// Changed for Dirac: how many times the syncs ran, and for how long that has
+/// been so, while the homeserver only failed at the encryption sync's position,
+/// before it is left as they start: a short disturbance says nothing about the
+/// position.
+const RUNS_FAILED_BEFORE_NEW_POSITION: u32 = 2;
+const FAILED_BEFORE_NEW_POSITION: Duration = Duration::from_secs(10 * 60);
+
+/// Changed for Dirac: how long after a position was left that way another may
+/// be at the earliest, where the new one did not last as long. It doubles each
+/// time: then it is the homeserver, not the position.
+const NEXT_NEW_POSITION: Duration = Duration::from_secs(60 * 60);
+const NEXT_NEW_POSITION_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Changed for Dirac: the first wait before a sync that failed again without
 /// a response in between is restarted; it doubles with each further failure.
@@ -207,6 +215,52 @@ impl Restarts {
                 RESTART_BACKOFF_START.saturating_mul(1 << (n - 2).min(16)).min(longest)
             }
         }
+    }
+}
+
+/// Changed for Dirac: the encryption sync's failures at one position over the
+/// runs of the syncs, looked at as they start. In the background the syncs run
+/// for moments only, too short for [`Restarts`] to leave the position.
+#[derive(Debug, Default)]
+struct FailedRuns {
+    /// The position's last answer, how many server errors came since, in how
+    /// many runs, and since when that is known.
+    position: Option<(Option<Instant>, u32, u32, Instant)>,
+    /// When a position was last left for them, and how long the next is not.
+    left: Option<(Instant, Duration)>,
+}
+
+impl FailedRuns {
+    /// Takes in how the encryption sync fared until now.
+    fn note(&mut self, answered: Option<Instant>, server_errors: u32, now: Instant) {
+        self.position = match self.position.take() {
+            _ if server_errors == 0 => None,
+            Some((before, errors, runs, since)) if before == answered => {
+                let runs = if server_errors > errors { runs + 1 } else { runs };
+                Some((answered, server_errors, runs, since))
+            }
+            _ => Some((answered, server_errors, 1, now)),
+        };
+    }
+
+    /// Whether the position is to be left now.
+    fn must_leave(&mut self, now: Instant) -> bool {
+        let Some((answered, _, runs, since)) = self.position else { return false };
+        if runs < RUNS_FAILED_BEFORE_NEW_POSITION
+            || now.saturating_duration_since(since) < FAILED_BEFORE_NEW_POSITION
+        {
+            return false;
+        }
+        let next = match self.left {
+            Some((at, wait)) if now.saturating_duration_since(at) < wait => return false,
+            Some((at, wait)) if answered.is_none_or(|answered| answered < at + wait) => {
+                (wait * 2).min(NEXT_NEW_POSITION_MAX)
+            }
+            _ => NEXT_NEW_POSITION,
+        };
+        self.left = Some((now, next));
+        self.position = None;
+        true
     }
 }
 
@@ -481,13 +535,16 @@ impl SyncTaskSupervisor {
         let alone = inner.room_list_alone.clone();
         let without_encryption = inner.without_encryption.clone();
 
-        // Changed for Dirac: the homeserver failed at this position often enough
-        // before the syncs were stopped, as while the room list sync could go
-        // on alone.
+        // Changed for Dirac: see `FailedRuns`. Never while the room list sync
+        // may go on alone.
         let mut restarts = Restarts::default();
-        if !alone.load(Ordering::SeqCst)
-            && encryption_sync.health().server_errors >= REQUESTS_FAILED_BEFORE_NEW_POSITION
-        {
+        let leaves = {
+            let (health, now) = (encryption_sync.health(), Instant::now());
+            let mut failed_runs = inner.failed_runs.lock().unwrap();
+            failed_runs.note(health.answered, health.server_errors, now);
+            !alone.load(Ordering::SeqCst) && failed_runs.must_leave(now)
+        };
+        if leaves {
             warn!("The encryption sync met only server errors at its position; leaving it");
             encryption_sync.expire_sync_session().await;
             restarts.left_position = true;
@@ -533,10 +590,14 @@ impl SyncTaskSupervisor {
                     // `SyncService::room_list_may_go_on_alone()`.
                     if matches!(report.origin, TerminationOrigin::EncryptionSync)
                         && report.is_server_error()
-                        && alone.load(Ordering::SeqCst)
                     {
+                        // Said before the look: a start for good either sees
+                        // it, or is seen here.
                         without_encryption.store(true, Ordering::SeqCst);
-                        continue;
+                        if alone.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        without_encryption.store(false, Ordering::SeqCst);
                     }
                     break report;
                 };
@@ -844,6 +905,9 @@ struct SyncServiceInner {
     /// Changed for Dirac: whether the room list sync runs without the
     /// encryption sync now.
     without_encryption: Arc<AtomicBool>,
+
+    /// Changed for Dirac: see [`FailedRuns`].
+    failed_runs: std::sync::Mutex<FailedRuns>,
 
     /// What's the state of this sync service?
     state: SharedObservable<State>,
@@ -1367,6 +1431,7 @@ impl SyncServiceBuilder {
                 parent_span,
                 room_list_alone: Default::default(),
                 without_encryption: Default::default(),
+                failed_runs: Default::default(),
             })),
         })
     }
@@ -1398,7 +1463,9 @@ pub enum Error {
 mod restarts_tests {
     use std::{sync::atomic::Ordering, time::Duration};
 
-    use super::{Restarts, TerminationOrigin};
+    use matrix_sdk::ruma::time::Instant;
+
+    use super::{FailedRuns, Restarts, TerminationOrigin};
 
     const ENCRYPTION: TerminationOrigin = TerminationOrigin::EncryptionSync;
     const ROOM_LIST: TerminationOrigin = TerminationOrigin::RoomList;
@@ -1473,6 +1540,53 @@ mod restarts_tests {
         assert!(restarts.must_leave_encryption_position());
     }
 
+    /// Over ten minutes and two runs, and no other for a long and growing time.
+    #[test]
+    fn a_position_that_failed_over_several_runs_is_left_as_the_syncs_start() {
+        let minutes = |minutes: u64| Duration::from_secs(60 * minutes);
+        let mut now = Instant::now();
+        let mut failed = FailedRuns::default();
+        // One short disturbance, however many errors and runs.
+        for errors in 1..=12 {
+            failed.note(Some(now), errors, now);
+            assert!(!failed.must_leave(now));
+        }
+        // One long run.
+        let mut failed = FailedRuns::default();
+        let answered = Some(now);
+        failed.note(answered, 5, now);
+        failed.note(answered, 5, now + minutes(30));
+        assert!(!failed.must_leave(now + minutes(30)));
+        // An answer in between is another position.
+        failed.note(Some(now + minutes(31)), 1, now + minutes(32));
+        assert!(!failed.must_leave(now + minutes(32)));
+        failed.note(None, 0, now + minutes(33));
+        assert!(!failed.must_leave(now + minutes(60)));
+
+        // Failures that lie apart.
+        let mut failed = FailedRuns::default();
+        failed.note(answered, 1, now);
+        failed.note(answered, 2, now + minutes(9));
+        assert!(!failed.must_leave(now + minutes(9)));
+        assert!(failed.must_leave(now + minutes(10)));
+        assert!(!failed.must_leave(now + minutes(10)), "once");
+
+        // Each new position fails as well: an opening every ten minutes for
+        // three days.
+        now += minutes(10);
+        let (mut left, mut position) = (Vec::new(), (now, 0));
+        for opening in 1..=(3 * 24 * 6) {
+            let at = now + minutes(10 * opening);
+            position.1 += 1;
+            failed.note(Some(position.0), position.1, at);
+            if failed.must_leave(at) {
+                left.push(opening / 6);
+                position = (at, 0);
+            }
+        }
+        assert_eq!(left, [1, 3, 7, 15, 31, 55], "in hours");
+    }
+
     #[test]
     fn only_server_errors_at_one_position_make_the_encryption_sync_leave_it() {
         let mut restarts = Restarts::default();
@@ -1504,9 +1618,94 @@ mod restarts_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
 
-    use super::offline_mode_sleep;
+    use matrix_sdk::{ruma::time::Instant, test_utils::mocks::MatrixMockServer};
+    use matrix_sdk_test::async_test;
+    use serde_json::json;
+    use wiremock::{Mock, Request, ResponseTemplate, matchers::path_regex};
+
+    use super::{FAILED_BEFORE_NEW_POSITION, SyncService, offline_mode_sleep};
+
+    /// Added for Dirac: what failed at one position in the background, over a
+    /// while, has it left at once when the syncs start for good, keeping the
+    /// to-device token.
+    #[async_test]
+    async fn test_a_position_that_failed_before_is_left_at_once() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        // The encryption sync's requests: the position and the token.
+        type Asked = Vec<(Option<String>, Option<String>)>;
+        let asked = Arc::new(std::sync::Mutex::new(Asked::new()));
+        let seen = asked.clone();
+        Mock::given(path_regex(r"/org.matrix.simplified_msc3575/sync$"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let pos = request.url.query_pairs().find(|(key, _)| key == "pos");
+                let pos = pos.map(|(_, value)| value.into_owned());
+                let answer = |pos| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(json!({
+                            "pos": pos,
+                            "extensions": { "to_device": { "next_batch": "td", "events": [] } },
+                        }))
+                        .set_delay(Duration::from_millis(50))
+                };
+                if body["conn_id"] != "encryption" {
+                    return answer("1");
+                }
+                let since = body["extensions"]["to_device"]["since"].as_str();
+                let mut seen = seen.lock().unwrap();
+                seen.push((pos.clone(), since.map(ToOwned::to_owned)));
+                match pos {
+                    None => answer("stuck"),
+                    Some(_) => ResponseTemplate::new(500)
+                        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
+                }
+            })
+            .mount(server.server())
+            .await;
+        server.mock_versions().ok().mount().await;
+
+        let syncs = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+        syncs.room_list_may_go_on_alone(true).await;
+        let age = |by: Duration| {
+            let syncs = &syncs;
+            async move {
+                let inner = syncs.inner.lock().await;
+                let mut runs = inner.failed_runs.lock().unwrap();
+                runs.position.as_mut().expect("it failed").3 -= by;
+            }
+        };
+        for run in 1..=3 {
+            syncs.start().await;
+            let began = Instant::now();
+            while syncs.health().encryption.server_errors < run {
+                assert!(began.elapsed() < Duration::from_secs(30), "it should fail");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            syncs.stop().await;
+        }
+        age(FAILED_BEFORE_NEW_POSITION).await;
+        // Not in the background.
+        let before = asked.lock().unwrap().len();
+        syncs.start().await;
+        while asked.lock().unwrap().len() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        syncs.stop().await;
+        let positions = |asked: &Asked| asked.iter().filter(|(pos, _)| pos.is_none()).count();
+        assert_eq!(positions(&asked.lock().unwrap()), 1);
+
+        let before = asked.lock().unwrap().len();
+        syncs.room_list_may_go_on_alone(false).await;
+        syncs.start().await;
+        while asked.lock().unwrap().len() == before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        syncs.stop().await;
+        assert_eq!(asked.lock().unwrap()[before], (None, Some("td".to_owned())));
+    }
 
     /// Changed for Dirac: how often a homeserver that is away is asked if it
     /// is back, each check failing at once, and how late its return is seen
