@@ -710,21 +710,18 @@ mod test {
             ResponseTemplate::new(429).set_body_json(json!({
                 "errcode": "M_LIMIT_EXCEEDED",
                 "error": "Rate limit exceeded.",
+                // Without it nothing is asked for two seconds (`gate`), longer
+                // than a test's `LULL_LIMIT`.
+                "retry_after_ms": 20,
             }))
         };
-        // A look is held for two seconds after a refusal that names no time
-        // (`http_client::gate`), longer than a lull may take in tests.
-        let limited_briefly = ResponseTemplate::new(429).set_body_json(json!({
-            "errcode": "M_LIMIT_EXCEEDED",
-            "error": "Rate limit exceeded.",
-            "retry_after_ms": 10,
-        }));
-        for (verb, refusal) in [("GET", limited_briefly), ("PUT", limited()), ("DELETE", limited())]
-        {
+        // A look only once: the time from the first refusal to the second
+        // counts against `LULL_LIMIT`, and is any on a busy machine.
+        for (verb, times) in [("GET", 1), ("PUT", 2), ("DELETE", 2)] {
             Mock::given(method(verb))
-                .respond_with(refusal)
-                .up_to_n_times(2)
-                .expect(2)
+                .respond_with(limited())
+                .up_to_n_times(times)
+                .expect(times)
                 .mount(&server)
                 .await;
         }
