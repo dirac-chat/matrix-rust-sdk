@@ -3677,7 +3677,11 @@ impl QueueStorage {
                             request.transaction_id == *parent_transaction_id
                                 && request.error.as_ref().is_some_and(|error| {
                                     !was_given_up(error)
-                                        && !matches!(error, QueueWedgeError::EncryptionHeld { .. })
+                                        && !matches!(
+                                            error,
+                                            QueueWedgeError::EncryptionHeld { .. }
+                                                | QueueWedgeError::IdentityViolations { .. }
+                                        )
                                 })
                         });
                     if !refused {

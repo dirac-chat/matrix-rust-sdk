@@ -1295,15 +1295,17 @@ pub(crate) async fn ensure_ready_locked(
         }
     }
 
-    if !verifies {
-        refuse_replaced(room).await?;
-    }
-
     // What the recipients are collected from, as it is before they are: a
     // change while they are (a sync, a key query) leaves no result to keep.
     // One during the query above leaves its user out of date, checked again
     // at the end.
     let before = RoomSnapshot::take(room, olm, since).await;
+
+    // Asked once the snapshot is taken: an identity replaced after the answer
+    // is a change since.
+    if !verifies {
+        refuse_replaced(room).await?;
+    }
 
     let share = async {
         room.preshare_room_key(since, budget.waits_until).await?;
@@ -1510,10 +1512,86 @@ pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
 
 #[cfg(all(test, feature = "e2e-encryption"))]
 mod tests {
-    use ruma::serde::Raw;
+    use std::time::Duration;
+
+    use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
+    use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
+    use ruma::{
+        RoomVersionId, device_id, event_id, events::room::message::RoomMessageEventContent,
+        room_id, serde::Raw, user_id,
+    };
     use serde_json::{Value, json};
 
     use super::continues_verification;
+    use crate::{encryption::EncryptionSettings, test_utils::mocks::MatrixMockServer};
+
+    /// Changed for Dirac: an identity found replaced right after the check
+    /// asked about it is still a change since the check began.
+    #[tokio::test]
+    async fn test_an_identity_replaced_during_the_check_is_noticed() {
+        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+        let room_id = room_id!("!order:localhost");
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let client = async |user, device| {
+            let settings =
+                EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
+            server
+                .client_builder_for_crypto_end_to_end(user, device)
+                .on_builder(|builder| builder.with_encryption_settings(settings))
+                .build()
+                .await
+        };
+        let alice = client(alice_id, device_id!("ALICEDEVICE")).await;
+        let bob = client(bob_id, device_id!("BOBDEVICE")).await;
+        server.exchange_e2ee_identities(&alice, &bob).await;
+        let f = EventFactory::new().room(room_id).sender(alice_id);
+        let members = || vec![f.member(alice_id).into_raw(), f.member(bob_id).into_raw()];
+        server
+            .mock_sync()
+            .ok_and_run(&alice, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id)
+                        .add_state_event(f.create(alice_id, RoomVersionId::V1))
+                        .add_state_event(f.room_encryption()),
+                );
+            })
+            .await;
+        server.mock_get_members().ok(members()).mount().await;
+        server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+        server.mock_room_send().ok(event_id!("$sent")).mock_once().mount().await;
+        let room = alice.get_room(room_id).unwrap();
+        let encryption = alice.encryption();
+        encryption.request_user_identity(bob_id).await.unwrap().unwrap().verify().await.unwrap();
+        encryption.request_user_identity(bob_id).await.unwrap();
+        // What a send asks for is all here: the next one only checks.
+        room.send(RoomMessageEventContent::text_plain("before")).await.unwrap();
+
+        let anew = client(bob_id, device_id!("BOBANEW")).await;
+        anew.encryption().bootstrap_cross_signing(None).await.unwrap();
+        server.mock_sync().ok_and_run(&anew, |_| {}).await;
+        alice.locks().room_key_stamps.lock().unwrap().clear();
+        let sending = {
+            let _saves = alice.base_client().state_store_lock().lock().await;
+            let room = room.clone();
+            let sending = tokio::spawn(async move {
+                room.send(RoomMessageEventContent::text_plain("after")).await.map(|_| ())
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!sending.is_finished());
+            let bob = encryption.request_user_identity(bob_id).await.unwrap().unwrap();
+            assert!(bob.was_replaced_after_verification());
+            sending
+        };
+        let error = sending.await.unwrap().unwrap_err();
+        let crate::Error::OlmError(error) = error else { panic!("it went out: {error}") };
+        assert!(matches!(
+            *error,
+            OlmError::SessionRecipientCollectionError(
+                SessionRecipientCollectionError::VerifiedUserChangedIdentity(users)
+            ) if users == [bob_id]
+        ));
+    }
 
     /// Changed for Dirac: what verifies somebody whose identity was replaced
     /// reaches them, and nothing else does.
