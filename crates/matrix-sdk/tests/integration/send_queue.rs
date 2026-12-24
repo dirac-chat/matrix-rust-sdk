@@ -7693,6 +7693,60 @@ async fn test_a_refused_message_that_arrived_after_all_is_sent_and_its_edit_foll
     }
 }
 
+/// Added for Dirac: the same after a restart, where nothing tells of the first
+/// try but the sync, which brings the message while it is being refused.
+#[async_test]
+async fn test_a_message_refused_after_a_restart_is_sent_when_it_came_meanwhile() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    let lost = mock
+        .mock_room_send()
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount_as_scoped()
+        .await;
+    let text = RoomMessageEventContent::text_plain;
+    let queue = room.send_queue();
+    let handle = queue.send(text("first").into()).await.unwrap();
+    let txn = queue.subscribe().await.unwrap().0[0].transaction_id.clone();
+    sleep(Duration::from_millis(500)).await;
+    assert!(handle.edit(text("second").into()).await.unwrap());
+    drop((lost, handle, queue, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let refusal = json!({ "errcode": "M_FORBIDDEN", "error": "Not here" });
+    mock.mock_room_send()
+        .respond_with(
+            ResponseTemplate::new(403).set_body_json(refusal).set_delay(Duration::from_millis(600)),
+        )
+        .mount()
+        .await;
+    let client = client_on(&mock, &store, &media_store).await;
+    let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let first = || {
+        let first = factory.text_msg("first").event_id(event_id!("$first"));
+        first.unsigned_transaction_id(&txn)
+    };
+    mock.mock_room_event().ok(first().into_event()).mount().await;
+    client.send_queue().set_enabled(true).await;
+    let queue = client.get_room(room_id).unwrap().send_queue();
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(200)).await;
+    let update = JoinedRoomBuilder::new(room_id).add_timeline_event(first().into_raw_sync());
+    mock.sync_room(&client, update).await;
+    sleep(Duration::from_millis(2000)).await;
+
+    assert_eq!(texts_sent(&mock).await.0, ["first", "second", "* second"]);
+    let (echoes, _) = queue.subscribe().await.unwrap();
+    assert_eq!(echoes.len(), 1, "the refused edit");
+    assert_ne!(echoes[0].transaction_id, txn);
+}
+
 /// Added for Dirac: a message of this run that surely never arrived says what
 /// an edit says, and no edit follows it: queued while offline, refused for a
 /// while, and tried without a connection.

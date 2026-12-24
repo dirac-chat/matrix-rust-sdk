@@ -1315,9 +1315,11 @@ impl RoomSendQueue {
             if dispatched.load(Ordering::SeqCst) {
                 queue.unsent.lock().remove(&txn_id);
             }
-            if handled.is_ok() || !(tried_before || dispatched.load(Ordering::SeqCst)) {
-                queue.tried.lock().remove(&txn_id);
-            }
+            // One that a sync brought meanwhile had arrived before this run.
+            let unsure = tried_before || dispatched.load(Ordering::SeqCst);
+            queue.tried.lock().retain(|txn, arrived| {
+                *txn != txn_id || (handled.is_err() && (unsure || arrived.is_some()))
+            });
             match handled {
                 Ok((Some(parent_key), encryption_info)) => match queue
                     .mark_as_sent(&txn_id, parent_key.clone())
