@@ -1812,7 +1812,7 @@ mod tests {
 
     use assert_matches::assert_matches;
     use event_listener::Listener;
-    use futures_util::{StreamExt, future::join_all};
+    use futures_util::{FutureExt, StreamExt, future::join_all};
     use matrix_sdk_base::{RequestedRequiredStates, RoomMemberships};
     use matrix_sdk_common::executor::spawn;
     use matrix_sdk_test::{User, async_test, event_factory::EventFactory};
@@ -1941,6 +1941,33 @@ mod tests {
             profile.get_static::<AvatarUrl>().unwrap().map(|url| url.to_string()).as_deref(),
             Some("mxc://example.org/avatar")
         );
+
+        // Changed for Dirac: whoever is late misses updates, and has the newest
+        // profile all the same, the next one as well.
+        for round in 0..2 {
+            let newest = format!("Example {round}");
+            for position in 0..20 {
+                let mut response = http::Response::new(format!("late-{round}-{position}"));
+                let mut profile_changes = UserProfileChanges::new();
+                profile_changes.updated.insert(ProfileFieldName::DisplayName, json!(newest));
+                response
+                    .extensions
+                    .profiles
+                    .users
+                    .insert(own_user_id.clone(), UserProfileUpdate::Updated(profile_changes));
+                client
+                    .process_sliding_sync_test_helper(
+                        &response,
+                        &RequestedRequiredStates::default(),
+                    )
+                    .await
+                    .expect("Failed to process sync");
+            }
+            let profile = stream.next().await.expect("missed updates are not the end");
+            assert_eq!(profile.get_static::<DisplayName>().unwrap().as_deref(), Some(&*newest));
+            // Those that were not missed.
+            while let Some(Some(_)) = stream.next().now_or_never() {}
+        }
     }
 
     #[async_test]

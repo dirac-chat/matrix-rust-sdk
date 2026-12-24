@@ -27,7 +27,12 @@ use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState, store::QueuedRequ
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
 use tracing::{error, info, instrument, trace, warn};
 
-use crate::{Room, event_cache::RoomEventCache, room::WeakRoom, send_queue::RoomSendQueueUpdate};
+use crate::{
+    Room,
+    event_cache::RoomEventCache,
+    room::WeakRoom,
+    send_queue::{LocalEcho, RoomSendQueueUpdate},
+};
 
 /// Whether back-paginating a room could give its latest event a value it cannot
 /// compute from what's in memory or stored, i.e. whether a gap was reached
@@ -155,6 +160,41 @@ impl LatestEvent {
         .await;
 
         trace!(value = ?new_value, "Computed a local `LatestEventValue`");
+
+        if let Some(new_value) = new_value {
+            self.update(new_value).await;
+        }
+    }
+
+    /// Changed for Dirac: whether the value may be other than what is known of
+    /// the local events, if some of what the send queue told was missed: one of
+    /// them is shown, or none is because its redaction waits.
+    pub async fn may_follow_local_events(&self) -> bool {
+        self.buffer_of_values_for_local_events.is_empty().not()
+            || self.current_value.read().await.is_none()
+    }
+
+    /// Changed for Dirac: update the inner latest event value, based on all the
+    /// local events there are now.
+    pub async fn update_with_local_echoes(
+        &mut self,
+        local_echoes: &[LocalEcho],
+        room_event_cache: &RoomEventCache,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+    ) {
+        let current_event = self.current_value.get().await;
+        let new_value = Builder::new_from_local_echoes(
+            local_echoes,
+            &mut self.buffer_of_values_for_local_events,
+            room_event_cache,
+            current_event,
+            own_user_id,
+            power_levels,
+        )
+        .await;
+
+        trace!(value = ?new_value, "Computed a `LatestEventValue` from all local events");
 
         if let Some(new_value) = new_value {
             self.update(new_value).await;
@@ -394,7 +434,7 @@ mod tests_latest_event {
         event_cache::store::{EventCacheStore, MemoryStore},
         latest_event::RemoteLatestEventValue,
         linked_chunk::{ChunkIdentifier, LinkedChunkId, Position, Update},
-        store::{SerializableEventContent, StoreConfig},
+        store::{QueueWedgeError, SerializableEventContent, StoreConfig},
     };
     use matrix_sdk_common::cross_process_lock::CrossProcessLockConfig;
     use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
@@ -406,7 +446,9 @@ mod tests_latest_event {
     use stream_assert::{assert_next_matches, assert_pending};
     use tokio::task::yield_now;
 
-    use super::{super::local_room_message, LatestEvent, LatestEventValue, With};
+    use super::{
+        super::local_room_message, LatestEvent, LatestEventValue, LocalLatestEventValue, With,
+    };
     use crate::{
         room::WeakRoom,
         send_queue::{LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueUpdate, SendHandle},
@@ -779,6 +821,102 @@ mod tests_latest_event {
 
             assert_matches!(latest_event.current_value.get().await, LatestEventValue::Remote(_));
         }
+    }
+
+    /// After updates of the send queue were missed, the value is that of what is
+    /// queued now, and what the send queue tells after that fits to it.
+    #[async_test]
+    async fn test_local_events_are_taken_up_after_missed_updates() {
+        let room_id = owned_room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, &room_id).await;
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(&room_id).await.unwrap();
+        let room_send_queue = client.send_queue().for_room(room);
+
+        let echo = |transaction_id: &str, body: &str, cannot_be_sent: bool| {
+            let transaction_id = OwnedTransactionId::from(transaction_id);
+            let mut content = new_local_echo_content(&room_send_queue, &transaction_id, body);
+            if let LocalEchoContent::Event { send_error, .. } = &mut content
+                && cannot_be_sent
+            {
+                *send_error = Some(QueueWedgeError::CrossVerificationRequired);
+            }
+            LocalEcho { transaction_id, content }
+        };
+        let body = |value: &LocalLatestEventValue| match value.content.deserialize().unwrap() {
+            AnyMessageLikeEventContent::RoomMessage(message) => message.body().to_owned(),
+            other => panic!("not a message: {other:?}"),
+        };
+
+        let mut latest_event = With::inner(LatestEvent::new(&weak_room, None));
+
+        // The update that `B` is queued was missed.
+        let echoes = [echo("txnid0", "A", false), echo("txnid1", "B", false)];
+        latest_event.update_with_local_echoes(&echoes, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalIsSending(value) => assert_eq!(body(&value), "B")
+        );
+
+        // It comes after all: `B` is not there twice, and still the last one.
+        for echo in echoes {
+            let update = RoomSendQueueUpdate::NewLocalEvent(echo);
+            latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+            assert_matches!(
+                latest_event.current_value.get().await,
+                LatestEventValue::LocalIsSending(value) => assert_eq!(body(&value), "B")
+            );
+        }
+
+        // The update that `A` cannot be sent was missed: it holds up `B`.
+        let echoes = [echo("txnid0", "A", true), echo("txnid1", "B", false)];
+        latest_event.update_with_local_echoes(&echoes, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalCannotBeSent(value) => assert_eq!(body(&value), "B")
+        );
+
+        // The updates that `A` was cancelled and `B` can be sent were missed.
+        let echoes = [echo("txnid1", "B", false)];
+        latest_event.update_with_local_echoes(&echoes, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalIsSending(_)
+        );
+
+        // `B` is sent, as ever.
+        let update = RoomSendQueueUpdate::SentEvent {
+            transaction_id: OwnedTransactionId::from("txnid1"),
+            event_id: owned_event_id!("$ev1"),
+        };
+        latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalHasBeenSent { .. }
+        );
+
+        // `C` is queued, and the update that it was sent or cancelled is missed.
+        // The event cache knows what was sent.
+        let update = RoomSendQueueUpdate::NewLocalEvent(echo("txnid2", "C", false));
+        latest_event.update_with_send_queue(&update, &room_event_cache, user_id, None).await;
+        assert!(latest_event.may_follow_local_events().await);
+        let f = EventFactory::new().room(&room_id).sender(user_id);
+        let sent = f.text_msg("C").event_id(event_id!("$ev2"));
+        server.sync_room(&client, JoinedRoomBuilder::new(&room_id).add_timeline_event(sent)).await;
+        latest_event.update_with_local_echoes(&[], &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::Remote(event) => {
+                assert_eq!(event.event_id(), Some(event_id!("$ev2")));
+            }
+        );
+        assert!(!latest_event.may_follow_local_events().await);
     }
 
     #[async_test]

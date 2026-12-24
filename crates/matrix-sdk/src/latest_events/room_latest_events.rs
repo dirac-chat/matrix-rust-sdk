@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
+use std::{collections::HashMap, iter::once, ops::ControlFlow, sync::Arc};
 
 use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
@@ -30,7 +30,7 @@ use crate::{
         back_pagination_queue::{self, BackPaginationRequest},
     },
     room::WeakRoom,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{LocalEcho, RoomSendQueueUpdate},
 };
 
 /// Type holding the [`LatestEvent`] for a room and for all its threads.
@@ -120,6 +120,15 @@ impl RoomLatestEventsReadGuard {
     pub fn per_thread(&self) -> &HashMap<OwnedEventId, LatestEvent> {
         &self.inner.per_thread
     }
+}
+
+/// Changed for Dirac: what the send queue says of a room's local events.
+#[derive(Clone, Copy)]
+enum LocalEvents<'a> {
+    /// One of them changed.
+    Update(&'a RoomSendQueueUpdate),
+    /// These are all there are.
+    All(&'a [LocalEcho]),
 }
 
 /// The owned lock guard returned by [`RoomLatestEvents::write`].
@@ -216,6 +225,28 @@ impl RoomLatestEventsWriteGuard {
     /// Update the latest events for the room and its threads, based on the send
     /// queue update.
     pub async fn update_with_send_queue(&mut self, send_queue_update: &RoomSendQueueUpdate) {
+        self.update_with_local_events(LocalEvents::Update(send_queue_update)).await;
+    }
+
+    /// Changed for Dirac: update the latest events for the room and its
+    /// threads, based on all that is queued in the room now, after updates of
+    /// the send queue were missed.
+    pub async fn update_with_local_echoes(&mut self, local_echoes: &[LocalEcho]) {
+        if local_echoes.is_empty() {
+            let mut may_change = self.inner.for_the_room.may_follow_local_events().await;
+            for latest_event in self.inner.per_thread.values() {
+                may_change |= latest_event.may_follow_local_events().await;
+            }
+            // Nothing was queued and nothing is: no need to load the room.
+            if !may_change {
+                return;
+            }
+        }
+
+        self.update_with_local_events(LocalEvents::All(local_echoes)).await;
+    }
+
+    async fn update_with_local_events(&mut self, local_events: LocalEvents<'_>) {
         // Get the power levels of the user for the current room if the
         // `WeakRoom` is still valid.
         //
@@ -252,24 +283,29 @@ impl RoomLatestEventsWriteGuard {
             }
         };
 
-        for_the_room
-            .update_with_send_queue(
-                send_queue_update,
-                room_event_cache,
-                own_user_id,
-                power_levels.as_ref(),
-            )
-            .await;
-
-        for latest_event in per_thread.values_mut() {
-            latest_event
-                .update_with_send_queue(
-                    send_queue_update,
-                    room_event_cache,
-                    own_user_id,
-                    power_levels.as_ref(),
-                )
-                .await;
+        for latest_event in once(for_the_room).chain(per_thread.values_mut()) {
+            match local_events {
+                LocalEvents::Update(send_queue_update) => {
+                    latest_event
+                        .update_with_send_queue(
+                            send_queue_update,
+                            room_event_cache,
+                            own_user_id,
+                            power_levels.as_ref(),
+                        )
+                        .await;
+                }
+                LocalEvents::All(local_echoes) => {
+                    latest_event
+                        .update_with_local_echoes(
+                            local_echoes,
+                            room_event_cache,
+                            own_user_id,
+                            power_levels.as_ref(),
+                        )
+                        .await;
+                }
+            }
         }
     }
 

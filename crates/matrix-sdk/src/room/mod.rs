@@ -5896,7 +5896,12 @@ impl Room {
             let this = self.clone();
             async move {
                 let mut member_updates_stream = this.room_member_updates_sender.subscribe();
-                while member_updates_stream.recv().await.is_ok() {
+                // Changed for Dirac: missed updates are updates as well, not the
+                // end of the channel.
+                while !matches!(
+                    member_updates_stream.recv().await,
+                    Err(broadcast::error::RecvError::Closed)
+                ) {
                     // If room members were updated, try to remove outdated seen
                     // knock request ids
                     if let Err(err) = this.remove_outdated_seen_knock_requests_ids().await {

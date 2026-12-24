@@ -16,6 +16,7 @@
 use std::{
     collections::HashMap,
     iter::once,
+    mem,
     ops::{ControlFlow, Deref},
 };
 
@@ -44,7 +45,7 @@ use crate::{
     Room,
     event_cache::{RFindMapOutcome, RoomEventCache},
     room::Invite,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{LocalEcho, LocalEchoContent, RoomSendQueueUpdate},
 };
 
 /// The maximum number of stored chunks [`Builder::new_remote`] reads, past the
@@ -228,8 +229,6 @@ impl Builder {
         own_user_id: &UserId,
         power_levels: Option<&RoomPowerLevels>,
     ) -> Option<LatestEventValue> {
-        use crate::send_queue::{LocalEcho, LocalEchoContent};
-
         match send_queue_update {
             // A new local event is being sent.
             //
@@ -268,7 +267,11 @@ impl Builder {
                                 buffer_of_values_for_local_events
                                     .push(transaction_id.to_owned(), value.clone());
 
-                                value
+                                // Changed for Dirac: it need not be the last
+                                // one (see `push`).
+                                buffer_of_values_for_local_events
+                                    .last()
+                                    .map_or(value, |(_, last)| last.clone())
                             } else {
                                 return None;
                             }
@@ -481,6 +484,73 @@ impl Builder {
         }
     }
 
+    /// Changed for Dirac: create a new [`LatestEventValue`] from all the local
+    /// events there are, after updates of the send queue were missed. The
+    /// buffer holds the values of these events afterwards, and no others.
+    pub async fn new_from_local_echoes(
+        local_echoes: &[LocalEcho],
+        buffer_of_values_for_local_events: &mut BufferOfValuesForLocalEvents,
+        room_event_cache: &RoomEventCache,
+        current_event: LatestEventValue,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+    ) -> Option<LatestEventValue> {
+        let previewed = previewed_event_ids(&current_event);
+        let before =
+            mem::replace(buffer_of_values_for_local_events, BufferOfValuesForLocalEvents::new());
+
+        for LocalEcho { transaction_id, content } in local_echoes {
+            let LocalEchoContent::Event { serialized_event, send_error, .. } = content else {
+                continue;
+            };
+            let content = match serialized_event.deserialize() {
+                Ok(content) => content,
+                Err(error) => {
+                    error!(?error, "Failed to deserialize a local event");
+                    continue;
+                }
+            };
+            if filter_any_message_like_event_content(content, &previewed).is_continue() {
+                continue;
+            }
+
+            let local_value = LocalLatestEventValue {
+                timestamp: before
+                    .timestamp(transaction_id)
+                    .unwrap_or_else(MilliSecondsSinceUnixEpoch::now),
+                content: serialized_event.clone(),
+            };
+            // One that cannot be sent holds up those after it.
+            let held_up = send_error.is_some()
+                || matches!(
+                    buffer_of_values_for_local_events.last(),
+                    Some((_, LatestEventValue::LocalCannotBeSent(_)))
+                );
+            buffer_of_values_for_local_events.push(
+                transaction_id.to_owned(),
+                if held_up {
+                    LatestEventValue::LocalCannotBeSent(local_value)
+                } else {
+                    LatestEventValue::LocalIsSending(local_value)
+                },
+            );
+        }
+
+        // The last one was sent or cancelled. As when it is cancelled: if there
+        // is no candidate in the Event Cache, the existing value must go.
+        let is_gone = !before.is_empty() && buffer_of_values_for_local_events.is_empty();
+
+        Self::new_local_or_remote(
+            buffer_of_values_for_local_events,
+            room_event_cache,
+            current_event,
+            own_user_id,
+            power_levels,
+        )
+        .await
+        .or(is_gone.then_some(LatestEventValue::None))
+    }
+
     /// Get the last [`LatestEventValue`] from the local latest event values if
     /// any, or create a new [`LatestEventValue`] from the remote events.
     ///
@@ -585,7 +655,26 @@ impl BufferOfValuesForLocalEvents {
     fn push(&mut self, transaction_id: OwnedTransactionId, value: LatestEventValue) {
         assert!(value.is_local(), "`value` must be a local `LatestEventValue`");
 
+        // Changed for Dirac: an event that was taken up from the send queue
+        // (`Builder::new_from_local_echoes`) may be announced after that.
+        if let Some(position) = self.position(&transaction_id) {
+            self.buffer[position].1 = value;
+            return;
+        }
+
         self.buffer.push((transaction_id, value));
+    }
+
+    /// Changed for Dirac: when the event matching `transaction_id` was seen
+    /// first.
+    fn timestamp(&self, transaction_id: &TransactionId) -> Option<MilliSecondsSinceUnixEpoch> {
+        match &self.buffer.get(self.position(transaction_id)?)?.1 {
+            LatestEventValue::LocalIsSending(LocalLatestEventValue { timestamp, .. })
+            | LatestEventValue::LocalCannotBeSent(LocalLatestEventValue { timestamp, .. }) => {
+                Some(*timestamp)
+            }
+            _ => None,
+        }
     }
 
     /// Replace the content of the [`LatestEventValue`] at position `position`.
