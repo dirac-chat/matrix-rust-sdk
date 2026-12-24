@@ -102,6 +102,24 @@ pub(super) async fn would_overwrite_redaction(
     }))
 }
 
+/// Changed for Dirac: what the push rules make of an event is worked out as the
+/// event comes in, and a copy of it bundled with another event says nothing of
+/// it: before the copy is saved over the event, it takes that over.
+pub(super) async fn keep_push_actions(
+    store: &EventCacheStoreLockGuard,
+    room: &WeakRoom,
+    copy: &mut Event,
+) -> Result<()> {
+    if copy.push_actions().is_none()
+        && let Some(event_id) = copy.event_id()
+        && let Some(stored) = store.find_event(room.room_id(), event_id).await?
+        && let Some(actions) = stored.push_actions()
+    {
+        copy.set_push_actions(actions.to_vec());
+    }
+    Ok(())
+}
+
 /// Specific deletions that apply to an incoming focused context or page.
 /// Read the journal once for the whole batch, under the cache write lock.
 /// Room-wide entries (for example an unfinished fetch) do not say which
