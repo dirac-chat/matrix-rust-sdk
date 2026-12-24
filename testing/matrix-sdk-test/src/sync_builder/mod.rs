@@ -237,6 +237,8 @@ impl SyncResponseBuilder {
         self.knocked_rooms.clear();
         self.presence.clear();
         self.to_device_events.clear();
+        // Changed for Dirac: the next response does not tell of them again.
+        self.changed_device_lists.clear();
     }
 }
 
