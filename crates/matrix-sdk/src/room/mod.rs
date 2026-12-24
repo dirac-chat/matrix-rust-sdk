@@ -181,7 +181,10 @@ use crate::room::futures::SendStateEvent;
 use crate::{
     BaseRoom, Client, Error, HttpResult, Result, RoomState, TransmissionProgress,
     attachment::{AttachmentConfig, AttachmentInfo, Thumbnail},
-    client::{Protection, WeakClient},
+    client::{
+        Protection, WeakClient,
+        absence::{UNTOLD_TIME, UNTOLD_WAIT, Untold},
+    },
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
@@ -4088,35 +4091,73 @@ impl Room {
         // `OlmMachine::tracked_and_outdated_users()`.
         // A member has no unknown devices iff it was tracked _and_ the tracking
         // is not considered dirty.
-        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
-        let members_with_unknown_devices: Vec<&UserId> = members
-            .iter()
-            .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
-            .map(|member| member.borrow())
-            .collect();
-        if members_with_unknown_devices.is_empty() {
+        let unknown = async || {
+            let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
+            let unknown = members
+                .iter()
+                .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
+                .map(|member| &**member);
+            Ok::<BTreeSet<&UserId>, crate::Error>(unknown.collect())
+        };
+        // Changed for Dirac: while the sync that tells of a new device fails,
+        // nothing marks its user out of date, so the members are asked about
+        // for that alone, by one request at a time. A message that could go
+        // without it waits for it for a while only.
+        let left = |until: Instant| until.saturating_duration_since(Instant::now());
+        let shortly = until.min(Instant::now() + UNTOLD_WAIT);
+        let (mut _one, mut untold) = (None, Untold::default());
+        if self.devices_untold() {
+            let lock = self.client.locks().untold_devices_lock.lock();
+            _one = timeout(lock, left(shortly)).await.ok();
+            if _one.is_some() {
+                untold = self.members_untold(&members);
+                if untold.users.is_empty() {
+                    self.members_asked(&untold, &members);
+                }
+            } else {
+                self.members_not_asked(&untold);
+            }
+        }
+        let mut about = unknown().await?;
+        let limit = left(if about.is_empty() { shortly } else { until });
+        about.extend(untold.users.iter().map(|user| &**user));
+        if about.is_empty() {
             return Ok(());
         }
 
         // Changed for Dirac: a request already in flight about them, the
         // sync's or another room's, is waited for rather than sent again.
-        let limit = until.saturating_duration_since(Instant::now());
-        olm.wait_for_key_queries_about(&members_with_unknown_devices, limit).await;
-        let (tracked, outdated) = olm.tracked_and_outdated_users().await?;
-        let members_with_unknown_devices: Vec<&UserId> = members_with_unknown_devices
-            .into_iter()
-            .filter(|member| !tracked.contains(*member) || outdated.contains(*member))
-            .collect();
-        if members_with_unknown_devices.is_empty() {
+        olm.wait_for_key_queries_about(&about.into_iter().collect::<Vec<_>>(), limit).await;
+        let mut about = unknown().await?;
+        let within = about.is_empty().then(|| left(shortly));
+        about.extend(untold.users.iter().map(|user| &**user));
+        if about.is_empty() {
+            return Ok(());
+        }
+        if within.is_some_and(|within| within < UNTOLD_TIME) {
+            self.members_not_asked(&untold);
             return Ok(());
         }
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
-        let (req_id, request) =
-            olm.query_keys_for_users_tracked(members_with_unknown_devices.iter().copied()).await?;
-        let config = self.client.request_config().waits_until(until);
-        self.client.keys_query_with(&req_id, request.device_keys, config).await?;
+        let (req_id, request) = olm.query_keys_for_users_tracked(about).await?;
+        let mut config = self.client.request_config().waits_until(until);
+        if within.is_some() && untold.again {
+            config = config.disable_retry();
+        }
+        let answer = self.client.keys_query_with(&req_id, request.device_keys, config, within);
+        let Err(error) = answer.await else {
+            self.members_asked(&untold, &members);
+            return Ok(());
+        };
+        if !untold.users.is_empty() {
+            self.members_not_asked(&untold);
+        }
+        if within.is_none() {
+            return Err(error);
+        }
+        debug!(?error, "Going on without news of the members' devices");
         Ok(())
     }
 

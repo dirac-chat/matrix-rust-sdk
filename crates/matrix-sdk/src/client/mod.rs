@@ -321,6 +321,11 @@ pub(crate) struct ClientLocks {
     /// explanation.
     pub(crate) mark_as_dm_lock: Mutex<()>,
 
+    /// Added for Dirac: held by the one request that asks for the devices of
+    /// users the sync could not tell of, see `client::absence::DeviceNews`.
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) untold_devices_lock: Mutex<()>,
+
     /// Lock ensuring that only a single image pack may be enabled or disabled
     /// globally at once. Look at the
     /// [`Account::set_image_pack_enabled_globally()`] method for a more
@@ -597,6 +602,9 @@ pub(crate) struct ClientInner {
     /// Added for Dirac: see [`Client::was_away`].
     #[cfg(feature = "e2e-encryption")]
     pub(crate) absence: watch::Sender<absence::Absence>,
+    /// Added for Dirac: see [`absence::DeviceNews`].
+    #[cfg(feature = "e2e-encryption")]
+    pub(crate) device_news: std::sync::Mutex<absence::DeviceNews>,
 
     /// A central cache for events.
     pub(crate) event_cache: OnceCell<EventCache>,
@@ -754,6 +762,8 @@ impl ClientInner {
             rooms_sync_refused: Arc::default(),
             #[cfg(feature = "e2e-encryption")]
             absence: Default::default(),
+            #[cfg(feature = "e2e-encryption")]
+            device_news: Default::default(),
             event_cache: OnceCell::new(),
             send_queue_data: send_queue,
             latest_events: OnceCell::new(),

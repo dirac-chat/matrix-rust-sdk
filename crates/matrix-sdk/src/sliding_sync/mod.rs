@@ -1374,6 +1374,12 @@ impl SlidingSync {
 
                             // Here, errors we **cannot** ignore, and that must stop the sync loop.
                             Err(error) => {
+                                // Changed for Dirac: who has a new device is
+                                // not known until the next answer.
+                                #[cfg(feature = "e2e-encryption")]
+                                if self.is_e2ee_enabled() {
+                                    self.inner.client.device_news_fail();
+                                }
                                 if error.client_api_error_kind() == Some(&ErrorKind::UnknownPos) {
                                     // The Sliding Sync session has expired. Let's reset `pos`.
                                     // Changed for Dirac: unless it is another one by now.

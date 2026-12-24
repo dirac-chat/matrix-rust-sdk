@@ -1312,7 +1312,10 @@ pub(crate) async fn ensure_ready_locked(
     let readiness = Readiness { snapshot: before, session_id, olm: olm.clone(), since };
     // Kept for later checks only if the list was complete, and as holding
     // only while it is: `u64::MAX` takes no list asked for since.
-    let complete = RoomSnapshot::take(room, olm, u64::MAX).await == readiness.snapshot;
+    // Nor one that went without news of the members' devices it could not wait
+    // for: the next message asks again.
+    let complete = RoomSnapshot::take(room, olm, u64::MAX).await == readiness.snapshot
+        && !readiness.snapshot.devices_untold;
     if up_to_date && reached_all && readiness.session_id.is_some() && unchanged && complete {
         room.client
             .locks()
@@ -1342,6 +1345,8 @@ pub(crate) struct RoomSnapshot {
     /// See `Room::members_gap_at()`: a list loaded after a gap ends the doubt
     /// about the members, not about what was decided before it.
     members_gap_at: u64,
+    /// See `Room::devices_untold()`.
+    devices_untold: bool,
     policy: String,
 }
 
@@ -1360,6 +1365,7 @@ impl RoomSnapshot {
             recipients_epoch: olm.recipients_epoch(),
             members_usable: room.members_usable_since(since),
             members_gap_at: room.members_gap_at(),
+            devices_untold: room.devices_untold(),
             policy: format!(
                 "{:?} {:?}",
                 room.history_visibility_or_default(),

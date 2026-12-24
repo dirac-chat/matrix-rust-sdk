@@ -15,7 +15,9 @@ use matrix_sdk::{
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
-    OwnedDeviceId, OwnedUserId, RoomId, UserId, device_id,
+    OwnedDeviceId, OwnedUserId, RoomId, UserId,
+    api::client::sync::sync_events::msc4186::request::E2EE,
+    assign, device_id,
     events::{
         poll::unstable_response::UnstablePollResponseEventContent,
         room::{
@@ -2341,4 +2343,339 @@ async fn test_after_an_absence_an_unencrypted_room_does_not_wait() {
     let began = Instant::now();
     room.send(RoomMessageEventContent::text_plain("hello")).await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(2));
+}
+
+/// Added for Dirac: Alice's room is ready and her sync that tells of other
+/// users' devices fails, while Bob signs in with a phone nobody tells her of.
+struct Untold {
+    server: MatrixMockServer,
+    alice: Client,
+    bob: Client,
+    room: Room,
+    shares: Shares,
+    messages: Arc<Mutex<Vec<Value>>>,
+    /// Whether the sync fails.
+    fails: Arc<Mutex<bool>>,
+    /// How often devices were asked for before.
+    queries: usize,
+    syncing: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Untold {
+    fn drop(&mut self) {
+        self.syncing.abort();
+    }
+}
+
+impl Untold {
+    async fn new(config: RequestConfig) -> Self {
+        let server = MatrixMockServer::new().await;
+        let room_id = room_id!("!hall:localhost");
+        let members = [user_id!("@alice:localhost"), user_id!("@bob:localhost")];
+        let (alice, bob, room) =
+            encrypted_room_asked_with(&server, room_id, &members, config).await;
+        let shares = record_shares(&server, Default::default()).await;
+        let messages = record_messages(&server).await;
+
+        let fails = Arc::new(Mutex::new(false));
+        Mock::given(method("POST"))
+            .and(path_regex(r"/org.matrix.simplified_msc3575/sync$"))
+            .respond_with({
+                let fails = fails.clone();
+                move |_: &Request| match *fails.lock().unwrap() {
+                    true => ResponseTemplate::new(500)
+                        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
+                    false => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "pos": "1", "lists": {}, "rooms": {} }))
+                        .set_delay(Duration::from_millis(50)),
+                }
+            })
+            .mount(server.server())
+            .await;
+        let sync = alice
+            .sliding_sync("enc")
+            .unwrap()
+            .with_e2ee_extension(assign!(E2EE::default(), { enabled: true }))
+            .build()
+            .await
+            .unwrap();
+        let syncing = tokio::spawn(async move {
+            // The loop may end over failures that last: it is begun again.
+            loop {
+                let mut answers = Box::pin(sync.sync());
+                while answers.next().await.is_some() {}
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let mut untold =
+            Self { server, alice, bob, room, shares, messages, fails, queries: 0, syncing };
+        // The sync has a position before it fails: without one, everyone's
+        // devices are out of date anyway.
+        untold.answered().await;
+        assert!(untold.room.prepare_to_encrypt().await.expect("the room should get ready"));
+        untold.shares.lock().unwrap().clear();
+        untold
+            .server
+            .set_up_new_device_for_encryption(
+                &untold.bob,
+                &owned_device_id!("BOBPHONE"),
+                Vec::new(),
+            )
+            .await;
+        assert!(untold.room.encryption_ready_unchanged().await, "nothing was told");
+        untold.queries = untold.asked().await.len();
+        *untold.fails.lock().unwrap() = true;
+        untold.answered().await;
+        untold
+    }
+
+    /// Waits until the sync was answered a few times more, however.
+    async fn answered(&self) {
+        let received = async || {
+            let all = self.server.server().received_requests().await.unwrap();
+            all.iter().filter(|request| request.url.path().ends_with("/sync")).count()
+        };
+        let before = received().await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while received().await < before + 3 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the sync should go on");
+    }
+
+    /// Whose devices Alice asked for since, request by request.
+    async fn asked(&self) -> Vec<Vec<String>> {
+        let token = format!("Bearer {}", self.alice.access_token().expect("she is signed in"));
+        let requests = self.server.server().received_requests().await.unwrap();
+        let queries = requests.iter().filter(|request| {
+            request.url.path().ends_with("/keys/query")
+                && request.headers.get("authorization").is_some_and(|value| value == token.as_str())
+        });
+        let users = queries.map(|request| {
+            let body = request.body_json::<Value>().unwrap();
+            body["device_keys"].as_object().unwrap().keys().cloned().collect()
+        });
+        users.skip(self.queries).collect()
+    }
+
+    /// Waits until the sync let the room's readiness stand, or no longer.
+    async fn until_ready(&self, ready: bool) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.room.encryption_ready_unchanged().await != ready {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the sync should have come to it")
+    }
+
+    /// Alice's other room, with `other` in it.
+    async fn attic_with(&self, other: &UserId) -> Room {
+        let (alice, attic) = (user_id!("@alice:localhost"), room_id!("!attic:localhost"));
+        let f = EventFactory::new().room(attic);
+        Mock::given(method("GET"))
+            .and(path_regex(r"attic.*/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "chunk": [
+                f.member(alice).sender(alice).into_raw::<Value>(),
+                f.member(other).sender(other).into_raw::<Value>(),
+            ] })))
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+        self.server
+            .mock_sync()
+            .ok_and_run(&self.alice, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(attic)
+                        .add_state_event(f.member(alice).sender(alice))
+                        .add_state_event(f.member(other).sender(other))
+                        .add_state_event(f.room_encryption().sender(alice)),
+                );
+            })
+            .await;
+        self.alice.get_room(attic).expect("Alice should know the room")
+    }
+
+    /// From now on, `times` questions for devices get no answer.
+    async fn say_nothing_of_devices(&self, times: u64) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/keys/query$"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// How long a message to the room is held.
+    async fn held(&self, body: &str) -> Duration {
+        let began = Instant::now();
+        self.say(&self.room, body).await;
+        began.elapsed()
+    }
+
+    async fn say(&self, room: &Room, body: &str) {
+        room.send(RoomMessageEventContent::text_plain(body))
+            .await
+            .expect("the message should be sent");
+    }
+}
+
+/// Added for Dirac: while the sync that tells of other users' devices fails,
+/// a device that signed in meanwhile gets the key of the next message too: the
+/// members' devices are asked for, nobody's twice within a minute.
+#[async_test]
+async fn test_a_device_nothing_told_of_while_the_sync_fails_gets_the_key() {
+    let untold = Untold::new(RequestConfig::new().disable_retry()).await;
+    let bob_id = user_id!("@bob:localhost");
+    untold.say(&untold.room, "to the phone as well").await;
+    assert_eq!(*untold.shares.lock().unwrap(), [devices(&[(bob_id, "BOBPHONE")])]);
+    let everyone = vec!["@alice:localhost", "@bob:localhost"];
+    assert_eq!(untold.asked().await, [everyone.clone()]);
+    untold.say(&untold.room, "and again").await;
+    assert_eq!(untold.asked().await, [everyone.clone()], "asked once");
+
+    // Another room with him in it: he was asked about.
+    let attic = untold.attic_with(bob_id).await;
+    untold.say(&attic, "up here").await;
+    assert_eq!(untold.asked().await, [everyone.clone()], "nobody is asked about twice");
+    assert_eq!(
+        untold.shares.lock().unwrap().last(),
+        Some(&devices(&[(bob_id, "BOBDEVICE"), (bob_id, "BOBPHONE")]))
+    );
+
+    // The sync answers for a while, and then fails again.
+    let shared = untold.shares.lock().unwrap().len();
+    *untold.fails.lock().unwrap() = false;
+    untold.answered().await;
+    untold.say(&untold.room, "while it answers").await;
+    assert_eq!(untold.asked().await, [everyone.clone()], "nothing to ask for");
+    *untold.fails.lock().unwrap() = true;
+    untold.until_ready(false).await;
+    untold.say(&untold.room, "once more").await;
+    assert_eq!(untold.asked().await, [everyone.clone(), everyone]);
+    assert_eq!(untold.shares.lock().unwrap().len(), shared, "everyone had the key");
+    assert_eq!(untold.messages.lock().unwrap().len(), 5);
+}
+
+/// Added for Dirac: a device that signed in after that question gets the key
+/// once a minute has passed, by one request for everyone asked about before it,
+/// at most one a minute for all rooms.
+#[async_test]
+async fn test_untold_devices_are_asked_for_again_after_a_minute() {
+    let untold = Untold::new(RequestConfig::new().disable_retry()).await;
+    let bob_id = user_id!("@bob:localhost");
+    let carol_id = user_id!("@carol:localhost");
+    let carol = untold
+        .server
+        .client_builder_for_crypto_end_to_end(carol_id, device_id!("CAROLDEVICE"))
+        .build()
+        .await;
+    untold.server.mock_sync().ok_and_run(&carol, |_| {}).await;
+    let attic = untold.attic_with(carol_id).await;
+    untold.say(&untold.room, "to the phone as well").await;
+    untold.say(&attic, "up here").await;
+    let before = untold.asked().await.len();
+
+    untold
+        .server
+        .set_up_new_device_for_encryption(&untold.bob, &owned_device_id!("BOBTABLET"), Vec::new())
+        .await;
+    untold.alice.age_device_news(Duration::from_secs(50));
+    untold.say(&untold.room, "too early").await;
+    assert_eq!(untold.asked().await.len(), before);
+
+    untold.alice.age_device_news(Duration::from_secs(10));
+    untold.say(&untold.room, "to the tablet as well").await;
+    let everyone = vec!["@alice:localhost", "@bob:localhost", "@carol:localhost"];
+    assert_eq!(untold.asked().await[before..], [everyone]);
+    assert_eq!(untold.shares.lock().unwrap().last(), Some(&devices(&[(bob_id, "BOBTABLET")])));
+    untold.say(&attic, "and here").await;
+    untold.say(&untold.room, "and again").await;
+    assert_eq!(untold.asked().await.len(), before + 1, "once a minute for all rooms");
+}
+
+/// Added for Dirac: a question that fails is asked again for the same message
+/// first; one that goes on failing, or is not answered, does not hold the
+/// message for long, and the next one waits for a while.
+#[async_test]
+async fn test_a_failed_question_for_untold_devices_holds_no_message() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    untold.say_nothing_of_devices(1).await;
+    let began = Instant::now();
+    untold.say(&untold.room, "without an answer").await;
+    assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
+    untold.say(&untold.room, "and again").await;
+    assert_eq!(untold.asked().await.len(), 1, "not asked again at once");
+    assert!(untold.shares.lock().unwrap().is_empty());
+    assert_eq!(untold.messages.lock().unwrap().len(), 2);
+
+    untold.alice.age_device_news(Duration::from_secs(5));
+    Mock::given(method("POST"))
+        .and(path_regex(r"/keys/query$"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(untold.server.server())
+        .await;
+    untold.say(&untold.room, "it takes a moment").await;
+    assert_eq!(untold.asked().await.len(), 3);
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+    assert_eq!(untold.messages.lock().unwrap().len(), 3);
+}
+
+/// Added for Dirac: while another room's question for devices, whose members
+/// have to be known, is not answered, one message waits for it, and those
+/// after it go at once.
+#[async_test]
+async fn test_a_question_of_another_room_holds_one_message() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    let dave = "@dave:localhost";
+    let attic = untold.attic_with(user_id!("@dave:localhost")).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    let needed = tokio::spawn(async move { attic.prepare_to_encrypt().await.is_ok() });
+    // The attic's, not one that the sync sends for him alone.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !untold.asked().await.contains(&vec!["@alice:localhost".to_owned(), dave.to_owned()])
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the attic's devices should be asked for");
+    assert!(untold.held("behind the attic").await < Duration::from_secs(9));
+    let next = untold.held("and again").await + untold.held("and once more").await;
+    assert!(next < Duration::from_secs(2), "{next:?}");
+    assert!(!needed.is_finished(), "the attic's question goes on");
+    needed.abort();
+}
+
+/// Added for Dirac: while no question for devices is answered, the pause after
+/// one grows also when the sync answers in between.
+#[async_test]
+async fn test_the_pause_after_an_unanswered_question_outlasts_an_answer_of_the_sync() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    // After the third in a row the pause is 20 seconds.
+    for body in ["first", "second", "third"] {
+        untold.alice.age_device_news(Duration::from_secs(60));
+        let held = untold.held(body).await;
+        assert!(held < Duration::from_secs(9), "{body}: {held:?}");
+    }
+    assert_eq!(untold.asked().await.len(), 3);
+    let since = Instant::now();
+    *untold.fails.lock().unwrap() = false;
+    untold.answered().await;
+    *untold.fails.lock().unwrap() = true;
+    untold.answered().await;
+    assert!(since.elapsed() < Duration::from_secs(20), "too slow to tell: {:?}", since.elapsed());
+    let held = untold.held("in the pause").await;
+    assert!(held < Duration::from_secs(2), "{held:?}");
+    assert_eq!(untold.asked().await.len(), 3);
 }
