@@ -2471,6 +2471,51 @@ impl Untold {
         .expect("the sync should have come to it")
     }
 
+    /// Alice's other room, with `other` in it.
+    async fn attic_with(&self, other: &UserId) -> Room {
+        let (alice, attic) = (user_id!("@alice:localhost"), room_id!("!attic:localhost"));
+        let f = EventFactory::new().room(attic);
+        Mock::given(method("GET"))
+            .and(path_regex(r"attic.*/members$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "chunk": [
+                f.member(alice).sender(alice).into_raw::<Value>(),
+                f.member(other).sender(other).into_raw::<Value>(),
+            ] })))
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+        self.server
+            .mock_sync()
+            .ok_and_run(&self.alice, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(attic)
+                        .add_state_event(f.member(alice).sender(alice))
+                        .add_state_event(f.member(other).sender(other))
+                        .add_state_event(f.room_encryption().sender(alice)),
+                );
+            })
+            .await;
+        self.alice.get_room(attic).expect("Alice should know the room")
+    }
+
+    /// From now on, `times` questions for devices get no answer.
+    async fn say_nothing_of_devices(&self, times: u64) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/keys/query$"))
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// How long a message to the room is held.
+    async fn held(&self, body: &str) -> Duration {
+        let began = Instant::now();
+        self.say(&self.room, body).await;
+        began.elapsed()
+    }
+
     async fn say(&self, room: &Room, body: &str) {
         room.send(RoomMessageEventContent::text_plain(body))
             .await
@@ -2493,22 +2538,7 @@ async fn test_a_device_nothing_told_of_while_the_sync_fails_gets_the_key() {
     assert_eq!(untold.asked().await, [everyone.clone()], "asked once");
 
     // Another room with him in it: he was asked about.
-    let attic_id = room_id!("!attic:localhost");
-    let f = EventFactory::new().room(attic_id);
-    let alice_id = user_id!("@alice:localhost");
-    untold
-        .server
-        .mock_sync()
-        .ok_and_run(&untold.alice, |builder| {
-            builder.add_joined_room(
-                JoinedRoomBuilder::new(attic_id)
-                    .add_state_event(f.member(alice_id).sender(alice_id))
-                    .add_state_event(f.member(bob_id).sender(bob_id))
-                    .add_state_event(f.room_encryption().sender(alice_id)),
-            );
-        })
-        .await;
-    let attic = untold.alice.get_room(attic_id).expect("Alice should know the room");
+    let attic = untold.attic_with(bob_id).await;
     untold.say(&attic, "up here").await;
     assert_eq!(untold.asked().await, [everyone.clone()], "nobody is asked about twice");
     assert_eq!(
@@ -2537,38 +2567,14 @@ async fn test_a_device_nothing_told_of_while_the_sync_fails_gets_the_key() {
 async fn test_untold_devices_are_asked_for_again_after_a_minute() {
     let untold = Untold::new(RequestConfig::new().disable_retry()).await;
     let bob_id = user_id!("@bob:localhost");
-    let alice_id = user_id!("@alice:localhost");
     let carol_id = user_id!("@carol:localhost");
-    let attic_id = room_id!("!attic:localhost");
     let carol = untold
         .server
         .client_builder_for_crypto_end_to_end(carol_id, device_id!("CAROLDEVICE"))
         .build()
         .await;
     untold.server.mock_sync().ok_and_run(&carol, |_| {}).await;
-    let f = EventFactory::new().room(attic_id);
-    Mock::given(method("GET"))
-        .and(path_regex(r"attic.*/members$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "chunk": [
-            f.member(alice_id).sender(alice_id).into_raw::<Value>(),
-            f.member(carol_id).sender(carol_id).into_raw::<Value>(),
-        ] })))
-        .with_priority(1)
-        .mount(untold.server.server())
-        .await;
-    untold
-        .server
-        .mock_sync()
-        .ok_and_run(&untold.alice, |builder| {
-            builder.add_joined_room(
-                JoinedRoomBuilder::new(attic_id)
-                    .add_state_event(f.member(alice_id).sender(alice_id))
-                    .add_state_event(f.member(carol_id).sender(carol_id))
-                    .add_state_event(f.room_encryption().sender(alice_id)),
-            );
-        })
-        .await;
-    let attic = untold.alice.get_room(attic_id).expect("Alice should know the room");
+    let attic = untold.attic_with(carol_id).await;
     untold.say(&untold.room, "to the phone as well").await;
     untold.say(&attic, "up here").await;
     let before = untold.asked().await.len();
@@ -2598,13 +2604,7 @@ async fn test_untold_devices_are_asked_for_again_after_a_minute() {
 async fn test_a_failed_question_for_untold_devices_holds_no_message() {
     let untold = Untold::new(RequestConfig::new()).await;
     let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
-    Mock::given(method("POST"))
-        .and(path_regex(r"/keys/query$"))
-        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(60)))
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(untold.server.server())
-        .await;
+    untold.say_nothing_of_devices(1).await;
     let began = Instant::now();
     untold.say(&untold.room, "without an answer").await;
     assert!(began.elapsed() < Duration::from_secs(9), "{:?}", began.elapsed());
@@ -2628,4 +2628,54 @@ async fn test_a_failed_question_for_untold_devices_holds_no_message() {
     assert_eq!(untold.asked().await.len(), 3);
     assert_eq!(*untold.shares.lock().unwrap(), [phone]);
     assert_eq!(untold.messages.lock().unwrap().len(), 3);
+}
+
+/// Added for Dirac: while another room's question for devices, whose members
+/// have to be known, is not answered, one message waits for it, and those
+/// after it go at once.
+#[async_test]
+async fn test_a_question_of_another_room_holds_one_message() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    let dave = "@dave:localhost";
+    let attic = untold.attic_with(user_id!("@dave:localhost")).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    let needed = tokio::spawn(async move { attic.prepare_to_encrypt().await.is_ok() });
+    // The attic's, not one that the sync sends for him alone.
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !untold.asked().await.contains(&vec!["@alice:localhost".to_owned(), dave.to_owned()])
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the attic's devices should be asked for");
+    assert!(untold.held("behind the attic").await < Duration::from_secs(9));
+    let next = untold.held("and again").await + untold.held("and once more").await;
+    assert!(next < Duration::from_secs(2), "{next:?}");
+    assert!(!needed.is_finished(), "the attic's question goes on");
+    needed.abort();
+}
+
+/// Added for Dirac: while no question for devices is answered, the pause after
+/// one grows also when the sync answers in between.
+#[async_test]
+async fn test_the_pause_after_an_unanswered_question_outlasts_an_answer_of_the_sync() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    // After the third in a row the pause is 20 seconds.
+    for body in ["first", "second", "third"] {
+        untold.alice.age_device_news(Duration::from_secs(60));
+        let held = untold.held(body).await;
+        assert!(held < Duration::from_secs(9), "{body}: {held:?}");
+    }
+    assert_eq!(untold.asked().await.len(), 3);
+    let since = Instant::now();
+    *untold.fails.lock().unwrap() = false;
+    untold.answered().await;
+    *untold.fails.lock().unwrap() = true;
+    untold.answered().await;
+    assert!(since.elapsed() < Duration::from_secs(20), "too slow to tell: {:?}", since.elapsed());
+    let held = untold.held("in the pause").await;
+    assert!(held < Duration::from_secs(2), "{held:?}");
+    assert_eq!(untold.asked().await.len(), 3);
 }

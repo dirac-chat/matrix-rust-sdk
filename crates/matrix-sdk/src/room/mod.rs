@@ -183,7 +183,7 @@ use crate::{
     attachment::{AttachmentConfig, AttachmentInfo, Thumbnail},
     client::{
         Protection, WeakClient,
-        absence::{UNTOLD_WAIT, Untold},
+        absence::{UNTOLD_TIME, UNTOLD_WAIT, Untold},
     },
     config::RequestConfig,
     error::{BeaconError, WrongRoomState},
@@ -4114,6 +4114,8 @@ impl Room {
                 if untold.users.is_empty() {
                     self.members_asked(&untold, &members);
                 }
+            } else {
+                self.members_not_asked(&untold);
             }
         }
         let mut about = unknown().await?;
@@ -4132,6 +4134,10 @@ impl Room {
         if about.is_empty() {
             return Ok(());
         }
+        if within.is_some_and(|within| within < UNTOLD_TIME) {
+            self.members_not_asked(&untold);
+            return Ok(());
+        }
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
@@ -4145,7 +4151,9 @@ impl Room {
             self.members_asked(&untold, &members);
             return Ok(());
         };
-        self.members_not_asked(&untold);
+        if !untold.users.is_empty() {
+            self.members_not_asked(&untold);
+        }
         if within.is_none() {
             return Err(error);
         }

@@ -62,6 +62,9 @@ const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// it otherwise.
 pub(crate) const UNTOLD_WAIT: Duration = Duration::from_secs(5);
 
+/// With less of it left, the request is not sent any more.
+pub(crate) const UNTOLD_TIME: Duration = Duration::from_secs(1);
+
 /// Whether the sync that tells of other users' devices fails since its last
 /// answer, and who was asked about since then.
 #[derive(Debug, Default)]
@@ -73,10 +76,11 @@ pub(crate) struct DeviceNews {
     asked: HashMap<OwnedUserId, Instant>,
     /// The rooms all of whose members were, by the oldest of the answers.
     rooms: HashMap<OwnedRoomId, Instant>,
-    /// When users were last asked about again.
+    /// When users were last asked about again. This and what follows also
+    /// stands when the sync answers.
     again: Option<Instant>,
-    /// How many of these requests failed in a row, and until when none is made
-    /// after the last.
+    /// How many of these requests failed in a row or were not waited for, and
+    /// until when none is made after the last.
     failed: u32,
     rests_until: Option<Instant>,
 }
@@ -88,6 +92,16 @@ impl DeviceNews {
 
     fn may_ask_again(&self, now: Instant) -> bool {
         self.may_ask(now) && self.again.is_none_or(|at| is_old(at, now))
+    }
+
+    /// A message waited for news of the devices in vain: the next one goes on
+    /// without for a while, longer each time.
+    fn rest(&mut self, now: Instant) {
+        if self.rests_until.is_none_or(|until| now >= until) {
+            let rest = UNTOLD_WAIT.saturating_mul(1 << self.failed.min(4)).min(ASKED_AGAIN_AFTER);
+            self.failed += 1;
+            self.rests_until = Some(now + rest);
+        }
     }
 }
 
@@ -195,7 +209,9 @@ impl Client {
     pub(crate) fn sync_told(&self, asked: Asked, told: Told) {
         if asked.devices {
             let mut news = self.inner.device_news.lock().unwrap();
-            *news = DeviceNews { failing: news.failing, again: news.again, ..Default::default() };
+            news.fails = false;
+            news.asked.clear();
+            news.rooms.clear();
         }
         self.inner.absence.send_if_modified(|absence| {
             if absence.since.is_none_or(|since| asked.at < since) {
@@ -249,13 +265,13 @@ impl Room {
     /// any, for a message to the members of this room.
     pub(crate) fn members_asked(&self, untold: &Untold, members: &[OwnedUserId]) {
         let mut news = self.client.inner.device_news.lock().unwrap();
+        if !untold.users.is_empty() {
+            (news.failed, news.rests_until) = (0, None);
+        }
         if !news.fails || news.failing != untold.failing {
             return;
         }
         let now = Instant::now();
-        if !untold.users.is_empty() {
-            (news.failed, news.rests_until) = (0, None);
-        }
         if untold.again {
             news.again = Some(now);
         }
@@ -266,17 +282,12 @@ impl Room {
         }
     }
 
-    /// Added for Dirac: the request about them failed: the next one waits for
-    /// a while, longer after each.
+    /// Added for Dirac: they could not be asked about in time, by this
+    /// message or by the one it waited for.
     pub(crate) fn members_not_asked(&self, untold: &Untold) {
         let mut news = self.client.inner.device_news.lock().unwrap();
-        if untold.users.is_empty() || news.failing != untold.failing {
-            return;
-        }
         let now = Instant::now();
-        let rest = UNTOLD_WAIT.saturating_mul(1 << news.failed.min(4)).min(ASKED_AGAIN_AFTER);
-        news.failed += 1;
-        news.rests_until = Some(now + rest);
+        news.rest(now);
         if untold.again {
             news.again = Some(now);
         }
