@@ -1427,7 +1427,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         &mut self,
         target: &EventId,
         redaction: &Event,
-    ) -> Result<Option<Event>, EventCacheError> {
+    ) -> Result<Option<(Event, bool)>, EventCacheError> {
         // Changed for Dirac: a deleted edit leaves the copies that carry it.
         self.drop_edit_from_carriers(target).await?;
         // Changed for Dirac: the media noted as fetched for it leave the
@@ -1438,7 +1438,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
             return Ok(None);
         };
         if event.raw().deserialize().is_ok_and(|event| event.is_redacted()) {
-            return Ok(Some(event));
+            return Ok(Some((event, false)));
         }
         let replaced = bundles::replaced_event(&event);
         let Some(redacted) = apply_redaction(
@@ -1456,7 +1456,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         if let Some(replaced) = replaced {
             self.drop_bundled_edit(&replaced, target).await?;
         }
-        Ok(Some(event))
+        Ok(Some((event, true)))
     }
 
     /// If the given event is a redaction, try to retrieve the to-be-redacted

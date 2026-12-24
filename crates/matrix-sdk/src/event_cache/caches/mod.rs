@@ -909,9 +909,13 @@ impl Caches {
         {
             let mut state = self.room.state().write().await?;
             let mut without_copy = Vec::new();
+            let mut redacted_now = false;
             for (target, redaction) in &redactions {
                 match state.apply_local_redaction(target, redaction).await? {
-                    Some(event) => redacted.push(MaybeResolvedEvent::Redacted(event)),
+                    Some((event, now)) => {
+                        redacted_now |= now;
+                        redacted.push(MaybeResolvedEvent::Redacted(event));
+                    }
                     None => without_copy.push(target.clone()),
                 }
             }
@@ -925,7 +929,7 @@ impl Caches {
                     }),
                     Some(room::RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
                 );
-            } else if !redacted.is_empty() {
+            } else if redacted_now {
                 // They are only in the store: no view of the room shows them,
                 // but whoever counts them has to know.
                 let _ = state
