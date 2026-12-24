@@ -6,6 +6,11 @@
 //! says that such a time is over or has begun; until the sync told of a room
 //! since, no key of it is made or used by a list from before. A start needs
 //! none of this: no list stored by an earlier run is taken as complete.
+//!
+//! The same goes for the members' devices while the sync that tells of them
+//! fails: a device that signed in meanwhile is not known, and nothing says so.
+//! Before a key is made or used, the devices of the room's members are then
+//! asked for ([`DeviceNews`]).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -14,7 +19,10 @@ use std::{
 
 use matrix_sdk_base::RoomInfo;
 use matrix_sdk_common::timeout::timeout;
-use ruma::{OwnedRoomId, RoomId, UInt, api::client::sync::sync_events::msc4186 as http};
+use ruma::{
+    OwnedRoomId, OwnedUserId, RoomId, UInt, api::client::sync::sync_events::msc4186 as http,
+    time::Instant,
+};
 
 use super::Client;
 use crate::Room;
@@ -45,9 +53,62 @@ impl Absence {
     }
 }
 
+/// While the sync that tells of other users' devices fails: how long an answer
+/// about a user's devices is gone by, and how long it takes at least from one
+/// request about users asked about before to the next, for the whole account.
+const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(60);
+
+/// How long a message waits at most for such a request, if it would go without
+/// it otherwise.
+pub(crate) const UNTOLD_WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the sync that tells of other users' devices fails since its last
+/// answer, and who was asked about since then.
+#[derive(Debug, Default)]
+pub(crate) struct DeviceNews {
+    /// Which failing this is, counted from one.
+    failing: u64,
+    fails: bool,
+    /// When each user was last asked about.
+    asked: HashMap<OwnedUserId, Instant>,
+    /// The rooms all of whose members were, by the oldest of the answers.
+    rooms: HashMap<OwnedRoomId, Instant>,
+    /// When users were last asked about again.
+    again: Option<Instant>,
+    /// How many of these requests failed in a row, and until when none is made
+    /// after the last.
+    failed: u32,
+    rests_until: Option<Instant>,
+}
+
+impl DeviceNews {
+    fn may_ask(&self, now: Instant) -> bool {
+        self.fails && self.rests_until.is_none_or(|until| now >= until)
+    }
+
+    fn may_ask_again(&self, now: Instant) -> bool {
+        self.may_ask(now) && self.again.is_none_or(|at| is_old(at, now))
+    }
+}
+
+fn is_old(asked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(asked) >= ASKED_AGAIN_AFTER
+}
+
+/// See `Room::members_untold()`.
+#[derive(Debug, Default)]
+pub(crate) struct Untold {
+    failing: u64,
+    /// Whether some of them were asked about before.
+    pub(crate) again: bool,
+    pub(crate) users: HashSet<OwnedUserId>,
+}
+
 /// What a sliding sync request asks for, for what its answer tells of.
 pub(crate) struct Asked {
     at: u64,
+    /// Whether changes of other users' devices.
+    devices: bool,
     /// The end of the range of each list.
     ends: HashMap<String, Option<UInt>>,
     subscribed: Vec<OwnedRoomId>,
@@ -61,6 +122,7 @@ impl Asked {
             .map(|(name, list)| (name.clone(), list.ranges.iter().map(|(_, end)| *end).max()));
         Self {
             at: RoomInfo::encryption_moment(),
+            devices: request.extensions.e2ee.enabled,
             ends: ends.collect(),
             subscribed: request.room_subscriptions.keys().cloned().collect(),
         }
@@ -109,8 +171,32 @@ impl Client {
         self.inner.absence.send_modify(|absence| absence.news_wait = news_wait);
     }
 
+    /// A sliding sync that tells of other users' devices failed.
+    pub(crate) fn device_news_fail(&self) {
+        let mut news = self.inner.device_news.lock().unwrap();
+        if !news.fails {
+            news.fails = true;
+            news.failing += 1;
+        }
+    }
+
+    /// Added for Dirac, for tests: as if `time` had passed since what was asked
+    /// about other users' devices while the sync that tells of them fails.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn age_device_news(&self, time: Duration) {
+        let mut news = self.inner.device_news.lock().unwrap();
+        let DeviceNews { asked, rooms, again, rests_until, .. } = &mut *news;
+        let times = asked.values_mut().chain(rooms.values_mut()).chain(again).chain(rests_until);
+        times.for_each(|at| *at -= time);
+    }
+
     /// The answer to a sliding sync request has been handled.
     pub(crate) fn sync_told(&self, asked: Asked, told: Told) {
+        if asked.devices {
+            let mut news = self.inner.device_news.lock().unwrap();
+            *news = DeviceNews { failing: news.failing, again: news.again, ..Default::default() };
+        }
         self.inner.absence.send_if_modified(|absence| {
             if absence.since.is_none_or(|since| asked.at < since) {
                 return false;
@@ -127,6 +213,75 @@ impl Client {
 }
 
 impl Room {
+    /// Added for Dirac: whether a device that a member signed in with may be
+    /// unknown because the sync that tells of it fails, and may be asked for
+    /// now.
+    pub(crate) fn devices_untold(&self) -> bool {
+        let news = self.client.inner.device_news.lock().unwrap();
+        let now = Instant::now();
+        match news.rooms.get(self.room_id()) {
+            Some(asked) => is_old(*asked, now) && news.may_ask_again(now),
+            None => news.may_ask(now),
+        }
+    }
+
+    /// Added for Dirac: whom to ask about before a message of these members'
+    /// room, because the sync that tells of their devices fails: those nobody
+    /// asked about since, and if one of them was asked about too long ago,
+    /// everyone who was, with one request for all rooms.
+    pub(crate) fn members_untold(&self, members: &[OwnedUserId]) -> Untold {
+        let news = self.client.inner.device_news.lock().unwrap();
+        let now = Instant::now();
+        if !news.may_ask(now) {
+            return Untold::default();
+        }
+        let old = |user: &OwnedUserId| news.asked.get(user).is_some_and(|at| is_old(*at, now));
+        let again = news.may_ask_again(now) && members.iter().any(old);
+        let mut users: HashSet<_> =
+            members.iter().filter(|user| !news.asked.contains_key(*user)).cloned().collect();
+        if again {
+            users.extend(news.asked.keys().filter(|user| old(user)).cloned());
+        }
+        Untold { failing: news.failing, again, users }
+    }
+
+    /// Added for Dirac: the users of `untold` were asked about, if there are
+    /// any, for a message to the members of this room.
+    pub(crate) fn members_asked(&self, untold: &Untold, members: &[OwnedUserId]) {
+        let mut news = self.client.inner.device_news.lock().unwrap();
+        if !news.fails || news.failing != untold.failing {
+            return;
+        }
+        let now = Instant::now();
+        if !untold.users.is_empty() {
+            (news.failed, news.rests_until) = (0, None);
+        }
+        if untold.again {
+            news.again = Some(now);
+        }
+        news.asked.extend(untold.users.iter().map(|user| (user.clone(), now)));
+        let asked = members.iter().map(|user| news.asked.get(user).copied());
+        if let Some(oldest) = asked.min().flatten() {
+            news.rooms.insert(self.room_id().to_owned(), oldest);
+        }
+    }
+
+    /// Added for Dirac: the request about them failed: the next one waits for
+    /// a while, longer after each.
+    pub(crate) fn members_not_asked(&self, untold: &Untold) {
+        let mut news = self.client.inner.device_news.lock().unwrap();
+        if untold.users.is_empty() || news.failing != untold.failing {
+            return;
+        }
+        let now = Instant::now();
+        let rest = UNTOLD_WAIT.saturating_mul(1 << news.failed.min(4)).min(ASKED_AGAIN_AFTER);
+        news.failed += 1;
+        news.rests_until = Some(now + rest);
+        if untold.again {
+            news.again = Some(now);
+        }
+    }
+
     /// Since when the members stored may lack who left, if so.
     fn untold_since(&self, absence: &Absence) -> Option<u64> {
         absence.of(self.room_id()).filter(|since| !self.members_list_asked_since(*since))
