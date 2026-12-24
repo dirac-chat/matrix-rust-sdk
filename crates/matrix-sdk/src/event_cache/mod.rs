@@ -31,14 +31,14 @@
 #[cfg(not(target_family = "wasm"))]
 use std::collections::VecDeque;
 #[cfg(not(target_family = "wasm"))]
-use std::sync::{Mutex as StdMutex, atomic::AtomicUsize};
+use std::sync::atomic::AtomicUsize;
 use std::{
     collections::{HashMap, HashSet},
     fmt,
     num::NonZeroUsize,
     ops::Deref,
     sync::{
-        Arc, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -463,6 +463,7 @@ impl EventCache {
             config: StdRwLock::new(EventCacheConfig::default()),
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
+            loaded_rooms: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             room_lru: StdMutex::new(VecDeque::new()),
             #[cfg(not(target_family = "wasm"))]
@@ -1011,6 +1012,10 @@ impl EventCache {
     /// If one wants to get a high-overview, generic, updates for rooms, and
     /// without side-effects, this method is recommended. Also, dropping the
     /// receiver of this channel will not trigger any side-effect.
+    ///
+    /// Changed for Dirac: loading a room that has events sends an update the
+    /// first time only, not when the room had to make place for others and is
+    /// loaded again.
     pub fn subscribe_to_room_generic_updates(&self) -> Receiver<RoomEventCacheGenericUpdate> {
         self.inner.generic_update_sender.subscribe()
     }
@@ -1101,6 +1106,10 @@ struct EventCacheInner {
     //
     // It's behind an `Arc` to get owned locks.
     by_room: Arc<RwLock<CachesByRoom>>,
+
+    /// Changed for Dirac: the rooms that are in [`Self::by_room`], or were and
+    /// had to make place: loading one of them again is no news of it.
+    loaded_rooms: StdMutex<HashSet<OwnedRoomId>>,
 
     /// Changed for Dirac: LRU access order of rooms in [`Self::by_room`] on
     /// native targets (front = least recently used, back = most recently used).
@@ -1209,6 +1218,7 @@ impl EventCacheInner {
 
         // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
+        self.loaded_rooms.lock().unwrap().remove(room_id);
         #[cfg(not(target_family = "wasm"))]
         self.remove_from_room_lru(room_id);
 
@@ -1520,6 +1530,7 @@ impl EventCacheInner {
                         Err(by_room_guard) => by_room_guard,
                     };
 
+                let loaded_before = self.loaded_rooms.lock().unwrap().contains(room_id);
                 let caches = Caches::new(
                     &self.client,
                     room_id,
@@ -1528,10 +1539,14 @@ impl EventCacheInner {
                     self.auto_shrink_sender.clone(),
                     &self.state,
                     self.back_pagination_queue.get().cloned(),
+                    loaded_before,
                 )
                 .await?;
 
                 by_room_guard.insert(room_id.to_owned(), caches);
+                if !loaded_before {
+                    self.loaded_rooms.lock().unwrap().insert(room_id.to_owned());
+                }
                 #[cfg(not(target_family = "wasm"))]
                 {
                     self.touch_room(room_id);
@@ -2128,6 +2143,51 @@ mod tests {
         let events = room1.events().await.unwrap();
         let ids: Vec<_> = events.iter().filter_map(|e| e.event_id()).collect();
         assert_eq!(ids, vec![event_id!("$1"), event_id!("$4")]);
+    }
+
+    /// Whoever reads a room because of an update loads it: with more rooms than
+    /// stay loaded, updates for rooms loaded again would never end.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_room_loaded_again_is_not_announced() {
+        let client = logged_in_client(None).await;
+        let rooms = [room_id!("!r1:example.org"), room_id!("!r2:example.org")];
+        for room_id in rooms {
+            client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        }
+        let event_cache = client.event_cache().unwrap();
+        event_cache.inner.max_cached_rooms.store(1, std::sync::atomic::Ordering::Relaxed);
+        let says = async |room_id: &ruma::RoomId, id: &ruma::EventId| {
+            let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+            let update = JoinedRoomUpdate {
+                timeline: Timeline {
+                    events: vec![f.text_msg("hello").event_id(id).into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(room_id.to_owned(), update);
+            event_cache.inner.handle_room_updates(updates).await.unwrap();
+        };
+        says(rooms[0], event_id!("$1")).await;
+        says(rooms[1], event_id!("$2")).await;
+
+        let mut updates = event_cache.subscribe_to_room_generic_updates();
+        for _ in 0..3 {
+            for (room_id, id) in rooms.into_iter().zip([event_id!("$1"), event_id!("$2")]) {
+                assert!(!event_cache.inner.by_room.read().await.contains_key(room_id));
+                let (room, _drop_handles) = event_cache.room(room_id).await.unwrap();
+                assert!(room.find_event(id).await.unwrap().is_some());
+            }
+        }
+        assert!(updates.is_empty(), "a room loaded again changed nothing");
+
+        // What comes for a room that is not loaded is news, once.
+        assert!(!event_cache.inner.by_room.read().await.contains_key(rooms[0]));
+        says(rooms[0], event_id!("$3")).await;
+        assert_eq!(updates.recv().await.unwrap().room_id, rooms[0]);
+        assert!(updates.is_empty());
     }
 
     #[cfg(not(target_family = "wasm"))]
