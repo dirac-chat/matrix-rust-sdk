@@ -1535,7 +1535,7 @@ impl RoomSendQueue {
 
                     queue.mark_as_not_being_sent(&txn_id).await;
 
-                    match queue.cancel_event(&txn_id, None, true).await {
+                    match queue.remove_duplicate(&txn_id).await {
                         Ok(true) => send_update(
                             &global_update_sender,
                             &update_sender,
@@ -2925,6 +2925,29 @@ impl QueueStorage {
             let deleted = DeletedUnsure { reason, came_back: false };
             self.deleted.lock().insert(transaction_id.to_owned(), deleted);
         }
+        Ok(removed)
+    }
+
+    /// Added for Dirac: removes a reaction the homeserver has already. It may
+    /// have it from an earlier try, so the one a sync brings stays, unless the
+    /// user took it back while it was being sent.
+    async fn remove_duplicate(
+        &self,
+        transaction_id: &TransactionId,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+        for dependent in store.load_dependent_queued_requests(&self.room_id).await? {
+            if dependent.parent_transaction_id == transaction_id
+                && let DependentQueuedRequestKind::RedactEventWithReason { reason } = dependent.kind
+            {
+                return self.remove_deleted(store, transaction_id, reason).await;
+            }
+        }
+        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        self.unsent.lock().remove(transaction_id);
+        self.tried.lock().remove(transaction_id);
         Ok(removed)
     }
 

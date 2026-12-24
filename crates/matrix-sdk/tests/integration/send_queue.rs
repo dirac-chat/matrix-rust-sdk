@@ -7910,6 +7910,71 @@ async fn test_a_deleted_message_that_arrived_is_redacted_when_it_comes_back() {
     }
 }
 
+/// Added for Dirac: a reaction arrives, its answer is lost, and the homeserver
+/// calls the next try of it a duplicate. The one a sync brings then stays, but
+/// for one the user took back during that try.
+#[async_test]
+async fn test_a_reaction_that_arrived_and_is_called_a_duplicate_stays() {
+    for taken_back in [false, true] {
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        mock.mock_room_send().error500().mock_once().mount().await;
+        let duplicate = json!({ "errcode": "M_DUPLICATE_ANNOTATION", "error": "Already there" });
+        mock.mock_room_send()
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(duplicate)
+                    .set_delay(Duration::from_millis(500)),
+            )
+            .mock_once()
+            .mount()
+            .await;
+        mock.mock_room_redact()
+            .ok(event_id!("$redaction"))
+            .expect(u64::from(taken_back))
+            .mount()
+            .await;
+
+        let queue = room.send_queue();
+        let (_, mut watch) = queue.subscribe().await.unwrap();
+        let reaction =
+            ReactionEventContent::new(Annotation::new(owned_event_id!("$1"), "👍".to_owned()));
+        let handle = queue.send(reaction.into()).await.unwrap();
+        let txn = handle.transaction_id().to_owned();
+        let mut until = async |wanted: fn(&RoomSendQueueUpdate) -> bool| {
+            while !wanted(
+                &timeout(Duration::from_secs(5), watch.recv()).await.expect("in time").unwrap(),
+            ) {}
+        };
+        until(|update| matches!(update, RoomSendQueueUpdate::SendError { .. })).await;
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(200)).await;
+        let gone: fn(&RoomSendQueueUpdate) -> bool =
+            |update| matches!(update, RoomSendQueueUpdate::CancelledLocalEvent { .. });
+        if taken_back {
+            assert!(handle.abort().await.unwrap());
+            until(gone).await;
+        }
+        // The duplicate is dropped.
+        until(gone).await;
+
+        let mut updates = client.subscribe_to_room_updates(room_id);
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let arrived = factory
+            .reaction(event_id!("$1"), "👍")
+            .event_id(event_id!("$own"))
+            .unsigned_transaction_id(&txn);
+        mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(arrived)).await;
+        assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+        assert_eq!(updates.timeline.events.len(), usize::from(!taken_back));
+        sleep(Duration::from_millis(500)).await;
+        assert!(queue.subscribe().await.unwrap().0.is_empty());
+    }
+}
+
 /// Added for Dirac: a message that never arrived is deleted after a failed
 /// try: nothing goes out for it, whatever a sync brings.
 #[async_test]
