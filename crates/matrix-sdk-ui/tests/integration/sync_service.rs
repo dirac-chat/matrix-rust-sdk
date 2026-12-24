@@ -887,6 +887,72 @@ async fn test_sync_service_room_list_goes_on_alone() {
     assert_matches!(sync_service.state().get(), State::Idle);
 }
 
+// Added for Dirac: while the syncs run, a homeserver that fails at each position
+// it gives is asked for one new one, not for one after another. Once it
+// answers again, the sync goes on from the position it has.
+#[async_test]
+async fn test_sync_service_takes_one_new_position_in_a_long_run() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let fails = Arc::new(Mutex::new(true));
+    let requests = mock_encryption_sync(&server, {
+        let fails = fails.clone();
+        move |request, before| match &request.pos {
+            None => encryption_response(&format!("p{}", before.len()), "td"),
+            Some(_) if *fails.lock().unwrap() => server_error(),
+            Some(pos) => encryption_response(pos, "td"),
+        }
+    })
+    .await;
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+    matrix_sdk::sleep::sleep(Duration::from_secs(25)).await;
+    let new = |requests: &[EncryptionRequest]| requests.iter().filter(|r| r.pos.is_none()).count();
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(new(&requests), 2, "{requests:?}");
+    }
+
+    *fails.lock().unwrap() = false;
+    let before = requests.lock().unwrap().len();
+    // The next try is at most eight seconds and its repeats away.
+    let answered = Instant::now();
+    let seen = requests_until(&requests, |requests| requests.len() >= before + 5).await;
+    assert!(answered.elapsed() < Duration::from_secs(15), "{:?}", answered.elapsed());
+    assert_eq!(new(&seen), 2, "{seen:?}");
+    assert_eq!(sync_service.health().encryption.failed, 0);
+    sync_service.stop().await;
+}
+
+// Added for Dirac: a homeserver that no longer knows a position is asked for a new
+// one at once, also right after one was left for its failures.
+#[async_test]
+async fn test_sync_service_replaces_an_unknown_position_after_one_it_left() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    let requests = mock_encryption_sync(&server, |request, before| {
+        let given = before.iter().filter(|r| r.pos.is_none()).count();
+        match request.pos.as_deref() {
+            None => encryption_response(&format!("p{given}"), "td"),
+            // The first fails, the second is forgotten, the third is good.
+            Some("p0") => server_error(),
+            Some("p1") => ResponseTemplate::new(400)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN_POS", "error": "test" })),
+            Some(pos) => encryption_response(pos, "td"),
+        }
+    })
+    .await;
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.start().await;
+    requests_until(&requests, |requests| requests.iter().any(|r| r.pos.as_deref() == Some("p1")))
+        .await;
+    let forgotten = Instant::now();
+    requests_until(&requests, |requests| requests.iter().any(|r| r.pos.as_deref() == Some("p2")))
+        .await;
+    assert!(forgotten.elapsed() < Duration::from_secs(3), "{:?}", forgotten.elapsed());
+    sync_service.stop().await;
+}
+
 // Added for Dirac: a homeserver that fails at each position it gives is asked for
 // a new one neither at each opening of the app, nor in the background.
 #[async_test]

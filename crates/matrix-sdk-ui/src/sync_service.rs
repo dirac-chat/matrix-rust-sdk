@@ -103,9 +103,10 @@ const ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION: u32 = 3;
 const RUNS_FAILED_BEFORE_NEW_POSITION: u32 = 2;
 const FAILED_BEFORE_NEW_POSITION: Duration = Duration::from_secs(10 * 60);
 
-/// Changed for Dirac: how long after a position was left that way another may
-/// be at the earliest, where the new one did not last as long. It doubles each
-/// time: then it is the homeserver, not the position.
+/// Changed for Dirac: how long after a position was left for the homeserver's
+/// failures, that way or within a run, another may be at the earliest, where
+/// the new one did not last as long. It doubles each time: then it is the
+/// homeserver, not the position.
 const NEXT_NEW_POSITION: Duration = Duration::from_secs(60 * 60);
 const NEXT_NEW_POSITION_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -226,7 +227,8 @@ struct FailedRuns {
     /// The position's last answer, how many server errors came since, in how
     /// many runs, and since when that is known.
     position: Option<(Option<Instant>, u32, u32, Instant)>,
-    /// When a position was last left for them, and how long the next is not.
+    /// When a position was last left for the homeserver's failures, also
+    /// within a run, and how long the next is not.
     left: Option<(Instant, Duration)>,
 }
 
@@ -251,16 +253,43 @@ impl FailedRuns {
         {
             return false;
         }
-        let next = match self.left {
-            Some((at, wait)) if now.saturating_duration_since(at) < wait => return false,
+        let Some(next) = self.next(answered, now) else { return false };
+        self.leave(now, next);
+        true
+    }
+
+    /// Whether the position, last answered then, is to be left now, within a
+    /// run: the first as soon as `restarts` says so.
+    fn must_leave_in_run(
+        &mut self,
+        restarts: &mut Restarts,
+        answered: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        // Asked first: `restarts` says so once.
+        let Some(next) = self.next(answered, now) else { return false };
+        if !restarts.must_leave_encryption_position() {
+            return false;
+        }
+        self.leave(now, next);
+        true
+    }
+
+    /// How long no other position is left once this one, last answered then,
+    /// is left now; `None` where it may not be left yet.
+    fn next(&self, answered: Option<Instant>, now: Instant) -> Option<Duration> {
+        match self.left {
+            Some((at, wait)) if now.saturating_duration_since(at) < wait => None,
             Some((at, wait)) if answered.is_none_or(|answered| answered < at + wait) => {
-                (wait * 2).min(NEXT_NEW_POSITION_MAX)
+                Some((wait * 2).min(NEXT_NEW_POSITION_MAX))
             }
-            _ => NEXT_NEW_POSITION,
-        };
+            _ => Some(NEXT_NEW_POSITION),
+        }
+    }
+
+    fn leave(&mut self, now: Instant, next: Duration) {
         self.left = Some((now, next));
         self.position = None;
-        true
     }
 }
 
@@ -534,13 +563,14 @@ impl SyncTaskSupervisor {
         let termination_sender = sender.clone();
         let alone = inner.room_list_alone.clone();
         let without_encryption = inner.without_encryption.clone();
+        let failed_runs = inner.failed_runs.clone();
 
         // Changed for Dirac: see `FailedRuns`. Never while the room list sync
         // may go on alone.
         let mut restarts = Restarts::default();
         let leaves = {
             let (health, now) = (encryption_sync.health(), Instant::now());
-            let mut failed_runs = inner.failed_runs.lock().unwrap();
+            let mut failed_runs = failed_runs.lock().unwrap();
             failed_runs.note(health.answered, health.server_errors, now);
             !alone.load(Ordering::SeqCst) && failed_runs.must_leave(now)
         };
@@ -654,7 +684,12 @@ impl SyncTaskSupervisor {
 
                 // Both syncs are stopped: the encryption sync can leave its
                 // position.
-                if !alone.load(Ordering::SeqCst) && restarts.must_leave_encryption_position() {
+                let leaves = !alone.load(Ordering::SeqCst) && {
+                    let answered = encryption_sync.health().answered;
+                    let mut failed_runs = failed_runs.lock().unwrap();
+                    failed_runs.must_leave_in_run(&mut restarts, answered, Instant::now())
+                };
+                if leaves {
                     warn!(
                         "The encryption sync keeps meeting server errors at one position; \
                          leaving it for a new one"
@@ -907,7 +942,7 @@ struct SyncServiceInner {
     without_encryption: Arc<AtomicBool>,
 
     /// Changed for Dirac: see [`FailedRuns`].
-    failed_runs: std::sync::Mutex<FailedRuns>,
+    failed_runs: Arc<std::sync::Mutex<FailedRuns>>,
 
     /// What's the state of this sync service?
     state: SharedObservable<State>,
