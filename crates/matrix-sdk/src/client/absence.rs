@@ -23,6 +23,7 @@ use ruma::{
     OwnedRoomId, OwnedUserId, RoomId, UInt, api::client::sync::sync_events::msc4186 as http,
     time::Instant,
 };
+use tokio::sync::watch;
 
 use super::Client;
 use crate::Room;
@@ -65,7 +66,7 @@ pub(crate) const UNTOLD_WAIT: Duration = Duration::from_secs(5);
 /// How long after the pause for them the failures in a row are forgotten.
 const PAUSES_FORGOTTEN_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// With less of it left, the request is not sent any more.
+/// With less of it left, a request that failed is not sent again.
 pub(crate) const UNTOLD_TIME: Duration = Duration::from_secs(1);
 
 /// Whether the sync that tells of other users' devices fails since its last
@@ -87,8 +88,24 @@ pub(crate) struct DeviceNews {
     /// After one that failed before there was a message: only what else comes
     /// before a message goes on without.
     pause_ahead: Pause,
-    /// From when to when the last of those took.
-    failed_ahead: Option<(Instant, Instant)>,
+    /// The questions the homeserver has neither answered nor failed over yet,
+    /// also those nobody waits for any more.
+    under_way: Vec<UnderWay>,
+}
+
+#[derive(Debug)]
+struct UnderWay {
+    users: HashSet<OwnedUserId>,
+    /// Closed at its end.
+    end: watch::Receiver<()>,
+    /// Whether a message waited for it in vain: no other does.
+    late: bool,
+}
+
+impl UnderWay {
+    fn is_over(&self) -> bool {
+        self.end.has_changed().is_err()
+    }
 }
 
 /// While no such request is made, longer each time.
@@ -136,6 +153,17 @@ pub(crate) enum Waits {
     Message(Instant),
     /// What is done before there is one.
     Ahead,
+}
+
+impl Waits {
+    /// Until when at most, for news that is not needed: a message waits no
+    /// longer in all, whatever else it waited for.
+    pub(crate) fn until(self) -> Instant {
+        match self {
+            Self::Message(since) => since + UNTOLD_WAIT,
+            Self::Ahead => Instant::now() + UNTOLD_WAIT,
+        }
+    }
 }
 
 fn is_old(asked: Instant, now: Instant) -> bool {
@@ -290,19 +318,20 @@ impl Room {
         }
     }
 
-    /// Added for Dirac: until when to wait for the news of the devices, if
-    /// it is not needed: a message waits no longer in all, what it waited
-    /// behind a question asked before it included.
-    pub(crate) fn untold_wait_ends(&self, waits: Waits) -> Instant {
+    /// Added for Dirac: what tells of the end of a question under way about one
+    /// of these members, if there is one whose answer is needed: they are not
+    /// asked about a second time meanwhile. Not of one that a message waited
+    /// for in vain.
+    pub(crate) fn members_under_way(&self, members: &[OwnedUserId]) -> Option<watch::Receiver<()>> {
+        let mut news = self.client.inner.device_news.lock().unwrap();
+        news.under_way.retain(|question| !question.is_over());
         let now = Instant::now();
-        let failed = self.client.inner.device_news.lock().unwrap().failed_ahead;
-        let waited = match (waits, failed) {
-            (Waits::Message(since), Some((from, to))) => {
-                to.saturating_duration_since(from.max(since))
-            }
-            _ => Duration::ZERO,
+        let needed = |user: &&OwnedUserId| news.asked.get(*user).is_none_or(|at| is_old(*at, now));
+        let needed: Vec<_> = members.iter().filter(needed).collect();
+        let about = |question: &&UnderWay| {
+            !question.late && needed.iter().any(|user| question.users.contains(*user))
         };
-        now + UNTOLD_WAIT.saturating_sub(waited)
+        news.under_way.iter().find(about).map(|question| question.end.clone())
     }
 
     /// Added for Dirac: whom to ask about before a message of these members'
@@ -322,6 +351,9 @@ impl Room {
         if again {
             users.extend(news.asked.keys().filter(|user| old(user)).cloned());
         }
+        let under_way = news.under_way.iter().filter(|question| !question.is_over());
+        let under_way: Vec<_> = under_way.collect();
+        users.retain(|user| !under_way.iter().any(|question| question.users.contains(user)));
         Untold { failing: news.failing, again, users }
     }
 
@@ -331,7 +363,6 @@ impl Room {
         let mut news = self.client.inner.device_news.lock().unwrap();
         if !untold.users.is_empty() {
             (news.pause, news.pause_ahead) = Default::default();
-            news.failed_ahead = None;
         }
         if !news.fails || news.failing != untold.failing {
             return;
@@ -345,24 +376,30 @@ impl Room {
     }
 
     /// Added for Dirac: they could not be asked about in time, by this
-    /// question, begun then, or by the one it waited for.
-    pub(crate) fn members_not_asked(&self, waits: Waits, began: Instant) {
+    /// question or by the one it waited for.
+    pub(crate) fn members_not_asked(&self, waits: Waits) {
         let mut news = self.client.inner.device_news.lock().unwrap();
         let now = Instant::now();
         match waits {
-            Waits::Message(_) => news.pause.begin(now),
-            Waits::Ahead => {
-                news.pause_ahead.begin(now);
-                news.failed_ahead = Some((began, now));
+            Waits::Message(_) => {
+                news.pause.begin(now);
+                news.under_way.iter_mut().for_each(|question| question.late = true);
             }
+            Waits::Ahead => news.pause_ahead.begin(now),
         }
     }
 
-    /// Added for Dirac: the question about the users of `untold` goes out.
-    pub(crate) fn members_being_asked(&self, untold: &Untold) {
+    /// Added for Dirac: the question about the users of `untold` goes out, and
+    /// is under way until what this returns is dropped.
+    pub(crate) fn members_being_asked(&self, untold: &Untold) -> watch::Sender<()> {
+        let mut news = self.client.inner.device_news.lock().unwrap();
         if untold.again {
-            self.client.inner.device_news.lock().unwrap().again = Some(Instant::now());
+            news.again = Some(Instant::now());
         }
+        news.under_way.retain(|question| !question.is_over());
+        let (question, end) = watch::channel(());
+        news.under_way.push(UnderWay { users: untold.users.clone(), end, late: false });
+        question
     }
 
     /// Since when the members stored may lack who left, if so.

@@ -2509,6 +2509,45 @@ impl Untold {
         self.alice.get_room(attic).expect("Alice should know the room")
     }
 
+    /// From now on, the homeserver fails over `times` questions for devices:
+    /// one is asked four times within its five seconds.
+    async fn fail_over_devices(&self, times: u64) {
+        Mock::given(method("POST"))
+            .and(path_regex(r"/keys/query$"))
+            .respond_with(
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
+            )
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+
+    /// From now on, the first question for devices is answered `after` a while.
+    async fn answer_about_devices_after(&self, after: Duration) {
+        // What the homeserver answers.
+        let answer = reqwest::Client::new()
+            .post(self.alice.homeserver().join("/_matrix/client/v3/keys/query").unwrap())
+            .bearer_auth(self.bob.access_token().expect("he is signed in"))
+            .header("content-type", "application/json")
+            .body(r#"{"device_keys":{"@alice:localhost":[],"@bob:localhost":[]}}"#)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        let answer: Value = serde_json::from_slice(&answer).unwrap();
+        Mock::given(method("POST"))
+            .and(path_regex(r"/keys/query$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer).set_delay(after))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+
     /// From now on, `times` questions for devices get no answer.
     async fn say_nothing_of_devices(&self, times: u64) {
         Mock::given(method("POST"))
@@ -2625,7 +2664,8 @@ async fn test_untold_devices_are_asked_for_again_after_a_minute() {
 /// message for long, and the next one waits for a while.
 #[async_test]
 async fn test_a_failed_question_for_untold_devices_holds_no_message() {
-    let untold = Untold::new(RequestConfig::new()).await;
+    // A question is given up after six seconds.
+    let untold = Untold::new(RequestConfig::new().timeout(Duration::from_secs(6))).await;
     let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
     untold.say_nothing_of_devices(1).await;
     let began = Instant::now();
@@ -2636,6 +2676,7 @@ async fn test_a_failed_question_for_untold_devices_holds_no_message() {
     assert!(untold.shares.lock().unwrap().is_empty());
     assert_eq!(untold.messages.lock().unwrap().len(), 2);
 
+    tokio::time::sleep(Duration::from_secs(2)).await;
     untold.alice.age_device_news(Duration::from_secs(5));
     Mock::given(method("POST"))
         .and(path_regex(r"/keys/query$"))
@@ -2683,13 +2724,15 @@ async fn test_a_question_of_another_room_holds_one_message() {
 /// one grows also when the sync answers in between.
 #[async_test]
 async fn test_the_pause_after_an_unanswered_question_outlasts_an_answer_of_the_sync() {
-    let untold = Untold::new(RequestConfig::new()).await;
+    // A question is given up after six seconds.
+    let untold = Untold::new(RequestConfig::new().timeout(Duration::from_secs(6))).await;
     untold.say_nothing_of_devices(u64::MAX).await;
     // After the third in a row the pause is 20 seconds.
     for body in ["first", "second", "third"] {
         untold.alice.age_device_news(Duration::from_secs(60));
         let held = untold.held(body).await;
         assert!(held < Duration::from_secs(9), "{body}: {held:?}");
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     assert_eq!(untold.asked().await.len(), 3);
     let since = Instant::now();
@@ -2720,17 +2763,7 @@ async fn test_a_question_for_untold_devices_is_asked_again_over_a_new_connection
 #[async_test]
 async fn test_a_message_asks_again_for_devices_asked_for_in_vain_before_it() {
     let untold = Untold::new(RequestConfig::new()).await;
-    // It is asked again for five seconds, longer after each failure.
-    Mock::given(method("POST"))
-        .and(path_regex(r"/keys/query$"))
-        .respond_with(
-            ResponseTemplate::new(500)
-                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
-        )
-        .up_to_n_times(4)
-        .with_priority(1)
-        .mount(untold.server.server())
-        .await;
+    untold.fail_over_devices(4).await;
     assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
     let asked = untold.asked().await.len();
     assert!(asked > 0);
@@ -2771,29 +2804,7 @@ async fn test_a_message_behind_an_unanswered_question_waits_no_longer_in_all() {
 #[async_test]
 async fn test_a_late_answer_about_untold_devices_is_kept() {
     let untold = Untold::new(RequestConfig::new()).await;
-    // What the homeserver answers.
-    let homeserver = untold.alice.homeserver();
-    let answer = reqwest::Client::new()
-        .post(homeserver.join("/_matrix/client/v3/keys/query").unwrap())
-        .bearer_auth(untold.bob.access_token().expect("he is signed in"))
-        .header("content-type", "application/json")
-        .body(r#"{"device_keys":{"@alice:localhost":[],"@bob:localhost":[]}}"#)
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
-    let answer: Value = serde_json::from_slice(&answer).unwrap();
-    Mock::given(method("POST"))
-        .and(path_regex(r"/keys/query$"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(answer).set_delay(Duration::from_secs(8)),
-        )
-        .up_to_n_times(1)
-        .with_priority(1)
-        .mount(untold.server.server())
-        .await;
+    untold.answer_about_devices_after(Duration::from_secs(8)).await;
     let held = untold.held("without an answer").await;
     assert!(held < Duration::from_millis(7500), "{held:?}");
     assert!(untold.shares.lock().unwrap().is_empty());
@@ -2816,7 +2827,7 @@ async fn test_a_late_answer_about_untold_devices_is_kept() {
 #[async_test]
 async fn test_a_message_that_did_not_go_out_asks_for_untold_devices_again() {
     let untold = Untold::new(RequestConfig::new()).await;
-    untold.say_nothing_of_devices(1).await;
+    untold.fail_over_devices(4).await;
     untold.cut_off(r"/send/m.room.encrypted/", 1).await;
     let words = || RoomMessageEventContent::text_plain("over a lost connection");
     untold.room.send(words()).await.expect_err("nothing gets through");
@@ -2826,4 +2837,51 @@ async fn test_a_message_that_did_not_go_out_asks_for_untold_devices_again() {
     let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
     assert_eq!(*untold.shares.lock().unwrap(), [phone]);
     assert_eq!(untold.messages.lock().unwrap().len(), 1);
+}
+
+/// Added for Dirac: a question that is only late is not asked a second time: a
+/// message right after the preparation gave up waits for the same answer.
+#[async_test]
+async fn test_a_message_waits_for_the_late_answer_a_preparation_asked_for() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.answer_about_devices_after(Duration::from_secs(8)).await;
+    assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
+    assert!(untold.shares.lock().unwrap().is_empty());
+    let held = untold.held("to the phone as well").await;
+    assert!(held < Duration::from_millis(4900), "as soon as it is there: {held:?}");
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+    assert_eq!(untold.asked().await.len(), 1);
+}
+
+/// Added for Dirac: while a question is under way nobody asks a second time, and
+/// one message waits for it, no longer than five seconds.
+#[async_test]
+async fn test_nobody_asks_about_devices_again_while_a_question_is_under_way() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.answer_about_devices_after(Duration::from_secs(25)).await;
+    let began = Instant::now();
+    assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
+    let first = untold.held("the first").await;
+    assert!(first < Duration::from_secs(7), "{first:?}");
+    while began.elapsed() < Duration::from_secs(20) {
+        let held = untold.held("one more").await;
+        assert!(held < Duration::from_secs(2), "{held:?}");
+        assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    assert!(began.elapsed() < Duration::from_secs(25), "too slow to tell");
+    assert_eq!(untold.asked().await.len(), 1);
+}
+
+/// Added for Dirac: what a message waited for after an absence counts: it waits
+/// five seconds in all.
+#[async_test]
+async fn test_a_message_after_an_absence_waits_no_longer_for_untold_devices() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    untold.alice.was_away();
+    let held = untold.held("back").await;
+    assert!(held < Duration::from_secs(7), "{held:?}");
+    assert_eq!(untold.asked().await.len(), 1);
 }

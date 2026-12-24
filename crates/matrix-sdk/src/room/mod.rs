@@ -4108,19 +4108,26 @@ impl Room {
         // for that alone, by one request at a time. A message that could go
         // without it waits for it for a while only.
         let left = |until: Instant| until.saturating_duration_since(Instant::now());
-        let began = Instant::now();
-        let shortly = until.min(self.untold_wait_ends(waits));
+        let shortly = until.min(waits.until());
         let (mut _one, mut untold) = (None, Untold::default());
         if self.devices_untold(waits) {
             let lock = self.client.locks().untold_devices_lock.lock();
             _one = timeout(lock, left(shortly)).await.ok();
-            if _one.is_some() {
+            let mut in_time = _one.is_some();
+            // One whose answer is late is not asked a second time.
+            while in_time
+                && matches!(waits, Waits::Message(_))
+                && let Some(mut end) = self.members_under_way(&members)
+            {
+                in_time = timeout(end.changed(), left(shortly)).await.is_ok();
+            }
+            if in_time {
                 untold = self.members_untold(&members, waits);
                 if untold.users.is_empty() {
                     self.members_asked(&untold, &members);
                 }
             } else {
-                self.members_not_asked(waits, began);
+                self.members_not_asked(waits);
             }
         }
         let mut about = unknown().await?;
@@ -4135,18 +4142,15 @@ impl Room {
         olm.wait_for_key_queries_about(&about.into_iter().collect::<Vec<_>>(), limit).await;
         let mut about = unknown().await?;
         if about.is_empty() && !untold.users.is_empty() {
-            if left(shortly) < UNTOLD_TIME {
-                self.members_not_asked(waits, began);
-                return Ok(());
-            }
-            self.members_being_asked(&untold);
             // Its answer is taken in also when nobody waits for it any more.
+            let question = self.members_being_asked(&untold);
             let room = self.clone();
             let asking = async move {
                 let asked = room.ask_about_untold(&untold, shortly).await;
                 if asked.is_ok() {
                     room.members_asked(&untold, &members);
                 }
+                drop(question);
                 asked
             };
             let asking = spawn(asking.in_current_span());
@@ -4154,7 +4158,7 @@ impl Room {
                 Ok(Ok(Ok(()))) => return Ok(()),
                 failed => debug!(?failed, "Going on without news of the members' devices"),
             }
-            self.members_not_asked(waits, began);
+            self.members_not_asked(waits);
             return Ok(());
         }
         about.extend(untold.users.iter().map(|user| &**user));
@@ -4164,14 +4168,14 @@ impl Room {
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
-        self.members_being_asked(&untold);
+        let _question = self.members_being_asked(&untold);
         let (req_id, request) = olm.query_keys_for_users_tracked(about).await?;
         let config = self.client.request_config().waits_until(until);
         let answer = self.client.keys_query_with(&req_id, request.device_keys, config).await;
         if answer.is_ok() {
             self.members_asked(&untold, &members);
         } else if !untold.users.is_empty() {
-            self.members_not_asked(waits, began);
+            self.members_not_asked(waits);
         }
         answer.map(|_| ())
     }
