@@ -15,7 +15,9 @@ use matrix_sdk::{
 };
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
-    OwnedDeviceId, OwnedUserId, RoomId, UserId, device_id,
+    OwnedDeviceId, OwnedUserId, RoomId, UserId,
+    api::client::sync::sync_events::msc4186::request::ListFilters,
+    assign, device_id,
     events::{
         poll::unstable_response::UnstablePollResponseEventContent,
         room::{
@@ -2160,7 +2162,15 @@ impl Away {
 
         let list = SlidingSyncList::builder("all")
             .sync_mode(SlidingSyncMode::new_selective().range(0..=19));
-        let sync = alice.sliding_sync("rooms").unwrap().add_list(list).build().await.unwrap();
+        // One for a few of the rooms, as the room list service has beside it.
+        let newest = SlidingSyncList::builder("newest")
+            .sync_mode(SlidingSyncMode::new_selective().range(0..=9));
+        // And one that has all it wants, but leaves rooms out.
+        let direct = SlidingSyncList::builder("direct")
+            .sync_mode(SlidingSyncMode::new_selective().range(0..=19))
+            .filters(Some(assign!(ListFilters::default(), { is_dm: Some(true) })));
+        let sync = alice.sliding_sync("rooms").unwrap().add_list(list).add_list(newest);
+        let sync = sync.add_list(direct).build().await.unwrap();
         let lists = member_requests(&server).await;
         alice.set_news_wait_for_testing(LONG);
         alice.was_away();
@@ -2176,7 +2186,10 @@ impl Away {
     /// The next sync request is answered after `delay`, with `rooms` out of
     /// `count`.
     async fn sync(&self, delay: Duration, count: u32, rooms: Value) {
-        let answer = json!({ "pos": "1", "lists": { "all": { "count": count } }, "rooms": rooms });
+        let lists = json!({
+            "all": { "count": count }, "newest": { "count": count }, "direct": { "count": 1 },
+        });
+        let answer = json!({ "pos": "1", "lists": lists, "rooms": rooms });
         Mock::given(method("POST"))
             .and(path_regex(r"/org.matrix.simplified_msc3575/sync$"))
             .respond_with(ResponseTemplate::new(200).set_body_json(answer).set_delay(delay))

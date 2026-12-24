@@ -48,7 +48,7 @@ impl Absence {
 /// What a sliding sync request asks for, for what its answer tells of.
 pub(crate) struct Asked {
     at: u64,
-    /// The end of the range of each list.
+    /// The end of the range of each list that leaves no room out.
     ends: HashMap<String, Option<UInt>>,
     subscribed: Vec<OwnedRoomId>,
 }
@@ -58,6 +58,7 @@ impl Asked {
         let ends = request
             .lists
             .iter()
+            .filter(|(_, list)| list.filters.as_ref().is_none_or(leaves_none_out))
             .map(|(name, list)| (name.clone(), list.ranges.iter().map(|(_, end)| *end).max()));
         Self {
             at: RoomInfo::encryption_moment(),
@@ -66,16 +67,24 @@ impl Asked {
         }
     }
 
-    /// Whether every room is in the ranges asked for.
+    /// Whether every room is in the range of one of the lists: another may be
+    /// for a few of them only.
     fn all_rooms(&self, answer: &HashMap<String, UInt>) -> bool {
-        !self.ends.is_empty()
-            && self.ends.iter().all(|(name, end)| {
-                let count = answer.get(name);
-                count.is_some_and(|count| {
-                    *count == UInt::MIN || end.is_some_and(|end| *count <= end + UInt::from(1u32))
-                })
+        self.ends.iter().any(|(name, end)| {
+            answer.get(name).is_some_and(|count| {
+                *count == UInt::MIN || end.is_some_and(|end| *count <= end + UInt::from(1u32))
             })
+        })
     }
+}
+
+/// Whether a list with these filters has every room.
+fn leaves_none_out(filters: &http::request::ListFilters) -> bool {
+    filters.is_dm.is_none()
+        && filters.is_encrypted.is_none()
+        && filters.is_invite.is_none()
+        && filters.room_types.is_empty()
+        && filters.not_room_types.is_empty()
 }
 
 /// The rooms and the lists' counts of a sliding sync answer.
