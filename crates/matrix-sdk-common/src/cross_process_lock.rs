@@ -119,15 +119,6 @@ pub trait TryLock {
     + SendOutsideWasm;
 }
 
-/// Small state machine to handle wait times.
-#[derive(Clone, Debug)]
-enum WaitingTime {
-    /// Some time to wait, in milliseconds.
-    Some(u32),
-    /// Stop waiting when seeing this value.
-    Stop,
-}
-
 /// A guard of a cross-process lock.
 ///
 /// The lock will be automatically released a short period of time after all the
@@ -236,9 +227,6 @@ pub struct CrossProcessLock<L> {
     /// it in a re-entrant way.
     locking_attempt: Arc<Mutex<()>>,
 
-    /// Backoff time, in milliseconds.
-    backoff: Arc<Mutex<WaitingTime>>,
-
     /// The cross-process lock configuration.
     config: CrossProcessLockConfig,
 }
@@ -335,7 +323,6 @@ where
 
                 is_dirty: AtomicBool::new(false),
             }),
-            backoff: Arc::new(Mutex::new(WaitingTime::Some(INITIAL_BACKOFF_MS))),
             config,
         }
     }
@@ -546,6 +533,10 @@ where
     /// second time, the lock will stop attempting to get the lock and will
     /// return a timeout error upon locking. If not provided, will wait for
     /// [`MAX_BACKOFF_MS`].
+    ///
+    /// Changed for Dirac: each caller has a backoff of its own. With one for
+    /// all, a few that waited at once used it up together, and gave up while
+    /// the lease of a holder that is gone had yet to end.
     #[instrument(skip(self), fields(?self.lock_key, ?self.config))]
     pub async fn spin_lock(
         &self,
@@ -554,8 +545,8 @@ where
         // If there is no holder, this behaves as a no-op
         let max_backoff = max_backoff.unwrap_or(MAX_BACKOFF_MS);
 
-        // Note: reads/writes to the backoff are racy across threads in theory,
-        // but the lock in `try_lock_once` should sequentialize it all.
+        // The next wait, in milliseconds; none once the longest was waited.
+        let mut next_wait = Some(INITIAL_BACKOFF_MS);
 
         loop {
             // If the cross-process lock config is not `MultiProcess`, this
@@ -563,33 +554,16 @@ where
             let lock_result = self.try_lock_once().await?;
 
             if lock_result.is_ok() {
-                if matches!(self.config, CrossProcessLockConfig::MultiProcess { .. }) {
-                    // Reset backoff before returning, for the next attempt to
-                    // lock.
-                    *self.backoff.lock().await = WaitingTime::Some(INITIAL_BACKOFF_MS);
-                }
-
                 return Ok(lock_result);
             }
 
             // Exponential backoff! Multiply by 2 the time we've waited before,
             // cap it to max_backoff.
-            let mut backoff = self.backoff.lock().await;
-
-            let wait = match &mut *backoff {
-                WaitingTime::Some(val) => {
-                    let wait = *val;
-                    *val = val.saturating_mul(2);
-                    if *val >= max_backoff {
-                        *backoff = WaitingTime::Stop;
-                    }
-                    wait
-                }
-                WaitingTime::Stop => {
-                    // We've reached the maximum backoff, abandon.
-                    return Ok(Err(CrossProcessLockUnobtained::TimedOut));
-                }
+            let Some(wait) = next_wait else {
+                // We've reached the maximum backoff, abandon.
+                return Ok(Err(CrossProcessLockUnobtained::TimedOut));
             };
+            next_wait = Some(wait.saturating_mul(2)).filter(|next| *next < max_backoff);
 
             debug!("Waiting {wait} before re-attempting to take the lock");
             sleep(Duration::from_millis(wait.into())).await;
@@ -991,6 +965,30 @@ mod tests {
             lock1.spin_lock(Some(200)).await,
             Ok(Err(CrossProcessLockUnobtained::TimedOut))
         );
+
+        Ok(())
+    }
+
+    /// Added for Dirac: many that wait at once for a lease of a holder that is
+    /// gone all get the lock once the lease ended.
+    #[async_test]
+    async fn test_many_waiting_at_once_outlast_a_lease() -> TestResult {
+        let store = TestStore::default();
+        // Nobody extends or releases it.
+        store.try_take_leased_lock(super::LEASE_DURATION_MS, "key", "gone").expect("a lease");
+        let lock = CrossProcessLock::new(
+            store,
+            "key".to_owned(),
+            CrossProcessLockConfig::multi_process("next"),
+        );
+
+        let waiting = (0..20).map(|_| {
+            let lock = lock.clone();
+            spawn(async move { lock.spin_lock(None).await.map(|taken| taken.is_ok()) })
+        });
+        for task in waiting.collect::<Vec<_>>() {
+            assert!(task.await.expect("the task ran")?, "gave up while the lease ran");
+        }
 
         Ok(())
     }
