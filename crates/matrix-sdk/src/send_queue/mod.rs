@@ -1220,9 +1220,6 @@ impl RoomSendQueue {
             .await;
             if dispatched.load(Ordering::SeqCst) {
                 queue.unsent.lock().remove(&txn_id);
-                if handled.is_err() {
-                    queue.maybe_arrived.lock().insert(txn_id.clone());
-                }
             }
             match handled {
                 Ok((Some(parent_key), encryption_info)) => match queue
@@ -2148,13 +2145,10 @@ struct QueueStorage {
     /// Added for Dirac: what waits behind the rest after a failure.
     aside: Arc<SyncMutex<Aside>>,
 
-    /// Added for Dirac: the events queued in this run that surely never left
-    /// for the homeserver: an edit of one goes into it.
+    /// Added for Dirac: the events queued in this run that the homeserver
+    /// surely does not have: an edit of one goes into it. It may have any
+    /// other, whose edit goes into it and follows it as well.
     unsent: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
-
-    /// Added for Dirac: the events the homeserver may have, as a try of this
-    /// run left and was not answered: an edit of one follows it.
-    maybe_arrived: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
 
     /// Added for Dirac: whether an edit still waits though its event was sent,
     /// as the event could not be asked for.
@@ -2252,7 +2246,6 @@ impl QueueStorage {
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
             unsent: Default::default(),
-            maybe_arrived: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2725,7 +2718,6 @@ impl QueueStorage {
             .await?;
 
         let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
-        self.maybe_arrived.lock().remove(transaction_id);
 
         if !removed {
             warn!(txn_id = %transaction_id, "request marked as sent was missing from storage");
@@ -2793,7 +2785,6 @@ impl QueueStorage {
         }
 
         self.unsent.lock().remove(transaction_id);
-        self.maybe_arrived.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(removed)
@@ -2837,8 +2828,7 @@ impl QueueStorage {
         // media went up as; and the extra content goes too where the new
         // content is all of what the event is to say (`keep_extra_content`).
         let given_up = request.error.as_ref().is_some_and(was_given_up);
-        let held = request.error.as_ref().is_some_and(is_held_here);
-        let waits_for_a_try = request.error.is_none();
+        let refused = request.error.as_ref().is_some_and(was_refused);
         let mut kind = request.kind;
         let QueuedRequestKind::Event { content, extra_content, .. } = &mut kind else {
             return Ok(None);
@@ -2860,21 +2850,17 @@ impl QueueStorage {
                     && matches!(dependent.kind, DependentQueuedRequestKind::EditEvent { .. })
             });
 
-        // One held here says what the edit says whenever it goes, never what it
-        // said before. If it may have reached the homeserver earlier, which
-        // then keeps what came first, the edit follows it as well.
-        let may_have_left = held && !self.unsent.lock().contains(transaction_id);
-        // One that waits for its next try, though the last may have arrived, is
-        // as if it were being sent.
-        let arrives = waits_for_a_try && self.maybe_arrived.lock().contains(transaction_id);
+        // Unless it is on its way, it says what the edit says whenever it goes,
+        // never what it said before. If it may have reached the homeserver
+        // earlier, which then keeps what came first, the edit follows it as
+        // well.
+        let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
+            == Some(transaction_id);
+        let may_have_left = !refused && !self.unsent.lock().contains(transaction_id);
+        let takes_it = !refused && !being_sent;
 
-        if edit_waits
-            || may_have_left
-            || arrives
-            || guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
-                == Some(transaction_id)
-        {
-            if !edit_if_being_sent && !held {
+        if edit_waits || may_have_left || being_sent {
+            if !edit_if_being_sent && !takes_it {
                 return Ok(None);
             }
 
@@ -2895,7 +2881,7 @@ impl QueueStorage {
             if given_up {
                 store.update_send_queue_request_status(&self.room_id, transaction_id, None).await?;
             }
-            if !held {
+            if !takes_it {
                 return Ok(Some(local_echo));
             }
         }
@@ -3712,18 +3698,14 @@ impl QueueStorage {
                     // The parent event is still local; update the local echo.
                     let parent_transaction_id = &dependent_request.parent_transaction_id;
 
-                    // Changed for Dirac: only when its last attempt was refused
-                    // (it is wedged, and not because it was given up on or held
-                    // back here). An attempt that failed otherwise, or that
-                    // a stop of the client cut short, may have reached the
-                    // homeserver, which answers a new attempt with the same
-                    // transaction ID with the event as first sent: the edit
-                    // would be lost. It waits for the event to be sent, and is
-                    // then sent as an edit of it. An event that never left
-                    // takes it in at once, unless it was given up on: with new
-                    // content it would go by itself. One held here takes it in
-                    // either way, as the user no longer wants what it said, and
-                    // the edit still follows it where it may have left.
+                    // Changed for Dirac: the event takes it in, as the user no
+                    // longer wants what it said, unless it was given up on:
+                    // with new content it would go by itself. That is all when
+                    // its last attempt was refused, or when it never left. Any
+                    // other may have reached the homeserver, which answers a new
+                    // attempt with the same transaction ID with the event as
+                    // first sent: the edit would be lost. It also waits for the
+                    // event to be sent, and is then sent as an edit of it.
                     let never_left = self.unsent.lock().contains(parent_transaction_id);
                     let parent = store
                         .load_send_queue_requests(&self.room_id)
@@ -3733,10 +3715,9 @@ impl QueueStorage {
                         .find(|request| request.transaction_id == *parent_transaction_id);
                     let Some(parent) = parent else { return Ok(false) };
                     let (takes_it, follows) = match &parent.error {
-                        None => (never_left, false),
                         Some(error) if was_given_up(error) => (false, false),
-                        Some(error) if is_held_here(error) => (true, !never_left),
-                        Some(_) => (true, false),
+                        Some(error) if was_refused(error) => (true, false),
+                        _ => (true, !never_left),
                     };
                     let says = |content: &SerializableEventContent| {
                         content.raw().0.json().get().to_owned()
@@ -4924,6 +4905,12 @@ fn is_held_here(error: &QueueWedgeError) -> bool {
 
 fn was_given_up(error: &QueueWedgeError) -> bool {
     matches!(error, QueueWedgeError::GenericApiError { msg } if msg == GIVEN_UP)
+}
+
+/// Added for Dirac: whether a request failed for good, so that the homeserver
+/// does not have it.
+fn was_refused(error: &QueueWedgeError) -> bool {
+    !was_given_up(error) && !is_held_here(error)
 }
 
 /// From a given source of [`DependentQueuedRequest`], return only the most
