@@ -464,6 +464,7 @@ impl EventCache {
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
             loaded_rooms: Default::default(),
+            known_deleted: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             room_lru: StdMutex::new(VecDeque::new()),
             #[cfg(not(target_family = "wasm"))]
@@ -965,13 +966,33 @@ impl EventCache {
         }
         let client = self.inner.client()?;
         match self.inner.all_caches_for_room(room_id).await {
-            Ok(caches) => caches.apply_known_redactions(&client, event_ids).await,
+            Ok(caches) => {
+                // Before it is announced: whoever hears of it asks.
+                {
+                    let mut known = self.inner.known_deleted.lock().unwrap();
+                    let known = known.entry(room_id.to_owned()).or_default();
+                    if known.len() >= KNOWN_DELETED_KEPT {
+                        known.clear();
+                    }
+                    known.extend(event_ids.iter().cloned());
+                }
+                caches.apply_known_redactions(&client, event_ids).await
+            }
             // A room the client does not know has no cache; it may come back.
             Err(EventCacheError::RoomNotFound { .. }) => {
                 persistence::record_deleted_without_copy(&client, room_id, event_ids).await
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Changed for Dirac: whether [`Self::apply_known_redactions`] named this
+    /// event of the room in this run. The room may hold no redaction of it:
+    /// whoever keeps a copy of an event that is not loaded asks here, once the
+    /// room was told of.
+    pub fn is_known_deleted(&self, room_id: &RoomId, event_id: &EventId) -> bool {
+        let known = self.inner.known_deleted.lock().unwrap();
+        known.get(room_id).is_some_and(|events| events.contains(event_id))
     }
 
     /// Forget all caches related to a single room.
@@ -1088,6 +1109,10 @@ const DEFAULT_MAX_CACHED_ROOMS: usize = 16;
 #[cfg(all(not(target_family = "wasm"), not(target_os = "android")))]
 const DEFAULT_MAX_CACHED_ROOMS: usize = 32;
 
+/// Changed for Dirac: how many deleted events of a room
+/// [`EventCache::is_known_deleted`] remembers.
+const KNOWN_DELETED_KEPT: usize = 10_000;
+
 type CachesByRoom = HashMap<OwnedRoomId, Caches>;
 
 struct EventCacheInner {
@@ -1110,6 +1135,11 @@ struct EventCacheInner {
     /// Changed for Dirac: the rooms that are in [`Self::by_room`], or were and
     /// had to make place: loading one of them again is no news of it.
     loaded_rooms: StdMutex<HashSet<OwnedRoomId>>,
+
+    /// Changed for Dirac: see [`EventCache::is_known_deleted`]. At most about
+    /// [`KNOWN_DELETED_KEPT`] of a room; past that it starts over, when whoever
+    /// was told of the earlier ones has long asked.
+    known_deleted: StdMutex<HashMap<OwnedRoomId, HashSet<OwnedEventId>>>,
 
     /// Changed for Dirac: LRU access order of rooms in [`Self::by_room`] on
     /// native targets (front = least recently used, back = most recently used).
@@ -1219,6 +1249,7 @@ impl EventCacheInner {
         // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
         self.loaded_rooms.lock().unwrap().remove(room_id);
+        self.known_deleted.lock().unwrap().remove(room_id);
         #[cfg(not(target_family = "wasm"))]
         self.remove_from_room_lru(room_id);
 
@@ -2310,6 +2341,59 @@ mod tests {
         says(rooms[0], event_id!("$3")).await;
         assert_eq!(updates.recv().await.unwrap().room_id, rooms[0]);
         assert!(updates.is_empty());
+    }
+
+    /// A deletion learned elsewhere than from the room's sync, of a message
+    /// that is only in the store: no loaded event changes, but the room is told
+    /// of, and what was deleted is known by then.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_deletion_of_a_message_only_stored_is_announced() {
+        let client = logged_in_client(None).await;
+        let room_id = room_id!("!r1:example.org");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let event_cache = client.event_cache().unwrap();
+        // The second sync left some out: only what it brought stays loaded.
+        for (id, limited) in [(event_id!("$old"), false), (event_id!("$new"), true)] {
+            let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+            let update = JoinedRoomUpdate {
+                timeline: Timeline {
+                    events: vec![f.text_msg("hello").event_id(id).into()],
+                    limited,
+                    prev_batch: limited.then(|| "gap".to_owned()),
+                },
+                ..Default::default()
+            };
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(room_id.to_owned(), update);
+            event_cache.inner.handle_room_updates(updates).await.unwrap();
+        }
+        let (room, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let loaded = room.events().await.unwrap();
+        assert!(loaded.iter().all(|event| event.event_id() != Some(event_id!("$old"))));
+        assert!(!event_cache.is_known_deleted(room_id, event_id!("$old")));
+
+        let mut updates = event_cache.subscribe_to_room_generic_updates();
+        let deleted = event_id!("$old").to_owned();
+        event_cache.apply_known_redactions(room_id, &[deleted.clone()]).await.unwrap();
+        assert_eq!(updates.try_recv().unwrap().room_id, room_id);
+        assert!(updates.is_empty(), "told once");
+        assert!(event_cache.is_known_deleted(room_id, &deleted));
+        let old = room.find_event(event_id!("$old")).await.unwrap().unwrap();
+        assert!(old.raw().deserialize().unwrap().is_redacted());
+
+        // One that is loaded is told of once as well. One that was deleted
+        // before, and one nobody has, are no change of the room.
+        for (id, told) in
+            [(event_id!("$new"), 1), (event_id!("$old"), 0), (event_id!("$absent"), 0)]
+        {
+            event_cache.apply_known_redactions(room_id, &[id.to_owned()]).await.unwrap();
+            assert_eq!(updates.len(), told, "{id}");
+            while updates.try_recv().is_ok() {}
+        }
+
+        event_cache.forget_room(room_id).await.unwrap();
+        assert!(!event_cache.is_known_deleted(room_id, event_id!("$old")));
     }
 
     #[cfg(not(target_family = "wasm"))]

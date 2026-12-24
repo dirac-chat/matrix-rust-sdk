@@ -691,10 +691,23 @@ pub(crate) struct StateUpdateReceiver {
     room_updates: Receiver<RoomUpdate>,
 }
 
+/// Changed for Dirac: what a [`StateUpdateReceiver`] tells of the room's state.
+pub(crate) enum StateUpdate {
+    /// These entries changed.
+    Changed(Vec<Raw<AnyStateEvent>>),
+    /// Updates came faster than they were taken, and some are lost: any entry
+    /// may have changed.
+    Missed,
+}
+
 impl StateUpdateReceiver {
-    pub(crate) async fn recv(&mut self) -> Result<Vec<Raw<AnyStateEvent>>, RecvError> {
+    pub(crate) async fn recv(&mut self) -> Result<StateUpdate, RecvError> {
         loop {
-            match self.room_updates.recv().await? {
+            let update = match self.room_updates.recv().await {
+                Err(RecvError::Lagged(_)) => return Ok(StateUpdate::Missed),
+                update => update?,
+            };
+            match update {
                 RoomUpdate::Joined { room, updates } => {
                     let state_events = match updates.state {
                         State::Before(events) => events,
@@ -702,10 +715,11 @@ impl StateUpdateReceiver {
                     };
 
                     if !state_events.is_empty() {
-                        return Ok(state_events
+                        let changed = state_events
                             .into_iter()
                             .map(|ev| attach_room_id_state(&ev, room.room_id()))
-                            .collect());
+                            .collect();
+                        return Ok(StateUpdate::Changed(changed));
                     }
                 }
                 _ => {
@@ -853,7 +867,7 @@ mod tests {
             .unwrap();
 
         let room = client.get_room(room_id).unwrap();
-        let driver = MatrixDriver::new(room.clone());
+        let driver = MatrixDriver::new(room.clone(), None);
 
         // The live sticky events are read from the map, with the room ID
         // attached.

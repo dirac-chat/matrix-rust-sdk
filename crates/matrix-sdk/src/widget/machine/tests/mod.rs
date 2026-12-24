@@ -27,6 +27,7 @@ mod capabilities;
 mod error;
 mod openid;
 mod send_event;
+mod state;
 #[cfg(feature = "unstable-msc4354")]
 mod sticky_events;
 

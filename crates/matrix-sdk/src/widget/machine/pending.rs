@@ -53,6 +53,17 @@ impl<T> PendingRequests<T> {
     ///
     /// Returns `None` if the maximum allowed capacity is reached.
     pub(super) fn insert(&mut self, key: Uuid, value: T) -> Option<&mut T> {
+        let expires_at = Instant::now() + self.limits.response_timeout;
+        self.insert_until(key, value, Some(expires_at))
+    }
+
+    /// Changed for Dirac: like [`Self::insert`], for a request that is certain
+    /// to be answered: it stays until then.
+    pub(super) fn insert_until_answered(&mut self, key: Uuid, value: T) -> Option<&mut T> {
+        self.insert_until(key, value, None)
+    }
+
+    fn insert_until(&mut self, key: Uuid, value: T, expires_at: Option<Instant>) -> Option<&mut T> {
         if self.requests.len() >= self.limits.max_pending_requests {
             return None;
         }
@@ -61,9 +72,14 @@ impl<T> PendingRequests<T> {
             panic!("uuid collision");
         };
 
-        let expirable = Expirable::new(value, Instant::now() + self.limits.response_timeout);
-        let inserted = entry.insert(expirable);
+        let inserted = entry.insert(Expirable::new(value, expires_at));
         Some(&mut inserted.value)
+    }
+
+    /// Changed for Dirac: whether that many more requests can be inserted, or
+    /// as many of them as ever can.
+    pub(super) fn has_room_for(&self, count: usize) -> bool {
+        self.requests.is_empty() || self.requests.len() + count <= self.limits.max_pending_requests
     }
 
     /// Extracts a request from the map based on its identifier.
@@ -89,11 +105,11 @@ impl<T> PendingRequests<T> {
 
 struct Expirable<T> {
     value: T,
-    expires_at: Instant,
+    expires_at: Option<Instant>,
 }
 
 impl<T> Expirable<T> {
-    fn new(value: T, expires_at: Instant) -> Self {
+    fn new(value: T, expires_at: Option<Instant>) -> Self {
         Self { value, expires_at }
     }
 
@@ -102,7 +118,7 @@ impl<T> Expirable<T> {
     }
 
     fn expired(&self) -> bool {
-        Instant::now() >= self.expires_at
+        self.expires_at.is_some_and(|expires_at| Instant::now() >= expires_at)
     }
 }
 

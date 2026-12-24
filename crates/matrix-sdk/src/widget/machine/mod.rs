@@ -178,6 +178,11 @@ pub(crate) struct WidgetMachine {
     /// [`NotifyStateUpdate`] action is emitted.
     pending_state_updates: Option<InitialStateUpdate>,
 
+    /// Changed for Dirac: whether changes of the room state were missed: all
+    /// the widget may read of it is read again, and pushed to it as the initial
+    /// state was.
+    state_missed: bool,
+
     /// Current negotiation state for capabilities.
     capabilities: CapabilitiesState,
 }
@@ -200,6 +205,7 @@ impl WidgetMachine {
             pending_to_widget_requests: PendingRequests::new(limits.clone()),
             pending_matrix_driver_requests: PendingRequests::new(limits),
             pending_state_updates: None,
+            state_missed: false,
             capabilities: CapabilitiesState::Unset,
         };
 
@@ -215,6 +221,12 @@ impl WidgetMachine {
         self.pending_to_widget_requests.remove_expired();
         self.pending_matrix_driver_requests.remove_expired();
 
+        let mut actions = self.process_incoming_message(event);
+        actions.extend(self.read_missed_state());
+        actions
+    }
+
+    fn process_incoming_message(&mut self, event: IncomingMessage) -> Vec<Action> {
         match event {
             IncomingMessage::WidgetMessage(widget_message_raw) => {
                 self.process_widget_message(&widget_message_raw)
@@ -263,6 +275,12 @@ impl WidgetMachine {
                     }
                     None => self.send_state_update(state).into_iter().collect(),
                 }
+            }
+            IncomingMessage::StateUpdatesMissed => {
+                // What is being read now may be older than what was missed:
+                // `read_missed_state` waits for it, and reads again.
+                self.state_missed = true;
+                Vec::new()
             }
         }
     }
@@ -764,8 +782,13 @@ impl WidgetMachine {
         let request_id = Uuid::new_v4();
         let request_meta = MatrixDriverRequestMeta::new();
 
-        let Some(meta) = self.pending_matrix_driver_requests.insert(request_id, request_meta)
-        else {
+        let requests = &mut self.pending_matrix_driver_requests;
+        let inserted = if T::EXPIRES {
+            requests.insert(request_id, request_meta)
+        } else {
+            requests.insert_until_answered(request_id, request_meta)
+        };
+        let Some(meta) = inserted else {
             warn!("Reached limits of pending requests for Matrix driver requests");
             return None;
         };
@@ -885,64 +908,7 @@ impl WidgetMachine {
 
         self.capabilities = CapabilitiesState::Negotiated(approved.clone());
 
-        let state_filters: Vec<_> = approved
-            .read
-            .iter()
-            .filter_map(|f| match f {
-                Filter::State(f) => Some(f),
-                _ => None,
-            })
-            .cloned()
-            .collect();
-
-        if !state_filters.is_empty() {
-            // Begin accumulating the initial state to be pushed to the widget.
-            // Since this widget driver currently doesn't implement capability
-            // renegotiation, we can be sure that we aren't overwriting another
-            // in-progress update.
-            if self.pending_state_updates.is_some() {
-                // Or so we should be. Let's at least log something if we ever
-                // break that invariant.
-                error!("Another initial state update is in progress; overwriting it");
-            }
-            self.pending_state_updates = Some(InitialStateUpdate {
-                initial_state: Vec::with_capacity(state_filters.len()),
-                request_count: state_filters.len(),
-                postponed_updates: Vec::new(),
-            })
-        }
-
-        // For each room state filter that the widget has been approved to read,
-        // fire off a request to the driver to determine the initial values of
-        // the matching room state entries
-        let initial_state_actions = state_filters.iter().flat_map(|filter| {
-            self.send_matrix_driver_request(match filter {
-                StateEventFilter::WithType(event_type) => ReadStateRequest {
-                    event_type: event_type.to_string(),
-                    state_key: StateKeySelector::Any,
-                },
-                StateEventFilter::WithTypeAndStateKey(event_type, state_key) => ReadStateRequest {
-                    event_type: event_type.to_string(),
-                    state_key: StateKeySelector::Key(state_key.clone()),
-                },
-            })
-            .map(|(request, action)| {
-                request.add_response_handler(move |result, machine| {
-                    machine
-                        .process_read_initial_state_response(result.unwrap_or_else(|e| {
-                            error!("Reading initial room state failed: {e}");
-                            // Pretend that we just got an empty response so the
-                            // initial state update won't be completely blocked
-                            // on this one bit of missing data
-                            Vec::new()
-                        }))
-                        .unwrap_or_default()
-                });
-                action
-            })
-        });
-
-        actions.extend(initial_state_actions);
+        actions.extend(self.read_state());
 
         // If the widget may receive sticky events, push the ones that are live.
         #[cfg(feature = "unstable-msc4354")]
@@ -963,6 +929,95 @@ impl WidgetMachine {
         }
 
         actions
+    }
+
+    /// The room state the widget was approved to read.
+    fn state_filters(&self) -> Vec<StateEventFilter> {
+        let CapabilitiesState::Negotiated(capabilities) = &self.capabilities else {
+            return Vec::new();
+        };
+        capabilities
+            .read
+            .iter()
+            .filter_map(|f| match f {
+                Filter::State(f) => Some(f),
+                _ => None,
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Reads all the room state the widget was approved to read, to push it to
+    /// the widget once it is complete.
+    fn read_state(&mut self) -> Vec<Action> {
+        // What is read from now on holds what was missed until now.
+        self.state_missed = false;
+
+        // For each room state filter that the widget has been approved to read,
+        // fire off a request to the driver to determine the initial values of
+        // the matching room state entries
+        let actions: Vec<_> = self
+            .state_filters()
+            .into_iter()
+            .filter_map(|filter| {
+                let (request, action) = self.send_matrix_driver_request(match filter {
+                    StateEventFilter::WithType(event_type) => ReadStateRequest {
+                        event_type: event_type.to_string(),
+                        state_key: StateKeySelector::Any,
+                    },
+                    StateEventFilter::WithTypeAndStateKey(event_type, state_key) => {
+                        ReadStateRequest {
+                            event_type: event_type.to_string(),
+                            state_key: StateKeySelector::Key(state_key),
+                        }
+                    }
+                })?;
+                request.add_response_handler(move |result, machine| {
+                    machine
+                        .process_read_initial_state_response(result.unwrap_or_else(|e| {
+                            error!("Reading initial room state failed: {e}");
+                            // Pretend that we just got an empty response so the
+                            // initial state update won't be completely blocked
+                            // on this one bit of missing data
+                            Vec::new()
+                        }))
+                        .unwrap_or_default()
+                });
+                Some(action)
+            })
+            .collect();
+
+        if !actions.is_empty() {
+            // Begin accumulating the initial state to be pushed to the widget.
+            // Since this widget driver currently doesn't implement capability
+            // renegotiation, and what was missed is only read again once the
+            // update in progress is complete, we can be sure that we aren't
+            // overwriting another one.
+            if self.pending_state_updates.is_some() {
+                // Or so we should be. Let's at least log something if we ever
+                // break that invariant.
+                error!("Another initial state update is in progress; overwriting it");
+            }
+            self.pending_state_updates = Some(InitialStateUpdate {
+                initial_state: Vec::with_capacity(actions.len()),
+                request_count: actions.len(),
+                postponed_updates: Vec::new(),
+            })
+        }
+
+        actions
+    }
+
+    /// Changed for Dirac: reads the state again if changes of it were missed,
+    /// once nothing is being read and there is room for the requests.
+    fn read_missed_state(&mut self) -> Vec<Action> {
+        if !self.state_missed
+            || self.pending_state_updates.is_some()
+            || !self.pending_matrix_driver_requests.has_room_for(self.state_filters().len())
+        {
+            return Vec::new();
+        }
+        self.read_state()
     }
 
     /// Pushes the live sticky events read from the room to the widget, one
