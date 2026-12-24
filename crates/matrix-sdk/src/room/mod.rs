@@ -3287,7 +3287,7 @@ impl Room {
         reason: Option<&str>,
     ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            Some(shared_room_history::prepare_room_history(self, user_id).await)
+            Some(shared_room_history::prepare_room_history(self, user_id, false).await)
         } else {
             None
         };
@@ -3352,7 +3352,7 @@ impl Room {
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn share_history_with(&self, user_id: &UserId) -> Result<usize> {
-        let prepared = shared_room_history::prepare_room_history(self, user_id)
+        let prepared = shared_room_history::prepare_room_history(self, user_id, true)
             .await?
             .map_err(Error::HistoryNotShared)?;
         shared_room_history::deliver_room_history(self, user_id, prepared).await

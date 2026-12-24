@@ -260,7 +260,9 @@ pub(super) struct PreparedRoomHistory {
 /// [MSC4268], which sends nothing to the recipient: it builds the room's key
 /// bundle and uploads it encrypted, or says why there is nothing to share.
 /// Only where there is something, it fails for a user whose identity was
-/// verified and has been replaced since ([`refuse_replaced`]).
+/// verified and has been replaced since ([`refuse_replaced`]), and, when it is
+/// shared again after the invite (`again`), for one it cannot reach, before
+/// anything is uploaded.
 /// An invite runs this before `/invite`, and [`deliver_room_history`] only
 /// once the invite was taken, so the bundle's key never reaches someone the
 /// homeserver did not invite.
@@ -270,6 +272,7 @@ pub(super) struct PreparedRoomHistory {
 pub(super) async fn prepare_room_history(
     room: &Room,
     user_id: &UserId,
+    again: bool,
 ) -> Result<std::result::Result<PreparedRoomHistory, HistoryNotShared>> {
     let client = &room.client;
 
@@ -326,6 +329,15 @@ pub(super) async fn prepare_room_history(
 
     // As far as is known: asked again before anything goes to them.
     refuse_replaced(room, user_id).await?;
+    if again {
+        may_share(room, user_id).await?;
+        let (req_id, request) = olm_machine.query_keys_for_users(iter::once(user_id));
+        client.keys_query(&req_id, request.device_keys).await?;
+        let devices = client.encryption().get_user_devices(user_id).await?;
+        if !devices.devices().any(|device| device.is_cross_signed_by_owner()) {
+            return Ok(Err(HistoryNotShared::NoDevices));
+        }
+    }
 
     // 3. Upload to the server as an encrypted file
     let json = serde_json::to_vec(&bundle)?;
