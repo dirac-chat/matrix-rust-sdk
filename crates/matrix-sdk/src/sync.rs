@@ -172,7 +172,7 @@ impl Client {
         )
         .await;
 
-        let response = Box::pin(self.base_client().receive_sync_response_noting(
+        let mut response = Box::pin(self.base_client().receive_sync_response_noting(
             response,
             &Default::default(),
             &mut |rooms| {
@@ -182,6 +182,12 @@ impl Client {
             },
         ))
         .await?;
+
+        // Added for Dirac: what the user deleted meanwhile is not shown.
+        self.send_queue().take_out_deleted(&mut response.rooms).await;
+        if let Some(applying) = applying.as_mut() {
+            applying.stored(&response.rooms);
+        }
 
         // Some new keys might have been received, so trigger a backup if
         // needed.

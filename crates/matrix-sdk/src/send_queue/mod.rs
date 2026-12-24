@@ -194,6 +194,7 @@ use crate::{
     client::WeakClient,
     config::RequestConfig,
     room::{WeakRoom, edit::EditedContent},
+    sync::RoomUpdates,
 };
 
 mod progress;
@@ -337,6 +338,22 @@ impl SendQueue {
         map.insert(owned_room_id, room_q.clone());
 
         room_q
+    }
+
+    /// Added for Dirac: see [`RoomSendQueue::take_out_deleted`]. For a sync's
+    /// updates, before anything else sees them.
+    pub(crate) async fn take_out_deleted(&self, updates: &mut RoomUpdates) {
+        let Some(own_user) = self.client.user_id() else { return };
+        let queues: Vec<_> = {
+            let rooms = self.data().rooms.read().unwrap();
+            let deleted = |room: &&RoomSendQueue| !room.inner.queue.deleted.lock().is_empty();
+            rooms.values().filter(deleted).cloned().collect()
+        };
+        for queue in queues {
+            if let Some(update) = updates.joined.get_mut(&queue.inner.queue.room_id) {
+                queue.take_out_deleted(own_user, &mut update.timeline.events).await;
+            }
+        }
     }
 
     /// Enable or disable the send queue for the entire client, i.e. all rooms.
@@ -980,6 +997,54 @@ impl RoomSendQueue {
             #[cfg(feature = "unstable-msc4354")]
             sticky_duration: None,
         }
+    }
+
+    /// Added for Dirac: takes the events out of a sync's timeline that the
+    /// user deleted here while the homeserver may have had them, and redacts
+    /// them there. They are told by the transaction ID that the homeserver
+    /// gives back with an event of this device.
+    ///
+    /// One whose redaction cannot be queued stays, so that the user can delete
+    /// it again.
+    async fn take_out_deleted(&self, own_user: &UserId, events: &mut Vec<TimelineEvent>) {
+        #[derive(serde::Deserialize)]
+        struct Unsigned {
+            transaction_id: Option<OwnedTransactionId>,
+        }
+
+        let mut kept = Vec::with_capacity(events.len());
+        for event in events.drain(..) {
+            let came_back = event
+                .raw()
+                .get_field::<Unsigned>("unsigned")
+                .ok()
+                .flatten()
+                .and_then(|unsigned| unsigned.transaction_id)
+                .filter(|_| event.sender().as_deref() == Some(own_user))
+                .zip(event.event_id());
+            let Some((transaction_id, event_id)) = came_back else {
+                kept.push(event);
+                continue;
+            };
+            // Given again, it is redacted already.
+            let reason = match self.inner.queue.deleted.lock().get_mut(&transaction_id) {
+                None => {
+                    kept.push(event);
+                    continue;
+                }
+                Some(deleted) if deleted.came_back => continue,
+                Some(deleted) => {
+                    deleted.came_back = true;
+                    deleted.reason.clone()
+                }
+            };
+            if let Err(err) = self.redact(event_id.to_owned(), reason.as_deref()).await {
+                warn!(%transaction_id, "couldn't redact an event deleted before it came back: {err}");
+                self.inner.queue.deleted.lock().remove(&transaction_id);
+                kept.push(event);
+            }
+        }
+        *events = kept;
     }
 
     /// Queues a redaction of another event for sending it to this room.
@@ -1958,6 +2023,14 @@ struct RoomSendQueueInner {
     _task: BackgroundTaskHandle,
 }
 
+/// Added for Dirac: an event deleted here that the homeserver may have.
+struct DeletedUnsure {
+    /// The reason the user gave.
+    reason: Option<String>,
+    /// Whether it came back, and its redaction was queued.
+    came_back: bool,
+}
+
 /// Information about a request being sent right this moment.
 struct BeingSentInfo {
     /// Transaction id of the thing being sent.
@@ -2150,6 +2223,11 @@ struct QueueStorage {
     /// other, whose edit goes into it and follows it as well.
     unsent: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
 
+    /// Added for Dirac: the events the user deleted in this run while the
+    /// homeserver may have had them already (see
+    /// [`RoomSendQueue::take_out_deleted`]).
+    deleted: Arc<SyncMutex<HashMap<OwnedTransactionId, DeletedUnsure>>>,
+
     /// Added for Dirac: whether an edit still waits though its event was sent,
     /// as the event could not be asked for.
     edit_left: Arc<AtomicBool>,
@@ -2246,6 +2324,7 @@ impl QueueStorage {
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
             unsent: Default::default(),
+            deleted: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2288,6 +2367,7 @@ impl QueueStorage {
             )
             .await?;
         self.unsent.lock().insert(transaction_id.clone());
+        self.deleted.lock().remove(&transaction_id);
 
         Ok(transaction_id)
     }
@@ -2728,6 +2808,12 @@ impl QueueStorage {
         Ok(())
     }
 
+    /// Added for Dirac: an event deleted here that the homeserver may have.
+    fn note_deleted(&self, transaction_id: &TransactionId, reason: Option<String>) {
+        let deleted = DeletedUnsure { reason, came_back: false };
+        self.deleted.lock().insert(transaction_id.to_owned(), deleted);
+    }
+
     /// Cancel a sending command for an event that has been sent with
     /// [`Self::push`] with the given transaction id.
     ///
@@ -2784,8 +2870,13 @@ impl QueueStorage {
             }
         }
 
-        self.unsent.lock().remove(transaction_id);
+        let surely_unsent = self.unsent.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
+        // Added for Dirac: it is not sent again only to be redacted; it is if
+        // the homeserver has it, once that gives it back.
+        if removed && !surely_unsent {
+            self.note_deleted(transaction_id, reason);
+        }
 
         Ok(removed)
     }
@@ -3795,6 +3886,12 @@ impl QueueStorage {
 
                     if !removed {
                         warn!("missing local echo upon dependent redact");
+                    }
+                    // Added for Dirac: as in `cancel_event`.
+                    let parent = &dependent_request.parent_transaction_id;
+                    let surely_unsent = self.unsent.lock().remove(parent);
+                    if removed && !surely_unsent {
+                        self.note_deleted(parent, reason);
                     }
                 }
             }

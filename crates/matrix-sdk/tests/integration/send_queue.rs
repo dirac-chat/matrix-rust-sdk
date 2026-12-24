@@ -19,6 +19,7 @@ use matrix_sdk::{
         RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle, SendQueueUpdate,
     },
     store::RoomLoadSettings,
+    sync::RoomUpdate,
     test_utils::{
         client::{mock_session_meta, mock_session_tokens_with_refresh},
         mocks::{MatrixMock, MatrixMockServer, RoomMessagesResponseTemplate},
@@ -7594,4 +7595,114 @@ async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
     );
     assert_eq!(shown.body(), "unreachable 2");
     assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+}
+
+/// Added for Dirac: when a message is deleted whose answer has not come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeletedWhen {
+    BeforeAnyTry,
+    DuringTheTry,
+    AfterIt,
+}
+
+/// Added for Dirac: a message is deleted while it is unknown whether it
+/// arrived. It is not sent again. If the homeserver has it, a sync brings it
+/// back: it is shown to nobody here, and redacted there, once.
+#[async_test]
+async fn test_a_deleted_message_that_arrived_is_redacted_when_it_comes_back() {
+    for when in [DeletedWhen::BeforeAnyTry, DeletedWhen::DuringTheTry, DeletedWhen::AfterIt] {
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        let before = when == DeletedWhen::BeforeAnyTry;
+        mock.mock_room_send()
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(500)))
+            .expect(if before { 0 } else { 1 })
+            .mount()
+            .await;
+        mock.mock_room_redact()
+            .ok(event_id!("$redaction"))
+            .expect(if before { 0 } else { 1 })
+            .mount()
+            .await;
+
+        let queue = room.send_queue();
+        queue.set_enabled(!before);
+        let text = RoomMessageEventContent::text_plain;
+        let handle = queue.send(text("wrong room").into()).await.unwrap();
+        let (echoes, _) = queue.subscribe().await.unwrap();
+        let txn = echoes[0].transaction_id.clone();
+        let wait = if when == DeletedWhen::AfterIt { 1000 } else { 200 };
+        sleep(Duration::from_millis(wait)).await;
+        assert!(handle.abort_with_reason(Some("oops".to_owned())).await.unwrap());
+        sleep(Duration::from_millis(1000)).await;
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(300)).await;
+        assert!(queue.subscribe().await.unwrap().0.is_empty());
+
+        // Another device's message says the same; only this one's is told by
+        // its transaction ID. The homeserver may give it twice.
+        let mut updates = client.subscribe_to_room_updates(room_id);
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        for (own, other) in
+            [(event_id!("$own"), event_id!("$other")), (event_id!("$own"), event_id!("$later"))]
+        {
+            let mut events = vec![factory.text_msg("wrong room").event_id(other).into_raw_sync()];
+            if !before {
+                let own = factory.text_msg("wrong room").event_id(own);
+                events.insert(0, own.unsigned_transaction_id(&txn).into_raw_sync());
+            }
+            let update = JoinedRoomBuilder::new(room_id).add_timeline_bulk(events);
+            mock.sync_room(&client, update).await;
+            assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+            let shown: Vec<_> =
+                updates.timeline.events.iter().filter_map(|event| event.event_id()).collect();
+            assert_eq!(shown, [other], "{when:?}");
+            sleep(Duration::from_millis(300)).await;
+        }
+
+        let requests = mock.server().received_requests().await.unwrap();
+        let redactions: Vec<_> =
+            requests.iter().filter(|request| request.url.path().contains("/redact/")).collect();
+        if !before {
+            assert!(redactions[0].url.path().contains("/redact/$own/"));
+            assert_eq!(redactions[0].body_json::<serde_json::Value>().unwrap()["reason"], "oops");
+        }
+        assert_eq!(redactions.len(), usize::from(!before));
+        assert!(queue.subscribe().await.unwrap().0.is_empty());
+    }
+}
+
+/// Added for Dirac: a message that never arrived is deleted after a failed
+/// try: nothing goes out for it, whatever a sync brings.
+#[async_test]
+async fn test_a_deleted_message_that_never_arrived_sends_nothing() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().error500().expect(1).mount().await;
+    mock.mock_room_redact().ok(event_id!("$redaction")).expect(0).mount().await;
+
+    let queue = room.send_queue();
+    let text = RoomMessageEventContent::text_plain;
+    let handle = queue.send(text("wrong room").into()).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert!(handle.abort().await.unwrap());
+
+    let mut updates = client.subscribe_to_room_updates(room_id);
+    let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let other = factory
+        .text_msg("wrong room")
+        .event_id(event_id!("$other"))
+        .unsigned_transaction_id("another".into());
+    mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(other)).await;
+    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+    assert_eq!(updates.timeline.events.len(), 1);
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    assert!(queue.subscribe().await.unwrap().0.is_empty());
 }
