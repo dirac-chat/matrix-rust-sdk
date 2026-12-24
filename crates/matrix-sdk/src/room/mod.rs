@@ -3277,6 +3277,8 @@ impl Room {
     /// invitee only once the homeserver took the invite. When preparing it
     /// or sending it fails, the invite stands and the error is
     /// `Error::InvitedWithoutHistory`; `share_history_with` tries again.
+    /// Nothing goes to an invitee whose identity was verified and has been
+    /// replaced since (`HistoryNotShared::IdentityReplaced`).
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn invite_user_sharing_history(
@@ -3285,7 +3287,7 @@ impl Room {
         reason: Option<&str>,
     ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            Some(shared_room_history::prepare_room_history(self).await)
+            Some(shared_room_history::prepare_room_history(self, user_id, false).await)
         } else {
             None
         };
@@ -3343,13 +3345,14 @@ impl Room {
     ///
     /// Any member may share a room's history that is shared: the keys go
     /// when the homeserver, asked right before they leave, says that this
-    /// account is in the room and the user is invited to it or in it.
+    /// account is in the room and the user is invited to it, or joined it no
+    /// longer ago than their device takes the history (`HISTORY_ACCEPTED_FOR`).
     /// `Error::HistoryNotShared` says why nothing was sent, and
     /// `Error::HistorySentInPart` that sending stopped part-way.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn share_history_with(&self, user_id: &UserId) -> Result<usize> {
-        let prepared = shared_room_history::prepare_room_history(self)
+        let prepared = shared_room_history::prepare_room_history(self, user_id, true)
             .await?
             .map_err(Error::HistoryNotShared)?;
         shared_room_history::deliver_room_history(self, user_id, prepared).await
@@ -4217,6 +4220,25 @@ impl Room {
             }
             backoff *= 2;
         }
+    }
+
+    /// Changed for Dirac: the users a message to this room goes to whose
+    /// identity was verified and has been replaced since, as far as is known
+    /// here. While there are any, [`Self::send()`] and the send queue refuse
+    /// what would be encrypted, with
+    /// [`SessionRecipientCollectionError::VerifiedUserChangedIdentity`]: until
+    /// each is verified again, or their verification is given up
+    /// ([`UserIdentity::withdraw_verification()`]).
+    ///
+    /// [`SessionRecipientCollectionError::VerifiedUserChangedIdentity`]: matrix_sdk_base::crypto::SessionRecipientCollectionError::VerifiedUserChangedIdentity
+    /// [`UserIdentity::withdraw_verification()`]: crate::encryption::identities::UserIdentity::withdraw_verification
+    #[cfg(feature = "e2e-encryption")]
+    pub async fn recipients_replaced_after_verification(&self) -> Result<Vec<OwnedUserId>> {
+        let olm = self.client.olm_machine().await.clone();
+        let Some(olm) = olm.as_ref() else { return Ok(Vec::new()) };
+        let recipients = self.client.base_client().room_key_recipients(&self.inner).await?;
+        let recipients: Vec<&UserId> = recipients.iter().map(Deref::deref).collect();
+        Ok(olm.users_replaced_after_verification(&recipients).await?)
     }
 
     /// Changed for Dirac: the users the room key goes to whose devices are

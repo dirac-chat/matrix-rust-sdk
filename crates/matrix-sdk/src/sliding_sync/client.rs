@@ -323,7 +323,7 @@ impl Client {
         requested_required_states: &RequestedRequiredStates,
         sent_at: Option<MembershipTicket>,
     ) -> Result<SyncResponse> {
-        let response = self
+        let mut response = self
             .base_client()
             .process_sliding_sync_sent_at(
                 response,
@@ -332,6 +332,7 @@ impl Client {
                 sent_at,
             )
             .await?;
+        self.send_queue().take_out_deleted(&mut response.rooms).await;
 
         tracing::debug!("done processing on base_client");
 
@@ -474,6 +475,12 @@ impl SlidingSyncResponseProcessor {
         let mut response = self.response.take().unwrap_or_default();
 
         response.to_device.extend(self.to_device_events);
+
+        // Added for Dirac: what the user deleted meanwhile is not shown.
+        self.client.send_queue().take_out_deleted(&mut response.rooms).await;
+        if let Some(applying) = self.applying.as_mut() {
+            applying.stored(&response.rooms);
+        }
 
         // Changed for Dirac: a response the event cache missed in part goes
         // first.

@@ -80,13 +80,23 @@ fn is_left_to_right_mark(c: char) -> bool {
 fn is_hidden_character(c: char) -> bool {
     matches!(
         c,
-        '\u{2000}'..='\u{200d}'
+        '\u{200b}'..='\u{200d}'
             | '\u{0300}'..='\u{036f}'
-            | '\u{2062}'..='\u{2063}'
-            | '\u{2800}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{00ad}'
             | '\u{061c}'
+            | '\u{180e}'
             | '\u{feff}'
+            // Tags: nobody sees them but in a few flags.
+            | '\u{e0000}'..='\u{e007f}'
     )
+}
+
+/// Changed for Dirac: what looks like a space, or like nothing at all but
+/// takes the room of one.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{2800}' | '\u{3164}' | '\u{115f}' | '\u{1160}' | '\u{ffa0}')
 }
 
 /// Matches the previous `@.+[:.].+` regex without compiling a regex engine.
@@ -168,11 +178,18 @@ impl DisplayName {
     /// [`DisplayName::is_inherently_ambiguous`] will return `true`, and
     /// [`DisplayName::as_normalized_str()`] will return `None.
     pub fn new(raw: &str) -> Self {
-        let replaced: String = raw
+        let shown: String = raw
             .nfd()
             .filter(|&c| !is_hidden_character(c))
-            .map(|c| if matches!(c, '.' | '\u{1d16d}') { ':' } else { c })
+            .map(|c| match c {
+                '.' | '\u{1d16d}' => ':',
+                c if is_blank(c) => ' ',
+                c => c,
+            })
             .collect();
+        // Changed for Dirac: several spaces are shown as one, and those at
+        // the ends not at all.
+        let replaced = shown.split_whitespace().collect::<Vec<_>>().join(" ");
 
         let decancered = decancer::cure!(&replaced).ok().map(|cured| {
             cured
@@ -194,14 +211,17 @@ impl DisplayName {
         Self { raw: raw.to_owned(), decancered }
     }
 
-    /// Is this display name considered to be ambiguous?
+    /// Is this display name considered to be ambiguous, whoever else is there?
     ///
-    /// If the display name has cancer (i.e. fails normalisation or has a
-    /// different normalised form) or looks like an MXID, then it's ambiguous.
+    /// It is if it looks like an MXID, if it can't be normalised and so not be
+    /// compared with others, or if nothing of it can be seen.
+    ///
+    /// Changed for Dirac: hidden characters alone don't make a name ambiguous.
+    /// Emoji, Persian names and accents in decomposed form have them, and
+    /// names that differ in nothing else are equal.
     pub fn is_inherently_ambiguous(&self) -> bool {
-        // If we look like an MXID or have hidden characters then we're
-        // ambiguous.
-        self.looks_like_an_mxid() || self.has_hidden_characters() || self.decancered.is_none()
+        self.looks_like_an_mxid()
+            || self.decancered.as_deref().is_none_or(|name| name.trim().is_empty())
     }
 
     /// Returns the underlying raw and and unsanitized string of this
@@ -217,10 +237,6 @@ impl DisplayName {
     /// [`DisplayName`].
     pub fn as_normalized_str(&self) -> Option<&str> {
         self.decancered.as_deref()
-    }
-
-    fn has_hidden_characters(&self) -> bool {
-        self.raw.chars().any(is_hidden_character)
     }
 
     fn looks_like_an_mxid(&self) -> bool {
@@ -605,9 +621,88 @@ mod test {
         // Left to right is fine, if it's the only one in the room.
         assert_not_ambiguous!("\u{202e}alharsahas");
 
-        // These on the other hand contain invisible chars.
-        assert_ambiguous!("Sa̴hasrahla");
-        assert_ambiguous!("Sahas\u{200D}rahla");
+        // Nor are hidden characters anything wrong by themselves: an accent
+        // written as a sign of its own, a Persian name, an emoji.
+        assert_not_ambiguous!("Sa̴hasrahla");
+        assert_not_ambiguous!("Sahas\u{200D}rahla");
+        assert_not_ambiguous!("Zoe\u{308}");
+        assert_not_ambiguous!("علی\u{200c}رضا");
+        assert_not_ambiguous!("The \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} family");
+    }
+
+    #[test]
+    fn test_display_name_equality_blanks() {
+        // Whatever kind of space it is, how many there are, and what stands
+        // at the ends where nobody sees it.
+        for blank in [
+            "\u{00a0}",
+            "\u{2002}",
+            "\u{2003}",
+            "\u{2005}",
+            "\u{2009}",
+            "\u{200a}",
+            "\u{202f}",
+            "\u{205f}",
+            "\u{3000}",
+            "\u{2800}",
+            "\u{3164}",
+            "  ",
+            " \u{200b} ",
+        ] {
+            assert_display_name_eq!("John Smith", &format!("John{blank}Smith"));
+            assert_display_name_eq!("John Smith", &format!("{blank}John Smith{blank}"));
+            assert_display_name_ne!("JohnSmith", &format!("John{blank}Smith"));
+        }
+        for hidden in [
+            "\u{00ad}",
+            "\u{2060}",
+            "\u{2061}",
+            "\u{2064}",
+            "\u{180e}",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{e0041}",
+        ] {
+            assert_display_name_eq!("John Smith", &format!("Jo{hidden}hn Smith"));
+        }
+    }
+
+    #[test]
+    fn test_display_name_inherently_ambiguous_invisible() {
+        for name in [
+            "",
+            " ",
+            "\u{200b}",
+            "\u{2800}",
+            "\u{feff}",
+            "\u{3164}",
+            "\u{0301}",
+            "\u{2060}\u{2003}",
+        ] {
+            assert_ambiguous!(name);
+        }
+    }
+
+    #[test]
+    fn test_display_name_equality_what_is_left_of_other_names() {
+        // What the normalisation takes away must not make names equal that
+        // look nothing alike.
+        let names = [
+            "张伟",
+            "王芳",
+            "さくら",
+            "محمد",
+            "علی",
+            "नीता",
+            "김민준",
+            "!",
+            "?",
+        ];
+        for (at, left) in names.iter().enumerate() {
+            for right in &names[at + 1..] {
+                assert_display_name_ne!(left, right);
+            }
+        }
     }
 
     #[test]

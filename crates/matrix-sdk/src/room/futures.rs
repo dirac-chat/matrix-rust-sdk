@@ -19,7 +19,15 @@
 
 #[cfg(feature = "experimental-encrypted-state-events")]
 use std::borrow::Borrow;
-use std::{fmt::Debug, future::IntoFuture, sync::Arc, time::Duration};
+use std::{
+    fmt::Debug,
+    future::IntoFuture,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use eyeball::SharedObservable;
 #[cfg(feature = "e2e-encryption")]
@@ -51,6 +59,8 @@ use ruma::{
     serde::Raw,
     time::Instant,
 };
+#[cfg(feature = "e2e-encryption")]
+use tracing::warn;
 use tracing::{Instrument, Span, info, trace};
 
 use super::Room;
@@ -184,6 +194,8 @@ pub struct SendRawMessageLikeEvent<'a> {
     local_media: LocalMediaStatus,
     /// Changed for Dirac: see [`SendRawMessageLikeEvent::held_briefly`].
     held_briefly: bool,
+    /// Changed for Dirac: see [`SendRawMessageLikeEvent::noting_dispatch`].
+    dispatched: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> SendRawMessageLikeEvent<'a> {
@@ -208,6 +220,13 @@ impl<'a> SendRawMessageLikeEvent<'a> {
         self
     }
 
+    /// Changed for Dirac: sets `dispatched` once the homeserver may have the
+    /// event, whatever became of it: a later try may still be refused here.
+    pub(crate) fn noting_dispatch(mut self, dispatched: Arc<AtomicBool>) -> Self {
+        self.dispatched = Some(dispatched);
+        self
+    }
+
     pub(crate) fn new(
         room: &'a Room,
         event_type: &'a str,
@@ -225,6 +244,7 @@ impl<'a> SendRawMessageLikeEvent<'a> {
             sticky_duration: None,
             local_media: LocalMediaStatus::NotUploaded,
             held_briefly: false,
+            dispatched: None,
         }
     }
 
@@ -310,6 +330,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
             sticky_duration,
             local_media,
             held_briefly,
+            dispatched,
         } = self;
 
         let fut = async move {
@@ -321,6 +342,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
                 request_config,
                 local_media,
                 held_briefly,
+                dispatched.as_ref(),
                 |txn_id, event_type, content| {
                     let request = send_message_event::v3::Request::new_raw(
                         room.room_id().to_owned(),
@@ -387,6 +409,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                     sticky_duration,
                     local_media,
                     held_briefly,
+                    dispatched,
                 },
             delay,
         } = self;
@@ -400,6 +423,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                 request_config,
                 local_media,
                 held_briefly,
+                dispatched.as_ref(),
                 |txn_id, event_type, content| {
                     let request = send_delayed_event::msc4140::Request::new_raw(
                         event_type.into(),
@@ -523,6 +547,7 @@ async fn prepare_and_send<'a, R, T>(
     request_config: Option<RequestConfig>,
     local_media: LocalMediaStatus,
     held_briefly: bool,
+    dispatched: Option<&Arc<AtomicBool>>,
     request: impl Fn(OwnedTransactionId, &str, Raw<AnyMessageLikeEventContent>) -> Result<R>,
 ) -> Result<(T, Option<EncryptionInfo>)>
 where
@@ -565,6 +590,11 @@ where
             };
         let config = if plain { config.no_replay() } else { config };
         let guarded = guard.is_some();
+        let had_it = dispatched.is_some_and(|dispatched| dispatched.load(Ordering::SeqCst));
+        let guard = match dispatched {
+            Some(dispatched) => noting_dispatch(guard, dispatched),
+            None => guard,
+        };
         let sent = match plain.then(|| room.check_plain_dispatch()) {
             // As when the transport's guard refuses it.
             Some(Err(crate::Error::EncryptionHeld(_))) => Err(HttpError::DispatchRefused),
@@ -584,6 +614,15 @@ where
         #[cfg(feature = "e2e-encryption")]
         if matches!(error.retry_kind(), crate::error::RetryKind::NetworkFailure) {
             room.client.message_not_out();
+        }
+        // This try alone: what the transport sends again by itself may have
+        // arrived before.
+        if let Some(dispatched) = dispatched
+            && guarded
+            && !had_it
+            && error.had_no_effect()
+        {
+            dispatched.store(false, Ordering::SeqCst);
         }
         let asked = error.asked_to_wait();
         let again = match &error {
@@ -607,6 +646,25 @@ where
         }
         trace!(%error, "Preparing the event again");
     }
+}
+
+/// Changed for Dirac: `guard`, which also sets `dispatched` when it lets the
+/// event go. That it is refused afterwards does not say that it never left: the
+/// connections may have been renewed under it.
+fn noting_dispatch(
+    guard: Option<DispatchGuard>,
+    dispatched: &Arc<AtomicBool>,
+) -> Option<DispatchGuard> {
+    let Some(guard) = guard else {
+        dispatched.store(true, Ordering::SeqCst);
+        return None;
+    };
+    let dispatched = dispatched.clone();
+    Some(Arc::new(move || {
+        let ticket = guard()?;
+        dispatched.store(true, Ordering::SeqCst);
+        Some(ticket)
+    }))
 }
 
 /// The steps shared by every way of sending a message-like event: check that
@@ -696,6 +754,9 @@ async fn prepare_message_like_event<'a>(
             // runs again. A key changed or invalidated meanwhile, or a member,
             // device or setting that changed, is never encrypted for.
             let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
+            // What a verification goes by reaches also someone whose identity
+            // was replaced: it is the way to verify the new one.
+            let verifies = continues_verification(event_type, &content);
             // The crypto store's lease, checked against the store's
             // generation, is held from the check through the encryption: no
             // other owner of the store changes the key or the devices in
@@ -711,7 +772,7 @@ async fn prepare_message_like_event<'a>(
                 // A check whose room changed while it shared the key (a
                 // device deleted, the history visibility changed) leaves no
                 // key to encrypt with: it runs again, and collects again.
-                let readiness = match ensure_ready_locked(room, &budget).await {
+                let readiness = match ensure_ready_locked(room, &budget, verifies).await {
                     Ok(Some(readiness)) => readiness,
                     Ok(None) | Err(crate::Error::RoomKeyRecipientsUnsettled) if attempts < 3 => {
                         continue;
@@ -1210,7 +1271,8 @@ async fn check_room_encryption_ready(
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
     let budget = CheckBudget::new(room, waits_until, waits);
     for _ in 0..3 {
-        if ensure_ready_locked(room, &budget).await?.is_some() {
+        // Only what continues a verification comes here as a `message`.
+        if ensure_ready_locked(room, &budget, message).await?.is_some() {
             return Ok(());
         }
         // A newer room or device state superseded the share. Collect the
@@ -1242,10 +1304,15 @@ async fn check_room_encryption_ready(
 /// (see `Room::sync_members()`). A kept result went by a list asked for
 /// before the next check began: it is kept only if that list was complete,
 /// and holds only while it still is.
+///
+/// Nothing is shared, and nothing kept is used, while the key would go to
+/// someone whose identity was verified and has been replaced since
+/// (`refuse_replaced()`), except for what verifies them (`verifies`).
 #[cfg(feature = "e2e-encryption")]
 pub(crate) async fn ensure_ready_locked(
     room: &Room,
     budget: &CheckBudget,
+    verifies: bool,
 ) -> Result<Option<Readiness>> {
     // Another process may have changed the crypto store: taking its lock
     // builds the Olm machine again then, which no kept result was made with.
@@ -1257,6 +1324,10 @@ pub(crate) async fn ensure_ready_locked(
     if let Some(kept) = kept {
         // Not one that went by a list from before an absence.
         if kept.holds(room, olm).await && room.members_known_since(kept.since) {
+            // One that was made for a verification asked nobody.
+            if !verifies && kept.verifies {
+                refuse_replaced(room).await?;
+            }
             return Ok(Some(kept));
         }
         room.client.locks().room_key_stamps.lock().unwrap().remove(room.room_id());
@@ -1295,6 +1366,12 @@ pub(crate) async fn ensure_ready_locked(
     // at the end.
     let before = RoomSnapshot::take(room, olm, since).await;
 
+    // Asked once the snapshot is taken: an identity replaced after the answer
+    // is a change since.
+    if !verifies {
+        refuse_replaced(room).await?;
+    }
+
     let share = async {
         room.preshare_room_key(since, budget.waits_until).await?;
         // A device that had no Olm session gets one more try (a key query may
@@ -1318,7 +1395,7 @@ pub(crate) async fn ensure_ready_locked(
     // shared: a change during the share, or while the room is read again
     // after it, makes the room differ from it, and the send checks again.
     let unchanged = before == after;
-    let readiness = Readiness { snapshot: before, session_id, olm: olm.clone(), since };
+    let readiness = Readiness { snapshot: before, session_id, olm: olm.clone(), since, verifies };
     // Kept for later checks only if the list was complete, and as holding
     // only while it is: `u64::MAX` takes no list asked for since.
     // Nor one that went without news of the members' devices it could not wait
@@ -1398,6 +1475,36 @@ pub(crate) struct Readiness {
     /// When the check began, see `Room::members_usable_since()`: `u64::MAX`
     /// for a result kept for later checks, which needs a complete list.
     since: u64,
+    /// Made for what continues a verification: nobody was asked whether the
+    /// key goes to someone whose identity was replaced.
+    verifies: bool,
+}
+
+/// Changed for Dirac: whether an event asks for a verification, or continues
+/// one.
+#[cfg(feature = "e2e-encryption")]
+fn continues_verification(event_type: &str, content: &Raw<AnyMessageLikeEventContent>) -> bool {
+    event_type.starts_with("m.key.verification.")
+        || (event_type == "m.room.message"
+            && content.get_field::<String>("msgtype").ok().flatten().as_deref()
+                == Some("m.key.verification.request"))
+}
+
+/// Changed for Dirac: fails while the room's key would go to someone whose
+/// identity was verified and has been replaced since. A change of anybody's
+/// identity ends a kept [`Readiness`], and comes here again.
+#[cfg(feature = "e2e-encryption")]
+async fn refuse_replaced(room: &Room) -> Result<()> {
+    use matrix_sdk_base::crypto::{OlmError, SessionRecipientCollectionError};
+
+    let replaced = room.recipients_replaced_after_verification().await?;
+    if replaced.is_empty() {
+        return Ok(());
+    }
+    warn!(users = replaced.len(), "Not encrypting: identities that were verified were replaced");
+    Err(crate::Error::OlmError(Box::new(OlmError::SessionRecipientCollectionError(
+        SessionRecipientCollectionError::VerifiedUserChangedIdentity(replaced),
+    ))))
 }
 
 #[cfg(feature = "e2e-encryption")]
@@ -1466,5 +1573,274 @@ pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
     match kept {
         Some(kept) => kept.holds(room, olm).await,
         None => false,
+    }
+}
+
+#[cfg(all(test, feature = "e2e-encryption"))]
+mod tests {
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    use matrix_sdk_base::{
+        crypto::{OlmError, SessionRecipientCollectionError},
+        store::{QueueWedgeError, SerializableEventContent},
+    };
+    use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
+    use ruma::{
+        MilliSecondsSinceUnixEpoch, RoomVersionId, TransactionId, device_id, event_id,
+        events::room::message::RoomMessageEventContent, room_id, serde::Raw, user_id,
+    };
+    use serde_json::{Value, json};
+
+    use super::{continues_verification, noting_dispatch};
+    use crate::{
+        Client, Room,
+        encryption::{EncryptionSettings, identities::UserIdentity},
+        http_client::{DispatchGuard, DispatchTicket},
+        send_queue::LocalEchoContent,
+        test_utils::mocks::MatrixMockServer,
+    };
+
+    /// Alice in an encrypted room with Bob, whom she verified and has sent
+    /// something, and who has another identity since that she does not know of.
+    async fn alice_before_she_learns_of_bob() -> (MatrixMockServer, Client, Room) {
+        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+        let room_id = room_id!("!order:localhost");
+        let server = MatrixMockServer::new().await;
+        server.mock_crypto_endpoints_preset().await;
+        let client = async |user, device| {
+            let settings =
+                EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
+            server
+                .client_builder_for_crypto_end_to_end(user, device)
+                .on_builder(|builder| builder.with_encryption_settings(settings))
+                .build()
+                .await
+        };
+        let alice = client(alice_id, device_id!("ALICEDEVICE")).await;
+        let bob = client(bob_id, device_id!("BOBDEVICE")).await;
+        server.exchange_e2ee_identities(&alice, &bob).await;
+        let f = EventFactory::new().room(room_id).sender(alice_id);
+        let members = || vec![f.member(alice_id).into_raw(), f.member(bob_id).into_raw()];
+        server
+            .mock_sync()
+            .ok_and_run(&alice, |builder| {
+                builder.add_joined_room(
+                    JoinedRoomBuilder::new(room_id)
+                        .add_state_event(f.create(alice_id, RoomVersionId::V1))
+                        .add_state_event(f.room_encryption()),
+                );
+            })
+            .await;
+        server.mock_get_members().ok(members()).mount().await;
+        server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+        server.mock_room_send().ok(event_id!("$sent")).mock_once().mount().await;
+        let room = alice.get_room(room_id).unwrap();
+        let encryption = alice.encryption();
+        encryption.request_user_identity(bob_id).await.unwrap().unwrap().verify().await.unwrap();
+        encryption.request_user_identity(bob_id).await.unwrap();
+        // What a send asks for is all here: the next one only checks.
+        room.send(RoomMessageEventContent::text_plain("before")).await.unwrap();
+
+        let anew = client(bob_id, device_id!("BOBANEW")).await;
+        anew.encryption().bootstrap_cross_signing(None).await.unwrap();
+        server.mock_sync().ok_and_run(&anew, |_| {}).await;
+        alice.locks().room_key_stamps.lock().unwrap().clear();
+        (server, alice, room)
+    }
+
+    /// Alice learns that Bob has another identity.
+    async fn learn_of_bob(alice: &Client) -> UserIdentity {
+        let bob = alice.encryption().request_user_identity(user_id!("@bob:localhost")).await;
+        let bob = bob.unwrap().unwrap();
+        assert!(bob.was_replaced_after_verification());
+        bob
+    }
+
+    /// Changed for Dirac: an identity found replaced right after the check
+    /// asked about it is still a change since the check began.
+    #[tokio::test]
+    async fn test_an_identity_replaced_during_the_check_is_noticed() {
+        let (_server, alice, room) = alice_before_she_learns_of_bob().await;
+        let sending = {
+            let _saves = alice.base_client().state_store_lock().lock().await;
+            let sending = tokio::spawn(async move {
+                room.send(RoomMessageEventContent::text_plain("after")).await.map(|_| ())
+            });
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert!(!sending.is_finished());
+            learn_of_bob(&alice).await;
+            sending
+        };
+        let error = sending.await.unwrap().unwrap_err();
+        let crate::Error::OlmError(error) = error else { panic!("it went out: {error}") };
+        assert!(matches!(
+            *error,
+            OlmError::SessionRecipientCollectionError(
+                SessionRecipientCollectionError::VerifiedUserChangedIdentity(users)
+            ) if users == [user_id!("@bob:localhost")]
+        ));
+    }
+
+    /// Changed for Dirac: a message edited while the room was checked for it,
+    /// and then held, goes out as edited: it never left before.
+    #[tokio::test]
+    async fn test_an_edit_during_the_check_goes_into_a_message_that_is_held() {
+        let (server, alice, room) = alice_before_she_learns_of_bob().await;
+        let text = |text: &str| RoomMessageEventContent::text_plain(text);
+        let store = alice.state_store();
+        let (handle, bob) = {
+            let _saves = alice.base_client().state_store_lock().lock().await;
+            let handle = room.send_queue().send(text("first").into()).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let edited = Raw::new(&text("edited")).unwrap().cast_unchecked();
+            assert!(handle.edit_raw(edited, "m.room.message".to_owned()).await.unwrap());
+            let waiting = store.load_dependent_queued_requests(room.room_id()).await.unwrap();
+            assert_eq!(waiting.len(), 1, "it is being checked");
+            (handle, learn_of_bob(&alice).await)
+        };
+        let mut held = None;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let queued = store.load_send_queue_requests(room.room_id()).await.unwrap();
+            let waiting = store.load_dependent_queued_requests(room.room_id()).await.unwrap();
+            if queued[0].is_wedged() && waiting.is_empty() {
+                held = queued.into_iter().next();
+                break;
+            }
+        }
+        let held = held.expect("the edit should not wait for the message");
+        assert!(matches!(held.error, Some(QueueWedgeError::IdentityViolations { .. })));
+        let content = held.as_event().unwrap().raw().0.json().get();
+        assert!(content.contains("edited") && !content.contains("first"), "{content}");
+
+        server.mock_room_send().ok(event_id!("$held")).mock_once().mount().await;
+        bob.withdraw_verification().await.unwrap();
+        handle.unwedge().await.unwrap();
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if store.load_send_queue_requests(room.room_id()).await.unwrap().is_empty() {
+                return;
+            }
+        }
+        panic!("it was not sent");
+    }
+
+    /// Changed for Dirac: a held message that may have left in an earlier run
+    /// goes with what an edit says, never with what it said first, and the edit
+    /// follows it: the homeserver may have the first already. Deleted, it takes
+    /// the edit with it.
+    #[tokio::test]
+    async fn test_an_edit_of_a_held_message_from_an_earlier_run_follows_it_too() {
+        for deleted in [false, true] {
+            let (server, alice, room) = alice_before_she_learns_of_bob().await;
+            let bob = learn_of_bob(&alice).await;
+            let text = |text: &str| RoomMessageEventContent::text_plain(text);
+            let store = alice.state_store();
+            store
+                .save_send_queue_request(
+                    room.room_id(),
+                    TransactionId::new(),
+                    MilliSecondsSinceUnixEpoch::now(),
+                    SerializableEventContent::new(&text("first").into()).unwrap().into(),
+                    0,
+                )
+                .await
+                .unwrap();
+            alice.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+            let queued = async || store.load_send_queue_requests(room.room_id()).await.unwrap();
+            let waiting =
+                async || store.load_dependent_queued_requests(room.room_id()).await.unwrap();
+            let is_held = async || {
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if queued().await[0].is_wedged() {
+                        return;
+                    }
+                }
+                panic!("it is not held");
+            };
+            is_held().await;
+
+            let (mut echoes, _) = room.send_queue().subscribe().await.unwrap();
+            let LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content else {
+                panic!("it is an event");
+            };
+            let edited = Raw::new(&text("edited")).unwrap().cast_unchecked();
+            assert!(send_handle.edit_raw(edited, "m.room.message".to_owned()).await.unwrap());
+            is_held().await;
+            let content = queued().await[0].as_event().unwrap().raw().0.json().get().to_owned();
+            assert!(content.contains("edited") && !content.contains("first"), "{content}");
+            assert_eq!(waiting().await.len(), 1);
+
+            if deleted {
+                assert!(send_handle.abort().await.unwrap());
+                assert!(queued().await.is_empty() && waiting().await.is_empty());
+                continue;
+            }
+            let first = EventFactory::new()
+                .room(room.room_id())
+                .sender(user_id!("@alice:localhost"))
+                .text_msg("first")
+                .event_id(event_id!("$held"))
+                .into_event();
+            server.mock_room_event().expect_any_access_token().ok(first).mount().await;
+            server.mock_room_send().ok(event_id!("$held")).expect(2).mount().await;
+            bob.withdraw_verification().await.unwrap();
+            send_handle.unwedge().await.unwrap();
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if queued().await.is_empty() && waiting().await.is_empty() {
+                    break;
+                }
+            }
+            assert!(queued().await.is_empty() && waiting().await.is_empty());
+        }
+    }
+
+    /// Changed for Dirac: an event counts as one that may have left from the
+    /// moment its guard lets it go, also when it is refused afterwards.
+    #[test]
+    fn test_an_event_let_go_once_may_have_left() {
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let lets_go = Arc::new(AtomicBool::new(false));
+        let guard: DispatchGuard = Arc::new({
+            let lets_go = lets_go.clone();
+            move || lets_go.load(Ordering::SeqCst).then(DispatchTicket::uncounted)
+        });
+        let guard = noting_dispatch(Some(guard), &dispatched).unwrap();
+        for (goes, may_have_left) in [(false, false), (true, true), (false, true)] {
+            lets_go.store(goes, Ordering::SeqCst);
+            assert_eq!(guard().is_some(), goes);
+            assert_eq!(dispatched.load(Ordering::SeqCst), may_have_left);
+        }
+
+        // Without a guard nothing holds it back.
+        let dispatched = Arc::new(AtomicBool::new(false));
+        assert!(noting_dispatch(None, &dispatched).is_none());
+        assert!(dispatched.load(Ordering::SeqCst));
+    }
+
+    /// Changed for Dirac: what verifies somebody whose identity was replaced
+    /// reaches them, and nothing else does.
+    #[test]
+    fn test_only_a_verification_continues_one() {
+        let is = |event_type: &str, content: Value| {
+            let content = Raw::new(&content).unwrap().cast_unchecked();
+            continues_verification(event_type, &content)
+        };
+        assert!(is("m.room.message", json!({ "msgtype": "m.key.verification.request" })));
+        for step in ["ready", "start", "accept", "key", "mac", "done", "cancel"] {
+            assert!(is(&format!("m.key.verification.{step}"), json!({})), "{step}");
+        }
+        assert!(!is("m.room.message", json!({ "msgtype": "m.text", "body": "hello" })));
+        assert!(!is("m.room.message", json!({})));
+        assert!(!is("m.sticker", json!({ "msgtype": "m.key.verification.request" })));
+        assert!(!is("m.key.verification", json!({})));
     }
 }

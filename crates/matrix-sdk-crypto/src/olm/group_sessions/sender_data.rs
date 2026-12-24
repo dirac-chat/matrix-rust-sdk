@@ -259,6 +259,21 @@ impl SenderData {
         }
     }
 
+    /// Changed for Dirac: like [`Self::from_device()`], for a device that
+    /// shares a room's history. Where our own identity is new and theirs still
+    /// the one that was verified, they are as trusted as before anybody
+    /// verified them.
+    pub(crate) fn from_device_sharing_history(sender_device: &Device) -> Self {
+        match Self::from_device(sender_device) {
+            Self::VerificationViolation(known)
+                if !sender_device.is_device_owner_replaced_after_verification() =>
+            {
+                Self::SenderUnverified(known)
+            }
+            sender_data => sender_data,
+        }
+    }
+
     fn from_cross_signed_device(sender_device: &Device) -> Self {
         let user_id = sender_device.user_id().to_owned();
         let device_id = Some(sender_device.device_id().to_owned());

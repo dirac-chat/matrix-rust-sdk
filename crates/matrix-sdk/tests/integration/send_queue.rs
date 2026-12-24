@@ -19,6 +19,7 @@ use matrix_sdk::{
         RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle, SendQueueUpdate,
     },
     store::RoomLoadSettings,
+    sync::RoomUpdate,
     test_utils::{
         client::{mock_session_meta, mock_session_tokens_with_refresh},
         mocks::{MatrixMock, MatrixMockServer, RoomMessagesResponseTemplate},
@@ -2054,7 +2055,7 @@ async fn test_abort_with_reason_while_being_sent_then_sent() {
 // Changed for Dirac: an edit that leaves an event being sent alone changes
 // nothing: the event goes out as it was, and no edit follows it.
 #[async_test]
-async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
+async fn test_edit_in_place_leaves_an_event_being_sent_alone() {
     let mock = MatrixMockServer::new().await;
 
     // Mark the room as joined.
@@ -2086,7 +2087,7 @@ async fn test_edit_unless_being_sent_leaves_an_event_being_sent_alone() {
     sleep(Duration::from_millis(250)).await;
 
     let edited = handle
-        .edit_raw_unless_being_sent(
+        .edit_raw_in_place(
             Raw::new(&RoomMessageEventContent::text_plain("hey here")).unwrap().cast_unchecked(),
             "m.room.message".to_owned(),
         )
@@ -6153,7 +6154,7 @@ enum SentAgainBy {
 
 /// Added for Dirac: a message that was edited while it was being sent, when
 /// the client stopped, is given up on. It stays so, also over a restart, and
-/// once the user sends it again it goes as first written, then its edits: the
+/// once the user sends it again it goes as last edited, then the edit: the
 /// first attempt may have arrived.
 async fn check_given_up_with_a_waiting_edit(store: Arc<DynStateStore>, by: SentAgainBy) {
     let media_store = Arc::new(MemoryMediaStore::new());
@@ -6216,7 +6217,7 @@ async fn check_given_up_with_a_waiting_edit(store: Arc<DynStateStore>, by: SentA
     sleep(Duration::from_secs(1)).await;
     let sent = events_sent(&mock).await;
     assert_eq!(sent.len(), 2);
-    assert_eq!((sent[0].0.as_str(), &sent[0].1["body"]), (txn.as_str(), &json!("first")));
+    assert_eq!((sent[0].0.as_str(), &sent[0].1["body"]), (txn.as_str(), &json!(last)));
     assert_eq!(sent[1].1["m.relates_to"]["event_id"], "$first");
     assert_eq!(sent[1].1["m.new_content"]["body"], last);
     assert!(store.load_send_queue_requests(room_id).await.unwrap().is_empty());
@@ -6332,8 +6333,18 @@ async fn test_a_waiting_edit_outlives_a_failure_to_get_its_message() {
     client.send_queue().set_enabled(false).await;
     let queue = room.send_queue();
     let text = RoomMessageEventContent::text_plain;
-    queue.send(text("first").into()).await.unwrap();
-    let txn = store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id.clone();
+    // From an earlier run, in which it may have left.
+    let txn = TransactionId::new();
+    store
+        .save_send_queue_request(
+            room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            SerializableEventContent::new(&text("first").into()).unwrap().into(),
+            0,
+        )
+        .await
+        .unwrap();
     store
         .save_dependent_queued_request(
             room_id,
@@ -6354,7 +6365,7 @@ async fn test_a_waiting_edit_outlives_a_failure_to_get_its_message() {
         let sent = events_sent(&mock).await;
         sent.iter().map(|(_, content)| content["body"].clone()).collect::<Vec<_>>()
     };
-    assert_eq!(bodies().await, ["first", "next"]);
+    assert_eq!(bodies().await, ["second", "next"]);
     assert_eq!(store.load_dependent_queued_requests(room_id).await.unwrap().len(), 1);
     assert!(queue.needs_restart());
 
@@ -6368,7 +6379,7 @@ async fn test_a_waiting_edit_outlives_a_failure_to_get_its_message() {
     mock.mock_room_event().ok(original).mount().await;
     queue.set_enabled(true);
     sleep(Duration::from_millis(500)).await;
-    assert_eq!(bodies().await, ["first", "next", "* second"]);
+    assert_eq!(bodies().await, ["second", "next", "* second"]);
     assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
     assert!(!queue.needs_restart());
 }
@@ -7411,4 +7422,351 @@ async fn test_attachment_failing_after_its_first_queue_write_leaves_nothing() {
     let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "later" });
     assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$later") });
     assert!(watch.is_empty());
+}
+
+/// Added for Dirac: the texts of the events sent, and whether the first two
+/// went under the same transaction ID.
+async fn texts_sent(mock: &MatrixMockServer) -> (Vec<serde_json::Value>, bool) {
+    let sent = events_sent(mock).await;
+    let same = sent.len() > 1 && sent[0].0 == sent[1].0;
+    (sent.into_iter().map(|(_, content)| content["body"].clone()).collect(), same)
+}
+
+/// Added for Dirac: when a message is edited whose first try was not answered.
+#[derive(Clone, Copy, PartialEq)]
+enum EditedWhen {
+    DuringTheTry,
+    AfterIt,
+    AfterARestart,
+    /// The next try found that the sign-in had expired.
+    AfterTheSignInExpired,
+}
+
+/// Added for Dirac: a message is edited while it is unknown whether its first
+/// try arrived. The next one says what the edit says, never again what it
+/// replaced; and the edit follows, for a homeserver that has the first.
+#[async_test]
+async fn test_an_edit_after_a_lost_answer_goes_into_the_message_and_follows_it() {
+    for when in [
+        EditedWhen::DuringTheTry,
+        EditedWhen::AfterIt,
+        EditedWhen::AfterARestart,
+        EditedWhen::AfterTheSignInExpired,
+    ] {
+        let store = MemoryStore::new().into_state_store();
+        let media_store = Arc::new(MemoryMediaStore::new());
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let mut client = client_on(&mock, &store, &media_store).await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        let lost = mock
+            .mock_room_send()
+            .respond_with(
+                wiremock::ResponseTemplate::new(500).set_delay(Duration::from_millis(500)),
+            )
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        let text = RoomMessageEventContent::text_plain;
+
+        let mut queue = room.send_queue();
+        let mut handle = queue.send(text("first").into()).await.unwrap();
+        let during_the_try = when == EditedWhen::DuringTheTry;
+        let wait = if during_the_try { 200 } else { 1000 };
+        sleep(Duration::from_millis(wait)).await;
+        assert_eq!(texts_sent(&mock).await.0, ["first"]);
+        if when == EditedWhen::AfterARestart {
+            drop((handle, queue, room, client));
+            sleep(Duration::from_millis(300)).await;
+            client = client_on(&mock, &store, &media_store).await;
+            client.send_queue().set_enabled(false).await;
+            queue = client.get_room(room_id).unwrap().send_queue();
+            let (mut echoes, _) = queue.subscribe().await.unwrap();
+            assert_let!(LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content);
+            handle = send_handle;
+        }
+        if when == EditedWhen::AfterTheSignInExpired {
+            let txn = &store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id;
+            let expired = Some(QueueWedgeError::ExpiredAccessToken);
+            store.update_send_queue_request_status(room_id, txn, expired).await.unwrap();
+        }
+        let edited = |body: &str| {
+            Raw::new(&RoomMessageEventContent::text_plain(body)).unwrap().cast_unchecked()
+        };
+        let event_type = || "m.room.message".to_owned();
+        // It cannot only be replaced: an edit has to follow.
+        assert!(!handle.edit_raw_in_place(edited("second"), event_type()).await.unwrap());
+        assert!(handle.edit_raw(edited("second"), event_type()).await.unwrap());
+        if during_the_try {
+            sleep(Duration::from_millis(800)).await;
+        }
+        // Edited once more: the newest counts, in the message and after it.
+        assert!(handle.edit_raw(edited("third"), event_type()).await.unwrap());
+        assert_eq!(texts_sent(&mock).await.0, ["first"]);
+        drop(lost);
+
+        let original = EventFactory::new()
+            .text_msg("first")
+            .event_id(event_id!("$first"))
+            .sender(client.user_id().unwrap())
+            .room(room_id)
+            .into_event();
+        mock.mock_room_event().ok(original).mount().await;
+        mock.mock_room_send().ok(event_id!("$first")).mount().await;
+        client.send_queue().set_enabled(true).await;
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(500)).await;
+        let (texts, same) = texts_sent(&mock).await;
+        assert_eq!(texts, ["first", "third", "* third"]);
+        assert!(same);
+        assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    }
+}
+
+/// Added for Dirac: a message of this run that surely never arrived says what
+/// an edit says, and no edit follows it: queued while offline, refused for a
+/// while, and tried without a connection.
+#[async_test]
+async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let text = RoomMessageEventContent::text_plain;
+    let edited =
+        |body: &str| Raw::new(&RoomMessageEventContent::text_plain(body)).unwrap().cast_unchecked();
+    let event_type = || "m.room.message".to_owned();
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    client.send_queue().set_enabled(false).await;
+    let queue = room.send_queue();
+    let handle = queue.send(text("offline").into()).await.unwrap();
+    assert!(handle.edit_raw_in_place(edited("offline 2"), event_type()).await.unwrap());
+
+    // Online, and asked to wait.
+    let busy = mock
+        .mock_room_send()
+        .respond_with(wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "errcode": "M_LIMIT_EXCEEDED", "error": "Too many", "retry_after_ms": 100,
+        })))
+        .mount_as_scoped()
+        .await;
+    client.send_queue().set_enabled(true).await;
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    let last = edited("offline 3");
+    while !handle.edit_raw_in_place(last.clone(), event_type()).await.unwrap() {
+        sleep(Duration::from_millis(50)).await;
+    }
+    let tried = texts_sent(&mock).await.0;
+    assert!(!tried.is_empty() && tried.iter().all(|text| text == "offline 2"), "{tried:?}");
+    drop(busy);
+
+    mock.mock_room_send().ok(event_id!("$sent")).mount().await;
+    for _ in 0..100 {
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(100)).await;
+        if store.load_send_queue_requests(room_id).await.unwrap().is_empty() {
+            break;
+        }
+    }
+    let sent = texts_sent(&mock).await.0;
+    assert_eq!(sent.last().unwrap(), "offline 3");
+    assert!(sent.iter().all(|text| !text.as_str().unwrap().starts_with('*')), "{sent:?}");
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+    drop((handle, queue, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    // Without a connection.
+    let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+        .state_store(store.clone())
+        .media_store(media_store.clone());
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| builder.store_config(config).homeserver_url("http://127.0.0.1:1"))
+        .build()
+        .await;
+    let queue = client.get_room(room_id).unwrap().send_queue();
+    let handle = queue.send(text("unreachable").into()).await.unwrap();
+    for _ in 0..100 {
+        sleep(Duration::from_millis(100)).await;
+        if !queue.is_enabled() {
+            break;
+        }
+    }
+    assert!(!queue.is_enabled(), "it was tried");
+    let last = edited("unreachable 2");
+    assert!(handle.edit_raw_in_place(last, event_type()).await.unwrap());
+    let (echoes, _) = queue.subscribe().await.unwrap();
+    assert_let!(LocalEchoContent::Event { serialized_event, .. } = &echoes[0].content);
+    assert_let!(
+        AnyMessageLikeEventContent::RoomMessage(shown) = serialized_event.deserialize().unwrap()
+    );
+    assert_eq!(shown.body(), "unreachable 2");
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+}
+
+/// Added for Dirac: when a message is deleted whose answer has not come.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DeletedWhen {
+    BeforeAnyTry,
+    DuringTheTry,
+    AfterIt,
+}
+
+/// Added for Dirac: a message is deleted while it is unknown whether it
+/// arrived. It is not sent again. If the homeserver has it, a sync brings it
+/// back: it is shown to nobody here, and redacted there, once.
+#[async_test]
+async fn test_a_deleted_message_that_arrived_is_redacted_when_it_comes_back() {
+    for when in [DeletedWhen::BeforeAnyTry, DeletedWhen::DuringTheTry, DeletedWhen::AfterIt] {
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        let before = when == DeletedWhen::BeforeAnyTry;
+        mock.mock_room_send()
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_millis(500)))
+            .expect(if before { 0 } else { 1 })
+            .mount()
+            .await;
+        mock.mock_room_redact()
+            .ok(event_id!("$redaction"))
+            .expect(if before { 0 } else { 1 })
+            .mount()
+            .await;
+
+        let queue = room.send_queue();
+        queue.set_enabled(!before);
+        let text = RoomMessageEventContent::text_plain;
+        let handle = queue.send(text("wrong room").into()).await.unwrap();
+        let (echoes, _) = queue.subscribe().await.unwrap();
+        let txn = echoes[0].transaction_id.clone();
+        let wait = if when == DeletedWhen::AfterIt { 1000 } else { 200 };
+        sleep(Duration::from_millis(wait)).await;
+        assert!(handle.abort_with_reason(Some("oops".to_owned())).await.unwrap());
+        sleep(Duration::from_millis(1000)).await;
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(300)).await;
+        assert!(queue.subscribe().await.unwrap().0.is_empty());
+
+        // Another device's message says the same; only this one's is told by
+        // its transaction ID. The homeserver may give it twice.
+        let mut updates = client.subscribe_to_room_updates(room_id);
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        for (own, other) in
+            [(event_id!("$own"), event_id!("$other")), (event_id!("$own"), event_id!("$later"))]
+        {
+            let mut events = vec![factory.text_msg("wrong room").event_id(other).into_raw_sync()];
+            if !before {
+                let own = factory.text_msg("wrong room").event_id(own);
+                events.insert(0, own.unsigned_transaction_id(&txn).into_raw_sync());
+            }
+            let update = JoinedRoomBuilder::new(room_id).add_timeline_bulk(events);
+            mock.sync_room(&client, update).await;
+            assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+            let shown: Vec<_> =
+                updates.timeline.events.iter().filter_map(|event| event.event_id()).collect();
+            assert_eq!(shown, [other], "{when:?}");
+            sleep(Duration::from_millis(300)).await;
+        }
+
+        let requests = mock.server().received_requests().await.unwrap();
+        let redactions: Vec<_> =
+            requests.iter().filter(|request| request.url.path().contains("/redact/")).collect();
+        if !before {
+            assert!(redactions[0].url.path().contains("/redact/$own/"));
+            assert_eq!(redactions[0].body_json::<serde_json::Value>().unwrap()["reason"], "oops");
+        }
+        assert_eq!(redactions.len(), usize::from(!before));
+        assert!(queue.subscribe().await.unwrap().0.is_empty());
+    }
+}
+
+/// Added for Dirac: a message that never arrived is deleted after a failed
+/// try: nothing goes out for it, whatever a sync brings.
+#[async_test]
+async fn test_a_deleted_message_that_never_arrived_sends_nothing() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().error500().expect(1).mount().await;
+    mock.mock_room_redact().ok(event_id!("$redaction")).expect(0).mount().await;
+
+    let queue = room.send_queue();
+    let text = RoomMessageEventContent::text_plain;
+    let handle = queue.send(text("wrong room").into()).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert!(handle.abort().await.unwrap());
+
+    let mut updates = client.subscribe_to_room_updates(room_id);
+    let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let other = factory
+        .text_msg("wrong room")
+        .event_id(event_id!("$other"))
+        .unsigned_transaction_id("another".into());
+    mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(other)).await;
+    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+    assert_eq!(updates.timeline.events.len(), 1);
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    assert!(queue.subscribe().await.unwrap().0.is_empty());
+}
+
+/// Added for Dirac: a redaction that arrived, with its answer lost, is taken
+/// back after a restart, as the app does with one that waited for long. A sync
+/// brings it: it counts like any other, and is not redacted itself.
+#[async_test]
+async fn test_a_redaction_taken_back_that_arrived_is_let_through() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_redact().error500().mount().await;
+
+    let queue = room.send_queue();
+    queue.redact(owned_event_id!("$said"), None).await.unwrap();
+    let (echoes, mut watch) = queue.subscribe().await.unwrap();
+    let txn = echoes[0].transaction_id.clone();
+    drop(echoes);
+    let failed = async {
+        while !matches!(watch.recv().await.unwrap(), RoomSendQueueUpdate::SendError { .. }) {}
+    };
+    timeout(Duration::from_secs(20), failed).await.expect("it was tried");
+    drop((watch, queue, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    client.send_queue().set_enabled(false).await;
+    let queue = client.get_room(room_id).unwrap().send_queue();
+    let (mut echoes, _) = queue.subscribe().await.unwrap();
+    assert_let!(LocalEchoContent::Redaction { send_handle, .. } = echoes.remove(0).content);
+    let tries = async || {
+        let requests = mock.server().received_requests().await.unwrap();
+        requests.iter().filter(|request| request.url.path().contains("/redact/")).count()
+    };
+    let tried = tries().await;
+    assert!(send_handle.abort().await.unwrap());
+
+    let mut updates = client.subscribe_to_room_updates(room_id);
+    let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let redaction = factory
+        .redaction(event_id!("$said"))
+        .event_id(event_id!("$redaction"))
+        .unsigned_transaction_id(&txn);
+    mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(redaction)).await;
+    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+    assert_eq!(updates.timeline.events.len(), 1);
+    client.send_queue().set_enabled(true).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(tries().await, tried);
+    assert!(queue.subscribe().await.unwrap().0.is_empty());
 }

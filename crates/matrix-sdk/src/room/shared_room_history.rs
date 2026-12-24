@@ -117,16 +117,91 @@ async fn current_membership(room: &Room, user_id: &UserId) -> Result<Option<Memb
 
 /// Changed for Dirac: whether the room's history may go from this account
 /// to `user_id` now, as the homeserver says: this account is in the room,
-/// and the user is invited to it or in it. Nothing else binds a share: any
+/// and the user is invited to it, or in it for no longer than their device
+/// takes it ([`HISTORY_ACCEPTED_FOR`]). Nothing else binds a share: any
 /// member may share a room's history that is shared.
 async fn may_share(room: &Room, user_id: &UserId) -> Result<()> {
     if current_membership(room, room.own_user_id()).await? != Some(MembershipState::Join) {
         return Err(Error::HistoryNotShared(HistoryNotShared::NotInRoom));
     }
     match current_membership(room, user_id).await? {
-        Some(MembershipState::Invite | MembershipState::Join) => Ok(()),
+        Some(MembershipState::Invite) => Ok(()),
+        Some(MembershipState::Join) if joined_long_ago(room, user_id).await => {
+            Err(Error::HistoryNotShared(HistoryNotShared::JoinedLongAgo))
+        }
+        Some(MembershipState::Join) => Ok(()),
         _ => Err(Error::HistoryRecipientNotInRoom),
     }
+}
+
+/// Changed for Dirac: the membership a whole member event gives.
+fn membership_of(event: &Value) -> Option<&str> {
+    event.pointer("/content/membership")?.as_str()
+}
+
+/// Changed for Dirac: whether a user who is in the room joined it longer ago
+/// than their device takes its history. Their member event may only change
+/// their name or picture: what it replaced is asked for until the join itself
+/// is found, or anything old enough. Where the homeserver does not say, the
+/// oldest event seen stands for the join.
+async fn joined_long_ago(room: &Room, user_id: &UserId) -> bool {
+    /// How many changes of a name are gone back.
+    const CHANGES: usize = 20;
+
+    let config = Some(RequestConfig::short_retry());
+    let mut event = match current_member_event(&room.client, room.room_id(), user_id, config).await
+    {
+        Ok(Some(event)) => event,
+        Ok(None) => return false,
+        Err(error) => {
+            debug!(%error, "Could not read when the user joined");
+            return false;
+        }
+    };
+    for _ in 0..CHANGES {
+        let at =
+            serde_json::from_value::<MilliSecondsSinceUnixEpoch>(event["origin_server_ts"].clone());
+        if at.is_ok_and(|at| !history_is_accepted(at)) {
+            return true;
+        }
+        let before = event.pointer("/unsigned/prev_content/membership").and_then(Value::as_str);
+        if before.is_some_and(|before| before != "join") {
+            return false;
+        }
+        let Some(replaced) = event
+            .pointer("/unsigned/replaces_state")
+            .and_then(Value::as_str)
+            .and_then(|id| OwnedEventId::try_from(id).ok())
+        else {
+            return false;
+        };
+        let request = get_room_event::v3::Request::new(room.room_id().to_owned(), replaced);
+        let replaced = match room.client.send(request).with_request_config(config).await {
+            Ok(response) => serde_json::from_str::<Value>(response.event.json().get()).ok(),
+            Err(error) => {
+                debug!(%error, "Could not read what a member event replaced");
+                None
+            }
+        };
+        match replaced {
+            Some(replaced) if membership_of(&replaced) == Some("join") => event = replaced,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Changed for Dirac: how long after somebody joined a room by an invite
+/// their device takes the room's history from the inviter.
+pub const HISTORY_ACCEPTED_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Changed for Dirac: whether a device that joined at `joined_at` takes the
+/// room's history now.
+fn history_is_accepted(joined_at: MilliSecondsSinceUnixEpoch) -> bool {
+    joined_at
+        .to_system_time()
+        .and_then(|joined_at| joined_at.elapsed().ok())
+        .is_none_or(|since| since < HISTORY_ACCEPTED_FOR)
 }
 
 /// Changed for Dirac: who sent the invite that this account's join in the
@@ -184,14 +259,20 @@ pub(super) struct PreparedRoomHistory {
 /// Changed for Dirac: the first part of sharing a room's history as per
 /// [MSC4268], which sends nothing to the recipient: it builds the room's key
 /// bundle and uploads it encrypted, or says why there is nothing to share.
+/// Only where there is something, it fails for a user whose identity was
+/// verified and has been replaced since ([`refuse_replaced`]), and, when it is
+/// shared again after the invite (`again`), for one it cannot reach, before
+/// anything is uploaded.
 /// An invite runs this before `/invite`, and [`deliver_room_history`] only
 /// once the invite was taken, so the bundle's key never reaches someone the
 /// homeserver did not invite.
 ///
 /// [MSC4268]: https://github.com/matrix-org/matrix-spec-proposals/pull/4268
-#[instrument(skip(room), fields(room_id = ?room.room_id()))]
+#[instrument(skip_all, fields(room_id = ?room.room_id()))]
 pub(super) async fn prepare_room_history(
     room: &Room,
+    user_id: &UserId,
+    again: bool,
 ) -> Result<std::result::Result<PreparedRoomHistory, HistoryNotShared>> {
     let client = &room.client;
 
@@ -246,6 +327,18 @@ pub(super) async fn prepare_room_history(
         return Ok(Err(HistoryNotShared::NoKeys));
     }
 
+    // As far as is known: asked again before anything goes to them.
+    refuse_replaced(room, user_id).await?;
+    if again {
+        may_share(room, user_id).await?;
+        let (req_id, request) = olm_machine.query_keys_for_users(iter::once(user_id));
+        client.keys_query(&req_id, request.device_keys).await?;
+        let devices = client.encryption().get_user_devices(user_id).await?;
+        if !devices.devices().any(|device| device.is_cross_signed_by_owner()) {
+            return Ok(Err(HistoryNotShared::NoDevices));
+        }
+    }
+
     // 3. Upload to the server as an encrypted file
     let json = serde_json::to_vec(&bundle)?;
     let upload = client.upload_encrypted_file(&mut (json.as_slice())).await?;
@@ -262,12 +355,26 @@ pub(super) async fn prepare_room_history(
     }))
 }
 
+/// Changed for Dirac: fails with `HistoryNotShared::IdentityReplaced` while
+/// the user has another identity than the one that was verified, as far as is
+/// known here. No request.
+pub(super) async fn refuse_replaced(room: &Room, user_id: &UserId) -> Result<()> {
+    let olm = room.client.olm_machine().await;
+    let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+    if olm.users_replaced_after_verification(&[user_id]).await?.is_empty() {
+        return Ok(());
+    }
+    info!("Not sharing message history: the identity that was verified was replaced");
+    Err(Error::HistoryNotShared(HistoryNotShared::IdentityReplaced))
+}
+
 /// Changed for Dirac: the second part of sharing a room's history: sends the
 /// prepared bundle's location and key to every device of the recipient that
 /// can receive it, and answers how many devices the homeserver took it for.
 /// Nothing is sent unless the homeserver, asked right before the first
 /// batch, says this account is in the room and the recipient invited to it
-/// or in it. A batch that fails after others went out gives
+/// or in it, nor to someone whose identity was verified and has been replaced
+/// since. A batch that fails after others went out gives
 /// `Error::HistorySentInPart`.
 #[instrument(skip(room, prepared), fields(room_id = ?room.room_id()))]
 pub(super) async fn deliver_room_history(
@@ -285,6 +392,7 @@ pub(super) async fn deliver_room_history(
     if !request.device_keys.is_empty() {
         room.client.keys_query(&req_id, request.device_keys).await?;
     }
+    refuse_replaced(room, user_id).await?;
 
     // 5. Establish Olm sessions with all of the recipient's devices.
     client.claim_one_time_keys(iter::once(user_id)).await?;
@@ -319,6 +427,9 @@ pub(super) async fn deliver_room_history(
     may_share(room, user_id).await?;
 
     send_in_batches(requests, |request| async move {
+        // The devices are those of the identity they had when they were
+        // collected: another one may have come since.
+        refuse_replaced(room, user_id).await?;
         let response = client.send_to_device(&request).await?;
         if let Err(error) = client.mark_request_as_sent(&request.txn_id, &response).await {
             // The homeserver took the batch: it counts as sent.
@@ -414,13 +525,11 @@ pub(crate) fn should_process_room_pending_key_bundle_details(
 ) -> bool {
     // We accept historic room key bundles up to one day after we have accepted
     // an invite.
-    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-
     details
         .invite_accepted_at
         .to_system_time()
         .and_then(|t| t.elapsed().ok())
-        .map(|elapsed_since_join| elapsed_since_join < DAY)
+        .map(|elapsed_since_join| elapsed_since_join < HISTORY_ACCEPTED_FOR)
         .unwrap_or(false)
 }
 

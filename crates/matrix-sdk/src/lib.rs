@@ -102,6 +102,8 @@ pub use error::{
 // Changed for Dirac: why the history of a room was not shared.
 #[cfg(feature = "e2e-encryption")]
 pub use error::{HistoryNotShared, InviteHistory};
+#[cfg(feature = "e2e-encryption")]
+pub use room::shared_room_history::HISTORY_ACCEPTED_FOR;
 pub use http_client::{SupportedAuthScheme, SupportedPathBuilder, TransmissionProgress};
 #[cfg(all(feature = "e2e-encryption", feature = "sqlite"))]
 pub use matrix_sdk_sqlite::SqliteCryptoStore;

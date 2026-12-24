@@ -438,7 +438,10 @@ impl CryptoStoreWrapper {
                 .await?
                 .as_ref()
                 .and_then(|i| i.other())
-                && !other_identity.was_previously_verified()
+                // Changed for Dirac: also one whose pin is not yet the identity
+                // that is verified.
+                && (!other_identity.was_previously_verified()
+                    || other_identity.has_pin_violation())
                 && own_identity_after.is_identity_signed(other_identity)
             {
                 trace!(?tracked_user.user_id, "Marking set verified_latch to true.");

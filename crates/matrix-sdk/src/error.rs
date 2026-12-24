@@ -343,6 +343,15 @@ impl HttpError {
         }
     }
 
+    /// Changed for Dirac: whether the request surely had no effect: it never
+    /// reached the homeserver, or Matrix's own answer refused it.
+    pub(crate) fn had_no_effect(&self) -> bool {
+        self.is_not_connected()
+            || self.as_client_api_error().is_some_and(|error| {
+                error.status_code.is_client_error() && error.error_kind().is_some()
+            })
+    }
+
     /// Changed for Dirac: whether no connection could be made: nothing of the
     /// request reached the homeserver. A browser does not tell.
     pub(crate) fn is_not_connected(&self) -> bool {
@@ -493,6 +502,15 @@ pub enum HistoryNotShared {
     /// The account is not in the room, as the homeserver sees it.
     #[error("you are not in the room")]
     NotInRoom,
+    /// The user's identity was verified and has been replaced since: until
+    /// they are verified again, or their verification is given up, the keys
+    /// stay here.
+    #[error("they have another identity than the verified one")]
+    IdentityReplaced,
+    /// The user joined the room longer ago than their devices take its history
+    /// (`HISTORY_ACCEPTED_FOR`).
+    #[error("they joined the room too long ago")]
+    JoinedLongAgo,
 }
 
 /// Changed for Dirac: what became of a room's history with an invite that
