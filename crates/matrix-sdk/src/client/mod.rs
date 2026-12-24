@@ -1125,9 +1125,13 @@ impl Client {
                 Err(error) => error!(?error, "Failed to load the stored global profile"),
             }
 
-            while let Ok(updated_user_ids) = updates.recv().await {
-                if !updated_user_ids.contains(&own_user_id) {
-                    continue;
+            loop {
+                match updates.recv().await {
+                    Ok(updated_user_ids) if !updated_user_ids.contains(&own_user_id) => continue,
+                    // Changed for Dirac: missed updates are no end of the
+                    // stream, and may have been of this user.
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
                 }
 
                 match client.state_store().get_global_profile(&own_user_id).await {
@@ -2056,7 +2060,10 @@ impl Client {
                 // Wait for an update.
                 // Either it arrived while sleeping (the `Recv` future will resolve immediately),
                 // or it will arrive in the future.
-                if update_receiver.recv().await.is_err() {
+                //
+                // Changed for Dirac: missed updates are updates as well, not
+                // the end of the stream.
+                if let Err(broadcast::error::RecvError::Closed) = update_receiver.recv().await {
                     break;
                 }
 
@@ -8455,6 +8462,15 @@ pub(crate) mod tests {
 
         assert_next_eq_with_timeout!(stream, 6, 300 ms);
         assert_pending!(stream);
+
+        // Changed for Dirac: more updates than the stream can fall behind are
+        // no end of it.
+        for num in 0..600 {
+            set_num_notifications(&room, num).await;
+        }
+        assert_next_eq_with_timeout!(stream, 600, 300 ms);
+        set_num_notifications(&room, 7).await;
+        assert_next_eq_with_timeout!(stream, 8, 300 ms);
     }
 
     /// Makes the store of the rooms that must be encrypted fail, or work.

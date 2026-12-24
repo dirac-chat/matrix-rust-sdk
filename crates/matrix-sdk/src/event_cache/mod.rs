@@ -2145,6 +2145,128 @@ mod tests {
         assert_eq!(ids, vec![event_id!("$1"), event_id!("$4")]);
     }
 
+    /// The latest event of a room follows also after more updates than its
+    /// listener can fall behind.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_the_latest_event_follows_after_missed_updates() {
+        let room_id = room_id!("!r1:example.org");
+        let client = logged_in_client(None).await;
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let event_cache = client.event_cache().unwrap();
+        let latest_events = client.latest_events().await.unwrap();
+        let mut values =
+            latest_events.listen_and_subscribe_to_room(room_id).await.unwrap().unwrap();
+
+        // More updates than there is room for, with no pause between them.
+        let flood = || {
+            for _ in 0..200 {
+                let room_id = room_id!("!r2:example.org").to_owned();
+                let _ = event_cache
+                    .inner
+                    .generic_update_sender
+                    .send(RoomEventCacheGenericUpdate { room_id });
+            }
+        };
+
+        // The listener starts within the first round.
+        for id in [event_id!("$1"), event_id!("$2"), event_id!("$3")] {
+            flood();
+            let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+            let update = JoinedRoomUpdate {
+                timeline: Timeline {
+                    events: vec![f.text_msg("hello").event_id(id).into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(room_id.to_owned(), update);
+            event_cache.inner.handle_room_updates(updates).await.unwrap();
+            flood();
+
+            let follows = async {
+                while values.get().await.event_id().as_deref() != Some(id) {
+                    values.next().await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), follows)
+                .await
+                .expect("the latest event does not follow any more");
+        }
+    }
+
+    /// Updates were missed, none of them of the rooms looked at: that the event
+    /// cache holds nothing of an invite, or of a room whose events were lost,
+    /// leaves their latest event as it is.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_missed_updates_of_another_room_erase_no_latest_event() {
+        use matrix_sdk_base::latest_event::LatestEventValue;
+        use matrix_sdk_test::InvitedRoomBuilder;
+
+        let server = crate::test_utils::mocks::MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let event_cache = client.event_cache().unwrap();
+        let latest_events = client.latest_events().await.unwrap();
+        let user_id = client.user_id().unwrap().to_owned();
+
+        let invited = room_id!("!invited:example.org");
+        let mut values =
+            latest_events.listen_and_subscribe_to_room(invited).await.unwrap().unwrap();
+        let invite = EventFactory::new()
+            .room(invited)
+            .member(user_id!("@alice:example.org"))
+            .invited(&user_id);
+        server.sync_room(&client, InvitedRoomBuilder::new(invited).add_state_event(invite)).await;
+        tokio::time::timeout(Duration::from_secs(5), values.next()).await.unwrap();
+        let invited = client.get_room(invited).unwrap();
+        assert_matches!(invited.latest_event(), LatestEventValue::RemoteInvite { .. });
+
+        let joined = room_id!("!joined:example.org");
+        let room = client.base_client().get_or_create_room(joined, RoomState::Joined);
+        let f = EventFactory::new().room(joined).sender(user_id!("@alice:example.org"));
+        let mut info = room.clone_info();
+        info.set_latest_event(LatestEventValue::Remote(
+            f.text_msg("hello").event_id(event_id!("$1")).into_event(),
+        ));
+        room.update_room_info(|_| (info, Default::default())).await;
+        assert!(latest_events.listen_to_room(joined).await.unwrap());
+
+        // A third room is updated after that: its latest event is computed
+        // last, so the others were looked at by then.
+        let last = room_id!("!last:example.org");
+        client.base_client().get_or_create_room(last, RoomState::Joined);
+        let mut values = latest_events.listen_and_subscribe_to_room(last).await.unwrap().unwrap();
+        sleep(Duration::from_millis(100)).await;
+        for _ in 0..200 {
+            let room_id = room_id!("!elsewhere:example.org").to_owned();
+            let _ = event_cache
+                .inner
+                .generic_update_sender
+                .send(RoomEventCacheGenericUpdate { room_id });
+        }
+        let f = EventFactory::new().room(last).sender(user_id!("@alice:example.org"));
+        let update = JoinedRoomUpdate {
+            timeline: Timeline {
+                events: vec![f.text_msg("hello").event_id(event_id!("$2")).into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut updates = RoomUpdates::default();
+        updates.joined.insert(last.to_owned(), update);
+        sleep(Duration::from_millis(100)).await;
+        event_cache.inner.handle_room_updates(updates).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), values.next()).await.unwrap();
+
+        assert_matches!(invited.latest_event(), LatestEventValue::RemoteInvite { .. });
+        assert_eq!(room.latest_event().event_id().as_deref(), Some(event_id!("$1")));
+        // They were looked at, and do not stay loaded for that.
+        let by_room = event_cache.inner.by_room.read().await;
+        assert!(by_room.get(joined).unwrap().room.is_unreferenced());
+    }
+
     /// Whoever reads a room because of an update loads it: with more rooms than
     /// stay loaded, updates for rooms loaded again would never end.
     #[cfg(not(target_family = "wasm"))]
