@@ -1725,5 +1725,8 @@ async fn test_history_is_not_sent_long_after_the_user_joined() {
                 matrix_sdk::Error::HistoryNotShared(HistoryNotShared::JoinedLongAgo)
             );
         }
+        let requests = server.server().received_requests().await.unwrap();
+        let uploads = requests.iter().filter(|r| r.url.path().contains("/media/v3/upload"));
+        assert_eq!(uploads.count(), usize::from(goes), "uploaded for nobody");
     }
 }
