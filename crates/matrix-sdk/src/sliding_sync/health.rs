@@ -187,6 +187,8 @@ pub struct SyncHealth {
     pub due: Option<Instant>,
     /// How many requests failed since the last answer.
     pub failed: u32,
+    /// How many of them in a row the homeserver failed over (500), until now.
+    pub server_errors: u32,
     /// How the last of them failed.
     pub failure: Option<SyncFailure>,
     /// When it was last refused since the last answer: it waits as long as
@@ -690,6 +692,7 @@ impl Health {
             answered: Some(now),
             due: Some(now + HANDLING_MARGIN),
             failed: 0,
+            server_errors: 0,
             failure: None,
             refused: None,
             acts_by: None,
@@ -763,6 +766,10 @@ impl Health {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         inner.health.failed = inner.health.failed.saturating_add(1);
+        inner.health.server_errors = match failure {
+            SyncFailure::Status(500) => inner.health.server_errors.saturating_add(1),
+            _ => 0,
+        };
         inner.health.failure = Some(failure);
         inner.prove = true;
         let sent = inner.sent.take();

@@ -96,6 +96,11 @@ const OFFLINE_MODE_SHORT_CHECK: Duration = Duration::from_secs(10);
 /// meet at one position before it leaves that position for a new one.
 const ENCRYPTION_SERVER_ERRORS_BEFORE_NEW_POSITION: u32 = 3;
 
+/// Changed for Dirac: how many requests in a row the homeserver may fail over
+/// at the encryption sync's position before the syncs are started: with more,
+/// it leaves that position first.
+const REQUESTS_FAILED_BEFORE_NEW_POSITION: u32 = 3;
+
 /// Changed for Dirac: the first wait before a sync that failed again without
 /// a response in between is restarted; it doubles with each further failure.
 const RESTART_BACKOFF_START: Duration = Duration::from_millis(500);
@@ -476,6 +481,18 @@ impl SyncTaskSupervisor {
         let alone = inner.room_list_alone.clone();
         let without_encryption = inner.without_encryption.clone();
 
+        // Changed for Dirac: the homeserver failed at this position often enough
+        // before the syncs were stopped, as while the room list sync could go
+        // on alone.
+        let mut restarts = Restarts::default();
+        if !alone.load(Ordering::SeqCst)
+            && encryption_sync.health().server_errors >= REQUESTS_FAILED_BEFORE_NEW_POSITION
+        {
+            warn!("The encryption sync met only server errors at its position; leaving it");
+            encryption_sync.expire_sync_session().await;
+            restarts.left_position = true;
+        }
+
         // When we first start, and don't use offline mode, we want to acquire
         // the sync permit before we enter a future that might be polled at a
         // later time, this means that the permit will be acquired as soon as
@@ -491,8 +508,6 @@ impl SyncTaskSupervisor {
         let parent_span = inner.parent_span.clone();
 
         let future = async move {
-            let mut restarts = Restarts::default();
-
             loop {
                 without_encryption.store(false, Ordering::SeqCst);
                 let (room_list_task, encryption_sync_task) = Self::spawn_child_tasks(
@@ -578,7 +593,7 @@ impl SyncTaskSupervisor {
 
                 // Both syncs are stopped: the encryption sync can leave its
                 // position.
-                if restarts.must_leave_encryption_position() {
+                if !alone.load(Ordering::SeqCst) && restarts.must_leave_encryption_position() {
                     warn!(
                         "The encryption sync keeps meeting server errors at one position; \
                          leaving it for a new one"

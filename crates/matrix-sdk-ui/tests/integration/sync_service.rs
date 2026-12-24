@@ -885,6 +885,43 @@ async fn test_sync_service_room_list_goes_on_alone() {
     assert_matches!(sync_service.state().get(), State::Idle);
 }
 
+// Added for Dirac: what failed at one position while the room list sync went on
+// alone counts when the syncs are started for good: the position is left at
+// once, and never while the room list sync may go on alone.
+#[async_test]
+async fn test_sync_service_leaves_a_position_that_failed_before_at_once() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let requests = mock_encryption_sync(&server, |request, before| {
+        let stuck = before.iter().any(|r| r.pos.as_deref() == Some("stuck"));
+        match request.pos.as_deref() {
+            None if !stuck => encryption_response("stuck", "td-1"),
+            Some("stuck") => server_error(),
+            _ => encryption_response("fresh", "td-2"),
+        }
+    })
+    .await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.room_list_may_go_on_alone(true).await;
+    for times in 1..=4 {
+        sync_service.start().await;
+        encryption_failed(&sync_service, times).await;
+        sync_service.stop().await;
+        let seen = requests.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|r| r.pos.is_none()).count(), 1, "{seen:?}");
+    }
+
+    let before = requests.lock().unwrap().len();
+    sync_service.room_list_may_go_on_alone(false).await;
+    sync_service.start().await;
+    let seen = requests_until(&requests, |requests| requests.len() > before).await;
+    assert_eq!(seen[before].pos, None, "{seen:?}");
+    assert_eq!(seen[before].to_device_since.as_deref(), Some("td-1"));
+    sync_service.stop().await;
+}
+
 // Changed for Dirac: server errors that each come at a new position are not
 // a position the homeserver keeps failing at.
 #[async_test]
