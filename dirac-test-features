@@ -1,0 +1,59 @@
+# Changed for Dirac: the features the tests of this fork run with. The app's
+# verification reads this file, and fails for a feature that is named in the
+# code of the crates and not here.
+#
+# app: what the app is built with (backend/Cargo.toml there), and what the tests
+# need. Every test there is with these runs.
+app matrix-sdk/testing
+app matrix-sdk/qrcode
+app matrix-sdk/experimental-widgets
+app matrix-sdk/unstable-msc4388
+app matrix-sdk/bundled-sqlite
+app matrix-sdk-sqlite/crypto-store
+app matrix-sdk-sqlite/testing
+# more: the others that tests are behind. A second build has them, too, and runs
+# only the tests that the first one does not have.
+more matrix-sdk/experimental-element-recent-emojis
+more matrix-sdk/experimental-encrypted-state-events
+more matrix-sdk/experimental-push-secrets
+more matrix-sdk/experimental-search
+more matrix-sdk/experimental-x509-identity-verification
+more matrix-sdk/federation-api
+more matrix-sdk/markdown
+more matrix-sdk/socks
+more matrix-sdk/sso-login
+more matrix-sdk/unstable-msc3814
+more matrix-sdk/unstable-msc4274
+more matrix-sdk/unstable-msc4354
+more matrix-sdk/unstable-msc4426
+more matrix-sdk/unstable-msc4536
+more matrix-sdk/unstable-msc4546
+more matrix-sdk-base/test-send-sync
+more matrix-sdk-crypto/_disable-minimum-rotation-period-ms
+more matrix-sdk-crypto/experimental-algorithms
+more matrix-sdk-crypto/experimental-msc4350
+more matrix-sdk-crypto/rust-x509-verifier-impl
+more matrix-sdk-ui/experimental-search
+more matrix-sdk-ui/unstable-msc3956
+more matrix-sdk-ui/unstable-msc4274
+more matrix-sdk-ui/unstable-msc4354
+more matrix-sdk-ui/unstable-msc4426
+more matrix-sdk-ui/unstable-msc4546
+# other: on without being named (a default, or part of one above), only of the
+# browser's stores, whose tests run in a browser, or of the bindings, which the
+# app does not use.
+other automatic-room-key-forwarding
+other e2e-encryption
+other event-cache-store
+other experimental-send-custom-to-device
+other local-server
+other media-store
+other sqlite
+other state-store
+other indexed-type-serializer
+other indexeddb
+other safe-encode-serializer
+other safe-encode-traits
+other anyhow
+other eyre
+other uniffi

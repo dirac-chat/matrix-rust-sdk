@@ -19,6 +19,8 @@ use matrix_sdk_common::{executor::spawn, timeout::timeout};
 use matrix_sdk_test::{
     InvitedRoomBuilder, JoinedRoomBuilder, TestRoom, User, async_test, event_factory::EventFactory,
 };
+#[cfg(feature = "unstable-msc4536")]
+use ruma::profile::ProfileFieldValue;
 use ruma::{
     OwnedUserId, RoomVersionId, TransactionId,
     api::{
@@ -39,8 +41,6 @@ use ruma::{
     },
     int, mxc_uri, owned_event_id, room_id, thirdparty,
 };
-#[cfg(feature = "unstable-msc4536")]
-use ruma::{profile::ProfileFieldValue, room_id};
 use serde_json::json;
 use strass::assert_let;
 use stream_assert::assert_pending;

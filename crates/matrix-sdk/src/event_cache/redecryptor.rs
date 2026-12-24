@@ -1825,8 +1825,9 @@ mod tests {
         events::{
             AnySyncTimelineEvent, MessageLikeEventContent,
             relation::Thread,
-            room::message::{
-                AddMentions, ReplyMetadata, ReplyWithinThread, RoomMessageEventContent,
+            room::{
+                encrypted::OriginalSyncRoomEncryptedEvent,
+                message::{AddMentions, ReplyMetadata, ReplyWithinThread, RoomMessageEventContent},
             },
         },
         owned_event_id, owned_room_id, room_id,
@@ -2226,7 +2227,7 @@ mod tests {
         let decrypted = bob
             .get_room(room_id)
             .unwrap()
-            .decrypt_event(event.cast_ref_unchecked(), None)
+            .decrypt_event(event.cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None)
             .await
             .unwrap();
         assert_let!(TimelineEventKind::Decrypted(decrypted_event) = decrypted.kind);
@@ -3468,7 +3469,7 @@ mod tests {
         let decrypted = bob
             .get_room(room_id)
             .unwrap()
-            .decrypt_event(event.cast_ref_unchecked(), None)
+            .decrypt_event(event.cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None)
             .await
             .unwrap();
         assert_let!(TimelineEventKind::Decrypted(decrypted_event) = decrypted.kind);
