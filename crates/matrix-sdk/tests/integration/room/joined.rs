@@ -1821,6 +1821,14 @@ async fn test_subscribe_to_knock_requests_clears_seen_ids_on_member_reload() {
         .expect("could not get current seen knock request ids");
     assert!(seen_knock_request_ids.is_empty());
 
+    // Changed for Dirac: more updates than the task can fall behind are no end
+    // of it.
+    for _ in 0..20 {
+        let _ = room.room_member_updates_sender.send(RoomMembersUpdate::FullReload);
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert!(!handle.is_finished());
+
     handle.abort();
 }
 

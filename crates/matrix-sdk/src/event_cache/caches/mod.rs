@@ -117,6 +117,10 @@ struct CachesInternals {
 
 impl Caches {
     /// Create a new [`Caches`].
+    ///
+    /// Changed for Dirac: `loaded_before` tells whether the room had its caches
+    /// earlier, and lost them only to make place.
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         weak_client: &WeakClient,
         room_id: &RoomId,
@@ -125,6 +129,7 @@ impl Caches {
         auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
         state: &states::StateLock,
         back_pagination_queue: Option<BackPaginationQueue>,
+        loaded_before: bool,
     ) -> Result<Self> {
         let Some(client) = weak_client.get() else {
             return Err(EventCacheError::ClientDropped);
@@ -193,7 +198,13 @@ impl Caches {
 
         // If at least one event has been loaded, it means there is a timeline.
         // Let's emit a generic update.
-        if timeline_is_not_empty {
+        //
+        // Changed for Dirac: once, not each time a room that was unloaded is
+        // loaded again (`EventCacheInner::evict_cold_rooms`). That changes
+        // nothing in the room, and whoever reads a room because of an update
+        // loads it: with more rooms than stay loaded, the updates and the
+        // loads would go on forever.
+        if timeline_is_not_empty && !loaded_before {
             let _ = generic_update_sender
                 .send(room::RoomEventCacheGenericUpdate { room_id: room_id.to_owned() });
         }

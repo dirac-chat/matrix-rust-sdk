@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::HashMap, ops::ControlFlow, sync::Arc};
+use std::{collections::HashMap, iter::once, ops::ControlFlow, sync::Arc};
 
-use matrix_sdk_base::RoomInfoNotableUpdateReasons;
+use matrix_sdk_base::{RoomInfoNotableUpdateReasons, RoomState};
 use ruma::{EventId, OwnedEventId, UserId, events::room::power_levels::RoomPowerLevels};
 use tokio::sync::{OnceCell, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use tracing::{debug, error, instrument, warn};
@@ -30,7 +30,7 @@ use crate::{
         back_pagination_queue::{self, BackPaginationRequest},
     },
     room::WeakRoom,
-    send_queue::RoomSendQueueUpdate,
+    send_queue::{LocalEcho, RoomSendQueueUpdate},
 };
 
 /// Type holding the [`LatestEvent`] for a room and for all its threads.
@@ -270,6 +270,81 @@ impl RoomLatestEventsWriteGuard {
                     power_levels.as_ref(),
                 )
                 .await;
+        }
+    }
+
+    /// Changed for Dirac: update the latest events for the room and its
+    /// threads, based on the event cache data, after updates of the event cache
+    /// were missed, maybe none of them of this room.
+    pub async fn update_after_missed_updates(&mut self) {
+        self.look_again(None).await;
+    }
+
+    /// Changed for Dirac: update the latest events for the room and its
+    /// threads, based on all that is queued in the room now, after updates of
+    /// the send queue were missed.
+    pub async fn update_with_local_echoes(&mut self, local_echoes: &[LocalEcho]) {
+        if local_echoes.is_empty() {
+            let mut may_change = self.inner.for_the_room.may_follow_local_events().await;
+            for latest_event in self.inner.per_thread.values() {
+                may_change |= latest_event.may_follow_local_events().await;
+            }
+            // Nothing was queued and nothing is: no need to load the room.
+            if !may_change {
+                return;
+            }
+        }
+
+        self.look_again(Some(local_echoes)).await;
+    }
+
+    /// Changed for Dirac: what [`Self::update_after_missed_updates`] and, with
+    /// `local_echoes`, [`Self::update_with_local_echoes`] do.
+    async fn look_again(&mut self, local_echoes: Option<&[LocalEcho]>) {
+        let Some(room) = self.inner.weak_room.get() else {
+            // No room? Let's stop the update.
+            return;
+        };
+        // Neither the event cache nor the send queue knows of an invite.
+        if room.state() != RoomState::Joined {
+            return;
+        }
+        let own_user_id = room.own_user_id();
+        let power_levels = room.power_levels().await.ok();
+        let power_levels = power_levels.as_ref();
+
+        // A room whose cache is kept is never unloaded, and this looks at every
+        // room: one that is not kept yet is there for this look only.
+        let inner = &mut *self.inner;
+        let room_event_cache = match inner.room_event_cache.get() {
+            Some(room_event_cache) => room_event_cache.clone(),
+            None => match inner.event_cache.room(room.room_id()).await {
+                Ok((room_event_cache, _drop_handles)) => room_event_cache,
+                Err(err) => {
+                    error!(room_id = ?room.room_id(), ?err, "Failed to fetch the `RoomEventCache`");
+                    return;
+                }
+            },
+        };
+
+        for latest_event in once(&mut inner.for_the_room).chain(inner.per_thread.values_mut()) {
+            match local_echoes {
+                Some(local_echoes) => {
+                    latest_event
+                        .update_with_local_echoes(
+                            local_echoes,
+                            &room_event_cache,
+                            own_user_id,
+                            power_levels,
+                        )
+                        .await;
+                }
+                None => {
+                    latest_event
+                        .update_after_missed_updates(&room_event_cache, own_user_id, power_levels)
+                        .await;
+                }
+            }
         }
     }
 
