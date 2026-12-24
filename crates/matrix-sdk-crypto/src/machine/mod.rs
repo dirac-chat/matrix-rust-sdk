@@ -119,8 +119,8 @@ use crate::{
             },
         },
         requests::{
-            AnyIncomingResponse, KeysQueryRequest, OutgoingRequest, ToDeviceRequest,
-            UploadSigningKeysRequest,
+            AnyIncomingResponse, KeysQueryRequest, OutgoingRequest, OutgoingVerificationRequest,
+            ToDeviceRequest, UploadSigningKeysRequest,
         },
     },
     utilities::timestamp_to_iso8601,
@@ -776,6 +776,19 @@ impl OlmMachine {
     /// dropped from the queue then, and a send of it is to be given up.
     pub fn comparison_going_on_with(&self, request_id: &TransactionId) -> Option<crate::Sas> {
         self.inner.verification_machine.comparison_going_on_with(request_id)
+    }
+
+    /// Changed for Dirac: the homeserver refused a message of
+    /// [`OlmMachine::outgoing_verification_requests()`]. It stays queued until
+    /// that has gone on for `long_enough`; then it is dropped, and the
+    /// comparison that waits for it is cancelled. Returns the cancellation to
+    /// send.
+    pub fn verification_message_refused(
+        &self,
+        request_id: &TransactionId,
+        long_enough: Duration,
+    ) -> Option<OutgoingVerificationRequest> {
+        self.inner.verification_machine.message_refused(request_id, long_enough)
     }
 
     /// Generate an "out-of-band" key query request for the given set of users.

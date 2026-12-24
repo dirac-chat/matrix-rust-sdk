@@ -180,7 +180,9 @@ impl VerificationRequest {
             return Ok(false);
         }
         self.client.check_verification_room(&of)?;
-        self.prepare_room().await?;
+        if !Client::unless_over(&of, self.prepare_room()).await? {
+            return Ok(false);
+        }
         self.client.send_unsent_verification(&of).await
     }
 
@@ -260,6 +262,9 @@ impl VerificationRequest {
         &self,
         accept: impl FnOnce() -> Option<OutgoingVerificationRequest>,
     ) -> Result<()> {
+        // Changed for Dirac: a request in a room this account left cannot be
+        // answered, however often it is tried.
+        self.client.check_verification_room(&self.of())?;
         // Changed for Dirac: accepted before, but the acceptance may not have
         // gone out.
         if !matches!(self.state(), VerificationRequestState::Requested { .. }) {
@@ -338,6 +343,7 @@ impl VerificationRequest {
     /// not be sent, sends it again, and gives the comparison the request goes
     /// by.
     pub async fn start_sas(&self) -> Result<Option<SasVerification>> {
+        self.client.check_verification_room(&self.of())?;
         let started = self.inner.start_sas().await?.map(|(sas, request)| {
             self.client.keep_verification(&self.of(), Step::Start, request);
             SasVerification { inner: Box::new(sas), client: self.client.clone() }

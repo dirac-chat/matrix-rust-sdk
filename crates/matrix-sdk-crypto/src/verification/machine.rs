@@ -27,7 +27,7 @@ use ruma::{
     SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyMessageLikeEvent, AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
-        key::verification::VerificationMethod,
+        key::verification::{VerificationMethod, cancel::CancelCode},
     },
     serde::Raw,
     time::Instant,
@@ -711,6 +711,16 @@ impl VerificationMachine {
         self.verifications.going_on_with(request_id)
     }
 
+    /// Changed for Dirac: see `OlmMachine::verification_message_refused()`.
+    pub fn message_refused(
+        &self,
+        request_id: &TransactionId,
+        long_enough: Duration,
+    ) -> Option<OutgoingVerificationRequest> {
+        let sas = self.verifications.refused(request_id, long_enough)?;
+        sas.cancel_with_code(CancelCode::from("chat.dirac.not_taken"))
+    }
+
     pub fn outgoing_messages(&self) -> Vec<OutgoingRequest> {
         self.verifications.outgoing_requests()
     }
@@ -1211,7 +1221,7 @@ impl VerificationMachine {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
@@ -1358,8 +1368,6 @@ mod tests {
     #[expect(clippy::unchecked_time_subtraction)]
     #[async_test]
     async fn test_timing_out() {
-        use std::time::Duration;
-
         use ruma::time::Instant;
 
         let (alice_machine, bob) = setup_verification_machine().await;
@@ -1681,6 +1689,30 @@ mod tests {
 
         assert!(alice_sas.cancel().is_some());
         assert!(machine.outgoing_messages().is_empty());
+    }
+
+    /// Changed for Dirac: the homeserver refuses an answer of Alice's machine.
+    /// It is kept for a while, and then the verification is cancelled.
+    #[async_test]
+    async fn test_an_answer_that_stays_refused_ends_the_verification() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        let done = machine.outgoing_messages()[0].request_id().to_owned();
+
+        assert!(machine.message_refused(&done, Duration::from_secs(60)).is_none());
+        assert_eq!(machine.outgoing_messages().len(), 1);
+        assert!(!alice_sas.is_cancelled());
+
+        let cancel = machine.message_refused(&done, Duration::ZERO).unwrap();
+        assert!(cancel.is_cancel());
+        assert!(machine.outgoing_messages().is_empty());
+        assert!(alice_sas.is_cancelled() && request.is_cancelled());
+        assert!(machine.message_refused(&done, Duration::ZERO).is_none());
     }
 
     /// Changed for Dirac: a message of the other side that does not fit makes

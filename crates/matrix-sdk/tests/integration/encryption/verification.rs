@@ -1435,9 +1435,8 @@ async fn deliver_events(server: &MatrixMockServer, client: &Client, events: Vec<
 ///    two devices proceed until the keys have been exchanged.
 /// 4. The homeserver sends a `m.key.verification.start` event, pretending to be
 ///    the second device, to the first device.
-/// 5. Changed for Dirac: the first device ends the whole request, instead of
-///    keeping the original SAS verification. The homeserver sends its own
-///    ephemeral key. It knows the first device's one from the original key
+/// 5. The first device keeps the original SAS verification, and no other one
+///    takes its place. The homeserver sends its own ephemeral key. It knows the first device's one from the original key
 ///    exchange, since verification events are not encrypted.
 /// 6. The user keeps looking at the emojis of the original SAS verification,
 ///    which match, and confirms it. The homeserver sends a
@@ -1446,8 +1445,6 @@ async fn deliver_events(server: &MatrixMockServer, client: &Client, events: Vec<
 /// The fake device keys must not get verified.
 #[async_test]
 async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device() {
-    use ruma::events::key::verification::cancel::CancelCode;
-
     let server = MatrixMockServer::new().await;
     server.mock_crypto_endpoints_preset().await;
 
@@ -1598,13 +1595,17 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         })
         .await;
 
-    // Changed for Dirac: a start out of order ends the request, and with it the
-    // verification whose emojis are shown. No other one takes its place.
-    assert_let!(VerificationRequestState::Cancelled(cancel_info) = firsts_request.state());
-    assert_eq!(cancel_info.cancel_code(), &CancelCode::UnexpectedMessage);
-    assert!(firsts_sas.is_cancelled());
-    let current = first.encryption().get_verification(&user_id, &flow_id).await;
-    assert!(current.is_none_or(|verification| verification.is_cancelled()));
+    // Changed for Dirac: a start out of order changes nothing. The request goes
+    // on with the verification whose emojis are shown, and with no other one.
+    assert_let!(
+        VerificationRequestState::Transitioned { verification: Verification::SasV1(current) } =
+            firsts_request.state()
+    );
+    let kept = first.encryption().get_verification(&user_id, &flow_id).await;
+    let kept = kept.and_then(|verification| verification.sas()).unwrap();
+    for sas in [&firsts_sas, &current, &kept] {
+        assert_eq!(sas.emoji().expect("still presentable"), seconds_sas.emoji().unwrap());
+    }
 
     // The homeserver sends its own ephemeral key.
     let homeserver_sas = OlmSas::new();
@@ -1696,6 +1697,7 @@ async fn test_homeserver_cannot_hijack_sas_verification_with_an_injected_device(
         "The fake device keys injected by the homeserver should not be verified"
     );
     assert!(!firsts_sas.is_done(), "The SAS verification with the homeserver should not succeed");
+    assert!(firsts_sas.is_cancelled() && current.is_cancelled() && kept.is_cancelled());
 }
 
 /// The key ID of an Ed25519 cross-signing key.
@@ -2248,6 +2250,10 @@ async fn test_a_verification_in_a_room_that_was_left_sends_nothing() {
         }
         assert_matches!(bobs.send_unsent().await, Err(matrix_sdk::Error::WrongRoomState(_)));
         assert!(!bobs.send_unsent().await.unwrap());
+        // Nor is it taken for sent when the user tries again.
+        for _ in 0..2 {
+            assert_matches!(bobs.accept().await, Err(matrix_sdk::Error::WrongRoomState(_)));
+        }
         // The cancel cannot be sent either, and ends it here.
         assert_matches!(bobs.cancel().await, Err(matrix_sdk::Error::WrongRoomState(_)));
         assert!(bobs.is_cancelled());

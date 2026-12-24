@@ -109,12 +109,15 @@ impl QrVerification {
     /// Changed for Dirac: called again after the confirmation could not be
     /// sent, sends it again, with the same transaction ID.
     pub async fn confirm(&self) -> Result<()> {
+        self.client.check_verification_room(&self.of())?;
         let request = self.inner.confirm_scanning();
         if self.is_cancelled() {
             // Too late: this says so to the other side.
             if let Some(request) = request {
                 self.client.forget_verification(&self.of());
-                self.client.send_verification_request(request).await?;
+                if request.is_cancel() {
+                    self.client.send_verification_request(request).await?;
+                }
             }
             return Ok(());
         }

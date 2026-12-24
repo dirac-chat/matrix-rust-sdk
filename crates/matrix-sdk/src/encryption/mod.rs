@@ -1564,11 +1564,25 @@ impl Client {
             .await
             .as_ref()
             .and_then(|machine| machine.comparison_going_on_with(r.request_id()));
+        let request_id = r.request_id().to_owned();
         let sending = self.send_outgoing_request_inner(r);
-        match comparison {
+        let sent = match comparison {
             Some(comparison) => Client::unless_over(&Of::Sas(&comparison), sending).await.map(drop),
             None => sending.await,
+        };
+        // Nor is it sent for ever while the homeserver does not take it.
+        if sent.as_ref().is_err_and(Error::is_refusal) {
+            let cancel =
+                self.olm_machine().await.as_ref().and_then(|machine| {
+                    machine.verification_message_refused(&request_id, REFUSED_FOR)
+                });
+            if let Some(cancel) = cancel
+                && let Err(error) = self.send_verification_request(cancel).await
+            {
+                warn!(?error, "Couldn't cancel a verification");
+            }
         }
+        sent
     }
 
     async fn send_outgoing_request_inner(&self, r: OutgoingRequest) -> Result<()> {
@@ -1831,6 +1845,11 @@ pub(crate) struct CheckedSend {
     /// to them.
     pub omitted: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
 }
+
+/// Changed for Dirac: how long the homeserver refuses a message of a
+/// verification before that is cancelled. Shorter than a comparison waits for
+/// the message, a minute.
+const REFUSED_FOR: Duration = Duration::from_secs(10);
 
 /// Changed for Dirac: how many times a checked to-device send is tried
 /// again when the homeserver cannot be reached.

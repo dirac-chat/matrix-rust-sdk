@@ -110,6 +110,7 @@ impl SasVerification {
     /// Changed for Dirac: called again after the confirmation could not be
     /// sent, sends it again, see [`SasVerification::send_unsent()`].
     pub async fn confirm(&self) -> Result<()> {
+        self.client.check_verification_room(&self.of())?;
         // Changed for Dirac: our done waits for our MAC to be sent.
         let (requests, signature) = self
             .inner
@@ -118,8 +119,11 @@ impl SasVerification {
         for request in requests {
             if self.is_cancelled() {
                 // What was compared could not be stored: this says so.
+                // Nothing else is said after a cancel.
                 self.client.forget_verification(&self.of());
-                self.client.send_verification_request(request).await?;
+                if request.is_cancel() {
+                    self.client.send_verification_request(request).await?;
+                }
             } else {
                 self.keep(request);
             }
