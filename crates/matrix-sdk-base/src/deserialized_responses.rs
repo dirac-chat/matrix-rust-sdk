@@ -194,14 +194,16 @@ impl DisplayName {
         Self { raw: raw.to_owned(), decancered }
     }
 
-    /// Is this display name considered to be ambiguous?
+    /// Is this display name considered to be ambiguous, whoever else is there?
     ///
-    /// If the display name has cancer (i.e. fails normalisation or has a
-    /// different normalised form) or looks like an MXID, then it's ambiguous.
+    /// It is if it looks like an MXID, or if it can't be normalised and so not
+    /// be compared with others.
+    ///
+    /// Changed for Dirac: hidden characters alone don't make a name ambiguous.
+    /// Emoji, Persian names and accents in decomposed form have them, and
+    /// names that differ in nothing else are equal.
     pub fn is_inherently_ambiguous(&self) -> bool {
-        // If we look like an MXID or have hidden characters then we're
-        // ambiguous.
-        self.looks_like_an_mxid() || self.has_hidden_characters() || self.decancered.is_none()
+        self.looks_like_an_mxid() || self.decancered.is_none()
     }
 
     /// Returns the underlying raw and and unsanitized string of this
@@ -217,10 +219,6 @@ impl DisplayName {
     /// [`DisplayName`].
     pub fn as_normalized_str(&self) -> Option<&str> {
         self.decancered.as_deref()
-    }
-
-    fn has_hidden_characters(&self) -> bool {
-        self.raw.chars().any(is_hidden_character)
     }
 
     fn looks_like_an_mxid(&self) -> bool {
@@ -605,9 +603,35 @@ mod test {
         // Left to right is fine, if it's the only one in the room.
         assert_not_ambiguous!("\u{202e}alharsahas");
 
-        // These on the other hand contain invisible chars.
-        assert_ambiguous!("Sa̴hasrahla");
-        assert_ambiguous!("Sahas\u{200D}rahla");
+        // Nor are hidden characters anything wrong by themselves: an accent
+        // written as a sign of its own, a Persian name, an emoji.
+        assert_not_ambiguous!("Sa̴hasrahla");
+        assert_not_ambiguous!("Sahas\u{200D}rahla");
+        assert_not_ambiguous!("Zoe\u{308}");
+        assert_not_ambiguous!("علی\u{200c}رضا");
+        assert_not_ambiguous!("The \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467} family");
+    }
+
+    #[test]
+    fn test_display_name_equality_what_is_left_of_other_names() {
+        // What the normalisation takes away must not make names equal that
+        // look nothing alike.
+        let names = [
+            "张伟",
+            "王芳",
+            "さくら",
+            "محمد",
+            "علی",
+            "नीता",
+            "김민준",
+            "!",
+            "?",
+        ];
+        for (at, left) in names.iter().enumerate() {
+            for right in &names[at + 1..] {
+                assert_display_name_ne!(left, right);
+            }
+        }
     }
 
     #[test]
