@@ -1969,7 +1969,34 @@ mod tests {
         assert!(client_room.are_members_synced(), "nothing of it is new");
         room.joined_count = None;
         process(room).await;
-        assert!(!client_room.are_members_synced(), "nothing says how many there are");
+        assert!(client_room.are_members_synced(), "nothing of it is new, with no count either");
+
+        // Without a count, whatever is not the stored event of its user.
+        for (what, told) in [
+            ("someone not stored", vec![member(carol, "join", "$carols_other_join")]),
+            ("another join of someone stored", vec![member(bob, "join", "$bobs_other_join")]),
+            ("only what was before the stored join", vec![member(bob, "invite", "$bobs_invite")]),
+            (
+                "a leave after the stored join",
+                vec![member(bob, "join", "$bob"), member(bob, "leave", "$bobs_other_leave")],
+            ),
+            (
+                "a leave before the stored join",
+                vec![member(bob, "leave", "$bobs_other_leave"), member(bob, "join", "$bob")],
+            ),
+        ] {
+            let mut room = whole(vec![message("$2")]);
+            room.required_state =
+                vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+            process(room).await;
+            client_room.mark_members_synced();
+            let mut timeline = told;
+            timeline.push(message("$2"));
+            let mut room = whole(timeline);
+            room.joined_count = None;
+            process(room).await;
+            assert!(!client_room.are_members_synced(), "{what}");
+        }
 
         // A departure that is stored is known.
         let mut room = whole(vec![message("$2")]);

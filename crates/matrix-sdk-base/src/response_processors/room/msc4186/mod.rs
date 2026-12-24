@@ -868,9 +868,13 @@ fn leaves_only_in_timeline(
 /// timeline by the room's history and not by when the events came, so that a
 /// leave that is new here may stand before that event, and before a join of the
 /// same user that it undoes. So a user's stored event has to be the last of
-/// theirs in the timeline, and every departure in it has to be a stored event.
-/// An answer without the count of the members has less to go by: no membership
-/// counts as told then.
+/// theirs in the timeline, and every departure in it has to be a stored event:
+/// whoever left and came back counts as untold, as nothing here tells that old
+/// leave from a new one.
+///
+/// This holds without the count of the members, too: Synapse leaves it out
+/// where no membership in the room's current state changed since its last
+/// answer on this connection.
 async fn membership_untold(room: &Room, room_response: &http::response::Room) -> Result<bool> {
     let mut last = BTreeMap::new();
     let mut departures = Vec::new();
@@ -883,9 +887,6 @@ async fn membership_untold(room: &Room, room_response: &http::response::Room) ->
     }
     if last.is_empty() {
         return Ok(false);
-    }
-    if room_response.joined_count.is_none() {
-        return Ok(true);
     }
     let stored = room
         .store
