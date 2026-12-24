@@ -54,8 +54,6 @@ use ruma::{
 use tracing::{Instrument, Span, info, trace};
 
 use super::Room;
-#[cfg(feature = "e2e-encryption")]
-use crate::http_client::DispatchTicket;
 use crate::{
     Client, HttpError, HttpResult, Result, TransmissionProgress,
     attachment::AttachmentConfig,
@@ -64,6 +62,8 @@ use crate::{
     http_client::{DispatchGuard, SupportedAuthScheme, SupportedPathBuilder},
     utils::{IntoRawMessageLikeEventContent, IntoRawStateEventContent},
 };
+#[cfg(feature = "e2e-encryption")]
+use crate::{client::absence::Waits, http_client::DispatchTicket};
 
 /// The result of the [`Room::send`] future
 #[derive(Debug)]
@@ -581,6 +581,10 @@ where
             Ok(response) => return Ok((response, encryption_info)),
             Err(error) => error,
         };
+        #[cfg(feature = "e2e-encryption")]
+        if matches!(error.retry_kind(), crate::error::RetryKind::NetworkFailure) {
+            room.client.message_not_out();
+        }
         let asked = error.asked_to_wait();
         let again = match &error {
             HttpError::DispatchRefused => {
@@ -680,6 +684,7 @@ async fn prepare_message_like_event<'a>(
                 return Err(crate::Error::EncryptionHeld(crate::EncryptionHold::Reattach));
             }
 
+            let waits = Waits::Message(Instant::now());
             // Changed for Dirac: before the room's lock, see
             // `Client::was_away()`.
             room.catch_up_after_absence().await?;
@@ -699,7 +704,7 @@ async fn prepare_message_like_event<'a>(
             let mut attempts = 0;
             // Changed for Dirac: one budget for all the checks of this
             // attempt.
-            let budget = CheckBudget::new(room, waits_until);
+            let budget = CheckBudget::new(room, waits_until, waits);
             let (result, readiness, decided) = loop {
                 attempts += 1;
                 let decided = room.client.http_client().deciding();
@@ -1145,18 +1150,21 @@ pub(crate) struct CheckBudget {
     /// Until when they wait for the homeserver
     /// ([`RequestConfig::waits_until`]).
     pub(crate) waits_until: Instant,
+    /// Who waits for them.
+    pub(crate) waits: Waits,
 }
 
 #[cfg(feature = "e2e-encryption")]
 impl CheckBudget {
     /// `waits_until` is what whoever sends keeps from one hold of the lock to
     /// the next: all of them together wait no longer than the first may.
-    fn new(room: &Room, waits_until: &mut Option<Instant>) -> Self {
+    fn new(room: &Room, waits_until: &mut Option<Instant>, waits: Waits) -> Self {
         let first = || Instant::now() + crate::http_client::LONGEST_LOCKED_WAIT;
         Self {
             since: room.members_moment(),
             lists: MEMBER_LISTS_PER_ATTEMPT.into(),
             waits_until: *waits_until.get_or_insert_with(first),
+            waits,
         }
     }
 }
@@ -1189,6 +1197,7 @@ async fn check_room_encryption_ready(
     message: bool,
     waits_until: &mut Option<Instant>,
 ) -> Result<()> {
+    let waits = if message { Waits::Message(Instant::now()) } else { Waits::Ahead };
     // Changed for Dirac: a preparation waits while the room's last member
     // lists came back behind, before the room's lock that a message needs.
     if !message {
@@ -1199,7 +1208,7 @@ async fn check_room_encryption_ready(
     // `ClientLocks::room_encryption_ready_locks`). After a preparation,
     // every step finds its work done unless something changed since.
     let _ready = room.client.room_encryption_ready_lock(room.room_id()).await;
-    let budget = CheckBudget::new(room, waits_until);
+    let budget = CheckBudget::new(room, waits_until, waits);
     for _ in 0..3 {
         if ensure_ready_locked(room, &budget).await?.is_some() {
             return Ok(());
@@ -1273,7 +1282,7 @@ pub(crate) async fn ensure_ready_locked(
     // came during the query, or the homeserver did not answer for them).
     let mut up_to_date = false;
     for _ in 0..3 {
-        room.query_keys_for_untracked_or_dirty_users(budget.waits_until).await?;
+        room.query_keys_for_untracked_or_dirty_users(budget.waits_until, budget.waits).await?;
         if room.recipients_not_up_to_date().await?.is_empty() {
             up_to_date = true;
             break;
@@ -1365,7 +1374,8 @@ impl RoomSnapshot {
             recipients_epoch: olm.recipients_epoch(),
             members_usable: room.members_usable_since(since),
             members_gap_at: room.members_gap_at(),
-            devices_untold: room.devices_untold(),
+            // A message may ask where a preparation did in vain.
+            devices_untold: room.devices_untold(Waits::Message(Instant::now())),
             policy: format!(
                 "{:?} {:?}",
                 room.history_visibility_or_default(),

@@ -185,6 +185,9 @@ struct InFlight {
     /// Built out of band (`build_tracked_key_query()` or
     /// `build_key_query_for_users()`), not for the sync's batch.
     out_of_band: bool,
+    /// Its answer took too long: it is taken in when it comes, but nothing
+    /// waits for it any more.
+    late: bool,
     users: BTreeSet<OwnedUserId>,
 }
 
@@ -216,7 +219,7 @@ impl QueryOrder {
         let users = request.device_keys.keys().cloned().collect();
         self.in_flight.insert(
             request_id.to_owned(),
-            InFlight { ordinal: self.built, sequence_number, out_of_band, users },
+            InFlight { ordinal: self.built, sequence_number, out_of_band, late: false, users },
         );
     }
 
@@ -1290,6 +1293,15 @@ impl IdentityManager {
         self.query_answered.notify_waiters();
     }
 
+    /// Added for Dirac: nothing waits for the request any more. Its answer is
+    /// taken in in its order all the same, if it still comes.
+    pub(crate) fn query_is_late(&self, request_id: &TransactionId) {
+        if let Some(request) = self.query_order.lock().unwrap().in_flight.get_mut(request_id) {
+            request.late = true;
+        }
+        self.query_answered.notify_waiters();
+    }
+
     /// Changed for Dirac: waits, for at most `timeout`, until no request in
     /// flight asks about any of `users`: a room about to be encrypted for
     /// takes in the answer of the sync's request, or of another room's,
@@ -1307,6 +1319,7 @@ impl IdentityManager {
                     .unwrap()
                     .in_flight
                     .values()
+                    .filter(|request| !request.late)
                     .any(|request| users.iter().any(|user| request.users.contains(*user)));
                 if !pending {
                     return;
@@ -2737,6 +2750,16 @@ pub(crate) mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err());
         manager.query_ended(&request_id);
         tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("the failure ends it");
+
+        // So does one whose answer is late, which counts when it comes.
+        let (request_id, _) = manager.build_tracked_key_query([other]).await.unwrap();
+        let mut waiting = pin!(manager.wait_for_queries_about(&others, long));
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut waiting).await.is_err());
+        manager.query_is_late(&request_id);
+        tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("it is late");
+        assert!(manager.query_order.lock().unwrap().in_flight.contains_key(&request_id));
+        manager.receive_keys_query_response(&request_id, &other_key_query()).await.unwrap();
+        assert!(!manager.query_order.lock().unwrap().in_flight.contains_key(&request_id));
     }
 
     #[async_test]

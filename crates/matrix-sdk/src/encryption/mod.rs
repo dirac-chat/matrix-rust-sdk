@@ -1231,17 +1231,15 @@ impl Client {
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
     ) -> Result<get_keys::v3::Response> {
-        self.keys_query_with(request_id, device_keys, self.request_config(), None).await
+        self.keys_query_with(request_id, device_keys, self.request_config()).await
     }
 
-    /// Changed for Dirac: [`Self::keys_query`], with `config`, failing when it
-    /// is not answered `within` that time.
+    /// Changed for Dirac: [`Self::keys_query`], with `config`.
     pub(crate) async fn keys_query_with(
         &self,
         request_id: &TransactionId,
         device_keys: BTreeMap<OwnedUserId, Vec<OwnedDeviceId>>,
         config: RequestConfig,
-        within: Option<Duration>,
     ) -> Result<get_keys::v3::Response> {
         // Changed for Dirac: the request stays registered only while it is in
         // flight, also if this future is dropped half-way. The machine is not
@@ -1250,11 +1248,7 @@ impl Client {
         let _in_flight = QueryInFlight { olm, request_id };
         let request = assign!(get_keys::v3::Request::new(), { device_keys });
 
-        let sending = self.send(request).with_request_config(config).into_future();
-        let response = match within {
-            Some(within) => timeout(sending, within).await.map_err(|_| Error::Timeout)??,
-            None => sending.await?,
-        };
+        let response = self.send(request).with_request_config(config).await?;
 
         let serves_own =
             self.user_id().is_some_and(|user_id| response.master_keys.contains_key(user_id));

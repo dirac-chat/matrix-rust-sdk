@@ -62,6 +62,9 @@ const ASKED_AGAIN_AFTER: Duration = Duration::from_secs(60);
 /// it otherwise.
 pub(crate) const UNTOLD_WAIT: Duration = Duration::from_secs(5);
 
+/// How long after the pause for them the failures in a row are forgotten.
+const PAUSES_FORGOTTEN_AFTER: Duration = Duration::from_secs(10 * 60);
+
 /// With less of it left, the request is not sent any more.
 pub(crate) const UNTOLD_TIME: Duration = Duration::from_secs(1);
 
@@ -79,30 +82,60 @@ pub(crate) struct DeviceNews {
     /// When users were last asked about again. This and what follows also
     /// stands when the sync answers.
     again: Option<Instant>,
-    /// How many of these requests failed in a row or were not waited for, and
-    /// until when none is made after the last.
+    /// After a message that waited for one in vain: the next goes on without.
+    pause: Pause,
+    /// After one that failed before there was a message: only what else comes
+    /// before a message goes on without.
+    pause_ahead: Pause,
+    /// From when to when the last of those took.
+    failed_ahead: Option<(Instant, Instant)>,
+}
+
+/// While no such request is made, longer each time.
+#[derive(Debug, Default)]
+struct Pause {
+    /// How many failed in a row or were not waited for.
     failed: u32,
-    rests_until: Option<Instant>,
+    until: Option<Instant>,
+}
+
+impl Pause {
+    fn is_over(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    fn begin(&mut self, now: Instant) {
+        if !self.is_over(now) {
+            return;
+        }
+        if self.until.is_some_and(|until| now - until >= PAUSES_FORGOTTEN_AFTER) {
+            self.failed = 0;
+        }
+        let pause = UNTOLD_WAIT.saturating_mul(1 << self.failed.min(4)).min(ASKED_AGAIN_AFTER);
+        self.failed += 1;
+        self.until = Some(now + pause);
+    }
 }
 
 impl DeviceNews {
-    fn may_ask(&self, now: Instant) -> bool {
-        self.fails && self.rests_until.is_none_or(|until| now >= until)
+    fn may_ask(&self, waits: Waits, now: Instant) -> bool {
+        self.fails
+            && self.pause.is_over(now)
+            && (matches!(waits, Waits::Message(_)) || self.pause_ahead.is_over(now))
     }
 
-    fn may_ask_again(&self, now: Instant) -> bool {
-        self.may_ask(now) && self.again.is_none_or(|at| is_old(at, now))
+    fn may_ask_again(&self, waits: Waits, now: Instant) -> bool {
+        self.may_ask(waits, now) && self.again.is_none_or(|at| is_old(at, now))
     }
+}
 
-    /// A message waited for news of the devices in vain: the next one goes on
-    /// without for a while, longer each time.
-    fn rest(&mut self, now: Instant) {
-        if self.rests_until.is_none_or(|until| now >= until) {
-            let rest = UNTOLD_WAIT.saturating_mul(1 << self.failed.min(4)).min(ASKED_AGAIN_AFTER);
-            self.failed += 1;
-            self.rests_until = Some(now + rest);
-        }
-    }
+/// Who waits for the news of the members' devices.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Waits {
+    /// A message, since then.
+    Message(Instant),
+    /// What is done before there is one.
+    Ahead,
 }
 
 fn is_old(asked: Instant, now: Instant) -> bool {
@@ -209,9 +242,16 @@ impl Client {
     #[doc(hidden)]
     pub fn age_device_news(&self, time: Duration) {
         let mut news = self.inner.device_news.lock().unwrap();
-        let DeviceNews { asked, rooms, again, rests_until, .. } = &mut *news;
-        let times = asked.values_mut().chain(rooms.values_mut()).chain(again).chain(rests_until);
+        let DeviceNews { asked, rooms, again, pause, pause_ahead, .. } = &mut *news;
+        let pauses = pause.until.iter_mut().chain(&mut pause_ahead.until);
+        let times = asked.values_mut().chain(rooms.values_mut()).chain(again).chain(pauses);
         times.for_each(|at| *at -= time);
+    }
+
+    /// A message did not go out over the network. When it is sent again it is
+    /// not the next one: it may ask about the devices again.
+    pub(crate) fn message_not_out(&self) {
+        self.inner.device_news.lock().unwrap().pause.until = None;
     }
 
     /// The answer to a sliding sync request has been handled.
@@ -241,27 +281,42 @@ impl Room {
     /// Added for Dirac: whether a device that a member signed in with may be
     /// unknown because the sync that tells of it fails, and may be asked for
     /// now.
-    pub(crate) fn devices_untold(&self) -> bool {
+    pub(crate) fn devices_untold(&self, waits: Waits) -> bool {
         let news = self.client.inner.device_news.lock().unwrap();
         let now = Instant::now();
         match news.rooms.get(self.room_id()) {
-            Some(asked) => is_old(*asked, now) && news.may_ask_again(now),
-            None => news.may_ask(now),
+            Some(asked) => is_old(*asked, now) && news.may_ask_again(waits, now),
+            None => news.may_ask(waits, now),
         }
+    }
+
+    /// Added for Dirac: until when to wait for the news of the devices, if
+    /// it is not needed: a message waits no longer in all, what it waited
+    /// behind a question asked before it included.
+    pub(crate) fn untold_wait_ends(&self, waits: Waits) -> Instant {
+        let now = Instant::now();
+        let failed = self.client.inner.device_news.lock().unwrap().failed_ahead;
+        let waited = match (waits, failed) {
+            (Waits::Message(since), Some((from, to))) => {
+                to.saturating_duration_since(from.max(since))
+            }
+            _ => Duration::ZERO,
+        };
+        now + UNTOLD_WAIT.saturating_sub(waited)
     }
 
     /// Added for Dirac: whom to ask about before a message of these members'
     /// room, because the sync that tells of their devices fails: those nobody
     /// asked about since, and if one of them was asked about too long ago,
     /// everyone who was, with one request for all rooms.
-    pub(crate) fn members_untold(&self, members: &[OwnedUserId]) -> Untold {
+    pub(crate) fn members_untold(&self, members: &[OwnedUserId], waits: Waits) -> Untold {
         let news = self.client.inner.device_news.lock().unwrap();
         let now = Instant::now();
-        if !news.may_ask(now) {
+        if !news.may_ask(waits, now) {
             return Untold::default();
         }
         let old = |user: &OwnedUserId| news.asked.get(user).is_some_and(|at| is_old(*at, now));
-        let again = news.may_ask_again(now) && members.iter().any(old);
+        let again = news.may_ask_again(waits, now) && members.iter().any(old);
         let mut users: HashSet<_> =
             members.iter().filter(|user| !news.asked.contains_key(*user)).cloned().collect();
         if again {
@@ -275,15 +330,13 @@ impl Room {
     pub(crate) fn members_asked(&self, untold: &Untold, members: &[OwnedUserId]) {
         let mut news = self.client.inner.device_news.lock().unwrap();
         if !untold.users.is_empty() {
-            (news.failed, news.rests_until) = (0, None);
+            (news.pause, news.pause_ahead) = Default::default();
+            news.failed_ahead = None;
         }
         if !news.fails || news.failing != untold.failing {
             return;
         }
         let now = Instant::now();
-        if untold.again {
-            news.again = Some(now);
-        }
         news.asked.extend(untold.users.iter().map(|user| (user.clone(), now)));
         let asked = members.iter().map(|user| news.asked.get(user).copied());
         if let Some(oldest) = asked.min().flatten() {
@@ -292,13 +345,23 @@ impl Room {
     }
 
     /// Added for Dirac: they could not be asked about in time, by this
-    /// message or by the one it waited for.
-    pub(crate) fn members_not_asked(&self, untold: &Untold) {
+    /// question, begun then, or by the one it waited for.
+    pub(crate) fn members_not_asked(&self, waits: Waits, began: Instant) {
         let mut news = self.client.inner.device_news.lock().unwrap();
         let now = Instant::now();
-        news.rest(now);
+        match waits {
+            Waits::Message(_) => news.pause.begin(now),
+            Waits::Ahead => {
+                news.pause_ahead.begin(now);
+                news.failed_ahead = Some((began, now));
+            }
+        }
+    }
+
+    /// Added for Dirac: the question about the users of `untold` goes out.
+    pub(crate) fn members_being_asked(&self, untold: &Untold) {
         if untold.again {
-            news.again = Some(now);
+            self.client.inner.device_news.lock().unwrap().again = Some(Instant::now());
         }
     }
 

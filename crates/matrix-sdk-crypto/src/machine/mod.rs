@@ -884,6 +884,12 @@ impl OlmMachine {
         self.inner.identity_manager.query_ended(request_id)
     }
 
+    /// Added for Dirac: a `/keys/query` request that is not answered in time:
+    /// nothing waits for it any more, but its answer may still be taken in.
+    pub fn key_query_is_late(&self, request_id: &TransactionId) {
+        self.inner.identity_manager.query_is_late(request_id)
+    }
+
     /// Mark the request with the given request id as sent.
     ///
     /// # Arguments

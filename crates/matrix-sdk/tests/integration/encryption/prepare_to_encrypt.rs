@@ -2520,6 +2520,18 @@ impl Untold {
             .await;
     }
 
+    /// From now on, the connection of `times` such requests is lost.
+    async fn cut_off(&self, path: &str, times: u64) {
+        Mock::given(path_regex(path))
+            .respond_with_err(|_: &Request| {
+                std::io::Error::from(std::io::ErrorKind::ConnectionReset)
+            })
+            .up_to_n_times(times)
+            .with_priority(1)
+            .mount(self.server.server())
+            .await;
+    }
+
     /// How long a message to the room is held.
     async fn held(&self, body: &str) -> Duration {
         let began = Instant::now();
@@ -2689,4 +2701,129 @@ async fn test_the_pause_after_an_unanswered_question_outlasts_an_answer_of_the_s
     let held = untold.held("in the pause").await;
     assert!(held < Duration::from_secs(2), "{held:?}");
     assert_eq!(untold.asked().await.len(), 3);
+}
+
+/// Added for Dirac: a question for devices whose connection is lost is sent
+/// again before the message goes.
+#[async_test]
+async fn test_a_question_for_untold_devices_is_asked_again_over_a_new_connection() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.cut_off(r"/keys/query$", 1).await;
+    untold.say(&untold.room, "to the phone as well").await;
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+    assert_eq!(untold.messages.lock().unwrap().len(), 1);
+}
+
+/// Added for Dirac: when the devices were asked for in vain while a message
+/// was written, they are asked for again before it goes.
+#[async_test]
+async fn test_a_message_asks_again_for_devices_asked_for_in_vain_before_it() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    // It is asked again for five seconds, longer after each failure.
+    Mock::given(method("POST"))
+        .and(path_regex(r"/keys/query$"))
+        .respond_with(
+            ResponseTemplate::new(500)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
+        )
+        .up_to_n_times(4)
+        .with_priority(1)
+        .mount(untold.server.server())
+        .await;
+    assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
+    let asked = untold.asked().await.len();
+    assert!(asked > 0);
+    assert!(untold.room.prepare_to_encrypt().await.expect("it goes on without"));
+    assert_eq!(untold.asked().await.len(), asked, "not again before a message");
+    assert!(untold.shares.lock().unwrap().is_empty());
+
+    untold.say(&untold.room, "to the phone as well").await;
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+}
+
+/// Added for Dirac: a message written while the room is got ready does not
+/// wait for the devices once more after that waited for them.
+#[async_test]
+async fn test_a_message_behind_an_unanswered_question_waits_no_longer_in_all() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.say_nothing_of_devices(u64::MAX).await;
+    let room = untold.room.clone();
+    let ready = tokio::spawn(async move { room.prepare_to_encrypt().await });
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while untold.asked().await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the devices should be asked for");
+    let held = untold.held("behind it").await;
+    assert!(held < Duration::from_secs(9), "{held:?}");
+    let next = untold.held("and again").await;
+    assert!(next < Duration::from_secs(2), "{next:?}");
+    assert_eq!(untold.asked().await.len(), 1);
+    assert!(ready.await.unwrap().expect("it goes on without"));
+}
+
+/// Added for Dirac: an answer about devices that comes after the message went
+/// without it counts for the next one, without another question.
+#[async_test]
+async fn test_a_late_answer_about_untold_devices_is_kept() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    // What the homeserver answers.
+    let homeserver = untold.alice.homeserver();
+    let answer = reqwest::Client::new()
+        .post(homeserver.join("/_matrix/client/v3/keys/query").unwrap())
+        .bearer_auth(untold.bob.access_token().expect("he is signed in"))
+        .header("content-type", "application/json")
+        .body(r#"{"device_keys":{"@alice:localhost":[],"@bob:localhost":[]}}"#)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    Mock::given(method("POST"))
+        .and(path_regex(r"/keys/query$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(answer).set_delay(Duration::from_secs(8)),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(untold.server.server())
+        .await;
+    let held = untold.held("without an answer").await;
+    assert!(held < Duration::from_millis(7500), "{held:?}");
+    assert!(untold.shares.lock().unwrap().is_empty());
+
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while untold.shares.lock().unwrap().is_empty() {
+            untold.say(&untold.room, "once it is there").await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the phone should get the key");
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+    assert_eq!(untold.asked().await.len(), 1, "one question");
+}
+
+/// Added for Dirac: a message that did not go out asks for the devices again
+/// when it is sent again.
+#[async_test]
+async fn test_a_message_that_did_not_go_out_asks_for_untold_devices_again() {
+    let untold = Untold::new(RequestConfig::new()).await;
+    untold.say_nothing_of_devices(1).await;
+    untold.cut_off(r"/send/m.room.encrypted/", 1).await;
+    let words = || RoomMessageEventContent::text_plain("over a lost connection");
+    untold.room.send(words()).await.expect_err("nothing gets through");
+    assert!(untold.shares.lock().unwrap().is_empty());
+
+    untold.room.send(words()).await.expect("the message should be sent");
+    let phone = devices(&[(user_id!("@bob:localhost"), "BOBPHONE")]);
+    assert_eq!(*untold.shares.lock().unwrap(), [phone]);
+    assert_eq!(untold.messages.lock().unwrap().len(), 1);
 }

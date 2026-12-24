@@ -160,7 +160,7 @@ use ruma::{
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tokio::{join, sync::broadcast};
-use tracing::{debug, error, info, instrument, trace, warn};
+use tracing::{Instrument, debug, error, info, instrument, trace, warn};
 
 use self::futures::{
     SendAttachment, SendMessageLikeEvent, SendRawMessageLikeEvent, SendRawStateEvent,
@@ -183,10 +183,10 @@ use crate::{
     attachment::{AttachmentConfig, AttachmentInfo, Thumbnail},
     client::{
         Protection, WeakClient,
-        absence::{UNTOLD_TIME, UNTOLD_WAIT, Untold},
+        absence::{UNTOLD_TIME, Untold, Waits},
     },
     config::RequestConfig,
-    error::{BeaconError, WrongRoomState},
+    error::{BeaconError, RetryKind, WrongRoomState},
     event_handler::{EventHandler, EventHandlerDropGuard, EventHandlerHandle, SyncEvent},
     http_client::LONGEST_LOCKED_WAIT,
     live_locations_observer::LiveLocationsObserver,
@@ -3789,7 +3789,7 @@ impl Room {
         // devices known.
         let _ready = self.client.room_encryption_ready_lock(self.room_id()).await;
         let until = Instant::now() + LONGEST_LOCKED_WAIT;
-        self.query_keys_for_untracked_or_dirty_users(until).await
+        self.query_keys_for_untracked_or_dirty_users(until, Waits::Ahead).await
     }
 
     /// Share a room key with users in the given room.
@@ -4080,7 +4080,11 @@ impl Room {
     /// Run /keys/query requests for all the non-tracked users, and for users
     /// with an out-of-date device list.
     #[cfg(feature = "e2e-encryption")]
-    async fn query_keys_for_untracked_or_dirty_users(&self, until: Instant) -> Result<()> {
+    async fn query_keys_for_untracked_or_dirty_users(
+        &self,
+        until: Instant,
+        waits: Waits,
+    ) -> Result<()> {
         let olm = self.client.olm_machine().await;
         let olm = olm.as_ref().expect("Olm machine wasn't started");
 
@@ -4104,18 +4108,19 @@ impl Room {
         // for that alone, by one request at a time. A message that could go
         // without it waits for it for a while only.
         let left = |until: Instant| until.saturating_duration_since(Instant::now());
-        let shortly = until.min(Instant::now() + UNTOLD_WAIT);
+        let began = Instant::now();
+        let shortly = until.min(self.untold_wait_ends(waits));
         let (mut _one, mut untold) = (None, Untold::default());
-        if self.devices_untold() {
+        if self.devices_untold(waits) {
             let lock = self.client.locks().untold_devices_lock.lock();
             _one = timeout(lock, left(shortly)).await.ok();
             if _one.is_some() {
-                untold = self.members_untold(&members);
+                untold = self.members_untold(&members, waits);
                 if untold.users.is_empty() {
                     self.members_asked(&untold, &members);
                 }
             } else {
-                self.members_not_asked(&untold);
+                self.members_not_asked(waits, began);
             }
         }
         let mut about = unknown().await?;
@@ -4129,36 +4134,85 @@ impl Room {
         // sync's or another room's, is waited for rather than sent again.
         olm.wait_for_key_queries_about(&about.into_iter().collect::<Vec<_>>(), limit).await;
         let mut about = unknown().await?;
-        let within = about.is_empty().then(|| left(shortly));
-        about.extend(untold.users.iter().map(|user| &**user));
-        if about.is_empty() {
+        if about.is_empty() && !untold.users.is_empty() {
+            if left(shortly) < UNTOLD_TIME {
+                self.members_not_asked(waits, began);
+                return Ok(());
+            }
+            self.members_being_asked(&untold);
+            // Its answer is taken in also when nobody waits for it any more.
+            let room = self.clone();
+            let asking = async move {
+                let asked = room.ask_about_untold(&untold, shortly).await;
+                if asked.is_ok() {
+                    room.members_asked(&untold, &members);
+                }
+                asked
+            };
+            let asking = spawn(asking.in_current_span());
+            match timeout(asking, left(shortly)).await {
+                Ok(Ok(Ok(()))) => return Ok(()),
+                failed => debug!(?failed, "Going on without news of the members' devices"),
+            }
+            self.members_not_asked(waits, began);
             return Ok(());
         }
-        if within.is_some_and(|within| within < UNTOLD_TIME) {
-            self.members_not_asked(&untold);
+        about.extend(untold.users.iter().map(|user| &**user));
+        if about.is_empty() {
             return Ok(());
         }
 
         // Changed for Dirac: its answer marks the members up to date, so the
         // next message does not ask for all of them again.
+        self.members_being_asked(&untold);
         let (req_id, request) = olm.query_keys_for_users_tracked(about).await?;
-        let mut config = self.client.request_config().waits_until(until);
-        if within.is_some() && untold.again {
-            config = config.disable_retry();
-        }
-        let answer = self.client.keys_query_with(&req_id, request.device_keys, config, within);
-        let Err(error) = answer.await else {
+        let config = self.client.request_config().waits_until(until);
+        let answer = self.client.keys_query_with(&req_id, request.device_keys, config).await;
+        if answer.is_ok() {
             self.members_asked(&untold, &members);
-            return Ok(());
-        };
-        if !untold.users.is_empty() {
-            self.members_not_asked(&untold);
+        } else if !untold.users.is_empty() {
+            self.members_not_asked(waits, began);
         }
-        if within.is_none() {
-            return Err(error);
+        answer.map(|_| ())
+    }
+
+    /// Added for Dirac: asks about the users of `untold`. A request that fails
+    /// is sent again until then, a lost connection included, but not one that
+    /// asks about some of them again.
+    #[cfg(feature = "e2e-encryption")]
+    async fn ask_about_untold(&self, untold: &Untold, until: Instant) -> Result<()> {
+        let left = |until: Instant| until.saturating_duration_since(Instant::now());
+        let mut backoff = Duration::from_millis(500);
+        loop {
+            let olm = self.client.olm_machine().await.clone();
+            let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+            let users = untold.users.iter().map(|user| &**user);
+            let (req_id, request) = olm.query_keys_for_users_tracked(users).await?;
+            let config = self.client.request_config().waits_until(until).disable_retry();
+            let mut answer =
+                std::pin::pin!(self.client.keys_query_with(&req_id, request.device_keys, config));
+            let answer = match timeout(&mut answer, left(until)).await {
+                Ok(answer) => answer,
+                Err(_) => {
+                    olm.key_query_is_late(&req_id);
+                    answer.await
+                }
+            };
+            let Err(error) = answer else { return Ok(()) };
+            let Error::Http(failed) = &error else { return Err(error) };
+            let wait = match failed.retry_kind() {
+                RetryKind::Transient { retry_after } => retry_after.unwrap_or(backoff),
+                RetryKind::NetworkFailure => backoff,
+                RetryKind::Permanent => return Err(error),
+            };
+            if untold.again
+                || left(until) < wait + UNTOLD_TIME
+                || !self.client.http_client().pause(wait).await
+            {
+                return Err(error);
+            }
+            backoff *= 2;
         }
-        debug!(?error, "Going on without news of the members' devices");
-        Ok(())
     }
 
     /// Changed for Dirac: the users the room key goes to whose devices are
@@ -9116,7 +9170,10 @@ mod tests {
             assert_eq!(sent.is_err(), delay > 0);
 
             let until = Instant::now() + crate::http_client::LONGEST_LOCKED_WAIT;
-            let asked = room.query_keys_for_untracked_or_dirty_users(until);
+            let asked = room.query_keys_for_untracked_or_dirty_users(
+                until,
+                crate::client::absence::Waits::Ahead,
+            );
             timeout(asked, Duration::from_secs(5)).await.expect("nothing is in flight").unwrap();
         }
     }
@@ -9137,7 +9194,10 @@ mod tests {
             // The sync's request goes first.
             matrix_sdk_common::sleep::sleep(Duration::from_millis(300)).await;
             timeout(
-                room.query_keys_for_untracked_or_dirty_users(start + limit),
+                room.query_keys_for_untracked_or_dirty_users(
+                    start + limit,
+                    crate::client::absence::Waits::Ahead,
+                ),
                 Duration::from_secs(6),
             )
             .await
