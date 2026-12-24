@@ -104,7 +104,9 @@ pub(super) async fn would_overwrite_redaction(
 
 /// Changed for Dirac: what the push rules make of an event is worked out as the
 /// event comes in, and a copy of it bundled with another event says nothing of
-/// it: before the copy is saved over the event, it takes that over.
+/// it: before the copy is saved over the event, it takes that over. What was
+/// made of an event that could not be read says nothing of the text: with a
+/// copy that can be, it is worked out anew.
 pub(super) async fn keep_push_actions(
     store: &EventCacheStoreLockGuard,
     room: &WeakRoom,
@@ -115,7 +117,15 @@ pub(super) async fn keep_push_actions(
         && let Some(stored) = store.find_event(room.room_id(), event_id).await?
         && let Some(actions) = stored.push_actions()
     {
-        copy.set_push_actions(actions.to_vec());
+        let mut actions = actions.to_vec();
+        if stored.kind.is_utd()
+            && !copy.kind.is_utd()
+            && let Some(room) = room.get()
+            && let Ok(Some(context)) = room.push_context_internal(false).await
+        {
+            actions = context.for_event(copy.raw()).await;
+        }
+        copy.set_push_actions(actions);
     }
     Ok(())
 }

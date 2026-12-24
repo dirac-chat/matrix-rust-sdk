@@ -1769,6 +1769,47 @@ mod tests {
         }
     }
 
+    /// Changed for Dirac: the copy of a reply that could not be read tells more
+    /// than the reply did: a mention counts as one.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_readable_copy_of_an_unreadable_event_is_judged_by_its_text() {
+        use matrix_sdk_base::deserialized_responses::{UnableToDecryptInfo, UnableToDecryptReason};
+        use ruma::{events::Mentions, push::Action};
+
+        use super::{Event, keep_push_actions};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        server.sync_joined_room(&client, room_id).await;
+        let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+        let mut state = cache.inner.state.write().await.unwrap();
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        let room = state.state.weak_room.clone();
+        let mention = Mentions::with_user_ids([client.user_id().unwrap().to_owned()]);
+        for (words, mentions, highlighted) in
+            [("for you", mention, true), ("for all", Mentions::new(), false)]
+        {
+            let id = OwnedEventId::try_from(format!("$reply-{highlighted}")).unwrap();
+            let mut sealed = Event::from_utd(
+                f.text_msg("sealed").event_id(id.clone()).into_raw_sync(),
+                UnableToDecryptInfo {
+                    session_id: None,
+                    reason: UnableToDecryptReason::MissingMegolmSession { withheld_code: None },
+                },
+            );
+            sealed.set_push_actions(vec![Action::Notify]);
+            state.save_events([sealed]).await.unwrap();
+
+            let mut copy = f.text_msg(words).mentions(mentions).event_id(id).into_event();
+            assert!(copy.push_actions().is_none());
+            keep_push_actions(&state.store, &room, &mut copy).await.unwrap();
+            let actions = copy.push_actions().expect("worked out");
+            assert_eq!(actions.iter().any(Action::is_highlight), highlighted, "{actions:?}");
+        }
+    }
+
     /// Changed for Dirac: a deleted edit leaves every copy that carries it
     /// bundled: whether the deletion comes after the copy or before it (also
     /// as a deletion kept without a copy), and when the edit came only
