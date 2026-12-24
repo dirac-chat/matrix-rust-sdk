@@ -498,6 +498,10 @@ pub enum HistoryNotShared {
     /// stay here.
     #[error("they have another identity than the verified one")]
     IdentityReplaced,
+    /// The user joined the room longer ago than their devices take its history
+    /// (`HISTORY_ACCEPTED_FOR`).
+    #[error("they joined the room too long ago")]
+    JoinedLongAgo,
 }
 
 /// Changed for Dirac: what became of a room's history with an invite that

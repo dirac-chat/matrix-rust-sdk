@@ -3287,11 +3287,7 @@ impl Room {
         reason: Option<&str>,
     ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            // As far as is known: asked again before anything goes to them.
-            Some(match shared_room_history::refuse_replaced(self, user_id).await {
-                Ok(()) => shared_room_history::prepare_room_history(self).await,
-                Err(error) => Err(error),
-            })
+            Some(shared_room_history::prepare_room_history(self, user_id).await)
         } else {
             None
         };
@@ -3349,14 +3345,14 @@ impl Room {
     ///
     /// Any member may share a room's history that is shared: the keys go
     /// when the homeserver, asked right before they leave, says that this
-    /// account is in the room and the user is invited to it or in it.
+    /// account is in the room and the user is invited to it, or joined it no
+    /// longer ago than their device takes the history (`HISTORY_ACCEPTED_FOR`).
     /// `Error::HistoryNotShared` says why nothing was sent, and
     /// `Error::HistorySentInPart` that sending stopped part-way.
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn share_history_with(&self, user_id: &UserId) -> Result<usize> {
-        shared_room_history::refuse_replaced(self, user_id).await?;
-        let prepared = shared_room_history::prepare_room_history(self)
+        let prepared = shared_room_history::prepare_room_history(self, user_id)
             .await?
             .map_err(Error::HistoryNotShared)?;
         shared_room_history::deliver_room_history(self, user_id, prepared).await

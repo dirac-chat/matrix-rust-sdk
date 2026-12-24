@@ -1635,3 +1635,95 @@ async fn test_the_history_waits_for_someone_whose_verified_identity_was_replaced
         assert!(room.share_history_with(bob_user_id).await.unwrap() >= 1);
     }
 }
+
+// Changed for Dirac: nothing is held for somebody whose verified identity was
+// replaced where the room's history is not for new members anyway.
+#[async_test]
+async fn test_a_history_nobody_new_may_read_waits_for_nobody() {
+    let (server, alice, room) = alice_room_with_history().await;
+    let bob_user_id = user_id!("@bob:localhost");
+    let bob = alice.encryption().request_user_identity(bob_user_id).await.unwrap().unwrap();
+    bob.verify().await.unwrap();
+    alice.encryption().request_user_identity(bob_user_id).await.unwrap();
+    let settings = EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
+    let anew = server
+        .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBANEW"))
+        .on_builder(|builder| builder.with_encryption_settings(settings))
+        .build()
+        .await;
+    anew.encryption().bootstrap_cross_signing(None).await.unwrap();
+    server.mock_sync().ok_and_run(&anew, |_| {}).await;
+    let bob = alice.encryption().request_user_identity(bob_user_id).await.unwrap().unwrap();
+    assert!(bob.was_replaced_after_verification());
+
+    let f = EventFactory::new().room(room.room_id()).sender(user_id!("@alice:localhost"));
+    server
+        .mock_sync()
+        .ok_and_run(&alice, |builder| {
+            builder.add_joined_room(
+                JoinedRoomBuilder::new(room.room_id())
+                    .add_state_event(f.room_history_visibility(HistoryVisibility::Joined)),
+            );
+        })
+        .await;
+    server.mock_invite_user_by_id().ok().mock_once().mount().await;
+    assert_eq!(
+        room.invite_user_sharing_history(bob_user_id, None).await.unwrap(),
+        matrix_sdk::InviteHistory::NotShared(HistoryNotShared::NotVisible)
+    );
+}
+
+// Changed for Dirac: a device takes a room's history for a day after it
+// joined. Later nothing is sent, also where the user's member event is newer
+// than their join, as it changes their name.
+#[async_test]
+async fn test_history_is_not_sent_long_after_the_user_joined() {
+    const HOUR: u64 = 60 * 60 * 1000;
+    let bob_user_id = user_id!("@bob:localhost");
+    for (joined, renamed, goes) in [(2, None, true), (25, None, false), (25, Some(1), false)] {
+        let (server, _alice, room) = alice_room_with_history().await;
+        let _alice_in = alice_in_the_room(&server).await;
+        let ago = |hours: u64| serde_json::Value::from(now_ms() - hours * HOUR);
+        let mut join = member_event("@bob:localhost", "@bob:localhost", "join", "$the-join");
+        join["origin_server_ts"] = ago(joined);
+        let now = match renamed {
+            None => join,
+            Some(renamed) => {
+                server
+                    .mock_room_event()
+                    .expect_any_access_token()
+                    .room(room.room_id())
+                    .match_event_id()
+                    .ok(TimelineEvent::from_plaintext(Raw::new(&join).unwrap().cast_unchecked()))
+                    .mount()
+                    .await;
+                let mut name = member_event("@bob:localhost", "@bob:localhost", "join", "$renamed");
+                name["origin_server_ts"] = ago(renamed);
+                name["unsigned"] = serde_json::json!({ "replaces_state": "$the-join" });
+                name
+            }
+        };
+        server
+            .mock_get_room_state_event(&StateEventType::RoomMember, ".*bob.*")
+            .expect_any_access_token()
+            .respond_with(as_asked(now))
+            .mount()
+            .await;
+        server
+            .mock_send_to_device()
+            .expect_any_access_token()
+            .ok()
+            .expect(u64::from(goes))
+            .mount()
+            .await;
+        let shared = room.share_history_with(bob_user_id).await;
+        if goes {
+            assert_eq!(shared.unwrap(), 1);
+        } else {
+            assert_matches::assert_matches!(
+                shared.unwrap_err(),
+                matrix_sdk::Error::HistoryNotShared(HistoryNotShared::JoinedLongAgo)
+            );
+        }
+    }
+}
