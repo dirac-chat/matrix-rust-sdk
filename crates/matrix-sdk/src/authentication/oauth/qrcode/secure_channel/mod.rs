@@ -13,12 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
 use crypto_channel::*;
+use futures_util::future::{Either, select};
 use matrix_sdk_base::crypto::types::qr_login::{
     Msc4108IntentData, QrCodeData, QrCodeIntent, QrCodeIntentData,
 };
+use matrix_sdk_common::timeout::timeout;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use tracing::{instrument, trace};
@@ -39,6 +41,7 @@ use crate::{
     Client,
     authentication::oauth::qrcode::{DecryptionError, MessageDecodeError},
     config::RequestConfig,
+    error::RetryKind,
     http_client::HttpClient,
 };
 mod crypto_channel;
@@ -54,6 +57,10 @@ pub(super) enum ChannelVariant {
     #[cfg(feature = "unstable-msc4388")]
     Msc4388,
 }
+
+/// Changed for Dirac: how long the other device is told of a cancel before the
+/// session ends instead: whoever cancelled waits for it.
+const TELL_FOR: Duration = Duration::from_secs(5);
 
 /// Changed for Dirac: what `future` gives, or [`Error::Cancelled`] as soon as
 /// `cancel` is.
@@ -201,6 +208,7 @@ impl SecureChannel {
                         channel: self.channel,
                         crypto_channel,
                         cancel: self.cancel,
+                        early: None,
                     };
 
                     trace!("Sending the LOGIN OK message");
@@ -222,6 +230,7 @@ impl SecureChannel {
                         channel: self.channel,
                         crypto_channel,
                         cancel: self.cancel,
+                        early: None,
                     }
                 }
             };
@@ -265,6 +274,43 @@ impl AlmostEstablishedSecureChannel {
             Err(Error::InvalidCheckCode)
         }
     }
+
+    /// Changed for Dirac: [`Self::confirm()`] with the code `told` gives once
+    /// the user entered it, for a channel whose other device sends the next
+    /// message at once. That message is received meanwhile rather than after:
+    /// if the other device gives up before it got it through, it ends the
+    /// session, and the user is not left with a question for a number that is
+    /// no longer shown anywhere. The message is not opened before the code is
+    /// confirmed. A homeserver that stays out of reach meanwhile ends nothing:
+    /// it is asked again once the code is confirmed.
+    pub(super) async fn confirm_once_told(
+        mut self,
+        told: impl Future<Output = Result<u8, Error>>,
+    ) -> Result<EstablishedSecureChannel, Error> {
+        let channel = &mut self.secure_channel.channel;
+        let aad = channel.additional_authenticated_data().unwrap_or_default();
+        let (check_code, early) = {
+            // Dropped while it waits, it has taken nothing from the session.
+            let receiving = pin!(channel.receive());
+            match select(pin!(told), receiving).await {
+                Either::Left((check_code, _)) => (check_code?, None),
+                Either::Right((message, told)) => {
+                    let early = match message {
+                        Ok(message) => Some((message, aad)),
+                        Err(Error::RendezvousChannel(error))
+                            if !matches!(error.retry_kind(), RetryKind::Permanent) =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    (told.await?, early)
+                }
+            }
+        };
+        self.secure_channel.early = early;
+        self.confirm(check_code)
+    }
 }
 
 pub(super) struct EstablishedSecureChannel {
@@ -272,6 +318,10 @@ pub(super) struct EstablishedSecureChannel {
     crypto_channel: EstablishedCryptoChannel,
     /// Changed for Dirac: ends every wait for the other device.
     cancel: CancellationToken,
+    /// Changed for Dirac: a message that came before the check code was
+    /// confirmed, still encrypted, with the data it was sealed with, see
+    /// [`AlmostEstablishedSecureChannel::confirm_once_told()`].
+    early: Option<(String, Vec<u8>)>,
 }
 
 impl EstablishedSecureChannel {
@@ -416,8 +466,12 @@ impl EstablishedSecureChannel {
                     // use the convenient helpers which transparently decrypt on
                     // receival.
                     let crypto_channel = EstablishedCryptoChannel::Ecies(ecies);
-                    let mut channel =
-                        Self { channel, crypto_channel, cancel: CancellationToken::new() };
+                    let mut channel = Self {
+                        channel,
+                        crypto_channel,
+                        cancel: CancellationToken::new(),
+                        early: None,
+                    };
 
                     let response = channel.receive().await?;
                     (response, channel)
@@ -440,8 +494,12 @@ impl EstablishedSecureChannel {
                     // We can create our EstablishedSecureChannel struct now and
                     // use the convenient helpers which
                     // transparently decrypt on receival.
-                    let channel =
-                        Self { channel, crypto_channel, cancel: CancellationToken::new() };
+                    let channel = Self {
+                        channel,
+                        crypto_channel,
+                        cancel: CancellationToken::new(),
+                        early: None,
+                    };
 
                     (response, channel)
                 }
@@ -468,13 +526,15 @@ impl EstablishedSecureChannel {
     }
 
     /// Changed for Dirac: tells the other device that this one's user
-    /// cancelled, or ends the rendezvous session if that does not get through.
+    /// cancelled, or ends the rendezvous session if that does not get through
+    /// at once.
     pub(super) async fn tell_cancelled(&mut self) {
         let message = QrAuthMessage::LoginFailure {
             reason: LoginFailureReason::UserCancelled,
             homeserver: None,
         };
-        if self.send_json(message).await.is_err() {
+        let told = timeout(self.send_json(message), TELL_FOR).await;
+        if !matches!(told, Ok(Ok(()))) {
             self.session().close().await;
         }
     }
@@ -520,6 +580,9 @@ impl EstablishedSecureChannel {
     }
 
     async fn receive(&mut self) -> Result<String, Error> {
+        if let Some((message, aad)) = self.early.take() {
+            return Ok(self.crypto_channel.open(&message, &aad)?);
+        }
         let aad = self.channel.additional_authenticated_data().unwrap_or_default();
 
         let message = unless_cancelled(&self.cancel, self.channel.receive()).await?;

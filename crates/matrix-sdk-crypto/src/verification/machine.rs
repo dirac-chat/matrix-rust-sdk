@@ -27,7 +27,7 @@ use ruma::{
     SecondsSinceUnixEpoch, TransactionId, UInt, UserId,
     events::{
         AnyMessageLikeEvent, AnyToDeviceEvent, AnyToDeviceEventContent, ToDeviceEvent,
-        key::verification::VerificationMethod,
+        key::verification::{VerificationMethod, cancel::CancelCode},
     },
     serde::Raw,
     time::Instant,
@@ -100,6 +100,10 @@ impl WaitingRequest {
         }
     }
 
+    fn is_in_room(&self) -> bool {
+        matches!(self, Self::Room(_))
+    }
+
     /// The flow the request starts.
     fn flow_id(&self) -> Option<FlowId> {
         FlowId::try_from(&AnyEvent::from(self)).ok()
@@ -149,11 +153,34 @@ impl AwaitingKeys {
         }) {
             return;
         }
-        if self.events.len() == MAX_AWAITING_KEYS {
-            self.events.remove(0);
-        }
+        self.make_room_for(event);
         self.to_query.insert(event.sender().to_owned());
         self.events.push(event.clone());
+    }
+
+    /// The oldest make room for one more, see [`MAX_AWAITING_KEYS`]: of the
+    /// same user, once they have [`MAX_AWAITING_KEYS_OF_USER`] in rooms, or
+    /// else of the same kind, so that no request in a room takes the place of
+    /// one from a device of ours.
+    fn make_room_for(&mut self, event: &WaitingRequest) {
+        let same_kind = |known: &&WaitingRequest| known.is_in_room() == event.is_in_room();
+        let same_user = |known: &&WaitingRequest| {
+            known.is_in_room() && event.is_in_room() && known.sender() == event.sender()
+        };
+        let (of_kind, of_user) = (
+            self.events.iter().filter(same_kind).count(),
+            self.events.iter().filter(same_user).count(),
+        );
+        let oldest = if of_user >= MAX_AWAITING_KEYS_OF_USER {
+            self.events.iter().position(|known| same_user(&known))
+        } else if of_kind >= MAX_AWAITING_KEYS {
+            self.events.iter().position(|known| same_kind(&known))
+        } else {
+            None
+        };
+        if let Some(oldest) = oldest {
+            self.events.remove(oldest);
+        }
     }
 
     /// Note that a cancel or done from `sender`, or an answer from another
@@ -280,9 +307,11 @@ impl Drop for TakenOut {
     }
 }
 
-/// Changed for Dirac: how many requests wait for keys at most; the oldest
-/// make room.
+/// Changed for Dirac: how many requests in rooms wait for keys at most, and
+/// how many from our own devices, and how many in rooms from one user; the
+/// oldest make room.
 const MAX_AWAITING_KEYS: usize = 16;
+const MAX_AWAITING_KEYS_OF_USER: usize = 4;
 
 /// Changed for Dirac: how many ends of requests are kept at most, the
 /// oldest making room, and for how long: a request is taken in up to ten
@@ -329,7 +358,14 @@ impl VerificationMachine {
     /// Changed for Dirac: set a request aside until the keys of the device that sent it arrive, unless a cancel or done from the user
     /// who asked ended it, also while it was looked at: one a retry took out
     /// is set aside again only if it is still going.
+    ///
+    /// Of the requests sent to our device, only those of our own devices wait:
+    /// another user asks in a room.
     fn await_keys(&self, event: &WaitingRequest) {
+        if !event.is_in_room() && event.sender() != self.own_user_id() {
+            debug!("The request is another user's, sent to our device, dropping it");
+            return;
+        }
         self.awaiting_keys.write().set_aside(event);
     }
 
@@ -341,6 +377,10 @@ impl VerificationMachine {
     /// left to the caller, who can tell whether one of our devices sent it:
     /// in a room, such an event may be one the homeserver made up.
     fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
+        // Another user's never waits, see `await_keys()`.
+        if matches!(flow_id, FlowId::ToDevice(_)) && sender != self.own_user_id() {
+            return;
+        }
         let mut awaiting = self.awaiting_keys.write();
         awaiting.events.retain(|request| {
             request.sender() != sender || request.flow_id().as_ref() != Some(flow_id)
@@ -554,6 +594,18 @@ impl VerificationMachine {
             .collect()
     }
 
+    /// Changed for Dirac: forgets a request, sending nothing: one that is not
+    /// to be asked here. Its later events are ignored, and it does not time
+    /// out.
+    pub fn forget_request(&self, request: &VerificationRequest) {
+        let mut requests = self.requests.write();
+        let Some(of_user) = requests.get_mut(request.other_user()) else { return };
+        let flow_id = request.flow_id();
+        if of_user.get(flow_id.as_str()).is_some_and(|known| known.flow_id() == flow_id) {
+            of_user.remove(flow_id.as_str());
+        }
+    }
+
     pub fn get_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.requests.read().get(user_id).map(|v| v.values().cloned().collect()).unwrap_or_default()
     }
@@ -652,6 +704,21 @@ impl VerificationMachine {
 
     pub fn mark_request_as_sent(&self, request_id: &TransactionId) {
         self.verifications.mark_request_as_sent(request_id);
+    }
+
+    /// Changed for Dirac: see `OlmMachine::comparison_going_on_with()`.
+    pub fn comparison_going_on_with(&self, request_id: &TransactionId) -> Option<Sas> {
+        self.verifications.going_on_with(request_id)
+    }
+
+    /// Changed for Dirac: see `OlmMachine::verification_message_refused()`.
+    pub fn message_refused(
+        &self,
+        request_id: &TransactionId,
+        long_enough: Duration,
+    ) -> Option<OutgoingVerificationRequest> {
+        let sas = self.verifications.refused(request_id, long_enough)?;
+        sas.cancel_with_code(CancelCode::from("chat.dirac.not_taken"))
     }
 
     pub fn outgoing_messages(&self) -> Vec<OutgoingRequest> {
@@ -1046,12 +1113,9 @@ impl VerificationMachine {
                     return Ok(());
                 };
 
-                self.queue_up_content(
-                    sas.other_user_id(),
-                    sas.other_device_id(),
-                    content,
-                    request_info,
-                );
+                // Changed for Dirac: dropped if the comparison is cancelled
+                // before it went out.
+                self.verifications.queue_up_for(&sas, content, request_info);
             }
             AnyVerificationContent::Mac(_) => {
                 let Some(s) = self.get_sas(event.sender(), flow_id.as_str()) else { return Ok(()) };
@@ -1082,12 +1146,8 @@ impl VerificationMachine {
                     // not yet sent their "done".
                     let Some((content, request_id)) = content else { return Ok(()) };
 
-                    self.queue_up_content(
-                        s.other_user_id(),
-                        s.other_device_id(),
-                        content,
-                        request_id,
-                    );
+                    // Changed for Dirac: as above.
+                    self.verifications.queue_up_for(&s, content, request_id);
                 }
             }
             #[cfg_attr(not(feature = "qrcode"), allow(unused_variables))]
@@ -1161,7 +1221,7 @@ impl VerificationMachine {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
     use assert_matches::assert_matches;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
@@ -1308,8 +1368,6 @@ mod tests {
     #[expect(clippy::unchecked_time_subtraction)]
     #[async_test]
     async fn test_timing_out() {
-        use std::time::Duration;
-
         use ruma::time::Instant;
 
         let (alice_machine, bob) = setup_verification_machine().await;
@@ -1591,7 +1649,8 @@ mod tests {
         let (machine, bob_store) = verification_machine().await;
         let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
 
-        let mac = alice_sas.confirm_holding_done().await.unwrap().0;
+        let mut mac = Vec::new();
+        alice_sas.confirm_holding_done(|kept| mac = kept).await.unwrap();
         for request in bob_sas.confirm().await.unwrap().0 {
             let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
             machine.receive_any_event(&event).await.unwrap();
@@ -1608,10 +1667,81 @@ mod tests {
         }
         assert!(alice_sas.is_done() && request.is_done());
 
-        let done = OutgoingContent::try_from(alice_sas.release_done().unwrap()).unwrap();
+        let done = OutgoingContent::try_from(alice_sas.release_done(|| true).unwrap()).unwrap();
         bob_sas.receive_any_event(alice_id(), &DoneContent::try_from(&done).unwrap().into());
         assert!(bob_sas.reached_done());
-        assert!(alice_sas.release_done().is_none(), "said once");
+        assert!(alice_sas.release_done(|| true).is_none(), "said once");
+    }
+
+    /// Changed for Dirac: Alice cancels while an answer of her machine waits
+    /// to go out: of the two, the other side is sent the cancel alone.
+    #[async_test]
+    async fn test_what_waits_to_go_out_is_dropped_with_a_cancel() {
+        let (machine, bob_store) = verification_machine().await;
+        let (_request, alice_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        assert_eq!(machine.outgoing_messages().len(), 1, "her done");
+
+        assert!(alice_sas.cancel().is_some());
+        assert!(machine.outgoing_messages().is_empty());
+    }
+
+    /// Changed for Dirac: the homeserver refuses an answer of Alice's machine.
+    /// It is kept for a while, and then the verification is cancelled.
+    #[async_test]
+    async fn test_an_answer_that_stays_refused_ends_the_verification() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for request in bob_sas.confirm().await.unwrap().0 {
+            let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        let done = machine.outgoing_messages()[0].request_id().to_owned();
+
+        assert!(machine.message_refused(&done, Duration::from_secs(60)).is_none());
+        assert_eq!(machine.outgoing_messages().len(), 1);
+        assert!(!alice_sas.is_cancelled());
+
+        let cancel = machine.message_refused(&done, Duration::ZERO).unwrap();
+        assert!(cancel.is_cancel());
+        assert!(machine.outgoing_messages().is_empty());
+        assert!(alice_sas.is_cancelled() && request.is_cancelled());
+        assert!(machine.message_refused(&done, Duration::ZERO).is_none());
+    }
+
+    /// Changed for Dirac: a message of the other side that does not fit makes
+    /// us cancel the comparison: its request ends with it, and the cancel goes
+    /// out.
+    #[async_test]
+    async fn test_a_request_ends_with_the_comparison_we_cancelled() {
+        let (machine, bob_store) = verification_machine().await;
+        let (request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        alice_sas.confirm().await.unwrap();
+        for mac in bob_sas.confirm().await.unwrap().0 {
+            let OutgoingVerificationRequest::ToDevice(mac) = mac else { panic!("to a device") };
+            let content = mac.messages.values().next().unwrap().values().next().unwrap();
+            let mut content: serde_json::Value =
+                serde_json::from_str(content.json().get()).unwrap();
+            content["keys"] = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+            let content = serde_json::from_value(content).unwrap();
+            let content = AnyToDeviceEventContent::KeyVerificationMac(content).into();
+            let event = wrap_any_to_device_content(bob_id(), content);
+            machine.receive_any_event(&event).await.unwrap();
+        }
+
+        assert!(alice_sas.is_cancelled());
+        assert!(request.is_cancelled());
+        assert_eq!(
+            request.cancel_info().unwrap().cancel_code(),
+            alice_sas.cancel_info().unwrap().cancel_code()
+        );
+        assert_eq!(machine.outgoing_messages().len(), 1, "the cancel");
     }
 
     /// Changed for Dirac: a done in a room, for an event whose ID is the
@@ -2755,6 +2885,76 @@ mod tests {
         let request = machine.get_request(alice_id(), "flow").unwrap();
         assert!(!request.is_cancelled());
         assert!(!request.we_started());
+    }
+
+    /// Changed for Dirac: another user's request to our device does not wait
+    /// for keys, and nobody's keys are asked for because of it; nor do many
+    /// requests in rooms push out one of a device of ours.
+    #[async_test]
+    async fn test_a_request_to_our_device_keeps_its_place() {
+        let (machine, _) = verification_machine().await;
+        let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+        machine.receive_any_event(&request_to_our_device(&new_login, "flow")).await.unwrap();
+        machine.take_senders_awaiting_keys();
+
+        for n in 0..40 {
+            let carol = Account::with_device_id(
+                &UserId::parse(format!("@carol{}:example.org", n % 5)).unwrap(),
+                device_id!("CAROL"),
+            );
+            let asks = request_to_our_device(&carol, &format!("other{n}"));
+            machine.receive_any_event(&asks).await.unwrap();
+        }
+        assert!(machine.take_senders_awaiting_keys().is_empty());
+        assert_eq!(machine.awaiting_keys.read().events.len(), 1);
+
+        for n in 0..40 {
+            let user = UserId::parse(format!("@carol{}:example.org", n % 5)).unwrap();
+            let asks = request_in_room(&user, &format!("$asked{n}"));
+            machine.receive_any_event(&asks).await.unwrap();
+        }
+        assert_eq!(machine.awaiting_keys.read().events.len(), 1 + super::MAX_AWAITING_KEYS);
+        let one = user_id!("@one:example.org");
+        for n in 0..10 {
+            machine.receive_any_event(&request_in_room(one, &format!("$one{n}"))).await.unwrap();
+        }
+        let of_one =
+            machine.awaiting_keys.read().events.iter().filter(|e| e.sender() == one).count();
+        assert_eq!(of_one, super::MAX_AWAITING_KEYS_OF_USER);
+
+        know_device(&machine, &new_login).await;
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        assert!(machine.get_request(alice_id(), "flow").is_some());
+    }
+
+    /// Changed for Dirac: a request that is forgotten sends nothing, also not
+    /// when it would have timed out.
+    #[async_test]
+    async fn test_a_forgotten_request_sends_nothing() {
+        let (machine, _) = verification_machine().await;
+        let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+        know_device(&machine, &new_login).await;
+        machine.receive_any_event(&request_to_our_device(&new_login, "flow")).await.unwrap();
+        let request = machine.get_request(alice_id(), "flow").unwrap();
+        machine.forget_request(&request);
+        assert!(machine.get_request(alice_id(), "flow").is_none());
+        let long_ago = ruma::time::Instant::now().checked_sub(super::Duration::from_secs(20 * 60));
+        request.set_creation_time(long_ago.expect("the machine runs for longer"));
+        machine.garbage_collect();
+        assert!(machine.outgoing_messages().is_empty());
+    }
+
+    fn request_in_room(sender: &UserId, event_id: &str) -> AnyMessageLikeEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": "m.room.message", "event_id": event_id, "sender": sender,
+            "room_id": "!test:localhost",
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": {
+                "msgtype": "m.key.verification.request", "body": "Verify?",
+                "from_device": "CAROL", "methods": ["m.sas.v1"], "to": alice_id(),
+            },
+        }))
+        .unwrap()
     }
 
     /// Changed for Dirac: the device that asked gave up, or went on with

@@ -16,9 +16,11 @@
 use futures_core::Stream;
 use matrix_sdk_base::crypto::{
     AcceptSettings, CancelInfo, DeviceData, Emoji, Sas as BaseSas, SasState,
+    types::requests::OutgoingVerificationRequest,
 };
 use ruma::{RoomId, UserId, events::key::verification::cancel::CancelCode};
 
+use super::unsent::{Of, Step};
 use crate::{Client, error::Result};
 
 /// An object controlling the short auth string verification flow.
@@ -71,32 +73,62 @@ impl SasVerification {
     /// }
     /// # anyhow::Ok(()) };
     /// ```
+    ///
+    /// Changed for Dirac: called again after the acceptance could not be sent,
+    /// sends it again, see [`SasVerification::send_unsent()`].
     pub async fn accept_with_settings(&self, settings: AcceptSettings) -> Result<()> {
         if let Some(request) = self.inner.accept_with_settings(settings) {
-            self.client.send_verification_request(request).await?;
+            self.keep(request);
         }
+        self.send_unsent().await?;
         Ok(())
     }
 
-    /// Confirm that the short auth strings match on both sides.
-    pub async fn confirm(&self) -> Result<()> {
-        // Changed for Dirac: our done waits for our MAC to be sent, the other
-        // side cannot take them in the other order.
-        let (requests, signature) = self.inner.confirm_holding_done().await?;
+    /// Changed for Dirac: keeps what this comparison has to send until
+    /// [`SasVerification::send_unsent()`] sent it.
+    fn keep(&self, request: OutgoingVerificationRequest) {
+        self.client.keep_verification(&self.of(), Step::GoOn, request);
+    }
 
-        let mut sent = Ok(());
+    fn of(&self) -> Of<'_> {
+        Of::Sas(&self.inner)
+    }
+
+    /// Changed for Dirac: sends what this side made in this verification and
+    /// could not send yet, in order and with the same transaction IDs. It
+    /// does nothing once the comparison is cancelled. Returns whether there
+    /// was anything to send.
+    ///
+    /// Our done is among it once our MAC went out: the other side cannot take
+    /// them in the other order.
+    pub async fn send_unsent(&self) -> Result<bool> {
+        self.client.send_unsent_verification(&self.of()).await
+    }
+
+    /// Confirm that the short auth strings match on both sides.
+    ///
+    /// Changed for Dirac: called again after the confirmation could not be
+    /// sent, sends it again, see [`SasVerification::send_unsent()`].
+    pub async fn confirm(&self) -> Result<()> {
+        self.client.check_verification_room(&self.of())?;
+        // Changed for Dirac: our done waits for our MAC to be sent.
+        let (requests, signature) = self
+            .inner
+            .confirm_holding_done(|macs| macs.into_iter().for_each(|mac| self.keep(mac)))
+            .await?;
         for request in requests {
-            sent = self.client.send_verification_request(request).await;
-            if sent.is_err() {
-                break;
+            if self.is_cancelled() {
+                // What was compared could not be stored: this says so.
+                // Nothing else is said after a cancel.
+                self.client.forget_verification(&self.of());
+                if request.is_cancel() {
+                    self.client.send_verification_request(request).await?;
+                }
+            } else {
+                self.keep(request);
             }
         }
-        // Also after a failure: the MAC may have reached the other side all
-        // the same.
-        if let Some(done) = self.inner.release_done() {
-            self.client.send_verification_request(done).await?;
-        }
-        sent?;
+        self.send_unsent().await?;
 
         // Changed for Dirac: the verification kept its signatures in the
         // store as it finished; they go out from there, see
@@ -118,7 +150,14 @@ impl SasVerification {
     /// not have reached the other side, sends that cancel again, see
     /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn mismatch(&self) -> Result<()> {
-        let cancel = self.inner.cancel_with_code(CancelCode::MismatchedSas);
+        self.cancel_with_code(CancelCode::MismatchedSas).await
+    }
+
+    async fn cancel_with_code(&self, code: CancelCode) -> Result<()> {
+        let cancel = self.inner.cancel_with_code(code);
+        if cancel.is_some() {
+            self.client.forget_verification(&self.of());
+        }
         if let Some(request) = cancel.or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
@@ -132,11 +171,7 @@ impl SasVerification {
     /// not have reached the other side, sends that cancel again, see
     /// [`Sas::cancel_again()`](matrix_sdk_base::crypto::Sas::cancel_again).
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
-            self.client.send_verification_request(request).await?;
-        }
-
-        Ok(())
+        self.cancel_with_code(CancelCode::User).await
     }
 
     /// Get the emoji version of the short auth string.

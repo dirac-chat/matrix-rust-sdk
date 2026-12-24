@@ -21,6 +21,7 @@ use matrix_sdk_base::crypto::{
 };
 use ruma::{RoomId, UserId};
 
+use super::unsent::{Of, Step};
 use crate::{Client, Result};
 
 /// An object controlling QR code style key verification flows.
@@ -49,6 +50,12 @@ impl QrVerification {
     /// Whether the QrCode was scanned by the other device.
     pub fn has_been_scanned(&self) -> bool {
         self.inner.has_been_scanned()
+    }
+
+    /// Changed for Dirac: whether we confirmed that the other side scanned
+    /// our code, and wait for its word that it is done.
+    pub fn has_been_confirmed(&self) -> bool {
+        self.inner.has_been_confirmed()
     }
 
     /// Did we initiate the verification flow.
@@ -98,12 +105,31 @@ impl QrVerification {
     }
 
     /// Confirm that the other side has scanned our QR code.
+    ///
+    /// Changed for Dirac: called again after the confirmation could not be
+    /// sent, sends it again, with the same transaction ID.
     pub async fn confirm(&self) -> Result<()> {
-        if let Some(request) = self.inner.confirm_scanning() {
-            self.client.send_verification_request(request).await?;
+        self.client.check_verification_room(&self.of())?;
+        let request = self.inner.confirm_scanning();
+        if self.is_cancelled() {
+            // Too late: this says so to the other side.
+            if let Some(request) = request {
+                self.client.forget_verification(&self.of());
+                if request.is_cancel() {
+                    self.client.send_verification_request(request).await?;
+                }
+            }
+            return Ok(());
         }
-
+        if let Some(request) = request {
+            self.client.keep_verification(&self.of(), Step::GoOn, request);
+        }
+        self.client.send_unsent_verification(&self.of()).await?;
         Ok(())
+    }
+
+    fn of(&self) -> Of<'_> {
+        Of::Qr(&self.inner)
     }
 
     /// Changed for Dirac: sends the answer to the other side's code, which
@@ -134,8 +160,7 @@ impl QrVerification {
         if request_ended || self.inner.is_cancelled() || self.inner.is_done() {
             return Ok(false);
         }
-        self.client.send_verification_request(request).await?;
-        Ok(true)
+        Client::unless_over(&self.of(), self.client.send_verification_request(request)).await
     }
 
     /// Abort the verification flow and notify the other side that we did so.
@@ -144,7 +169,11 @@ impl QrVerification {
     /// not have reached the other side, sends that cancel again, see
     /// [`QrVerification::cancel_again()`](matrix_sdk_base::crypto::QrVerification::cancel_again).
     pub async fn cancel(&self) -> Result<()> {
-        if let Some(request) = self.inner.cancel().or_else(|| self.inner.cancel_again()) {
+        let cancel = self.inner.cancel();
+        if cancel.is_some() {
+            self.client.forget_verification(&self.of());
+        }
+        if let Some(request) = cancel.or_else(|| self.inner.cancel_again()) {
             self.client.send_verification_request(request).await?;
         }
 

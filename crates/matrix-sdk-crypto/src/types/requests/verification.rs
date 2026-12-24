@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use ruma::TransactionId;
+use ruma::{
+    TransactionId,
+    events::{MessageLikeEventContent, MessageLikeEventType, ToDeviceEventType},
+};
 
 use super::{RoomMessageRequest, ToDeviceRequest};
 
@@ -32,6 +35,19 @@ impl OutgoingVerificationRequest {
         match self {
             OutgoingVerificationRequest::ToDevice(t) => &t.txn_id,
             OutgoingVerificationRequest::InRoom(r) => &r.txn_id,
+        }
+    }
+
+    /// Changed for Dirac: whether this tells the other side that the
+    /// verification was cancelled.
+    pub fn is_cancel(&self) -> bool {
+        match self {
+            OutgoingVerificationRequest::ToDevice(t) => {
+                t.event_type == ToDeviceEventType::KeyVerificationCancel
+            }
+            OutgoingVerificationRequest::InRoom(r) => {
+                r.content.event_type() == MessageLikeEventType::KeyVerificationCancel
+            }
         }
     }
 }

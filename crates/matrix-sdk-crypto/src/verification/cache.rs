@@ -13,18 +13,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use as_variant::as_variant;
 use matrix_sdk_common::locks::RwLock as StdRwLock;
-use ruma::{DeviceId, OwnedTransactionId, OwnedUserId, TransactionId, UserId};
+use ruma::{DeviceId, OwnedTransactionId, OwnedUserId, TransactionId, UserId, time::Instant};
 use tracing::{trace, warn};
 
 use super::{FlowId, Sas, Verification, event_enums::OutgoingContent};
 #[cfg(feature = "qrcode")]
 use crate::QrVerification;
 use crate::types::requests::{
-    OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest, ToDeviceRequest,
+    AnyOutgoingRequest, OutgoingRequest, OutgoingVerificationRequest, RoomMessageRequest,
+    ToDeviceRequest,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -53,6 +54,12 @@ struct VerificationCacheInner {
     verification: StdRwLock<BTreeMap<OwnedUserId, BTreeMap<String, Verification>>>,
     outgoing_requests: StdRwLock<BTreeMap<OwnedTransactionId, OutgoingRequest>>,
     flow_ids_waiting_for_response: StdRwLock<BTreeMap<OwnedTransactionId, (OwnedUserId, FlowId)>>,
+    /// Changed for Dirac: the comparison an outgoing request goes on with, see
+    /// [`VerificationCache::queue_up_for()`].
+    going_on: StdRwLock<BTreeMap<OwnedTransactionId, Sas>>,
+    /// Changed for Dirac: when the homeserver first refused an outgoing
+    /// request, see [`VerificationCache::refused()`].
+    refused: StdRwLock<BTreeMap<OwnedTransactionId, Instant>>,
 }
 
 #[derive(Debug)]
@@ -165,6 +172,7 @@ impl VerificationCache {
     }
 
     pub fn outgoing_requests(&self) -> Vec<OutgoingRequest> {
+        self.drop_cancelled();
         self.inner.outgoing_requests.read().values().cloned().collect()
     }
 
@@ -209,6 +217,81 @@ impl VerificationCache {
             request: Arc::new(request.into()),
         };
         self.add_request(request);
+    }
+
+    /// Changed for Dirac: as [`VerificationCache::queue_up_content()`], for
+    /// what `sas` answered a message with. If that goes on with the comparison
+    /// it is dropped once the comparison is cancelled: the other side is told
+    /// nothing after the cancel.
+    pub fn queue_up_for(
+        &self,
+        sas: &Sas,
+        content: OutgoingContent,
+        request_info: Option<RequestInfo>,
+    ) {
+        let request_info = request_info.unwrap_or_else(|| RequestInfo {
+            flow_id: sas.flow_id().to_owned(),
+            request_id: TransactionId::new(),
+        });
+        if !sas.is_cancelled() {
+            let request_id = request_info.request_id.clone();
+            self.inner.going_on.write().insert(request_id, sas.clone());
+        }
+        self.queue_up_content(
+            sas.other_user_id(),
+            sas.other_device_id(),
+            content,
+            Some(request_info),
+        );
+    }
+
+    /// Changed for Dirac: the comparison an outgoing request goes on with.
+    pub fn going_on_with(&self, request_id: &TransactionId) -> Option<Sas> {
+        self.inner.going_on.read().get(request_id).cloned()
+    }
+
+    /// Changed for Dirac: the homeserver refused an outgoing message. Once it
+    /// has done so for `long_enough` the message is dropped, and the
+    /// comparison it goes on with is given back, which cannot go on. One that
+    /// is done stays so.
+    pub fn refused(&self, request_id: &TransactionId, long_enough: Duration) -> Option<Sas> {
+        {
+            let outgoing = self.inner.outgoing_requests.read();
+            // Not a signature, which is of use without the message.
+            if !matches!(
+                outgoing.get(request_id)?.request(),
+                AnyOutgoingRequest::ToDeviceRequest(_) | AnyOutgoingRequest::RoomMessage(_)
+            ) {
+                return None;
+            }
+        }
+        let since =
+            *self.inner.refused.write().entry(request_id.to_owned()).or_insert_with(Instant::now);
+        if since.elapsed() < long_enough {
+            return None;
+        }
+        self.inner.outgoing_requests.write().remove(request_id);
+        self.inner.flow_ids_waiting_for_response.write().remove(request_id);
+        self.inner.refused.write().remove(request_id);
+        self.inner.going_on.write().remove(request_id)
+    }
+
+    fn drop_cancelled(&self) {
+        let mut going_on = self.inner.going_on.write();
+        let mut dropped = Vec::new();
+        going_on.retain(|request_id, sas| {
+            let cancelled = sas.is_cancelled();
+            if cancelled {
+                dropped.push(request_id.clone());
+            }
+            !cancelled
+        });
+        drop(going_on);
+        for request_id in dropped {
+            self.inner.outgoing_requests.write().remove(&request_id);
+            self.inner.flow_ids_waiting_for_response.write().remove(&request_id);
+            self.inner.refused.write().remove(&request_id);
+        }
     }
 
     pub fn queue_up_content(
@@ -270,9 +353,12 @@ impl VerificationCache {
         if let Some(request_id) = self.inner.outgoing_requests.write().remove(request_id) {
             trace!(?request_id, "Marking a verification HTTP request as sent");
         }
+        self.inner.going_on.write().remove(request_id);
+        self.inner.refused.write().remove(request_id);
 
-        if let Some((user_id, flow_id)) =
-            self.inner.flow_ids_waiting_for_response.read().get(request_id)
+        // Changed for Dirac: taken out, as it is sent once.
+        let waiting = self.inner.flow_ids_waiting_for_response.write().remove(request_id);
+        if let Some((user_id, flow_id)) = &waiting
             && let Some(verification) = self.get(user_id, flow_id.as_str())
         {
             match verification {

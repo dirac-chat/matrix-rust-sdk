@@ -34,6 +34,7 @@
 mod qrcode;
 mod requests;
 mod sas;
+mod unsent;
 
 use as_variant::as_variant;
 pub use matrix_sdk_base::crypto::{
@@ -53,6 +54,7 @@ pub use qrcode::QrVerification;
 pub use requests::{VerificationRequest, VerificationRequestState};
 use ruma::RoomId;
 pub use sas::SasVerification;
+pub(crate) use unsent::{Of, Unsent};
 
 /// An enum over the different verification types the SDK supports.
 #[derive(Debug, Clone)]

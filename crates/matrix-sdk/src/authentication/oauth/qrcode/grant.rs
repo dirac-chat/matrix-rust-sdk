@@ -108,6 +108,22 @@ async fn available_login_protocols(
     }
 }
 
+/// Changed for Dirac: tells the new device which homeserver to log in to and
+/// how. If that does not get through, or the user cancels meanwhile, the
+/// rendezvous session ends, so that the new device does not wait for it.
+async fn send_login_protocols(
+    channel: &mut EstablishedSecureChannel,
+    message: LoginProtocolsMessage,
+) -> Result<(), SecureChannelError> {
+    let cancel = channel.cancel().clone();
+    let sending = channel.send_json(QrAuthMessage::LoginProtocols(message));
+    let sent = unless_cancelled(&cancel, sending).await;
+    if sent.is_err() {
+        channel.session().close().await;
+    }
+    sent
+}
+
 /// Changed for Dirac: tells the other device why nothing more comes from this
 /// one, unless it knows or said so itself.
 async fn finish_login_grant<Q>(
@@ -243,7 +259,7 @@ async fn finish_login_grant_inner<Q>(
     //
     // -- MSC4108 OAuth 2.0 login step 4 continued
     let message = QrAuthMessage::LoginProtocolAccepted;
-    channel.send_json(&message).await?;
+    unless_cancelled(&cancel, channel.send_json(&message)).await?;
 
     let (sender, receiver) = tokio::sync::oneshot::channel();
     state.set(GrantLoginProgress::WaitingForAuth {
@@ -468,21 +484,17 @@ impl IntoFuture for GrantLoginWithScannedQrCode {
             //
             // -- MSC4108 OAuth 2.0 login step 1
             let message = match channel.channel_variant() {
-                ChannelVariant::Msc4108 => {
-                    QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4108 {
-                        protocols: available_protocols,
-                        homeserver: self.client.homeserver(),
-                    })
-                }
+                ChannelVariant::Msc4108 => LoginProtocolsMessage::Msc4108 {
+                    protocols: available_protocols,
+                    homeserver: self.client.homeserver(),
+                },
                 #[cfg(feature = "unstable-msc4388")]
-                ChannelVariant::Msc4388 => {
-                    QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4388 {
-                        protocols: available_protocols,
-                        base_url: self.client.homeserver(),
-                    })
-                }
+                ChannelVariant::Msc4388 => LoginProtocolsMessage::Msc4388 {
+                    protocols: available_protocols,
+                    base_url: self.client.homeserver(),
+                },
             };
-            channel.send_json(message).await?;
+            send_login_protocols(&mut channel, message).await?;
 
             // Proceed with granting the login.
             //
@@ -659,11 +671,11 @@ impl IntoFuture for GrantLoginWithGeneratedQrCode {
                 ChannelVariant::Msc4108 => {}
                 #[cfg(feature = "unstable-msc4388")]
                 ChannelVariant::Msc4388 => {
-                    let message = QrAuthMessage::LoginProtocols(LoginProtocolsMessage::Msc4388 {
+                    let message = LoginProtocolsMessage::Msc4388 {
                         protocols: available_protocols,
                         base_url: self.client.homeserver(),
-                    });
-                    channel.send_json(message).await?;
+                    };
+                    send_login_protocols(&mut channel, message).await?;
                 }
             }
 
@@ -777,7 +789,7 @@ mod test {
         behaviour: BobBehaviour,
         qr_code_rx: oneshot::Receiver<QrCodeData>,
         check_code_tx: oneshot::Sender<u8>,
-        server: Option<MatrixMockServer>,
+        server: Option<&MatrixMockServer>,
         // The rendezvous server is here because it contains MockGuards that are
         // tied to the lifetime of the MatrixMockServer. Otherwise we might
         // attempt to drop the MatrixMockServer before the MockGuards.
@@ -1100,7 +1112,7 @@ mod test {
         behaviour: BobBehaviour,
         channel: SecureChannel,
         check_code_rx: oneshot::Receiver<u8>,
-        server: Option<MatrixMockServer>,
+        server: Option<&MatrixMockServer>,
         // The rendezvous server is here because it contains MockGuards that are
         // tied to the lifetime of the MatrixMockServer. Otherwise we might
         // attempt to drop the MatrixMockServer before the MockGuards.
@@ -1474,11 +1486,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_scanned_qr_code(
                 BobBehaviour::HappyPath,
                 qr_code_rx,
                 checkcode_tx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 Some(device_authorization_grant),
                 Some(secrets_bundle),
@@ -1618,11 +1633,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_generated_qr_code(
                 BobBehaviour::HappyPath,
                 channel,
                 checkcode_rx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 alice.homeserver(),
                 Some(device_authorization_grant),
@@ -1763,11 +1781,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it may hold.
+            let login_server = login_server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_generated_qr_code(
                 BobBehaviour::HappyPath,
                 channel,
                 checkcode_rx,
-                Some(login_server),
+                Some(&login_server),
                 &rendezvous_server,
                 alice.homeserver(),
                 Some(device_authorization_grant),
@@ -2679,11 +2700,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_scanned_qr_code(
                 BobBehaviour::DeviceAlreadyExists,
                 qr_code_rx,
                 checkcode_tx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 Some(device_authorization_grant),
                 None,
@@ -2794,11 +2818,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_generated_qr_code(
                 BobBehaviour::DeviceAlreadyExists,
                 channel,
                 checkcode_rx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 alice.homeserver(),
                 Some(device_authorization_grant),
@@ -2940,11 +2967,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_scanned_qr_code(
                 BobBehaviour::DeviceNotCreated,
                 qr_code_rx,
                 checkcode_tx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 Some(device_authorization_grant),
                 None,
@@ -4468,11 +4498,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_scanned_qr_code(
                 BobBehaviour::CancelledWhileWaitingForAuth(protocol_accepted_tx),
                 qr_code_rx,
                 checkcode_tx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 Some(device_authorization_grant),
                 None,
@@ -4606,11 +4639,14 @@ mod test {
 
         // Let Bob request the login and run through the process.
         let bob_task = spawn(async move {
+            // Dropped after the rendezvous server, whose mocks it holds.
+            let server = server;
+            let rendezvous_server = rendezvous_server;
             request_login_with_generated_qr_code(
                 BobBehaviour::CancelledWhileWaitingForAuth(protocol_accepted_tx),
                 channel,
                 checkcode_rx,
-                Some(server),
+                Some(&server),
                 &rendezvous_server,
                 alice.homeserver(),
                 Some(device_authorization_grant),
@@ -4630,5 +4666,85 @@ mod test {
             );
         })
         .await;
+    }
+
+    /// Changed for Dirac: the first message of the device that grants the
+    /// login does not get through: it ends the session, which the new device
+    /// is told by.
+    #[async_test]
+    async fn test_login_protocols_that_cannot_be_sent_end_the_session() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        let bob = rendezvous_server.unlogged_client().await;
+        let channel = SecureChannel::login(&bob, false).await.unwrap();
+        let qr_code_data = channel.qr_code_data().clone();
+        let bob_task = spawn(channel.connect());
+        let mut alice = EstablishedSecureChannel::from_qr_code(
+            reqwest::Client::new(),
+            &qr_code_data,
+            QrCodeIntent::Reciprocate,
+        )
+        .await
+        .unwrap();
+        bob_task.await.unwrap().unwrap();
+
+        drop(rendezvous_server);
+        let closed = server
+            .server()
+            .register_as_scoped(
+                wiremock::Mock::given(wiremock::matchers::method("DELETE"))
+                    .and(wiremock::matchers::path("/abcdEFG12345"))
+                    .respond_with(wiremock::ResponseTemplate::new(204))
+                    .expect(1)
+                    .named("the session is ended"),
+            )
+            .await;
+        let message =
+            LoginProtocolsMessage::Msc4108 { protocols: vec![], homeserver: bob.homeserver() };
+        send_login_protocols(&mut alice, message).await.unwrap_err();
+        drop(closed);
+    }
+
+    /// Changed for Dirac: the user cancels while the first message to the new
+    /// device waits for the homeserver: that ends at once.
+    #[async_test]
+    async fn test_a_cancel_does_not_wait_for_a_message() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        let bob = rendezvous_server.unlogged_client().await;
+        let channel = SecureChannel::login(&bob, false).await.unwrap();
+        let qr_code_data = channel.qr_code_data().clone();
+        let bob_task = spawn(channel.connect());
+        let cancel = CancellationToken::new();
+        let mut alice = EstablishedSecureChannel::from_qr_code_unless(
+            reqwest::Client::new(),
+            &qr_code_data,
+            QrCodeIntent::Reciprocate,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        bob_task.await.unwrap().unwrap();
+
+        wiremock::Mock::given(wiremock::matchers::method("PUT"))
+            .and(wiremock::matchers::path("/abcdEFG12345"))
+            .respond_with(wiremock::ResponseTemplate::new(202).set_delay(Duration::from_secs(30)))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let message =
+            LoginProtocolsMessage::Msc4108 { protocols: vec![], homeserver: bob.homeserver() };
+        let sending = send_login_protocols(&mut alice, message);
+        let cancelling = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        };
+        let (sent, ()) =
+            timeout(Duration::from_secs(10), futures_util::future::join(sending, cancelling))
+                .await
+                .expect("it does not wait");
+        assert_matches!(sent, Err(SecureChannelError::Cancelled));
     }
 }

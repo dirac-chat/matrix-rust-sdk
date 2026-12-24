@@ -496,6 +496,69 @@ async fn test_backup_whose_creation_answer_was_lost_is_adopted() -> TestResult {
     Ok(())
 }
 
+/// Changed for Dirac: the server creates the backup version but its answer is
+/// lost, and the user tries again without a restart: the version is taken up
+/// with the key kept for it, instead of being found as one of somebody else.
+#[async_test]
+async fn test_backup_whose_creation_answer_was_lost_is_taken_up_by_trying_again() -> TestResult {
+    use std::sync::{Arc, Mutex};
+
+    let (builder, server) = test_client_builder_with_server().await;
+    let client = builder.request_config(RequestConfig::new().disable_retry()).build().await?;
+
+    let created = Arc::new(Mutex::new(None::<Value>));
+    Mock::given(method("POST"))
+        .and(path("_matrix/client/unstable/room_keys/version"))
+        .respond_with({
+            let created = created.clone();
+            move |request: &wiremock::Request| {
+                *created.lock().unwrap() = Some(request.body_json().unwrap());
+                ResponseTemplate::new(500)
+                    .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Lost" }))
+            }
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("_matrix/client/r0/room_keys/version"))
+        .respond_with({
+            let created = created.clone();
+            move |_: &wiremock::Request| match &*created.lock().unwrap() {
+                Some(body) => ResponseTemplate::new(200).set_body_json(json!({
+                    "algorithm": body["algorithm"],
+                    "auth_data": body["auth_data"],
+                    "count": 0,
+                    "etag": "1",
+                    "version": "7",
+                })),
+                None => ResponseTemplate::new(404)
+                    .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "None" })),
+            }
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"^/_matrix/client/r0/user/.*/account_data/.*$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&server)
+        .await;
+
+    client.restore_session(matrix_session_example()).await?;
+    client.encryption().wait_for_e2ee_initialization_tasks().await;
+    let recovery = client.encryption().recovery();
+    recovery.enable_backup().await.unwrap_err();
+    assert!(!client.encryption().backups().are_enabled().await);
+
+    recovery.enable_backup().await?;
+    assert_eq!(client.encryption().backups().state(), BackupState::Enabled);
+    let olm = client.olm_machine_for_testing().await;
+    let keys = olm.as_ref().unwrap().backup_machine().get_backup_keys().await?;
+    assert_eq!(keys.backup_version.as_deref(), Some("7"));
+
+    Ok(())
+}
+
 async fn setup_backups(client: &Client, server: &wiremock::MockServer) {
     let dir = tempdir().unwrap();
     let mut room_key_path = dir.path().to_owned();

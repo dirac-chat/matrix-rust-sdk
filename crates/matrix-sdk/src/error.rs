@@ -739,6 +739,25 @@ impl Error {
         self.as_client_api_error().and_then(ruma::api::error::Error::error_kind)
     }
 
+    /// Changed for Dirac: whether this is the homeserver's refusal of what was
+    /// asked, which another try hardly changes: not that it was not up to it,
+    /// limits its requests or rejected the access token, nor the web page of a
+    /// network that wants a sign-in first. A room this account is not in counts
+    /// as one.
+    pub(crate) fn is_refusal(&self) -> bool {
+        match self {
+            Self::WrongRoomState(_) => true,
+            Self::Http(error) => {
+                matches!(error.retry_kind(), RetryKind::Permanent)
+                    && !error.is_rejected_token()
+                    && error
+                        .as_client_api_error()
+                        .is_some_and(|answer| !matches!(answer.body, ErrorBody::NotJson { .. }))
+            }
+            _ => false,
+        }
+    }
+
     /// Try to destructure the error into an universal interactive auth info.
     ///
     /// Some requests require universal interactive auth, doing such a request
