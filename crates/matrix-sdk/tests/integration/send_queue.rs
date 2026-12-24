@@ -7593,6 +7593,106 @@ async fn test_an_edit_after_a_lost_answer_goes_into_the_message_and_follows_it()
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RefusedThen {
+    /// It was edited before a later try was refused, and came after that.
+    Edited,
+    /// It was edited after a later try was refused, and came after that.
+    EditedLater,
+    /// It was edited, and came before a later try was refused.
+    CameBefore,
+}
+
+/// Added for Dirac: a message whose first try arrived though its answer was
+/// lost, and whose next one is refused with an edit in it: once a sync brings
+/// it, it is sent, and the edit follows it.
+#[async_test]
+async fn test_a_refused_message_that_arrived_after_all_is_sent_and_its_edit_follows() {
+    for how in [RefusedThen::Edited, RefusedThen::EditedLater, RefusedThen::CameBefore] {
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        let lost = mock
+            .mock_room_send()
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount_as_scoped()
+            .await;
+        let text = RoomMessageEventContent::text_plain;
+        let queue = room.send_queue();
+        let handle = queue.send(text("first").into()).await.unwrap();
+        let txn = queue.subscribe().await.unwrap().0[0].transaction_id.clone();
+        sleep(Duration::from_millis(500)).await;
+        drop(lost);
+
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let first = || {
+            let first = factory.text_msg("first").event_id(event_id!("$first"));
+            first.unsigned_transaction_id(&txn)
+        };
+        mock.mock_room_event().ok(first().into_event()).mount().await;
+        let comes = async || {
+            let update =
+                JoinedRoomBuilder::new(room_id).add_timeline_event(first().into_raw_sync());
+            mock.sync_room(&client, update).await;
+            sleep(Duration::from_millis(500)).await;
+        };
+        let refused = mock
+            .mock_room_send()
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "Not here" })),
+            )
+            .mount_as_scoped()
+            .await;
+
+        if how != RefusedThen::EditedLater {
+            assert!(handle.edit(text("second").into()).await.unwrap());
+        }
+        if how == RefusedThen::CameBefore {
+            comes().await;
+        }
+        let (_, mut updates) = queue.subscribe().await.unwrap();
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(500)).await;
+        if how == RefusedThen::EditedLater {
+            assert!(handle.edit(text("second").into()).await.unwrap());
+            sleep(Duration::from_millis(500)).await;
+        }
+        let edits = |texts: &[serde_json::Value]| {
+            texts.iter().filter(|text| **text == json!("* second")).count()
+        };
+        if how != RefusedThen::CameBefore {
+            assert_eq!(edits(&texts_sent(&mock).await.0), 0, "{how:?}: nothing to edit yet");
+            assert_eq!(queue.subscribe().await.unwrap().0.len(), 1, "{how:?}");
+            comes().await;
+        }
+
+        // The edit is what was refused now, and waits for the user.
+        assert_eq!(edits(&texts_sent(&mock).await.0), 1, "{how:?}");
+        let mut sent = None;
+        while let Ok(update) = updates.try_recv() {
+            if let RoomSendQueueUpdate::SentEvent { transaction_id, event_id } = update {
+                assert_eq!((transaction_id, &*event_id), (txn.clone(), event_id!("$first")));
+                sent = Some(());
+            }
+        }
+        assert!(sent.is_some(), "{how:?}: the message is sent");
+        let (echoes, _) = queue.subscribe().await.unwrap();
+        assert_eq!(echoes.len(), 1, "{how:?}");
+        assert_let!(LocalEchoContent::Event { send_handle, send_error, .. } = &echoes[0].content);
+        assert!(send_error.is_some());
+
+        drop(refused);
+        mock.mock_room_send().ok(event_id!("$edit")).expect(1).mount().await;
+        send_handle.unwedge().await.unwrap();
+        sleep(Duration::from_millis(500)).await;
+        assert!(queue.subscribe().await.unwrap().0.is_empty(), "{how:?}");
+    }
+}
+
 /// Added for Dirac: a message of this run that surely never arrived says what
 /// an edit says, and no edit follows it: queued while offline, refused for a
 /// while, and tried without a connection.

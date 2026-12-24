@@ -340,12 +340,18 @@ impl SendQueue {
         room_q
     }
 
-    /// Added for Dirac: see [`RoomSendQueue::take_out_deleted`]. For a sync's
-    /// updates, before anything else sees them.
+    /// Added for Dirac: see [`RoomSendQueue::take_out_deleted`] and
+    /// [`RoomSendQueue::note_arrived`]. For a sync's updates, before anything
+    /// else sees them.
     pub(crate) async fn take_out_deleted(&self, updates: &mut RoomUpdates) {
         let Some(own_user) = self.client.user_id() else { return };
         let queues: Vec<_> = {
             let rooms = self.data().rooms.read().unwrap();
+            for (room_id, update) in &updates.joined {
+                if let Some(queue) = rooms.get(room_id) {
+                    queue.note_arrived(own_user, &update.timeline.events);
+                }
+            }
             let deleted = |room: &&RoomSendQueue| !room.inner.queue.deleted.lock().is_empty();
             rooms.values().filter(deleted).cloned().collect()
         };
@@ -999,6 +1005,30 @@ impl RoomSendQueue {
         }
     }
 
+    /// Added for Dirac: notes which of the events the homeserver may have it
+    /// does have, by a sync's timeline: one that was refused since counts as
+    /// sent, and what waits for it follows.
+    fn note_arrived(&self, own_user: &UserId, events: &[TimelineEvent]) {
+        let mut arrived = false;
+        let mut tried = self.inner.queue.tried.lock();
+        if tried.is_empty() {
+            return;
+        }
+        for event in events {
+            if let Some(event_id) = event.event_id()
+                && let Some(transaction_id) = sent_as(own_user, event)
+                && let Some(known) = tried.get_mut(&transaction_id)
+            {
+                *known = Some(event_id.to_owned());
+                arrived = true;
+            }
+        }
+        drop(tried);
+        if arrived {
+            self.inner.notifier.notify_one();
+        }
+    }
+
     /// Added for Dirac: takes the events out of a sync's timeline that the
     /// user deleted here while the homeserver may have had them, and redacts
     /// them there. They are told by the transaction ID that the homeserver
@@ -1007,21 +1037,9 @@ impl RoomSendQueue {
     /// One whose redaction cannot be queued stays, so that the user can delete
     /// it again.
     async fn take_out_deleted(&self, own_user: &UserId, events: &mut Vec<TimelineEvent>) {
-        #[derive(serde::Deserialize)]
-        struct Unsigned {
-            transaction_id: Option<OwnedTransactionId>,
-        }
-
         let mut kept = Vec::with_capacity(events.len());
         for event in events.drain(..) {
-            let came_back = event
-                .raw()
-                .get_field::<Unsigned>("unsigned")
-                .ok()
-                .flatten()
-                .and_then(|unsigned| unsigned.transaction_id)
-                .filter(|_| event.sender().as_deref() == Some(own_user))
-                .zip(event.event_id());
+            let came_back = sent_as(own_user, &event).zip(event.event_id());
             let Some((transaction_id, event_id)) = came_back else {
                 kept.push(event);
                 continue;
@@ -1153,6 +1171,10 @@ impl RoomSendQueue {
             // failed attempts (local echoes) would succeed now.
             let mut new_updates = Vec::new();
             let mut promoted_edits = Vec::new();
+            // Changed for Dirac: what was refused and yet arrived is sent.
+            if let Err(err) = queue.settle_arrived(&mut new_updates).await {
+                warn!("errors when settling events that arrived: {err}");
+            }
             if let Err(err) =
                 queue.apply_dependent_requests(&mut new_updates, &mut promoted_edits).await
             {
@@ -1274,6 +1296,13 @@ impl RoomSendQueue {
                     Default::default()
                 };
 
+            // A sync can bring it before its answer comes.
+            let tried_before =
+                queued_request.as_event().is_some() && queue.tried.lock().contains_key(&txn_id);
+            if queued_request.as_event().is_some() && !tried_before {
+                queue.tried.lock().insert(txn_id.clone(), None);
+            }
+
             let dispatched = Arc::new(AtomicBool::new(false));
             let handled = Self::handle_request(
                 &room,
@@ -1285,6 +1314,9 @@ impl RoomSendQueue {
             .await;
             if dispatched.load(Ordering::SeqCst) {
                 queue.unsent.lock().remove(&txn_id);
+            }
+            if handled.is_ok() || !(tried_before || dispatched.load(Ordering::SeqCst)) {
+                queue.tried.lock().remove(&txn_id);
             }
             match handled {
                 Ok((Some(parent_key), encryption_info)) => match queue
@@ -2023,6 +2055,17 @@ struct RoomSendQueueInner {
     _task: BackgroundTaskHandle,
 }
 
+/// Added for Dirac: the transaction ID that this device sent the event with, as
+/// the homeserver gives it back.
+fn sent_as(own_user: &UserId, event: &TimelineEvent) -> Option<OwnedTransactionId> {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        transaction_id: Option<OwnedTransactionId>,
+    }
+    let unsigned = event.raw().get_field::<Unsigned>("unsigned").ok()??;
+    unsigned.transaction_id.filter(|_| event.sender().as_deref() == Some(own_user))
+}
+
 /// Added for Dirac: an event deleted here that the homeserver may have.
 struct DeletedUnsure {
     /// The reason the user gave.
@@ -2223,6 +2266,11 @@ struct QueueStorage {
     /// other, whose edit goes into it and follows it as well.
     unsent: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
 
+    /// Added for Dirac: the events tried in this run that the homeserver may
+    /// have, whatever a later try was answered with, each with its ID once a
+    /// sync brought it.
+    tried: Arc<SyncMutex<HashMap<OwnedTransactionId, Option<OwnedEventId>>>>,
+
     /// Added for Dirac: the events the user deleted in this run while the
     /// homeserver may have had them already (see
     /// [`RoomSendQueue::take_out_deleted`]).
@@ -2324,6 +2372,7 @@ impl QueueStorage {
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
             unsent: Default::default(),
+            tried: Default::default(),
             deleted: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
@@ -2808,6 +2857,50 @@ impl QueueStorage {
         Ok(())
     }
 
+    /// Added for Dirac: marks the events as sent that failed for good and that a
+    /// sync brought all the same: an earlier try had arrived. What waits for
+    /// them can go.
+    async fn settle_arrived(
+        &self,
+        new_updates: &mut Vec<RoomSendQueueUpdate>,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        let arrived = |(txn, event_id): (&OwnedTransactionId, &Option<OwnedEventId>)| {
+            event_id.clone().map(|event_id| (txn.clone(), event_id))
+        };
+        let arrived: HashMap<_, _> = self.tried.lock().iter().filter_map(arrived).collect();
+        if arrived.is_empty() {
+            return Ok(());
+        }
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+        for request in store.load_send_queue_requests(&self.room_id).await? {
+            let transaction_id = request.transaction_id.clone();
+            let Some(event_id) = arrived.get(&transaction_id) else { continue };
+            // One that is still tried is answered with the event.
+            let Some(content) = request.as_event().filter(|_| request.is_wedged()) else {
+                continue;
+            };
+            let (event, event_type) = content.raw();
+            let parent_key = SentRequestKey::Event {
+                event_id: event_id.clone(),
+                event: event.clone(),
+                event_type: event_type.to_owned(),
+            };
+            store
+                .mark_dependent_queued_requests_as_ready(&self.room_id, &transaction_id, parent_key)
+                .await?;
+            store.remove_send_queue_request(&self.room_id, &transaction_id).await?;
+            self.tried.lock().remove(&transaction_id);
+            self.thumbnail_file_sizes.lock().remove(&transaction_id);
+            new_updates.push(RoomSendQueueUpdate::SentEvent {
+                transaction_id,
+                event_id: event_id.clone(),
+            });
+        }
+        Ok(())
+    }
+
     /// Added for Dirac: removes a request the user took back. An event that the
     /// homeserver may have is not sent again only to be redacted: it is once a
     /// sync gives it back (see [`RoomSendQueue::take_out_deleted`]). Not a
@@ -2825,6 +2918,7 @@ impl QueueStorage {
             });
         let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
         self.unsent.lock().remove(transaction_id);
+        self.tried.lock().remove(transaction_id);
         if removed && comes_back {
             let deleted = DeletedUnsure { reason, came_back: false };
             self.deleted.lock().insert(transaction_id.to_owned(), deleted);
@@ -2960,7 +3054,10 @@ impl QueueStorage {
         // well.
         let being_sent = guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
             == Some(transaction_id);
-        let may_have_left = !refused && !self.unsent.lock().contains(transaction_id);
+        let may_have_left = match refused {
+            true => self.tried.lock().contains_key(transaction_id),
+            false => !self.unsent.lock().contains(transaction_id),
+        };
         let takes_it = !refused && !being_sent;
 
         if edit_waits || may_have_left || being_sent {
@@ -3805,12 +3902,14 @@ impl QueueStorage {
                     // Changed for Dirac: the event takes it in, as the user no
                     // longer wants what it said, unless it was given up on:
                     // with new content it would go by itself. That is all when
-                    // its last attempt was refused, or when it never left. Any
+                    // it was refused and no earlier attempt of this run may
+                    // have arrived, or when it never left. Any
                     // other may have reached the homeserver, which answers a new
                     // attempt with the same transaction ID with the event as
                     // first sent: the edit would be lost. It also waits for the
                     // event to be sent, and is then sent as an edit of it.
                     let never_left = self.unsent.lock().contains(parent_transaction_id);
+                    let tried = self.tried.lock().contains_key(parent_transaction_id);
                     let parent = store
                         .load_send_queue_requests(&self.room_id)
                         .await
@@ -3820,7 +3919,7 @@ impl QueueStorage {
                     let Some(parent) = parent else { return Ok(false) };
                     let (takes_it, follows) = match &parent.error {
                         Some(error) if was_given_up(error) => (false, false),
-                        Some(error) if was_refused(error) => (true, false),
+                        Some(error) if was_refused(error) => (true, tried),
                         _ => (true, !never_left),
                     };
                     let says = |content: &SerializableEventContent| {
