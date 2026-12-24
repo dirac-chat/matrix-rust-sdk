@@ -52,7 +52,7 @@ use super::{
             deduplicator::{DeduplicationOutcome, filter_duplicate_events},
             media::{forget_media_in, forget_media_of_redacted},
             persistence::{
-                cached_event_is_deleted, find_event, find_event_with_relations,
+                cached_event_is_deleted, find_event, find_event_with_relations, keep_push_actions,
                 load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
                 would_overwrite_redaction,
             },
@@ -686,6 +686,7 @@ impl<'a> StateLockWriteGuard<'a, ThreadEventCacheState> {
                 }
                 bundles::record_carriers(&self.store, &self.state.weak_room, &bundled_thread)
                     .await?;
+                keep_push_actions(&self.store, &self.state.weak_room, &mut bundled_thread).await?;
                 self.save_events([bundled_thread]).await?;
             }
         }

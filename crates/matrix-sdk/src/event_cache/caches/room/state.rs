@@ -52,7 +52,7 @@ use super::{
             },
             media::{DeletedMedia, forget_media_in, forget_media_of_redacted},
             persistence::{
-                find_event, find_event_relations, find_event_with_relations,
+                find_event, find_event_relations, find_event_with_relations, keep_push_actions,
                 load_linked_chunk_metadata, record_deleted_without_copy, send_updates_to_store,
                 would_overwrite_redaction,
             },
@@ -1286,6 +1286,7 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
                 }
                 bundles::record_carriers(&self.store, &self.state.weak_room, &bundled_thread)
                     .await?;
+                keep_push_actions(&self.store, &self.state.weak_room, &mut bundled_thread).await?;
                 self.save_events([bundled_thread]).await?;
             }
         }
@@ -1635,6 +1636,8 @@ mod tests {
     #[cfg(not(target_family = "wasm"))]
     use matrix_sdk_test::JoinedRoomBuilder;
     use matrix_sdk_test::{TestRoom, User, async_test, event_factory::EventFactory};
+    #[cfg(not(target_family = "wasm"))]
+    use ruma::OwnedEventId;
     use ruma::event_id;
     #[cfg(not(target_family = "wasm"))]
     use ruma::{room_id, user_id};
@@ -1687,6 +1690,52 @@ mod tests {
         state.post_process_upserted_events([&retained].into_iter(), None).await.unwrap();
         let saved = state.store.find_event(room_id, reply_id).await.unwrap().unwrap();
         assert!(saved.raw().deserialize().unwrap().is_redacted());
+    }
+
+    /// Changed for Dirac: a thread's root brings a copy of the latest reply. The
+    /// reply keeps what the push rules made of it, whether the two come together
+    /// or the root after it.
+    #[cfg(not(target_family = "wasm"))]
+    #[async_test]
+    async fn test_a_bundled_reply_keeps_the_push_actions_of_its_event() {
+        use ruma::{events::AnySyncTimelineEvent, serde::Raw};
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room_id = room_id!("!room:example.org");
+        let f = EventFactory::new().room(room_id).sender(user_id!("@writer:example.org"));
+        for (case, together) in [("together", true), ("later", false)] {
+            let root_id = OwnedEventId::try_from(format!("$root-{case}")).unwrap();
+            let reply_id = OwnedEventId::try_from(format!("$reply-{case}")).unwrap();
+            let reply: Raw<AnySyncTimelineEvent> = f
+                .text_msg("a reply")
+                .event_id(reply_id.clone())
+                .in_thread(root_id.clone(), root_id.clone())
+                .into_raw_sync();
+            let root = f.text_msg("a thread").event_id(root_id.clone()).with_bundled_thread_summary(
+                reply.clone().cast_unchecked(),
+                1,
+                false,
+            );
+            let room = JoinedRoomBuilder::new(room_id);
+            if together {
+                let both = room.add_timeline_event(root).add_timeline_event(reply);
+                server.sync_room(&client, both).await;
+            } else {
+                server.sync_room(&client, room.add_timeline_event(reply)).await;
+                let room = JoinedRoomBuilder::new(room_id);
+                server.sync_room(&client, room.add_timeline_event(root)).await;
+            }
+
+            let (cache, _handles) = client.event_cache().unwrap().room(room_id).await.unwrap();
+            assert!(cache.find_event(&root_id).await.unwrap().is_some());
+            let state = cache.inner.state.write().await.unwrap();
+            let saved = state.store.find_event(room_id, &reply_id).await.unwrap().unwrap();
+            assert!(
+                saved.push_actions().is_some_and(|actions| !actions.is_empty()),
+                "{case}: {saved:?}"
+            );
+        }
     }
 
     /// Changed for Dirac: a deleted edit leaves every copy that carries it
