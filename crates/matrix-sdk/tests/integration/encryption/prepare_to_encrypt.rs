@@ -1464,6 +1464,173 @@ async fn test_old_member_events_of_a_widened_timeline_do_not_decide_the_key() {
     assert_eq!(messages.lock().unwrap().len(), 1);
 }
 
+/// What the homeserver says of the room's members, and what it is asked: each
+/// request's query for the list, or whom one member's event was asked of.
+struct MembersSaid {
+    /// Each member's event, as it is now.
+    now: Arc<Mutex<Vec<Value>>>,
+    /// Whom the list without those who left lacks although they are there.
+    lacking: Arc<Mutex<Option<OwnedUserId>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl MembersSaid {
+    /// Serves the list as a homeserver does, without those who left where it is
+    /// asked to, and each member's event. `alone` false: that is refused.
+    async fn serve(server: &MatrixMockServer, now: Vec<Value>, alone: bool) -> Self {
+        let now = Arc::new(Mutex::new(now));
+        let said = Self { now, lacking: Default::default(), asked: Default::default() };
+        let (now, asked, lacking) =
+            (said.now.clone(), said.asked.clone(), said.lacking.clone());
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
+            .respond_with(move |request: &Request| {
+                let query = request.url.query().unwrap_or_default().to_owned();
+                let without = query.contains("not_membership=leave");
+                let mut chunk = now.lock().unwrap().clone();
+                chunk.retain(|member| !without || member["content"]["membership"] != "leave");
+                if let Some(user) = lacking.lock().unwrap().as_ref().filter(|_| without) {
+                    chunk.retain(|member| member["state_key"] != user.as_str());
+                }
+                asked.lock().unwrap().push(format!("list {query}"));
+                ResponseTemplate::new(200).set_body_json(json!({ "chunk": chunk }))
+            })
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        let (now, asked) = (said.now.clone(), said.asked.clone());
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/v3/rooms/.*/state/m.room.member/.*$"))
+            .respond_with(move |request: &Request| {
+                let user = request.url.path().rsplit('/').next().unwrap().replace("%40", "@");
+                let user = user.replace("%3A", ":");
+                asked.lock().unwrap().push(format!("one {user}"));
+                let now = now.lock().unwrap();
+                match now.iter().find(|member| member["state_key"] == user.as_str()) {
+                    Some(member) if alone => ResponseTemplate::new(200).set_body_json(member),
+                    _ => ResponseTemplate::new(403)
+                        .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "test" })),
+                }
+            })
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        said
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+
+    fn set(&self, member: Value) {
+        let mut now = self.now.lock().unwrap();
+        now.retain(|known| known["state_key"] != member["state_key"]);
+        now.push(member);
+    }
+}
+
+/// Added for Dirac: once the room's whole list was here, it is asked for
+/// without those who left. Whom it does not name anymore is asked about alone,
+/// and is gone with what the homeserver says of them: no key goes to them, and
+/// their name and who removed them stay known. Bans and invitations are in it.
+#[async_test]
+async fn test_a_list_without_those_who_left_keeps_the_key_from_them() {
+    let server = MatrixMockServer::new().await;
+    let room_id = room_id!("!hall:localhost");
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    let (eve_id, dan_id) = (user_id!("@eve:localhost"), user_id!("@dan:localhost"));
+    let gone_id = user_id!("@gone:localhost");
+    let (alice, bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+    let carl = server.set_up_carl_for_encryption(&alice, &bob).await;
+    let carl_id = carl.user_id().unwrap().to_owned();
+    let shares = record_shares(&server, Default::default()).await;
+    let _messages = record_messages(&server).await;
+
+    let mut bob_here = membership(room_id, bob_id, "$b", "join");
+    bob_here["content"]["displayname"] = "Bobby".into();
+    let said = MembersSaid::serve(
+        &server,
+        vec![
+            membership(room_id, alice_id, "$a", "join"),
+            bob_here,
+            membership(room_id, &carl_id, "$c", "join"),
+            membership(room_id, gone_id, "$g", "leave"),
+        ],
+        true,
+    )
+    .await;
+
+    room.mark_members_missing();
+    room.send(RoomMessageEventContent::text_plain("one")).await.unwrap();
+    assert_eq!(said.asked(), ["list "], "the first list names everyone");
+    assert!(shared_with(&shares, bob_id));
+    assert!(room.departed_listed() && !room.departed_may_be_missing());
+
+    // Bob is kicked, Eve is banned and Dan invited, and no sync tells.
+    shares.lock().unwrap().clear();
+    let mut kicked = membership(room_id, bob_id, "$b2", "leave");
+    kicked["sender"] = alice_id.as_str().into();
+    said.set(kicked);
+    said.set(membership(room_id, eve_id, "$e", "ban"));
+    said.set(membership(room_id, dan_id, "$d", "invite"));
+    room.mark_members_missing();
+    room.send(RoomMessageEventContent::text_plain("two")).await.unwrap();
+    assert_eq!(said.asked(), ["list not_membership=leave", "one @bob:localhost"]);
+    assert!(shared_with(&shares, &carl_id), "a new key goes out: {:?}", shares.lock().unwrap());
+    assert!(!shared_with(&shares, bob_id), "Bob gets no key: {:?}", shares.lock().unwrap());
+    let of = async |user: &UserId| room.get_member_no_sync(user).await.unwrap().unwrap();
+    let bob_gone = of(bob_id).await;
+    assert_eq!(*bob_gone.membership(), MembershipState::Leave);
+    assert_eq!(bob_gone.display_name(), Some("Bobby"), "the name beside old messages stays");
+    assert_eq!(bob_gone.event().sender(), alice_id);
+    assert_eq!(*of(eve_id).await.membership(), MembershipState::Ban);
+    assert_eq!(*of(dan_id).await.membership(), MembershipState::Invite);
+    assert_eq!(*of(gone_id).await.membership(), MembershipState::Leave);
+
+    // Those who left are asked for where they are wanted, once.
+    assert!(room.departed_may_be_missing());
+    room.load_departed().await.unwrap();
+    room.load_departed().await.unwrap();
+    assert_eq!(said.asked(), ["list "]);
+
+    // Nobody to ask about: the list alone.
+    room.mark_members_missing();
+    room.sync_members().await.unwrap();
+    assert_eq!(said.asked(), ["list not_membership=leave"]);
+}
+
+/// Added for Dirac: someone a list does not name although they are in the room
+/// is no reason to take them for gone: the homeserver is asked, and where it
+/// does not say, for the whole list.
+#[async_test]
+async fn test_silence_about_a_member_does_not_take_them_for_gone() {
+    for alone in [true, false] {
+        let server = MatrixMockServer::new().await;
+        let room_id = room_id!("!hall:localhost");
+        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+        let (_alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
+        let here = [
+            membership(room_id, alice_id, "$a", "join"),
+            membership(room_id, bob_id, "$b", "join"),
+        ];
+        let said = MembersSaid::serve(&server, here.to_vec(), alone).await;
+        room.mark_members_missing();
+        room.sync_members().await.unwrap();
+        assert_eq!(said.asked(), ["list "]);
+
+        *said.lacking.lock().unwrap() = Some(bob_id.to_owned());
+        room.mark_members_missing();
+        room.sync_members().await.unwrap();
+        let mut asked = vec!["list not_membership=leave", "one @bob:localhost"];
+        if !alone {
+            asked.push("list ");
+        }
+        assert_eq!(said.asked(), asked);
+        let bob = room.get_member_no_sync(bob_id).await.unwrap().unwrap();
+        assert_eq!(*bob.membership(), MembershipState::Join, "alone: {alone}");
+    }
+}
+
 /// Changed for Dirac: Bob leaves after the member list a send goes by came,
 /// and before the key is shared. `shown` is what the sync brings of it, `lists`
 /// how many member lists the send asks for.

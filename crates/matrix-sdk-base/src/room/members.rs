@@ -16,7 +16,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     slice,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use bitflags::bitflags;
@@ -45,6 +45,16 @@ use crate::{
         ambiguity_map::is_display_name_ambiguous,
     },
 };
+
+/// Added for Dirac: what this session knows of the list of those who left a
+/// room, see [`Room::departed_listed`].
+#[derive(Debug, Default)]
+pub(super) struct Departed {
+    /// The newest member list was asked for without them.
+    behind: AtomicBool,
+    /// The next one is to name them, too.
+    wanted: AtomicBool,
+}
 
 impl Room {
     /// Check if the room has its members fully synced.
@@ -96,6 +106,48 @@ impl Room {
     /// `moment` (see [`Room::members_moment`]).
     pub fn members_missing_since(&self, moment: u64) -> bool {
         self.members_marked_at() > moment || self.info.read().members_missing_since(moment)
+    }
+
+    /// Added for Dirac: whether a member list that names those who left was
+    /// taken in once, on this device. Lists are asked for without them from
+    /// then on: they can be many times the members, and no key goes by them.
+    /// Whoever leaves while this client follows the room is stored as gone,
+    /// as is whoever a list without them no longer names.
+    pub fn departed_listed(&self) -> bool {
+        self.info.read().departed_listed
+    }
+
+    /// Added for Dirac: whether someone may have joined and left of whom the
+    /// stored members know nothing: the newest list was asked for without
+    /// those who left, or none names them.
+    pub fn departed_may_be_missing(&self) -> bool {
+        !self.departed_listed() || self.departed.behind.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Added for Dirac: whether the next member list is to name those who
+    /// left, too.
+    pub fn wants_departed(&self) -> bool {
+        !self.departed_listed() || self.departed.wanted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Added for Dirac: has the next member list name those who left, too.
+    pub fn want_departed(&self) {
+        self.departed.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Added for Dirac: takes in whether the list just stored names them.
+    pub(crate) fn note_list_of(&self, departed_too: bool) {
+        self.departed.behind.store(!departed_too, std::sync::atomic::Ordering::SeqCst);
+        if departed_too {
+            self.departed.wanted.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Added for Dirac: whom the stored members do not have as gone: joined,
+    /// invited, banned or asking to join.
+    pub async fn user_ids_not_gone(&self) -> StoreResult<Vec<OwnedUserId>> {
+        let here = RoomMemberships::ACTIVE | RoomMemberships::KNOCK | RoomMemberships::BAN;
+        self.store.get_user_ids(self.room_id(), here).await
     }
 
     /// Changed for Dirac: whether the stored members can be gone by for

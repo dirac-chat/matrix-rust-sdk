@@ -109,6 +109,7 @@ impl RoomInfoV1 {
             // Changed for Dirac: a list an earlier build marked complete is
             // not believed, see `RoomInfo::members_synced`.
             members_synced: false,
+            departed_listed: false,
             // Changed for Dirac: never stored.
             members_missing_at: 0,
             last_prev_batch,

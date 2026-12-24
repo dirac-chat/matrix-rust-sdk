@@ -160,6 +160,10 @@ pub struct Room {
     /// Changed for Dirac: how many more joined members the newest count had
     /// than the joins that came with it tell.
     untold_joins: Arc<AtomicU64>,
+
+    /// Added for Dirac: what is known of those who left, see
+    /// [`Room::departed_listed`].
+    departed: Arc<members::Departed>,
 }
 
 impl Room {
@@ -220,6 +224,7 @@ impl Room {
             members_gap_at: Default::default(),
             last_synced_event: Default::default(),
             untold_joins: Default::default(),
+            departed: Default::default(),
         }
     }
 

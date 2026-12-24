@@ -126,7 +126,10 @@ use ruma::{
             avatar::{self, RoomAvatarEventContent},
             encryption::PossiblyRedactedRoomEncryptionEventContent,
             history_visibility::HistoryVisibility,
-            member::{MembershipChange, RoomMemberEventContent, SyncRoomMemberEvent},
+            member::{
+                MembershipChange, MembershipState, RoomMemberEvent, RoomMemberEventContent,
+                SyncRoomMemberEvent,
+            },
             message::{
                 AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
                 ImageMessageEventContent, MessageType, RoomMessageEventContent,
@@ -224,6 +227,10 @@ pub(crate) mod shared_room_history;
 #[derive(Debug, thiserror::Error)]
 #[error("the homeserver answered with another event than the one asked for")]
 pub struct MismatchedEventError;
+
+/// Added for Dirac: how many members a list does not name are asked about one
+/// by one, see `Room::ask_members`.
+const UNNAMED_ASKED_ALONE: usize = 10;
 
 /// Changed for Dirac: how many member list requests of a room may come back
 /// behind in a row before the next one waits (see [`MembersRequestWait`]).
@@ -1453,13 +1460,7 @@ impl Room {
                     // Changed for Dirac: members marked missing after this
                     // may lack from the list, see the same.
                     let asked_moment = self.inner.members_moment();
-                    let request =
-                        get_member_events::v3::Request::new(self.inner.room_id().to_owned());
-                    let response = self
-                        .client
-                        .send(request.clone())
-                        .with_request_config(Self::members_request_config().waits_until(until))
-                        .await?;
+                    let (request, response) = self.ask_members(until).await?;
 
                     // That's a large `Future`. Let's `Box::pin` to reduce its size
                     // on the stack.
@@ -1488,6 +1489,96 @@ impl Room {
                 Ok(())
             })
             .await
+    }
+
+    /// Added for Dirac: asks the homeserver for the room's members, without
+    /// those who left where that will do (see [`BaseRoom::departed_listed`]).
+    ///
+    /// Such a list says of whoever it no longer names only that they are gone.
+    /// The members stored as here that it lacks are asked about one by one, and
+    /// their events belong to the answer: who left by whose hand, and by what
+    /// name, stays known, and nobody is taken for gone on silence alone. Where
+    /// they are many, or one of them cannot be read, the whole list is asked
+    /// for.
+    async fn ask_members(
+        &self,
+        until: Instant,
+    ) -> Result<(get_member_events::v3::Request, get_member_events::v3::Response)> {
+        let ask = async |request: &get_member_events::v3::Request| {
+            self.client
+                .send(request.clone())
+                .with_request_config(Self::members_request_config().waits_until(until))
+                .await
+        };
+        let mut request = get_member_events::v3::Request::new(self.inner.room_id().to_owned());
+        if !self.inner.wants_departed() {
+            request.not_membership = Some(MembershipState::Leave);
+            let mut response = ask(&request).await?;
+            let named: BTreeSet<OwnedUserId> = response
+                .chunk
+                .iter()
+                .filter_map(|event| event.get_field("state_key").ok().flatten())
+                .collect();
+            let mut unnamed = self.inner.user_ids_not_gone().await?;
+            unnamed.retain(|user| !named.contains(user));
+            if unnamed.is_empty() {
+                return Ok((request, response));
+            }
+            if unnamed.len() <= UNNAMED_ASKED_ALONE {
+                debug!(
+                    room_id = ?self.room_id(),
+                    ?unnamed,
+                    "Asking about members the list does not name"
+                );
+                let asked = unnamed.iter().map(|user| self.ask_member(user, until));
+                let events: Option<Vec<_>> =
+                    join_all(asked).await.into_iter().map(Result::ok).collect();
+                let theirs = |(user, event): (&OwnedUserId, &Raw<RoomMemberEvent>)| {
+                    event.deserialize().is_ok_and(|event| {
+                        event.state_key() == user && event.room_id() == self.room_id()
+                    })
+                };
+                if let Some(events) = events
+                    && unnamed.iter().zip(&events).all(theirs)
+                {
+                    response.chunk.extend(events);
+                    return Ok((request, response));
+                }
+            }
+            request.not_membership = None;
+        }
+        let response = ask(&request).await?;
+        Ok((request, response))
+    }
+
+    /// Added for Dirac: the member event of one user, as the homeserver has it.
+    async fn ask_member(&self, user_id: &UserId, until: Instant) -> Result<Raw<RoomMemberEvent>> {
+        let mut request = get_state_event_for_key::v3::Request::new(
+            self.room_id().to_owned(),
+            StateEventType::RoomMember,
+            user_id.to_string(),
+        );
+        request.format = get_state_event_for_key::v3::StateEventFormat::Event;
+        let response = self
+            .client
+            .send(request)
+            .with_request_config(RequestConfig::new().disable_retry().waits_until(until))
+            .await?;
+        Ok(response.into_event().cast_unchecked())
+    }
+
+    /// Added for Dirac: loads the room's member list with those who left, if
+    /// someone may have joined and left unknown to this client.
+    pub async fn load_departed(&self) -> Result<()> {
+        // One under way may have been asked for without them.
+        for _ in 0..2 {
+            if !self.are_events_visible() || !self.inner.departed_may_be_missing() {
+                break;
+            }
+            self.inner.want_departed();
+            self.request_members().await?;
+        }
+        Ok(())
     }
 
     /// Changed for Dirac: asks the homeserver for the member event of one user

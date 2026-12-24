@@ -658,6 +658,12 @@ pub struct RoomInfo {
     #[serde(rename = "members_complete", default)]
     pub(crate) members_synced: bool,
 
+    /// Added for Dirac: whether a member list that names those who left was
+    /// taken in once. From then on lists are asked for without them, see
+    /// [`Room::departed_listed`](crate::Room::departed_listed).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) departed_listed: bool,
+
     /// Changed for Dirac: when the member list was last marked missing (see
     /// [`RoomInfo::encryption_moment`], the same clock). A member list asked
     /// for before then may lack the change that marked it, one a sync shows
@@ -771,6 +777,7 @@ impl RoomInfo {
             notification_counts: Default::default(),
             summary: Default::default(),
             members_synced: false,
+            departed_listed: false,
             members_missing_at: 0,
             last_prev_batch: None,
             sync_info: SyncInfo::NoState,
@@ -1792,6 +1799,7 @@ mod tests {
                 active_service_members: None,
             },
             members_synced: true,
+            departed_listed: false,
             members_missing_at: 0,
             last_prev_batch: Some("pb".to_owned()),
             sync_info: SyncInfo::FullySynced,

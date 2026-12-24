@@ -1237,7 +1237,13 @@ impl BaseClient {
         request: &api::membership::get_member_events::v3::Request,
         response: &api::membership::get_member_events::v3::Response,
     ) -> Result<bool> {
-        if request.membership.is_some() || request.not_membership.is_some() || request.at.is_some()
+        // Added for Dirac: a list may leave out those who left. No name is
+        // told apart by them, and whoever is stored as here and not named is
+        // gone.
+        let without_departed = request.not_membership == Some(Membership::Leave);
+        if request.membership.is_some()
+            || request.not_membership.is_some() && !(without_departed && asked.is_some())
+            || request.at.is_some()
         {
             // This function assumes all members are loaded at once to optimise
             // how display name disambiguation works. Using it with partial
@@ -1484,6 +1490,12 @@ impl BaseClient {
                     .into_iter()
                     .filter(|user| !named.contains(user))
                     .collect();
+                // Added for Dirac: a list without the account itself, which is
+                // in the room, is not the whole list.
+                if without_departed && gone.iter().any(|user| user == room.own_user_id()) {
+                    debug!(?room_id, "The member list does not have the account itself");
+                    return Ok(false);
+                }
                 if gone.iter().any(|user| {
                     self.state_store.member_saved_since(room_id, user.as_str(), asked_at)
                 }) {
@@ -1529,6 +1541,7 @@ impl BaseClient {
             if !behind {
                 room_info.mark_members_synced();
             }
+            room_info.departed_listed |= !without_departed;
             context.state_changes.add_room(room_info);
 
             processors::changes::save_and_apply(
@@ -1543,6 +1556,7 @@ impl BaseClient {
             // an older position. A tick does not change any own membership.
             let received = self.state_store.own_memberships.lock().tick();
             room.note_members_list_received(received);
+            room.note_list_of(!without_departed);
             // Changed for Dirac: see `Room::members_usable_since()`.
             if let Some((_, _, _, moment)) = asked {
                 room.note_members_list_asked(moment);
