@@ -867,7 +867,7 @@ mod tests {
             .unwrap();
 
         let room = client.get_room(room_id).unwrap();
-        let driver = MatrixDriver::new(room.clone());
+        let driver = MatrixDriver::new(room.clone(), None);
 
         // The live sticky events are read from the map, with the room ID
         // attached.
