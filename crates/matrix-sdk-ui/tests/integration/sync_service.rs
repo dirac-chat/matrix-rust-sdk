@@ -864,15 +864,17 @@ async fn test_sync_service_room_list_goes_on_alone() {
     })
     .await
     .expect("the room list should go on");
-    encryption_failed(&sync_service, 1).await;
+    // It gives up after its third request.
+    encryption_failed(&sync_service, 3).await;
     assert_pending!(states);
     let failed = requests.lock().unwrap().len();
 
     // Still for a few moments only: nothing changes.
     sync_service.start().await;
     let before = answered().await;
-    matrix_sdk::sleep::sleep(Duration::from_millis(500)).await;
+    matrix_sdk::sleep::sleep(Duration::from_millis(1500)).await;
     assert!(answered().await > before);
+    assert_pending!(states);
     assert_eq!(requests.lock().unwrap().len(), failed);
 
     // For good.
