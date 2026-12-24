@@ -2768,11 +2768,20 @@ impl QueueStorage {
             return Ok(true);
         }
 
-        let removed = guard
-            .client()?
-            .state_store()
-            .remove_send_queue_request(&self.room_id, transaction_id)
-            .await?;
+        let client = guard.client()?;
+        let store = client.state_store();
+        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        // Added for Dirac: an edit that was to follow it has nothing to edit.
+        for dependent in store.load_dependent_queued_requests(&self.room_id).await? {
+            if dependent.parent_transaction_id == transaction_id
+                && dependent.parent_key.is_none()
+                && matches!(dependent.kind, DependentQueuedRequestKind::EditEvent { .. })
+            {
+                store
+                    .remove_dependent_queued_request(&self.room_id, &dependent.own_transaction_id)
+                    .await?;
+            }
+        }
 
         self.unsent.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
@@ -2818,6 +2827,7 @@ impl QueueStorage {
         // media went up as; and the extra content goes too where the new
         // content is all of what the event is to say (`keep_extra_content`).
         let given_up = request.error.as_ref().is_some_and(was_given_up);
+        let held = request.error.as_ref().is_some_and(is_held_here);
         let mut kind = request.kind;
         let QueuedRequestKind::Event { content, extra_content, .. } = &mut kind else {
             return Ok(None);
@@ -2839,11 +2849,17 @@ impl QueueStorage {
                     && matches!(dependent.kind, DependentQueuedRequestKind::EditEvent { .. })
             });
 
+        // One held here says what the edit says whenever it goes, never what it
+        // said before. If it may have reached the homeserver earlier, which
+        // then keeps what came first, the edit follows it as well.
+        let may_have_left = held && !self.unsent.lock().contains(transaction_id);
+
         if edit_waits
+            || may_have_left
             || guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
                 == Some(transaction_id)
         {
-            if !edit_if_being_sent {
+            if !edit_if_being_sent && !held {
                 return Ok(None);
             }
 
@@ -2855,7 +2871,7 @@ impl QueueStorage {
                     ChildTransactionId::new(),
                     MilliSecondsSinceUnixEpoch::now(),
                     DependentQueuedRequestKind::EditEvent {
-                        new_content: serializable,
+                        new_content: serializable.clone(),
                         extra_content,
                     },
                 )
@@ -2864,8 +2880,9 @@ impl QueueStorage {
             if given_up {
                 store.update_send_queue_request_status(&self.room_id, transaction_id, None).await?;
             }
-
-            return Ok(Some(local_echo));
+            if !held {
+                return Ok(Some(local_echo));
+            }
         }
 
         *content = serializable;
@@ -3689,26 +3706,30 @@ impl QueueStorage {
                     // would be lost. It waits for the event to be sent, and is
                     // then sent as an edit of it. An event that never left
                     // takes it in at once, unless it was given up on: with new
-                    // content it would go by itself.
+                    // content it would go by itself. One held here takes it in
+                    // either way, as the user no longer wants what it said, and
+                    // the edit still follows it where it may have left.
                     let never_left = self.unsent.lock().contains(parent_transaction_id);
-                    let refused = store
+                    let parent = store
                         .load_send_queue_requests(&self.room_id)
                         .await
                         .map_err(RoomSendQueueStorageError::StateStoreError)?
-                        .iter()
-                        .any(|request| {
-                            request.transaction_id == *parent_transaction_id
-                                && match &request.error {
-                                    None => never_left,
-                                    Some(error) if was_given_up(error) => false,
-                                    Some(
-                                        QueueWedgeError::EncryptionHeld { .. }
-                                        | QueueWedgeError::IdentityViolations { .. },
-                                    ) => never_left,
-                                    Some(_) => true,
-                                }
-                        });
-                    if !refused {
+                        .into_iter()
+                        .find(|request| request.transaction_id == *parent_transaction_id);
+                    let Some(parent) = parent else { return Ok(false) };
+                    let (takes_it, follows) = match &parent.error {
+                        None => (never_left, false),
+                        Some(error) if was_given_up(error) => (false, false),
+                        Some(error) if is_held_here(error) => (true, !never_left),
+                        Some(_) => (true, false),
+                    };
+                    let says = |content: &SerializableEventContent| {
+                        content.raw().0.json().get().to_owned()
+                    };
+                    let has_it = || {
+                        parent.as_event().is_some_and(|content| says(content) == says(&new_content))
+                    };
+                    if !takes_it || (follows && has_it()) {
                         return Ok(false);
                     }
 
@@ -3729,6 +3750,9 @@ impl QueueStorage {
 
                     if !edited {
                         warn!("missing local echo upon dependent edit");
+                    }
+                    if follows {
+                        return Ok(false);
                     }
                 }
             }
@@ -4873,6 +4897,15 @@ fn is_own_event_request(request: &QueuedRequest) -> bool {
 /// given up on as too old ([`SendHandle::give_up`]). Unlike a refusal, it says
 /// nothing about whether an earlier attempt reached the homeserver.
 pub const GIVEN_UP: &str = "not sent within seven days";
+
+/// Added for Dirac: whether a request failed as it is held back here, for the
+/// room's encryption or for somebody's identity: this attempt never left.
+fn is_held_here(error: &QueueWedgeError) -> bool {
+    matches!(
+        error,
+        QueueWedgeError::EncryptionHeld { .. } | QueueWedgeError::IdentityViolations { .. }
+    )
+}
 
 fn was_given_up(error: &QueueWedgeError) -> bool {
     matches!(error, QueueWedgeError::GenericApiError { msg } if msg == GIVEN_UP)

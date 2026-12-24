@@ -343,7 +343,7 @@ impl<'a> IntoFuture for SendRawMessageLikeEvent<'a> {
                 request_config,
                 local_media,
                 held_briefly,
-                dispatched.as_deref(),
+                dispatched.as_ref(),
                 |txn_id, event_type, content| {
                     let request = send_message_event::v3::Request::new_raw(
                         room.room_id().to_owned(),
@@ -424,7 +424,7 @@ impl<'a> IntoFuture for SendDelayedRawMessageLikeEvent<'a> {
                 request_config,
                 local_media,
                 held_briefly,
-                dispatched.as_deref(),
+                dispatched.as_ref(),
                 |txn_id, event_type, content| {
                     let request = send_delayed_event::msc4140::Request::new_raw(
                         event_type.into(),
@@ -548,7 +548,7 @@ async fn prepare_and_send<'a, R, T>(
     request_config: Option<RequestConfig>,
     local_media: LocalMediaStatus,
     held_briefly: bool,
-    dispatched: Option<&AtomicBool>,
+    dispatched: Option<&Arc<AtomicBool>>,
     request: impl Fn(OwnedTransactionId, &str, Raw<AnyMessageLikeEventContent>) -> Result<R>,
 ) -> Result<(T, Option<EncryptionInfo>)>
 where
@@ -591,18 +591,17 @@ where
             };
         let config = if plain { config.no_replay() } else { config };
         let guarded = guard.is_some();
-        let left_before = dispatched.is_none_or(|left| left.load(Ordering::SeqCst));
+        let guard = match dispatched {
+            Some(dispatched) => noting_dispatch(guard, dispatched),
+            None => guard,
+        };
         let sent = match plain.then(|| room.check_plain_dispatch()) {
             // As when the transport's guard refuses it.
             Some(Err(crate::Error::EncryptionHeld(_))) => Err(HttpError::DispatchRefused),
             Some(Err(error)) => return Err(error),
             _ => {
-                let request = request(txn_id.clone(), event_type, content)?;
-                if let Some(dispatched) = dispatched {
-                    dispatched.store(true, Ordering::SeqCst);
-                }
                 room.client
-                    .send(request)
+                    .send(request(txn_id.clone(), event_type, content)?)
                     .with_request_config(config)
                     .with_dispatch_guard(guard)
                     .await
@@ -612,11 +611,6 @@ where
             Ok(response) => return Ok((response, encryption_info)),
             Err(error) => error,
         };
-        if let Some(dispatched) = dispatched
-            && matches!(error, HttpError::DispatchRefused)
-        {
-            dispatched.store(left_before, Ordering::SeqCst);
-        }
         let asked = error.asked_to_wait();
         let again = match &error {
             HttpError::DispatchRefused => {
@@ -639,6 +633,25 @@ where
         }
         trace!(%error, "Preparing the event again");
     }
+}
+
+/// Changed for Dirac: `guard`, which also sets `dispatched` when it lets the
+/// event go. That it is refused afterwards does not say that it never left: the
+/// connections may have been renewed under it.
+fn noting_dispatch(
+    guard: Option<DispatchGuard>,
+    dispatched: &Arc<AtomicBool>,
+) -> Option<DispatchGuard> {
+    let Some(guard) = guard else {
+        dispatched.store(true, Ordering::SeqCst);
+        return None;
+    };
+    let dispatched = dispatched.clone();
+    Some(Arc::new(move || {
+        let ticket = guard()?;
+        dispatched.store(true, Ordering::SeqCst);
+        Some(ticket)
+    }))
 }
 
 /// The steps shared by every way of sending a message-like event: check that
@@ -1550,12 +1563,12 @@ mod tests {
 
     use matrix_sdk_base::{
         crypto::{OlmError, SessionRecipientCollectionError},
-        store::QueueWedgeError,
+        store::{QueueWedgeError, SerializableEventContent},
     };
     use matrix_sdk_test::{JoinedRoomBuilder, event_factory::EventFactory};
     use ruma::{
-        RoomVersionId, device_id, event_id, events::room::message::RoomMessageEventContent,
-        room_id, serde::Raw, user_id,
+        MilliSecondsSinceUnixEpoch, RoomVersionId, TransactionId, device_id, event_id,
+        events::room::message::RoomMessageEventContent, room_id, serde::Raw, user_id,
     };
     use serde_json::{Value, json};
 
@@ -1563,6 +1576,7 @@ mod tests {
     use crate::{
         Client, Room,
         encryption::{EncryptionSettings, identities::UserIdentity},
+        send_queue::LocalEchoContent,
         test_utils::mocks::MatrixMockServer,
     };
 
@@ -1689,6 +1703,78 @@ mod tests {
             }
         }
         panic!("it was not sent");
+    }
+
+    /// Changed for Dirac: a held message that may have left in an earlier run
+    /// goes with what an edit says, never with what it said first, and the edit
+    /// follows it: the homeserver may have the first already. Deleted, it takes
+    /// the edit with it.
+    #[tokio::test]
+    async fn test_an_edit_of_a_held_message_from_an_earlier_run_follows_it_too() {
+        for deleted in [false, true] {
+            let (server, alice, room) = alice_before_she_learns_of_bob().await;
+            let bob = learn_of_bob(&alice).await;
+            let text = |text: &str| RoomMessageEventContent::text_plain(text);
+            let store = alice.state_store();
+            store
+                .save_send_queue_request(
+                    room.room_id(),
+                    TransactionId::new(),
+                    MilliSecondsSinceUnixEpoch::now(),
+                    SerializableEventContent::new(&text("first").into()).unwrap().into(),
+                    0,
+                )
+                .await
+                .unwrap();
+            alice.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+            let queued = async || store.load_send_queue_requests(room.room_id()).await.unwrap();
+            let waiting =
+                async || store.load_dependent_queued_requests(room.room_id()).await.unwrap();
+            let is_held = async || {
+                for _ in 0..100 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if queued().await[0].is_wedged() {
+                        return;
+                    }
+                }
+                panic!("it is not held");
+            };
+            is_held().await;
+
+            let (mut echoes, _) = room.send_queue().subscribe().await.unwrap();
+            let LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content else {
+                panic!("it is an event");
+            };
+            let edited = Raw::new(&text("edited")).unwrap().cast_unchecked();
+            assert!(send_handle.edit_raw(edited, "m.room.message".to_owned()).await.unwrap());
+            is_held().await;
+            let content = queued().await[0].as_event().unwrap().raw().0.json().get().to_owned();
+            assert!(content.contains("edited") && !content.contains("first"), "{content}");
+            assert_eq!(waiting().await.len(), 1);
+
+            if deleted {
+                assert!(send_handle.abort().await.unwrap());
+                assert!(queued().await.is_empty() && waiting().await.is_empty());
+                continue;
+            }
+            let first = EventFactory::new()
+                .room(room.room_id())
+                .sender(user_id!("@alice:localhost"))
+                .text_msg("first")
+                .event_id(event_id!("$held"))
+                .into_event();
+            server.mock_room_event().expect_any_access_token().ok(first).mount().await;
+            server.mock_room_send().ok(event_id!("$held")).expect(2).mount().await;
+            bob.withdraw_verification().await.unwrap();
+            send_handle.unwedge().await.unwrap();
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if queued().await.is_empty() && waiting().await.is_empty() {
+                    break;
+                }
+            }
+            assert!(queued().await.is_empty() && waiting().await.is_empty());
+        }
     }
 
     /// Changed for Dirac: what verifies somebody whose identity was replaced
