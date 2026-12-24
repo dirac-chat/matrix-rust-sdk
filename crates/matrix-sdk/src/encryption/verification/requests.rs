@@ -17,11 +17,13 @@ use as_variant::as_variant;
 use futures_util::{Stream, StreamExt};
 use matrix_sdk_base::crypto::{
     CancelInfo, DeviceData, EndedElsewhere, VerificationRequest as BaseVerificationRequest,
+    types::requests::OutgoingVerificationRequest,
 };
 use ruma::{
     RoomId,
     events::key::verification::{VerificationMethod, cancel::CancelCode},
 };
+#[cfg(feature = "qrcode")]
 use tracing::debug;
 
 #[cfg(feature = "qrcode")]
@@ -32,7 +34,7 @@ use super::{
 };
 use crate::{Client, Result};
 #[cfg(feature = "qrcode")]
-use matrix_sdk_base::crypto::{ScanError, types::requests::OutgoingVerificationRequest};
+use matrix_sdk_base::crypto::ScanError;
 
 /// An object controlling the interactive verification flow.
 #[derive(Debug, Clone)]
