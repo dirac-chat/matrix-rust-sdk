@@ -753,45 +753,40 @@ async fn test_editing_a_sticky_event_keeps_it_sticky() {
     assert!(watch.is_empty());
 }
 
+/// Changed for Dirac: a sticky event with the body "original", edited to
+/// "edited" while its first attempt is on its way, which the homeserver then
+/// answers with `status`. Returns once the queue has told of that failure.
 #[cfg(feature = "unstable-msc4354")]
-#[async_test]
-async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
-    let mock = MatrixMockServer::new().await;
-
-    // Mark the room as joined.
+async fn sticky_event_edited_while_being_sent(
+    mock: &MatrixMockServer,
+    status: u16,
+) -> (Client, RoomSendQueue, SendHandle) {
     let client = mock.client_builder().build().await;
     let room = mock.sync_default_joined_room(&client).await;
-
     let q = room.send_queue();
-    let mut global_watch = client.send_queue().subscribe();
-
-    let (local_echoes, mut watch) = q.subscribe().await.unwrap();
-    assert!(local_echoes.is_empty());
-    assert!(watch.is_empty());
-
+    let mut errors = client.send_queue().subscribe_errors();
     mock.mock_room_state_encryption().plain().mount().await;
 
-    // The first attempt hangs until the main task releases the lock, leaving
-    // time for the edit to land while the event is being sent, then fails in a
-    // recoverable way.
+    // The first attempt hangs until the edit has been made.
     let lock = Arc::new(Mutex::new(()));
     let lock_guard = lock.lock().await;
     let mock_lock = lock.clone();
-
-    let scoped_send = mock
+    let first_attempt = mock
         .mock_room_send()
         .respond_with(move |_req: &Request| {
-            let mock_lock = mock_lock.clone();
+            let lock = mock_lock.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Runtime::new().unwrap().block_on(async {
-                    drop(mock_lock.lock().await);
+                    drop(lock.lock().await);
                 });
             })
             .join()
             .unwrap();
 
-            ResponseTemplate::new(500)
+            ResponseTemplate::new(status)
+                .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Not this time" }))
         })
+        .expect(1)
         .mount_as_scoped()
         .await;
 
@@ -800,25 +795,49 @@ async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
         .with_sticky_duration(Duration::from_secs(300))
         .await
         .unwrap();
-    let (txn, _) = assert_update!((global_watch, watch) => local echo { body = "original" });
 
-    // Let the background task pick the event up and start sending it.
+    // Let the background task pick the event up and start sending it. The edit
+    // is then recorded as a dependent request.
     yield_now().await;
-
-    // The event is being sent, so the edit is recorded as a dependent request.
     assert!(handle.edit(RoomMessageEventContent::text_plain("edited").into()).await.unwrap());
-    assert_update!((global_watch, watch) => edit { body = "edited", txn = txn });
+    assert_eq!(waiting_edits(&client).await, 1);
 
-    // Let the first attempt fail.
     drop(lock_guard);
+    errors.recv().await.unwrap();
+    drop(first_attempt);
 
-    assert_update!((global_watch, watch) => error { recoverable = true, txn = txn });
-    assert!(!room.send_queue().is_enabled());
+    (client, q, handle)
+}
 
-    // The dependent edit is applied to the local echo, which is still local
-    // since it was never sent. Only the edited content may reach the server on
-    // the next attempt, and it must still be sticky.
-    drop(scoped_send);
+/// How many edits wait for their event in the default room.
+#[cfg(feature = "unstable-msc4354")]
+async fn waiting_edits(client: &Client) -> usize {
+    client
+        .state_store()
+        .load_dependent_queued_requests(*matrix_sdk_test::DEFAULT_TEST_ROOM_ID)
+        .await
+        .unwrap()
+        .len()
+}
+
+// Changed for Dirac: an edit replaces the content of an event only where the
+// homeserver refused the event: it must still be sticky then.
+#[cfg(feature = "unstable-msc4354")]
+#[async_test]
+async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
+    let mock = MatrixMockServer::new().await;
+    let (client, q, handle) = sticky_event_edited_while_being_sent(&mock, 413).await;
+
+    // The edit is applied to the local echo, since the event was never sent.
+    timeout(Duration::from_secs(5), async {
+        while waiting_edits(&client).await > 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Only the edited content reaches the homeserver on the next attempt.
     mock.mock_room_send()
         .body_matches_partial_json(json!({ "body": "edited" }))
         .with_sticky_duration(Duration::from_secs(300))
@@ -826,11 +845,61 @@ async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
         .mock_once()
         .mount()
         .await;
+    let (_, mut watch) = q.subscribe().await.unwrap();
+    handle.unwedge().await.unwrap();
 
-    room.send_queue().set_enabled(true);
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::RetryEvent { .. }) = watch.recv());
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::SentEvent { event_id, .. }) = watch.recv());
+    assert_eq!(event_id, event_id!("$edited"));
+    assert!(q.subscribe().await.unwrap().0.is_empty());
+}
 
-    assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$edited") });
-    assert!(watch.is_empty());
+// Added for Dirac: an event that may have reached the homeserver goes out again
+// as it was, and as sticky as it was; the edit follows as an event of its own,
+// which is not sticky.
+#[cfg(feature = "unstable-msc4354")]
+#[async_test]
+async fn test_editing_a_sticky_event_that_may_have_arrived_sends_the_edit_after_it() {
+    let mock = MatrixMockServer::new().await;
+    let (client, q, _handle) = sticky_event_edited_while_being_sent(&mock, 500).await;
+    assert!(!q.is_enabled());
+
+    mock.mock_room_send()
+        .body_matches_partial_json(json!({ "body": "original" }))
+        .with_sticky_duration(Duration::from_secs(300))
+        .ok(event_id!("$original"))
+        .mock_once()
+        .mount()
+        .await;
+    mock.mock_room_event()
+        .ok(EventFactory::new()
+            .text_msg("original")
+            .event_id(event_id!("$original"))
+            .sender(client.user_id().unwrap())
+            .default_room()
+            .into_event())
+        .mount()
+        .await;
+    mock.mock_room_send()
+        .body_matches_partial_json(json!({
+            "m.new_content": { "body": "edited" },
+            "m.relates_to": { "rel_type": "m.replace", "event_id": "$original" },
+        }))
+        .without_sticky_duration()
+        .ok(event_id!("$edit"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let (_, mut watch) = q.subscribe().await.unwrap();
+    q.set_enabled(true);
+
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::SentEvent { event_id, .. }) = watch.recv());
+    assert_eq!(event_id, event_id!("$original"));
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::NewLocalEvent(_)) = watch.recv());
+    assert_let_timeout!(Ok(RoomSendQueueUpdate::SentEvent { event_id, .. }) = watch.recv());
+    assert_eq!(event_id, event_id!("$edit"));
+    assert_eq!(waiting_edits(&client).await, 0);
 }
 
 // Changed for Dirac: a homeserver that refuses to say whether the room is
