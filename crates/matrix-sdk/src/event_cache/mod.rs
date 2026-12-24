@@ -464,6 +464,7 @@ impl EventCache {
             state: StateLock::new(event_cache_store),
             by_room: Default::default(),
             loaded_rooms: Default::default(),
+            deleted_elsewhere: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             room_lru: StdMutex::new(VecDeque::new()),
             #[cfg(not(target_family = "wasm"))]
@@ -965,13 +966,31 @@ impl EventCache {
         }
         let client = self.inner.client()?;
         match self.inner.all_caches_for_room(room_id).await {
-            Ok(caches) => caches.apply_known_redactions(&client, event_ids).await,
+            Ok(caches) => {
+                // Before it is announced: whoever hears of it asks.
+                self.inner
+                    .deleted_elsewhere
+                    .lock()
+                    .unwrap()
+                    .entry(room_id.to_owned())
+                    .or_default()
+                    .extend(event_ids.iter().cloned());
+                caches.apply_known_redactions(&client, event_ids).await
+            }
             // A room the client does not know has no cache; it may come back.
             Err(EventCacheError::RoomNotFound { .. }) => {
                 persistence::record_deleted_without_copy(&client, room_id, event_ids).await
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Changed for Dirac: the events of the room learned to be deleted in this
+    /// run elsewhere than from its sync ([`Self::apply_known_redactions`]).
+    /// The room holds no redaction that names them: whoever keeps a copy of a
+    /// room's event that is not loaded finds here that it is gone.
+    pub fn deleted_elsewhere(&self, room_id: &RoomId) -> HashSet<OwnedEventId> {
+        self.inner.deleted_elsewhere.lock().unwrap().get(room_id).cloned().unwrap_or_default()
     }
 
     /// Forget all caches related to a single room.
@@ -1111,6 +1130,9 @@ struct EventCacheInner {
     /// had to make place: loading one of them again is no news of it.
     loaded_rooms: StdMutex<HashSet<OwnedRoomId>>,
 
+    /// Changed for Dirac: see [`EventCache::deleted_elsewhere`].
+    deleted_elsewhere: StdMutex<HashMap<OwnedRoomId, HashSet<OwnedEventId>>>,
+
     /// Changed for Dirac: LRU access order of rooms in [`Self::by_room`] on
     /// native targets (front = least recently used, back = most recently used).
     #[cfg(not(target_family = "wasm"))]
@@ -1219,6 +1241,7 @@ impl EventCacheInner {
         // Finally, we forget the corresponding caches.
         caches_for_all_rooms.remove(room_id);
         self.loaded_rooms.lock().unwrap().remove(room_id);
+        self.deleted_elsewhere.lock().unwrap().remove(room_id);
         #[cfg(not(target_family = "wasm"))]
         self.remove_from_room_lru(room_id);
 
@@ -2310,6 +2333,57 @@ mod tests {
         says(rooms[0], event_id!("$3")).await;
         assert_eq!(updates.recv().await.unwrap().room_id, rooms[0]);
         assert!(updates.is_empty());
+    }
+
+    /// A deletion learned elsewhere than from the room's sync, of a message
+    /// that is only in the store: no loaded event changes, but the room is told
+    /// of, and what was deleted is known by then.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_deletion_of_a_message_only_stored_is_announced() {
+        let client = logged_in_client(None).await;
+        let room_id = room_id!("!r1:example.org");
+        client.base_client().get_or_create_room(room_id, RoomState::Joined);
+        let event_cache = client.event_cache().unwrap();
+        // The second sync left some out: only what it brought stays loaded.
+        for (id, limited) in [(event_id!("$old"), false), (event_id!("$new"), true)] {
+            let f = EventFactory::new().room(room_id).sender(user_id!("@alice:example.org"));
+            let update = JoinedRoomUpdate {
+                timeline: Timeline {
+                    events: vec![f.text_msg("hello").event_id(id).into()],
+                    limited,
+                    prev_batch: limited.then(|| "gap".to_owned()),
+                },
+                ..Default::default()
+            };
+            let mut updates = RoomUpdates::default();
+            updates.joined.insert(room_id.to_owned(), update);
+            event_cache.inner.handle_room_updates(updates).await.unwrap();
+        }
+        let (room, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let loaded = room.events().await.unwrap();
+        assert!(loaded.iter().all(|event| event.event_id() != Some(event_id!("$old"))));
+        assert!(event_cache.deleted_elsewhere(room_id).is_empty());
+
+        let mut updates = event_cache.subscribe_to_room_generic_updates();
+        let deleted = event_id!("$old").to_owned();
+        event_cache.apply_known_redactions(room_id, &[deleted.clone()]).await.unwrap();
+        assert_eq!(updates.try_recv().unwrap().room_id, room_id);
+        assert!(updates.is_empty(), "told once");
+        assert_eq!(event_cache.deleted_elsewhere(room_id), [deleted].into());
+        let old = room.find_event(event_id!("$old")).await.unwrap().unwrap();
+        assert!(old.raw().deserialize().unwrap().is_redacted());
+
+        // One that is loaded is told of once as well, and one nobody has is
+        // no change of the room.
+        for (id, told) in [(event_id!("$new"), 1), (event_id!("$absent"), 0)] {
+            event_cache.apply_known_redactions(room_id, &[id.to_owned()]).await.unwrap();
+            assert_eq!(updates.len(), told, "{id}");
+            while updates.try_recv().is_ok() {}
+        }
+
+        event_cache.forget_room(room_id).await.unwrap();
+        assert!(event_cache.deleted_elsewhere(room_id).is_empty());
     }
 
     #[cfg(not(target_family = "wasm"))]

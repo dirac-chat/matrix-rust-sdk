@@ -925,6 +925,13 @@ impl Caches {
                     }),
                     Some(room::RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
                 );
+            } else if !redacted.is_empty() {
+                // They are only in the store: no view of the room shows them,
+                // but whoever counts them has to know.
+                let _ = state
+                    .update_sender
+                    .generic_update_sender()
+                    .send(room::RoomEventCacheGenericUpdate { room_id: room_id.to_owned() });
             }
         }
 
