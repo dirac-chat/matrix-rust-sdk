@@ -996,7 +996,12 @@ impl OtherUserIdentityData {
                 (self.was_previously_verified() || updated_is_verified).into(),
             ),
         };
-        let changed = new != *self;
+        // Changed for Dirac: a pin or a mark that moved is stored as well, or
+        // the pin of an identity that was verified before it was pinned here
+        // would stay the one from before.
+        let changed = new != *self
+            || new.was_previously_verified() != self.was_previously_verified()
+            || new.has_pin_violation() != self.has_pin_violation();
 
         *self = new;
         Ok(changed)
@@ -1577,7 +1582,7 @@ pub(crate) mod tests {
                 testing::simulate_key_query_response_for_verification,
             },
         },
-        olm::{Account, PrivateCrossSigningIdentity},
+        olm::{Account, PrivateCrossSigningIdentity, SenderData, SenderDataType},
         store::{CryptoStoreWrapper, MemoryStore},
         types::{CrossSigningKey, MasterPubkey, SelfSigningPubkey, Signatures, UserSigningPubkey},
         verification::VerificationMachine,
@@ -2086,9 +2091,14 @@ pub(crate) mod tests {
                 })
                 .await
                 .unwrap();
+            let sharing = async |device_id| {
+                let device = machine.get_device(DataSet::bob_id(), device_id, None).await.unwrap();
+                SenderData::from_device_sharing_history(&device.unwrap()).to_type()
+            };
             assert!(replaced().await.is_empty(), "not known");
             take_in(&DataSet::bob_keys_query_response_signed()).await;
             assert!(replaced().await.is_empty(), "verified");
+            assert_eq!(sharing(DataSet::bob_device_1_id()).await, SenderDataType::SenderVerified);
 
             if own_is_reset {
                 // The one we verified is still in place.
@@ -2096,10 +2106,14 @@ pub(crate) mod tests {
                 let bob = machine.get_identity(DataSet::bob_id(), None).await.unwrap().unwrap();
                 assert!(bob.has_verification_violation());
                 assert!(replaced().await.is_empty(), "our own identity is new");
+                let device = DataSet::bob_device_1_id();
+                assert_eq!(sharing(device).await, SenderDataType::SenderUnverified);
             }
 
             take_in(&DataSet::bob_keys_query_response_rotated()).await;
             assert_eq!(replaced().await, [DataSet::bob_id()], "theirs is new");
+            let device = DataSet::bob_device_2_id();
+            assert_eq!(sharing(device).await, SenderDataType::VerificationViolation);
             let bob = machine.get_identity(DataSet::bob_id(), None).await.unwrap().unwrap();
             bob.withdraw_verification().await.unwrap();
             assert!(replaced().await.is_empty(), "given up");
@@ -2107,6 +2121,54 @@ pub(crate) mod tests {
             take_in(&DataSet::bob_keys_query_response_rotated()).await;
             assert_eq!(!own_is_reset, !replaced().await.is_empty(), "verified once more, and new");
         }
+    }
+
+    /// Changed for Dirac: a store from before the pin said which identity was
+    /// verified has the first one pinned. The pin moves with the next answer
+    /// about them, so that a new identity of our own holds nothing.
+    #[async_test]
+    async fn test_an_older_store_learns_which_identity_was_verified() {
+        use ruma::api::client::keys::get_keys::v3::Response as KeyQueryResponse;
+        use test_json::keys_query_sets::VerificationViolationTestData as DataSet;
+
+        use crate::store::types::{Changes, IdentityChanges};
+
+        let machine = OlmMachine::new(DataSet::own_id(), device_id!("LOCAL")).await;
+        let take_in = async |answer: &KeyQueryResponse| {
+            machine.mark_request_as_sent(&TransactionId::new(), answer).await.unwrap();
+        };
+        let bob = async || {
+            let bob = machine.get_identity(DataSet::bob_id(), None).await.unwrap();
+            bob.unwrap().other().unwrap().inner.clone()
+        };
+        take_in(&DataSet::own_keys_query_response_1()).await;
+        machine
+            .import_cross_signing_keys(CrossSigningKeyExport {
+                master_key: DataSet::MASTER_KEY_PRIVATE_EXPORT.to_owned().into(),
+                self_signing_key: DataSet::SELF_SIGNING_KEY_PRIVATE_EXPORT.to_owned().into(),
+                user_signing_key: DataSet::USER_SIGNING_KEY_PRIVATE_EXPORT.to_owned().into(),
+            })
+            .await
+            .unwrap();
+        take_in(&DataSet::bob_keys_query_response_rotated()).await;
+        let first = bob().await.master_key().clone();
+        take_in(&DataSet::bob_keys_query_response_signed()).await;
+        let older = bob().await;
+        *older.pinned_master_key.write() = first;
+        let identities = IdentityChanges { changed: vec![older.into()], ..Default::default() };
+        machine
+            .store()
+            .save_changes(Changes { identities, ..Default::default() })
+            .await
+            .unwrap();
+        let before = bob().await;
+        assert!(before.was_previously_verified() && before.has_pin_violation());
+
+        take_in(&DataSet::bob_keys_query_response_signed()).await;
+        assert!(!bob().await.has_pin_violation());
+        machine.bootstrap_cross_signing(true).await.unwrap();
+        let replaced = machine.users_replaced_after_verification(&[DataSet::bob_id()]).await;
+        assert!(replaced.unwrap().is_empty(), "it is the identity that was verified");
     }
 
     /// Test that receiving new public keys for our own identity causes a

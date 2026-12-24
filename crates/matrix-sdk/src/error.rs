@@ -493,6 +493,11 @@ pub enum HistoryNotShared {
     /// The account is not in the room, as the homeserver sees it.
     #[error("you are not in the room")]
     NotInRoom,
+    /// The user's identity was verified and has been replaced since: until
+    /// they are verified again, or their verification is given up, the keys
+    /// stay here.
+    #[error("they have another identity than the verified one")]
+    IdentityReplaced,
 }
 
 /// Changed for Dirac: what became of a room's history with an invite that

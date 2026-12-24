@@ -3277,6 +3277,8 @@ impl Room {
     /// invitee only once the homeserver took the invite. When preparing it
     /// or sending it fails, the invite stands and the error is
     /// `Error::InvitedWithoutHistory`; `share_history_with` tries again.
+    /// Nothing goes to an invitee whose identity was verified and has been
+    /// replaced since (`HistoryNotShared::IdentityReplaced`).
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn invite_user_sharing_history(
@@ -3285,7 +3287,11 @@ impl Room {
         reason: Option<&str>,
     ) -> Result<crate::InviteHistory> {
         let prepared = if self.client.inner.enable_share_history_on_invite {
-            Some(shared_room_history::prepare_room_history(self).await)
+            // As far as is known: asked again before anything goes to them.
+            Some(match shared_room_history::refuse_replaced(self, user_id).await {
+                Ok(()) => shared_room_history::prepare_room_history(self).await,
+                Err(error) => Err(error),
+            })
         } else {
             None
         };
@@ -3349,6 +3355,7 @@ impl Room {
     #[cfg(feature = "e2e-encryption")]
     #[instrument(skip_all)]
     pub async fn share_history_with(&self, user_id: &UserId) -> Result<usize> {
+        shared_room_history::refuse_replaced(self, user_id).await?;
         let prepared = shared_room_history::prepare_room_history(self)
             .await?
             .map_err(Error::HistoryNotShared)?;

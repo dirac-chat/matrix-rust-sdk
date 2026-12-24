@@ -321,6 +321,15 @@ impl Device {
         })
     }
 
+    /// Changed for Dirac: whether the device owner has another identity than
+    /// the one that was verified.
+    pub(crate) fn is_device_owner_replaced_after_verification(&self) -> bool {
+        self.device_owner_identity
+            .as_ref()
+            .and_then(|identity| identity.other())
+            .is_some_and(|other| other.was_replaced_after_verification(self.own_identity.as_ref()))
+    }
+
     /// Request an interactive verification with this `Device`.
     ///
     /// Returns a `VerificationRequest` object and a to-device request that

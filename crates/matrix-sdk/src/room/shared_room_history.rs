@@ -262,12 +262,26 @@ pub(super) async fn prepare_room_history(
     }))
 }
 
+/// Changed for Dirac: fails with `HistoryNotShared::IdentityReplaced` while
+/// the user has another identity than the one that was verified, as far as is
+/// known here. No request.
+pub(super) async fn refuse_replaced(room: &Room, user_id: &UserId) -> Result<()> {
+    let olm = room.client.olm_machine().await;
+    let olm = olm.as_ref().ok_or(Error::NoOlmMachine)?;
+    if olm.users_replaced_after_verification(&[user_id]).await?.is_empty() {
+        return Ok(());
+    }
+    info!("Not sharing message history: the identity that was verified was replaced");
+    Err(Error::HistoryNotShared(HistoryNotShared::IdentityReplaced))
+}
+
 /// Changed for Dirac: the second part of sharing a room's history: sends the
 /// prepared bundle's location and key to every device of the recipient that
 /// can receive it, and answers how many devices the homeserver took it for.
 /// Nothing is sent unless the homeserver, asked right before the first
 /// batch, says this account is in the room and the recipient invited to it
-/// or in it. A batch that fails after others went out gives
+/// or in it, nor to someone whose identity was verified and has been replaced
+/// since. A batch that fails after others went out gives
 /// `Error::HistorySentInPart`.
 #[instrument(skip(room, prepared), fields(room_id = ?room.room_id()))]
 pub(super) async fn deliver_room_history(
@@ -285,6 +299,7 @@ pub(super) async fn deliver_room_history(
     if !request.device_keys.is_empty() {
         room.client.keys_query(&req_id, request.device_keys).await?;
     }
+    refuse_replaced(room, user_id).await?;
 
     // 5. Establish Olm sessions with all of the recipient's devices.
     client.claim_one_time_keys(iter::once(user_id)).await?;
@@ -319,6 +334,9 @@ pub(super) async fn deliver_room_history(
     may_share(room, user_id).await?;
 
     send_in_batches(requests, |request| async move {
+        // The devices are those of the identity they had when they were
+        // collected: another one may have come since.
+        refuse_replaced(room, user_id).await?;
         let response = client.send_to_device(&request).await?;
         if let Err(error) = client.mark_request_as_sent(&request.txn_id, &response).await {
             // The homeserver took the batch: it counts as sent.

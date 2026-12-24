@@ -1578,3 +1578,60 @@ async fn test_invite_without_keys_says_there_were_none() {
     let history = room.invite_user_sharing_history(bob_user_id, None).await.unwrap();
     assert_eq!(history, matrix_sdk::InviteHistory::NotShared(HistoryNotShared::NoKeys));
 }
+
+// Changed for Dirac: the history stays here while the invitee has another
+// identity than the one that was verified, also when that is only learned as
+// it is about to go; the invite itself goes. Once the verification is given
+// up it can be shared.
+#[async_test]
+async fn test_the_history_waits_for_someone_whose_verified_identity_was_replaced() {
+    for known_before in [false, true] {
+        let (server, alice, room) = alice_room_with_history().await;
+        let bob_user_id = user_id!("@bob:localhost");
+        let bob = async || {
+            let bob = alice.encryption().request_user_identity(bob_user_id).await.unwrap();
+            bob.expect("Bob should have an identity")
+        };
+        bob().await.verify().await.unwrap();
+        assert!(bob().await.is_verified());
+
+        // Bob sets up everything anew.
+        let settings = EncryptionSettings { auto_enable_cross_signing: true, ..Default::default() };
+        let anew = server
+            .client_builder_for_crypto_end_to_end(bob_user_id, device_id!("BOBANEW"))
+            .on_builder(|builder| builder.with_encryption_settings(settings))
+            .build()
+            .await;
+        anew.encryption().bootstrap_cross_signing(None).await.unwrap();
+        server.mock_sync().ok_and_run(&anew, |_| {}).await;
+        if known_before {
+            assert!(bob().await.was_replaced_after_verification());
+        }
+
+        server.mock_invite_user_by_id().ok().mock_once().mount().await;
+        let _members = members_as_the_homeserver_has_them(&server, "$bob-invite").await;
+        let held = |error: &matrix_sdk::Error| {
+            matches!(error, matrix_sdk::Error::HistoryNotShared(HistoryNotShared::IdentityReplaced))
+        };
+        {
+            let _no_key = server
+                .mock_send_to_device()
+                .expect_any_access_token()
+                .ok()
+                .never()
+                .mount_as_scoped()
+                .await;
+            let error = room.invite_user_sharing_history(bob_user_id, None).await.unwrap_err();
+            assert_matches::assert_matches!(
+                error,
+                matrix_sdk::Error::InvitedWithoutHistory(inner) if held(&inner)
+            );
+            let error = room.share_history_with(bob_user_id).await.unwrap_err();
+            assert!(held(&error), "{error:?}");
+        }
+
+        bob().await.withdraw_verification().await.unwrap();
+        server.mock_send_to_device().expect_any_access_token().ok().mount().await;
+        assert!(room.share_history_with(bob_user_id).await.unwrap() >= 1);
+    }
+}

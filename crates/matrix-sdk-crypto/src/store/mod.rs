@@ -1903,7 +1903,7 @@ impl Store {
 
             device
                 .as_ref()
-                .map(SenderData::from_device)
+                .map(SenderData::from_device_sharing_history)
                 .unwrap_or_else(|| bundle_info.sender_data.clone())
         } else {
             bundle_info.sender_data.clone()
