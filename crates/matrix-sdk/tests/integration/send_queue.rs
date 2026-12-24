@@ -855,8 +855,8 @@ async fn test_editing_a_sticky_event_being_sent_keeps_it_sticky() {
 }
 
 // Added for Dirac: an event that may have reached the homeserver goes out again
-// as it was, and as sticky as it was; the edit follows as an event of its own,
-// which is not sticky.
+// as the edit has it, and as sticky as it was; the edit follows as an event of
+// its own, which is not sticky, for a homeserver that has the first try.
 #[cfg(feature = "unstable-msc4354")]
 #[async_test]
 async fn test_editing_a_sticky_event_that_may_have_arrived_sends_the_edit_after_it() {
@@ -865,7 +865,7 @@ async fn test_editing_a_sticky_event_that_may_have_arrived_sends_the_edit_after_
     assert!(!q.is_enabled());
 
     mock.mock_room_send()
-        .body_matches_partial_json(json!({ "body": "original" }))
+        .body_matches_partial_json(json!({ "body": "edited" }))
         .with_sticky_duration(Duration::from_secs(300))
         .ok(event_id!("$original"))
         .mock_once()
