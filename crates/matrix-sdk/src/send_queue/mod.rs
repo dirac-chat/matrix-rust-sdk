@@ -2808,10 +2808,28 @@ impl QueueStorage {
         Ok(())
     }
 
-    /// Added for Dirac: an event deleted here that the homeserver may have.
-    fn note_deleted(&self, transaction_id: &TransactionId, reason: Option<String>) {
-        let deleted = DeletedUnsure { reason, came_back: false };
-        self.deleted.lock().insert(transaction_id.to_owned(), deleted);
+    /// Added for Dirac: removes a request the user took back. An event that the
+    /// homeserver may have is not sent again only to be redacted: it is once a
+    /// sync gives it back (see [`RoomSendQueue::take_out_deleted`]). Not a
+    /// redaction: that one did what it was for.
+    async fn remove_deleted(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+        reason: Option<String>,
+    ) -> Result<bool, RoomSendQueueStorageError> {
+        let may_have_left = !self.unsent.lock().contains(transaction_id);
+        let comes_back = may_have_left
+            && store.load_send_queue_requests(&self.room_id).await?.iter().any(|request| {
+                request.transaction_id == *transaction_id && request.as_event().is_some()
+            });
+        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        self.unsent.lock().remove(transaction_id);
+        if removed && comes_back {
+            let deleted = DeletedUnsure { reason, came_back: false };
+            self.deleted.lock().insert(transaction_id.to_owned(), deleted);
+        }
+        Ok(removed)
     }
 
     /// Cancel a sending command for an event that has been sent with
@@ -2857,7 +2875,7 @@ impl QueueStorage {
 
         let client = guard.client()?;
         let store = client.state_store();
-        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        let removed = self.remove_deleted(store, transaction_id, reason).await?;
         // Added for Dirac: an edit that was to follow it has nothing to edit.
         for dependent in store.load_dependent_queued_requests(&self.room_id).await? {
             if dependent.parent_transaction_id == transaction_id
@@ -2870,13 +2888,7 @@ impl QueueStorage {
             }
         }
 
-        let surely_unsent = self.unsent.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
-        // Added for Dirac: it is not sent again only to be redacted; it is if
-        // the homeserver has it, once that gives it back.
-        if removed && !surely_unsent {
-            self.note_deleted(transaction_id, reason);
-        }
 
         Ok(removed)
     }
@@ -3877,22 +3889,11 @@ impl QueueStorage {
                 } else {
                     // The parent event is still local (sending must have
                     // failed); redact the local echo.
-                    let removed = store
-                        .remove_send_queue_request(
-                            &self.room_id,
-                            &dependent_request.parent_transaction_id,
-                        )
-                        .await
-                        .map_err(RoomSendQueueStorageError::StateStoreError)?;
+                    let parent = &dependent_request.parent_transaction_id;
+                    let removed = self.remove_deleted(store, parent, reason).await?;
 
                     if !removed {
                         warn!("missing local echo upon dependent redact");
-                    }
-                    // Added for Dirac: as in `cancel_event`.
-                    let parent = &dependent_request.parent_transaction_id;
-                    let surely_unsent = self.unsent.lock().remove(parent);
-                    if removed && !surely_unsent {
-                        self.note_deleted(parent, reason);
                     }
                 }
             }

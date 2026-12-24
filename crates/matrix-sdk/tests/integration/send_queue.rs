@@ -7718,3 +7718,55 @@ async fn test_a_deleted_message_that_never_arrived_sends_nothing() {
     sleep(Duration::from_millis(500)).await;
     assert!(queue.subscribe().await.unwrap().0.is_empty());
 }
+
+/// Added for Dirac: a redaction that arrived, with its answer lost, is taken
+/// back after a restart, as the app does with one that waited for long. A sync
+/// brings it: it counts like any other, and is not redacted itself.
+#[async_test]
+async fn test_a_redaction_taken_back_that_arrived_is_let_through() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_redact().error500().mount().await;
+
+    let queue = room.send_queue();
+    queue.redact(owned_event_id!("$said"), None).await.unwrap();
+    let (echoes, mut watch) = queue.subscribe().await.unwrap();
+    let txn = echoes[0].transaction_id.clone();
+    drop(echoes);
+    let failed = async {
+        while !matches!(watch.recv().await.unwrap(), RoomSendQueueUpdate::SendError { .. }) {}
+    };
+    timeout(Duration::from_secs(20), failed).await.expect("it was tried");
+    drop((watch, queue, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    client.send_queue().set_enabled(false).await;
+    let queue = client.get_room(room_id).unwrap().send_queue();
+    let (mut echoes, _) = queue.subscribe().await.unwrap();
+    assert_let!(LocalEchoContent::Redaction { send_handle, .. } = echoes.remove(0).content);
+    let tries = async || {
+        let requests = mock.server().received_requests().await.unwrap();
+        requests.iter().filter(|request| request.url.path().contains("/redact/")).count()
+    };
+    let tried = tries().await;
+    assert!(send_handle.abort().await.unwrap());
+
+    let mut updates = client.subscribe_to_room_updates(room_id);
+    let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let redaction = factory
+        .redaction(event_id!("$said"))
+        .event_id(event_id!("$redaction"))
+        .unsigned_transaction_id(&txn);
+    mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(redaction)).await;
+    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+    assert_eq!(updates.timeline.events.len(), 1);
+    client.send_queue().set_enabled(true).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(tries().await, tried);
+    assert!(queue.subscribe().await.unwrap().0.is_empty());
+}
