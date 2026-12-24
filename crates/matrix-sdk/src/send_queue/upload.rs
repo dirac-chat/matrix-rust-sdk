@@ -872,6 +872,7 @@ impl QueueStorage {
 
         trace!(%event_txn, "queueing media event after successfully uploading media(s)");
 
+        let unsent = event_txn.clone();
         client
             .state_store()
             .save_send_queue_request(
@@ -884,6 +885,7 @@ impl QueueStorage {
             )
             .await
             .map_err(RoomSendQueueStorageError::StateStoreError)?;
+        self.unsent.lock().insert(unsent);
 
         Ok(())
     }
@@ -952,6 +954,7 @@ impl QueueStorage {
 
         trace!(%event_txn, "queueing media event after successfully uploading media(s)");
 
+        let unsent = event_txn.clone();
         client
             .state_store()
             .save_send_queue_request(
@@ -967,6 +970,7 @@ impl QueueStorage {
             )
             .await
             .map_err(RoomSendQueueStorageError::StateStoreError)?;
+        self.unsent.lock().insert(unsent);
 
         Ok(())
     }

@@ -1209,8 +1209,19 @@ impl RoomSendQueue {
                     Default::default()
                 };
 
-            match Self::handle_request(&room, queued_request, cancel_upload_rx, http_progress).await
-            {
+            let dispatched = Arc::new(AtomicBool::new(false));
+            let handled = Self::handle_request(
+                &room,
+                queued_request,
+                cancel_upload_rx,
+                http_progress,
+                dispatched.clone(),
+            )
+            .await;
+            if dispatched.load(Ordering::SeqCst) {
+                queue.unsent.lock().remove(&txn_id);
+            }
+            match handled {
                 Ok((Some(parent_key), encryption_info)) => match queue
                     .mark_as_sent(&txn_id, parent_key.clone())
                     .await
@@ -1559,6 +1570,7 @@ impl RoomSendQueue {
         request: QueuedRequest,
         cancel_upload_rx: Option<oneshot::Receiver<()>>,
         progress: Option<SharedObservable<TransmissionProgress>>,
+        dispatched: Arc<AtomicBool>,
     ) -> Result<(Option<SentRequestKey>, Option<EncryptionInfo>), crate::Error> {
         match request.kind {
             QueuedRequestKind::Event {
@@ -1582,7 +1594,8 @@ impl RoomSendQueue {
                     .with_transaction_id(&request.transaction_id)
                     .with_request_config(RequestConfig::short_retry().timeout(EVENT_SEND_TIMEOUT))
                     .with_local_media(local_media)
-                    .held_briefly();
+                    .held_briefly()
+                    .noting_dispatch(dispatched);
 
                 #[cfg(feature = "unstable-msc4354")]
                 let future = match sticky_duration {
@@ -2132,6 +2145,10 @@ struct QueueStorage {
     /// Added for Dirac: what waits behind the rest after a failure.
     aside: Arc<SyncMutex<Aside>>,
 
+    /// Added for Dirac: the events queued in this run that surely never left
+    /// for the homeserver: an edit of one goes into it.
+    unsent: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
+
     /// Added for Dirac: whether an edit still waits though its event was sent,
     /// as the event could not be asked for.
     edit_left: Arc<AtomicBool>,
@@ -2227,6 +2244,7 @@ impl QueueStorage {
             fail_media_write: Default::default(),
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
+            unsent: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2268,6 +2286,7 @@ impl QueueStorage {
                 Self::LOW_PRIORITY,
             )
             .await?;
+        self.unsent.lock().insert(transaction_id.clone());
 
         Ok(transaction_id)
     }
@@ -2755,6 +2774,7 @@ impl QueueStorage {
             .remove_send_queue_request(&self.room_id, transaction_id)
             .await?;
 
+        self.unsent.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(removed)
@@ -3667,7 +3687,10 @@ impl QueueStorage {
                     // homeserver, which answers a new attempt with the same
                     // transaction ID with the event as first sent: the edit
                     // would be lost. It waits for the event to be sent, and is
-                    // then sent as an edit of it.
+                    // then sent as an edit of it. An event that never left
+                    // takes it in at once, unless it was given up on: with new
+                    // content it would go by itself.
+                    let never_left = self.unsent.lock().contains(parent_transaction_id);
                     let refused = store
                         .load_send_queue_requests(&self.room_id)
                         .await
@@ -3675,14 +3698,15 @@ impl QueueStorage {
                         .iter()
                         .any(|request| {
                             request.transaction_id == *parent_transaction_id
-                                && request.error.as_ref().is_some_and(|error| {
-                                    !was_given_up(error)
-                                        && !matches!(
-                                            error,
-                                            QueueWedgeError::EncryptionHeld { .. }
-                                                | QueueWedgeError::IdentityViolations { .. }
-                                        )
-                                })
+                                && match &request.error {
+                                    None => never_left,
+                                    Some(error) if was_given_up(error) => false,
+                                    Some(
+                                        QueueWedgeError::EncryptionHeld { .. }
+                                        | QueueWedgeError::IdentityViolations { .. },
+                                    ) => never_left,
+                                    Some(_) => true,
+                                }
                         });
                     if !refused {
                         return Ok(false);

@@ -6332,8 +6332,18 @@ async fn test_a_waiting_edit_outlives_a_failure_to_get_its_message() {
     client.send_queue().set_enabled(false).await;
     let queue = room.send_queue();
     let text = RoomMessageEventContent::text_plain;
-    queue.send(text("first").into()).await.unwrap();
-    let txn = store.load_send_queue_requests(room_id).await.unwrap()[0].transaction_id.clone();
+    // From an earlier run, in which it may have left.
+    let txn = TransactionId::new();
+    store
+        .save_send_queue_request(
+            room_id,
+            txn.clone(),
+            MilliSecondsSinceUnixEpoch::now(),
+            SerializableEventContent::new(&text("first").into()).unwrap().into(),
+            0,
+        )
+        .await
+        .unwrap();
     store
         .save_dependent_queued_request(
             room_id,
