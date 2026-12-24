@@ -1209,6 +1209,20 @@ impl VerificationRequest {
         };
         let other_device_data = ready.other_device_data.clone();
 
+        // Changed for Dirac: a comparison that the other side started, or that
+        // it accepted, is the one both go by: another start, such as the same
+        // one again, or one that crossed ours and came late, changes nothing.
+        if let StartMethod::SasV1(_) = content.method()
+            && let Some(sas) = self.verification_cache.get_sas(sender, self.flow_id().as_str())
+            && !matches!(sas.state(), SasState::Created { .. })
+        {
+            warn!(
+                state = ?sas.state(),
+                "Ignoring a verification start event for an already started SAS verification"
+            );
+            return Vec::new();
+        }
+
         match content.method() {
             StartMethod::SasV1(_) => {
                 let handle: RequestHandle = self.inner.clone().into();
@@ -1264,19 +1278,7 @@ impl VerificationRequest {
                 };
 
                 match self.verification_cache.get(sender, self.flow_id().as_str()) {
-                    // Changed for Dirac: once a comparison is under way, a
-                    // second start is not a start that crossed ours but a
-                    // conflict; the comparison is cancelled rather than
-                    // swapped for one the user never saw begin.
-                    Some(old @ Verification::SasV1(_))
-                        if as_variant!(&old, Verification::SasV1)
-                            .is_some_and(|old| old.has_been_accepted()) =>
-                    {
-                        warn!("Received a second start after a comparison was accepted");
-                        self.cancel_method_here(&mut guard, &old, CancelCode::UnexpectedMessage);
-                        Vec::new()
-                    }
-                    Some(Verification::SasV1(old)) => {
+                    Some(Verification::SasV1(_)) => {
                         // If there is already a SAS verification, i.e. we
                         // already started one before the other side tried to
                         // do the same; ignore it if we did and we're the
@@ -1284,20 +1286,12 @@ impl VerificationRequest {
                         // equal).
                         //
                         // This only applies if both sides sent a start event
-                        // and neither of them has been accepted yet. A start
-                        // event for a SAS verification that has already
-                        // progressed further is unexpected and must not
-                        // replace it.
+                        // and neither of them has been accepted yet, as
+                        // checked above.
                         use std::cmp::Ordering;
                         let own_user_id = &self.account.user_id;
                         let own_device_id = &self.account.device_id;
-                        if !matches!(old.state(), SasState::Created { .. }) {
-                            warn!(
-                                state = ?old.state(),
-                                "Ignoring a verification start event for an already started SAS verification"
-                            );
-                            Vec::new()
-                        } else if !matches!(
+                        if !matches!(
                             (
                                 sender.cmp(own_user_id),
                                 other_device_data.device_id().cmp(own_device_id)
@@ -3296,10 +3290,11 @@ mod tests {
         assert!(alice_request.verification_cache.get_qr(bob_id(), "TEST_FLOW_ID").is_none());
     }
 
-    /// Changed for Dirac: a second start once a comparison was accepted is a
-    /// conflict, not a start that crossed ours, and ends the flow.
+    /// Changed for Dirac: another start once a comparison was accepted, the
+    /// same one again or one this side does not take, changes nothing: the
+    /// comparison goes on.
     #[async_test]
-    async fn test_second_start_after_sas_was_accepted_cancels() {
+    async fn test_second_start_after_sas_was_accepted_is_ignored() {
         let (alice, alice_store, _bob, bob_store) = setup_stores().await;
         let alice_device_data = DeviceData::from_account(&alice);
 
@@ -3318,17 +3313,22 @@ mod tests {
             alice_request.verification_cache.mark_request_as_sent(sent.request_id());
         }
 
-        // The same start again, as a confused or hostile device would send it.
         alice_request.receive_start(bob_id(), &content).await.unwrap();
+        let StartContent::ToDevice(other) = &content else { panic!("sent to the device") };
+        let mut other = serde_json::to_value(other).unwrap();
+        other["key_agreement_protocols"] = serde_json::json!(["org.example.unknown"]);
+        let other: ToDeviceKeyVerificationStartEventContent =
+            serde_json::from_value(other).unwrap();
+        alice_request.receive_start(bob_id(), &StartContent::ToDevice(&other)).await.unwrap();
 
-        assert!(alice_sas.is_cancelled());
-        assert_eq!(alice_sas.cancel_info().unwrap().cancel_code(), &CancelCode::UnexpectedMessage);
+        assert!(!alice_request.is_cancelled());
+        assert!(alice_request.verification_cache.outgoing_requests().is_empty());
+        // The one in the cache is still the accepted one: what is done with
+        // it shows there.
         let same = alice_request.verification_cache.get_sas(bob_id(), "TEST_FLOW_ID").unwrap();
-        assert_eq!(same.flow_id(), alice_sas.flow_id());
-        assert!(same.is_cancelled(), "the accepted comparison is not swapped for a new one");
-        assert_let!(VerificationRequestState::Cancelled(info) = alice_request.state());
-        assert_eq!(info.cancel_code(), &CancelCode::UnexpectedMessage);
-        assert_cancel_sent(&alice_request, &CancelCode::UnexpectedMessage);
+        assert!(same.has_been_accepted() && !same.is_cancelled());
+        let _ = same.cancel();
+        assert!(alice_sas.is_cancelled());
     }
 
     /// Changed for Dirac: a second start does not replace a comparison the

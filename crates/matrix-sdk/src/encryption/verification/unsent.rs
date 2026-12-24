@@ -40,6 +40,11 @@ use crate::{Client, Error, Result, error::WrongRoomState};
 /// side has given up after that.
 const KEPT_FOR: Duration = Duration::from_secs(60 * 10);
 
+/// How many verifications messages are kept for at most, those with the oldest
+/// ones making room. Each has a handful: an acceptance, a start, an accept, a
+/// MAC, a done.
+const KEPT_FLOWS: usize = 16;
+
 /// What a kept message does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Step {
@@ -158,6 +163,15 @@ impl Unsent {
         let mut flows = self.0.lock();
         // Those of verifications nobody went on with.
         flows.retain(|_, kept| kept.iter().any(|kept| kept.at.elapsed() < KEPT_FOR));
+        if flows.len() >= KEPT_FLOWS && !flows.contains_key(&key) {
+            let oldest = flows
+                .iter()
+                .min_by_key(|(_, kept)| kept.last().map(|kept| kept.at))
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                flows.remove(&oldest);
+            }
+        }
         flows.entry(key).or_default().push(Kept { step, request, at: Instant::now() });
     }
 
@@ -262,5 +276,39 @@ impl Client {
             () = of.over() => Ok(false),
             sent = sending => sent.map(|()| true),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk_base::crypto::types::requests::RoomMessageRequest;
+    use ruma::{
+        TransactionId, event_id, events::AnyMessageLikeEventContent,
+        events::key::verification::done::KeyVerificationDoneEventContent,
+        events::relation::Reference, owned_room_id, owned_user_id,
+    };
+
+    use super::{KEPT_FLOWS, Step, Unsent};
+
+    /// The verifications whose messages were kept first make room.
+    #[test]
+    fn test_messages_are_kept_for_so_many_verifications() {
+        let unsent = Unsent::default();
+        let key = |n: usize| (owned_user_id!("@alice:example.org"), n.to_string());
+        for n in 0..KEPT_FLOWS + 3 {
+            let done = KeyVerificationDoneEventContent::new(Reference::new(
+                event_id!("$asked").to_owned(),
+            ));
+            let request = RoomMessageRequest {
+                room_id: owned_room_id!("!direct:example.org"),
+                txn_id: TransactionId::new(),
+                content: Box::new(AnyMessageLikeEventContent::KeyVerificationDone(done)),
+            };
+            unsent.keep(key(n), Step::GoOn, request.into());
+        }
+        assert_eq!(unsent.0.lock().len(), KEPT_FLOWS);
+        assert!(unsent.first(&key(2)).is_none());
+        assert!(unsent.first(&key(3)).is_some());
+        assert!(unsent.first(&key(KEPT_FLOWS + 2)).is_some());
     }
 }

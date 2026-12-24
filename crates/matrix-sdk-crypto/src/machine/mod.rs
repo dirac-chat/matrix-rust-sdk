@@ -2293,6 +2293,13 @@ impl OlmMachine {
         let _ = self.inner.verification_machine.garbage_collect();
     }
 
+    /// Changed for Dirac: forgets a verification request that is not to be
+    /// asked here, sending nothing: neither the user who asked nor another
+    /// device of ours is told anything, now or when it would time out.
+    pub fn forget_verification_request(&self, request: &VerificationRequest) {
+        self.inner.verification_machine.forget_request(request);
+    }
+
     /// Get all the verification requests of a given user.
     pub fn get_verification_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
         self.inner.verification_machine.get_requests(user_id)

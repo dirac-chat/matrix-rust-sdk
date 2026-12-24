@@ -324,8 +324,9 @@ impl VerificationCache {
         }
         self.inner.going_on.write().remove(request_id);
 
-        if let Some((user_id, flow_id)) =
-            self.inner.flow_ids_waiting_for_response.read().get(request_id)
+        // Changed for Dirac: taken out, as it is sent once.
+        let waiting = self.inner.flow_ids_waiting_for_response.write().remove(request_id);
+        if let Some((user_id, flow_id)) = &waiting
             && let Some(verification) = self.get(user_id, flow_id.as_str())
         {
             match verification {

@@ -2329,6 +2329,16 @@ impl Encryption {
             .collect()
     }
 
+    /// Changed for Dirac: forgets a verification request that is not to be
+    /// asked here, such as one from a user who is ignored. Nothing is sent
+    /// for it, now or when it would time out, and its later events are
+    /// ignored.
+    pub async fn forget_verification_request(&self, request: &VerificationRequest) {
+        if let Some(olm) = self.client.olm_machine().await.as_ref() {
+            olm.forget_verification_request(&request.inner);
+        }
+    }
+
     // Changed for Dirac: so that no request another device sends is missed,
     // whichever way it reaches us.
     /// Receive the verification requests other devices send us, as they are

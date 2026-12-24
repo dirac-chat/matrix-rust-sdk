@@ -100,6 +100,10 @@ impl WaitingRequest {
         }
     }
 
+    fn is_in_room(&self) -> bool {
+        matches!(self, Self::Room(_))
+    }
+
     /// The flow the request starts.
     fn flow_id(&self) -> Option<FlowId> {
         FlowId::try_from(&AnyEvent::from(self)).ok()
@@ -149,11 +153,34 @@ impl AwaitingKeys {
         }) {
             return;
         }
-        if self.events.len() == MAX_AWAITING_KEYS {
-            self.events.remove(0);
-        }
+        self.make_room_for(event);
         self.to_query.insert(event.sender().to_owned());
         self.events.push(event.clone());
+    }
+
+    /// The oldest make room for one more, see [`MAX_AWAITING_KEYS`]: of the
+    /// same user, once they have [`MAX_AWAITING_KEYS_OF_USER`] in rooms, or
+    /// else of the same kind, so that no request in a room takes the place of
+    /// one from a device of ours.
+    fn make_room_for(&mut self, event: &WaitingRequest) {
+        let same_kind = |known: &&WaitingRequest| known.is_in_room() == event.is_in_room();
+        let same_user = |known: &&WaitingRequest| {
+            known.is_in_room() && event.is_in_room() && known.sender() == event.sender()
+        };
+        let (of_kind, of_user) = (
+            self.events.iter().filter(same_kind).count(),
+            self.events.iter().filter(same_user).count(),
+        );
+        let oldest = if of_user >= MAX_AWAITING_KEYS_OF_USER {
+            self.events.iter().position(|known| same_user(&known))
+        } else if of_kind >= MAX_AWAITING_KEYS {
+            self.events.iter().position(|known| same_kind(&known))
+        } else {
+            None
+        };
+        if let Some(oldest) = oldest {
+            self.events.remove(oldest);
+        }
     }
 
     /// Note that a cancel or done from `sender`, or an answer from another
@@ -280,9 +307,11 @@ impl Drop for TakenOut {
     }
 }
 
-/// Changed for Dirac: how many requests wait for keys at most; the oldest
-/// make room.
+/// Changed for Dirac: how many requests in rooms wait for keys at most, and
+/// how many from our own devices, and how many in rooms from one user; the
+/// oldest make room.
 const MAX_AWAITING_KEYS: usize = 16;
+const MAX_AWAITING_KEYS_OF_USER: usize = 4;
 
 /// Changed for Dirac: how many ends of requests are kept at most, the
 /// oldest making room, and for how long: a request is taken in up to ten
@@ -329,7 +358,14 @@ impl VerificationMachine {
     /// Changed for Dirac: set a request aside until the keys of the device that sent it arrive, unless a cancel or done from the user
     /// who asked ended it, also while it was looked at: one a retry took out
     /// is set aside again only if it is still going.
+    ///
+    /// Of the requests sent to our device, only those of our own devices wait:
+    /// another user asks in a room.
     fn await_keys(&self, event: &WaitingRequest) {
+        if !event.is_in_room() && event.sender() != self.own_user_id() {
+            debug!("The request is another user's, sent to our device, dropping it");
+            return;
+        }
         self.awaiting_keys.write().set_aside(event);
     }
 
@@ -341,6 +377,10 @@ impl VerificationMachine {
     /// left to the caller, who can tell whether one of our devices sent it:
     /// in a room, such an event may be one the homeserver made up.
     fn forget_awaiting(&self, flow_id: &FlowId, sender: &UserId) {
+        // Another user's never waits, see `await_keys()`.
+        if matches!(flow_id, FlowId::ToDevice(_)) && sender != self.own_user_id() {
+            return;
+        }
         let mut awaiting = self.awaiting_keys.write();
         awaiting.events.retain(|request| {
             request.sender() != sender || request.flow_id().as_ref() != Some(flow_id)
@@ -552,6 +592,18 @@ impl VerificationMachine {
             })
             .cloned()
             .collect()
+    }
+
+    /// Changed for Dirac: forgets a request, sending nothing: one that is not
+    /// to be asked here. Its later events are ignored, and it does not time
+    /// out.
+    pub fn forget_request(&self, request: &VerificationRequest) {
+        let mut requests = self.requests.write();
+        let Some(of_user) = requests.get_mut(request.other_user()) else { return };
+        let flow_id = request.flow_id();
+        if of_user.get(flow_id.as_str()).is_some_and(|known| known.flow_id() == flow_id) {
+            of_user.remove(flow_id.as_str());
+        }
     }
 
     pub fn get_requests(&self, user_id: &UserId) -> Vec<VerificationRequest> {
@@ -1618,7 +1670,8 @@ mod tests {
     #[async_test]
     async fn test_what_waits_to_go_out_is_dropped_with_a_cancel() {
         let (machine, bob_store) = verification_machine().await;
-        let (_request, alice_sas, bob_sas) = compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
+        let (_request, alice_sas, bob_sas) =
+            compare_with_bob(&machine, &bob_store, "FLOW_ID").await;
         alice_sas.confirm().await.unwrap();
         for request in bob_sas.confirm().await.unwrap().0 {
             let event = wrap_any_to_device_content(bob_id(), request.try_into().unwrap());
@@ -2800,6 +2853,76 @@ mod tests {
         let request = machine.get_request(alice_id(), "flow").unwrap();
         assert!(!request.is_cancelled());
         assert!(!request.we_started());
+    }
+
+    /// Changed for Dirac: another user's request to our device does not wait
+    /// for keys, and nobody's keys are asked for because of it; nor do many
+    /// requests in rooms push out one of a device of ours.
+    #[async_test]
+    async fn test_a_request_to_our_device_keeps_its_place() {
+        let (machine, _) = verification_machine().await;
+        let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+        machine.receive_any_event(&request_to_our_device(&new_login, "flow")).await.unwrap();
+        machine.take_senders_awaiting_keys();
+
+        for n in 0..40 {
+            let carol = Account::with_device_id(
+                &UserId::parse(format!("@carol{}:example.org", n % 5)).unwrap(),
+                device_id!("CAROL"),
+            );
+            let asks = request_to_our_device(&carol, &format!("other{n}"));
+            machine.receive_any_event(&asks).await.unwrap();
+        }
+        assert!(machine.take_senders_awaiting_keys().is_empty());
+        assert_eq!(machine.awaiting_keys.read().events.len(), 1);
+
+        for n in 0..40 {
+            let user = UserId::parse(format!("@carol{}:example.org", n % 5)).unwrap();
+            let asks = request_in_room(&user, &format!("$asked{n}"));
+            machine.receive_any_event(&asks).await.unwrap();
+        }
+        assert_eq!(machine.awaiting_keys.read().events.len(), 1 + super::MAX_AWAITING_KEYS);
+        let one = user_id!("@one:example.org");
+        for n in 0..10 {
+            machine.receive_any_event(&request_in_room(one, &format!("$one{n}"))).await.unwrap();
+        }
+        let of_one =
+            machine.awaiting_keys.read().events.iter().filter(|e| e.sender() == one).count();
+        assert_eq!(of_one, super::MAX_AWAITING_KEYS_OF_USER);
+
+        know_device(&machine, &new_login).await;
+        machine.retry_requests_awaiting_keys().await.unwrap();
+        assert!(machine.get_request(alice_id(), "flow").is_some());
+    }
+
+    /// Changed for Dirac: a request that is forgotten sends nothing, also not
+    /// when it would have timed out.
+    #[async_test]
+    async fn test_a_forgotten_request_sends_nothing() {
+        let (machine, _) = verification_machine().await;
+        let new_login = Account::with_device_id(alice_id(), device_id!("NEWLOGIN"));
+        know_device(&machine, &new_login).await;
+        machine.receive_any_event(&request_to_our_device(&new_login, "flow")).await.unwrap();
+        let request = machine.get_request(alice_id(), "flow").unwrap();
+        machine.forget_request(&request);
+        assert!(machine.get_request(alice_id(), "flow").is_none());
+        let long_ago = ruma::time::Instant::now().checked_sub(super::Duration::from_secs(20 * 60));
+        request.set_creation_time(long_ago.expect("the machine runs for longer"));
+        machine.garbage_collect();
+        assert!(machine.outgoing_messages().is_empty());
+    }
+
+    fn request_in_room(sender: &UserId, event_id: &str) -> AnyMessageLikeEvent {
+        serde_json::from_value(serde_json::json!({
+            "type": "m.room.message", "event_id": event_id, "sender": sender,
+            "room_id": "!test:localhost",
+            "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+            "content": {
+                "msgtype": "m.key.verification.request", "body": "Verify?",
+                "from_device": "CAROL", "methods": ["m.sas.v1"], "to": alice_id(),
+            },
+        }))
+        .unwrap()
     }
 
     /// Changed for Dirac: the device that asked gave up, or went on with
