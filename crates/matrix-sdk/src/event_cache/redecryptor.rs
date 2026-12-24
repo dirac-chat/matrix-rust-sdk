@@ -584,6 +584,7 @@ impl EventCacheInner {
             let mut state = room_cache.state().write().await?;
 
             let mut maybe_resolved_in_memory_events = Vec::new();
+            let mut opened_in_store = false;
             let mut verification_events = Vec::new();
 
             for resolved_utd in resolved_utds {
@@ -610,6 +611,9 @@ impl EventCacheInner {
                     // in-memory UTDs.
                     if matches!(location, EventLocation::Memory(_)) {
                         maybe_resolved_in_memory_events.push(maybe_resolved_event.clone());
+                    } else {
+                        opened_in_store |=
+                            was_encrypted && maybe_resolved_event.as_resolved().is_some();
                     }
 
                     // Even is known, let's keep it for later, even if
@@ -679,6 +683,13 @@ impl EventCacheInner {
                     }),
                     Some(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() }),
                 );
+            } else if opened_in_store {
+                // Changed for Dirac: messages that are only in the store can
+                // be read now. No view of the room shows them, but whoever
+                // counts them has to know.
+                let _ = self
+                    .generic_update_sender
+                    .send(RoomEventCacheGenericUpdate { room_id: room_id.to_owned() });
             }
         }
 
@@ -2656,6 +2667,47 @@ mod tests {
             updated.encryption_info().unwrap().verification_state,
             VerificationState::Verified
         );
+    }
+
+    /// A key that comes for a message that is only in the store: no loaded
+    /// event changes, but the room can be read further.
+    #[async_test]
+    async fn test_a_key_for_a_message_only_stored_is_announced() {
+        let room_id = room_id!("!test:localhost");
+        let id = event_id!("$sealed");
+        let (alice, bob, server, _) = set_up_clients(room_id, true, false).await;
+        let content = RoomMessageEventContent::text_plain("It's a secret to everybody");
+        let (event, room_key) = send_encrypted(&server, &alice, room_id, id, content).await;
+
+        // A sync that left some out follows: only what it brought stays loaded.
+        let joined = || JoinedRoomBuilder::new(room_id);
+        sync_room(&server, &bob, joined().add_timeline_event(event)).await;
+        let later = EventFactory::new().room(room_id).sender(alice.user_id().unwrap());
+        let later = later.text_msg("later").event_id(event_id!("$later"));
+        let limited = joined().add_timeline_event(later).set_timeline_limited();
+        sync_room(&server, &bob, limited.set_timeline_prev_batch("gap")).await;
+        let event_cache = bob.event_cache().unwrap();
+        let (room, _drop_handles) = event_cache.room(room_id).await.unwrap();
+        let loaded = async || {
+            let events = room.events().await.unwrap();
+            events.iter().map(|event| event.event_id().unwrap().to_owned()).collect::<Vec<_>>()
+        };
+        for _ in 0..100 {
+            if loaded().await == [owned_event_id!("$later")] {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(loaded().await, [owned_event_id!("$later")]);
+
+        let mut updates = event_cache.subscribe_to_room_generic_updates();
+        sync_room_keys(&server, &bob, &[room_key]).await;
+        assert_let_timeout!(Ok(update) = updates.recv());
+        assert_eq!(update.room_id, room_id);
+
+        assert_eq!(loaded().await, [owned_event_id!("$later")], "it is still only in the store");
+        let sealed = room.find_event(id).await.unwrap().unwrap();
+        assert_matches!(sealed.kind, TimelineEventKind::Decrypted { .. });
     }
 
     #[async_test]
