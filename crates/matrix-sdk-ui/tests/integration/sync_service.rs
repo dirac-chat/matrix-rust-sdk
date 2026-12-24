@@ -813,6 +813,78 @@ async fn test_sync_service_encryption_sync_leaves_a_position_the_server_keeps_fa
     sync_service.stop().await;
 }
 
+/// Waits until the encryption sync failed so many times since its last answer,
+/// and that was taken in.
+async fn encryption_failed(sync_service: &SyncService, times: u32) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while sync_service.health().encryption.failed < times {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the encryption sync should fail");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+// Added for Dirac: where the room list sync may go on alone, it does when the
+// homeserver fails over the encryption sync, which is asked for once, and runs
+// again when the syncs are started for good.
+#[async_test]
+async fn test_sync_service_room_list_goes_on_alone() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+
+    let fails = Arc::new(Mutex::new(true));
+    let requests = mock_encryption_sync(&server, {
+        let fails = fails.clone();
+        move |_, _| match *fails.lock().unwrap() {
+            true => server_error(),
+            false => encryption_response("next", "td-1"),
+        }
+    })
+    .await;
+
+    let sync_service = SyncService::builder(client).with_offline_mode().build().await.unwrap();
+    sync_service.room_list_may_go_on_alone(true).await;
+    let mut states = sync_service.state();
+    sync_service.start().await;
+    assert_next_matches!(states, State::Running);
+    let answered = async || {
+        let all = server.server().received_requests().await.unwrap();
+        let room_list = |request: &&Request| {
+            let body = request.body_json::<serde_json::Value>().unwrap_or_default();
+            body["conn_id"] == "room-list"
+        };
+        all.iter().filter(room_list).count()
+    };
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while answered().await < 5 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the room list should go on");
+    encryption_failed(&sync_service, 1).await;
+    assert_pending!(states);
+    let failed = requests.lock().unwrap().len();
+
+    // Still for a few moments only: nothing changes.
+    sync_service.start().await;
+    let before = answered().await;
+    matrix_sdk::sleep::sleep(Duration::from_millis(500)).await;
+    assert!(answered().await > before);
+    assert_eq!(requests.lock().unwrap().len(), failed);
+
+    // For good.
+    *fails.lock().unwrap() = false;
+    sync_service.room_list_may_go_on_alone(false).await;
+    sync_service.start().await;
+    requests_until(&requests, |requests| requests.len() >= failed + 2).await;
+    assert_matches!(sync_service.state().get(), State::Running);
+    sync_service.stop().await;
+    assert_matches!(sync_service.state().get(), State::Idle);
+}
+
 // Changed for Dirac: server errors that each come at a new position are not
 // a position the homeserver keeps failing at.
 #[async_test]

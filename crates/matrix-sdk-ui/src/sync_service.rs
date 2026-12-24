@@ -473,6 +473,8 @@ impl SyncTaskSupervisor {
         let encryption_sync = inner.encryption_sync_service.clone();
         let state = inner.state.clone();
         let termination_sender = sender.clone();
+        let alone = inner.room_list_alone.clone();
+        let without_encryption = inner.without_encryption.clone();
 
         // When we first start, and don't use offline mode, we want to acquire
         // the sync permit before we enter a future that might be polled at a
@@ -492,6 +494,7 @@ impl SyncTaskSupervisor {
             let mut restarts = Restarts::default();
 
             loop {
+                without_encryption.store(false, Ordering::SeqCst);
                 let (room_list_task, encryption_sync_task) = Self::spawn_child_tasks(
                     room_list_service.clone(),
                     encryption_sync.clone(),
@@ -504,13 +507,23 @@ impl SyncTaskSupervisor {
 
                 sync_permit_guard = MaybeAcquiredPermit::Unacquired(encryption_sync_permit.clone());
 
-                let mut report = if let Some(report) = receiver.recv().await {
-                    report
-                } else {
-                    info!("internal channel has been closed?");
-                    // We should still stop the child tasks in the unlikely
-                    // scenario that our receiver died.
-                    TerminationReport::supervisor_error()
+                let mut report = loop {
+                    let Some(report) = receiver.recv().await else {
+                        info!("internal channel has been closed?");
+                        // We should still stop the child tasks in the unlikely
+                        // scenario that our receiver died.
+                        break TerminationReport::supervisor_error();
+                    };
+                    // Changed for Dirac: see
+                    // `SyncService::room_list_may_go_on_alone()`.
+                    if matches!(report.origin, TerminationOrigin::EncryptionSync)
+                        && report.is_server_error()
+                        && alone.load(Ordering::SeqCst)
+                    {
+                        without_encryption.store(true, Ordering::SeqCst);
+                        continue;
+                    }
+                    break report;
                 };
 
                 // Changed for Dirac: a sync that ended by itself is started
@@ -531,6 +544,8 @@ impl SyncTaskSupervisor {
                     TerminationOrigin::RoomList => (false, true),
                     TerminationOrigin::Supervisor => (true, true),
                 };
+                // Changed for Dirac: unless it ended before.
+                let stop_encryption = stop_encryption && !without_encryption.load(Ordering::SeqCst);
 
                 // Changed for Dirac: a sync whose position the homeserver does
                 // not know anymore left it itself. The other's is another
@@ -808,6 +823,13 @@ struct SyncServiceInner {
     /// The offline mode is described in the [`State::Offline`] enum variant.
     with_offline_mode: bool,
 
+    /// Changed for Dirac: see [`SyncService::room_list_may_go_on_alone()`].
+    room_list_alone: Arc<AtomicBool>,
+
+    /// Changed for Dirac: whether the room list sync runs without the
+    /// encryption sync now.
+    without_encryption: Arc<AtomicBool>,
+
     /// What's the state of this sync service?
     state: SharedObservable<State>,
 
@@ -988,6 +1010,15 @@ impl SyncService {
         // Only (re)start the tasks if it's stopped or if we're in the offline
         // mode.
         match inner.state.get() {
+            // Changed for Dirac: the encryption sync has to run again.
+            State::Running
+                if inner.without_encryption.load(Ordering::SeqCst)
+                    && !inner.room_list_alone.load(Ordering::SeqCst) =>
+            {
+                inner
+                    .restart(self.room_list_service.clone(), self.encryption_sync_permit.clone())
+                    .await
+            }
             // If we're already running, there's nothing to do.
             State::Running => {}
             // If we're in the offline mode, first stop the service and then
@@ -1004,6 +1035,15 @@ impl SyncService {
                     .await
             }
         }
+    }
+
+    /// Added for Dirac: whether the room list sync goes on by itself after the
+    /// homeserver failed (500) over a request of the encryption sync, which is
+    /// then not made again until the next [`Self::start()`] once this is off.
+    /// For a sync of a few moments that is only to bring messages: together
+    /// with the other, the room list's request would be given up each time.
+    pub async fn room_list_may_go_on_alone(&self, alone: bool) {
+        self.inner.lock().await.room_list_alone.store(alone, Ordering::SeqCst);
     }
 
     /// Stop the underlying sliding syncs.
@@ -1310,6 +1350,8 @@ impl SyncServiceBuilder {
                 state,
                 with_offline_mode,
                 parent_span,
+                room_list_alone: Default::default(),
+                without_encryption: Default::default(),
             })),
         })
     }
