@@ -7422,3 +7422,134 @@ async fn test_attachment_failing_after_its_first_queue_write_leaves_nothing() {
     assert_update!((global_watch, watch) => sent { txn = txn, event_id = event_id!("$later") });
     assert!(watch.is_empty());
 }
+
+/// Added for Dirac: the texts of the events sent, and whether the first two
+/// went under the same transaction ID.
+async fn texts_sent(mock: &MatrixMockServer) -> (Vec<serde_json::Value>, bool) {
+    let sent = events_sent(mock).await;
+    let same = sent.len() > 1 && sent[0].0 == sent[1].0;
+    (sent.into_iter().map(|(_, content)| content["body"].clone()).collect(), same)
+}
+
+/// Added for Dirac: a message arrives, its answer is lost, and it is edited
+/// before the next try, to which the homeserver answers with the event it has:
+/// the edit goes out as one.
+#[async_test]
+async fn test_an_edit_after_a_lost_answer_follows_the_message() {
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = mock.client_builder().build().await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    let lost = mock.mock_room_send().error500().expect(1).mount_as_scoped().await;
+    let text = RoomMessageEventContent::text_plain;
+
+    let queue = room.send_queue();
+    let handle = queue.send(text("first").into()).await.unwrap();
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(texts_sent(&mock).await.0, ["first"]);
+    drop(lost);
+
+    let edited = || Raw::new(&text("second")).unwrap().cast_unchecked();
+    let event_type = || "m.room.message".to_owned();
+    assert!(!handle.edit_raw_unless_being_sent(edited(), event_type()).await.unwrap());
+    assert!(handle.edit_raw(edited(), event_type()).await.unwrap());
+
+    let original = EventFactory::new()
+        .text_msg("first")
+        .event_id(event_id!("$first"))
+        .sender(client.user_id().unwrap())
+        .room(room_id)
+        .into_event();
+    mock.mock_room_event().ok(original).mount().await;
+    mock.mock_room_send().ok(event_id!("$first")).mount().await;
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    let (texts, same) = texts_sent(&mock).await;
+    assert_eq!(texts, ["first", "first", "* second"]);
+    assert!(same);
+}
+
+/// Added for Dirac: a message that certainly never arrived says what an edit
+/// says, and no edit follows it: queued while offline, also over a restart, and
+/// tried without a connection or refused for a while.
+#[async_test]
+async fn test_an_edit_of_a_message_that_never_arrived_goes_into_it() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let text = RoomMessageEventContent::text_plain;
+    let edited = |body: &str| {
+        Raw::new(&RoomMessageEventContent::text_plain(body)).unwrap().cast_unchecked()
+    };
+    let event_type = || "m.room.message".to_owned();
+    mock.mock_room_state_encryption().plain().mount().await;
+
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    client.send_queue().set_enabled(false).await;
+    let handle = room.send_queue().send(text("offline").into()).await.unwrap();
+    assert!(handle.edit_raw_unless_being_sent(edited("offline 2"), event_type()).await.unwrap());
+    drop((handle, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    // Started again, and still offline.
+    let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+        .state_store(store.clone())
+        .media_store(media_store.clone());
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| builder.store_config(config).homeserver_url("http://127.0.0.1:1"))
+        .build()
+        .await;
+    let room = client.get_room(room_id).unwrap();
+    let queue = room.send_queue();
+    client.send_queue().set_enabled(true).await;
+    client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+    for _ in 0..100 {
+        sleep(Duration::from_millis(100)).await;
+        if !queue.is_enabled() {
+            break;
+        }
+    }
+    assert!(!queue.is_enabled(), "it was tried");
+    let (mut echoes, _) = queue.subscribe().await.unwrap();
+    assert_let!(LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content);
+    let last = edited("offline 3");
+    assert!(send_handle.edit_raw_unless_being_sent(last, event_type()).await.unwrap());
+    drop((send_handle, echoes, queue, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    // Online, and asked to wait.
+    let client = client_on(&mock, &store, &media_store).await;
+    let queue = client.get_room(room_id).unwrap().send_queue();
+    let busy = mock
+        .mock_room_send()
+        .respond_with(wiremock::ResponseTemplate::new(429).set_body_json(serde_json::json!({
+            "errcode": "M_LIMIT_EXCEEDED", "error": "Too many", "retry_after_ms": 100,
+        })))
+        .mount_as_scoped()
+        .await;
+    client.send_queue().set_enabled(true).await;
+    client.send_queue().respawn_tasks_for_rooms_with_unsent_requests().await;
+    sleep(Duration::from_millis(500)).await;
+    let (mut echoes, _) = queue.subscribe().await.unwrap();
+    assert_let!(LocalEchoContent::Event { send_handle, .. } = echoes.remove(0).content);
+    let tried = texts_sent(&mock).await.0;
+    assert!(!tried.is_empty() && tried.iter().all(|text| text == "offline 3"), "{tried:?}");
+    let last = edited("offline 4");
+    assert!(send_handle.edit_raw_unless_being_sent(last, event_type()).await.unwrap());
+    drop(busy);
+
+    mock.mock_room_send().ok(event_id!("$sent")).mount().await;
+    for _ in 0..100 {
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(100)).await;
+        if store.load_send_queue_requests(room_id).await.unwrap().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(texts_sent(&mock).await.0[tried.len()..], ["offline 4"]);
+    assert!(store.load_dependent_queued_requests(room_id).await.unwrap().is_empty());
+}

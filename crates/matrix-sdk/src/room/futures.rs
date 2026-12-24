@@ -220,9 +220,8 @@ impl<'a> SendRawMessageLikeEvent<'a> {
         self
     }
 
-    /// Changed for Dirac: sets `dispatched` once the event may have left for
-    /// the homeserver, whatever became of it: a later try may still be refused
-    /// here.
+    /// Changed for Dirac: sets `dispatched` once the homeserver may have the
+    /// event, whatever became of it: a later try may still be refused here.
     pub(crate) fn noting_dispatch(mut self, dispatched: Arc<AtomicBool>) -> Self {
         self.dispatched = Some(dispatched);
         self
@@ -591,6 +590,7 @@ where
             };
         let config = if plain { config.no_replay() } else { config };
         let guarded = guard.is_some();
+        let had_it = dispatched.is_some_and(|dispatched| dispatched.load(Ordering::SeqCst));
         let guard = match dispatched {
             Some(dispatched) => noting_dispatch(guard, dispatched),
             None => guard,
@@ -611,6 +611,15 @@ where
             Ok(response) => return Ok((response, encryption_info)),
             Err(error) => error,
         };
+        // This try alone: what the transport sends again by itself may have
+        // arrived before.
+        if let Some(dispatched) = dispatched
+            && guarded
+            && !had_it
+            && error.had_no_effect()
+        {
+            dispatched.store(false, Ordering::SeqCst);
+        }
         let asked = error.asked_to_wait();
         let again = match &error {
             HttpError::DispatchRefused => {
@@ -1559,7 +1568,13 @@ pub(crate) async fn encryption_ready_unchanged(room: &Room) -> bool {
 
 #[cfg(all(test, feature = "e2e-encryption"))]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
 
     use matrix_sdk_base::{
         crypto::{OlmError, SessionRecipientCollectionError},
@@ -1572,10 +1587,11 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::continues_verification;
+    use super::{continues_verification, noting_dispatch};
     use crate::{
         Client, Room,
         encryption::{EncryptionSettings, identities::UserIdentity},
+        http_client::{DispatchGuard, DispatchTicket},
         send_queue::LocalEchoContent,
         test_utils::mocks::MatrixMockServer,
     };
@@ -1775,6 +1791,29 @@ mod tests {
             }
             assert!(queued().await.is_empty() && waiting().await.is_empty());
         }
+    }
+
+    /// Changed for Dirac: an event counts as one that may have left from the
+    /// moment its guard lets it go, also when it is refused afterwards.
+    #[test]
+    fn test_an_event_let_go_once_may_have_left() {
+        let dispatched = Arc::new(AtomicBool::new(false));
+        let lets_go = Arc::new(AtomicBool::new(false));
+        let guard: DispatchGuard = Arc::new({
+            let lets_go = lets_go.clone();
+            move || lets_go.load(Ordering::SeqCst).then(DispatchTicket::uncounted)
+        });
+        let guard = noting_dispatch(Some(guard), &dispatched).unwrap();
+        for (goes, may_have_left) in [(false, false), (true, true), (false, true)] {
+            lets_go.store(goes, Ordering::SeqCst);
+            assert_eq!(guard().is_some(), goes);
+            assert_eq!(dispatched.load(Ordering::SeqCst), may_have_left);
+        }
+
+        // Without a guard nothing holds it back.
+        let dispatched = Arc::new(AtomicBool::new(false));
+        assert!(noting_dispatch(None, &dispatched).is_none());
+        assert!(dispatched.load(Ordering::SeqCst));
     }
 
     /// Changed for Dirac: what verifies somebody whose identity was replaced

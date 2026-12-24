@@ -1220,6 +1220,9 @@ impl RoomSendQueue {
             .await;
             if dispatched.load(Ordering::SeqCst) {
                 queue.unsent.lock().remove(&txn_id);
+                if handled.is_err() {
+                    queue.maybe_arrived.lock().insert(txn_id.clone());
+                }
             }
             match handled {
                 Ok((Some(parent_key), encryption_info)) => match queue
@@ -2149,6 +2152,10 @@ struct QueueStorage {
     /// for the homeserver: an edit of one goes into it.
     unsent: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
 
+    /// Added for Dirac: the events the homeserver may have, as a try of this
+    /// run left and was not answered: an edit of one follows it.
+    maybe_arrived: Arc<SyncMutex<HashSet<OwnedTransactionId>>>,
+
     /// Added for Dirac: whether an edit still waits though its event was sent,
     /// as the event could not be asked for.
     edit_left: Arc<AtomicBool>,
@@ -2245,6 +2252,7 @@ impl QueueStorage {
             needs_sweep: Arc::new(AtomicBool::new(true)),
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
             unsent: Default::default(),
+            maybe_arrived: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2717,6 +2725,7 @@ impl QueueStorage {
             .await?;
 
         let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        self.maybe_arrived.lock().remove(transaction_id);
 
         if !removed {
             warn!(txn_id = %transaction_id, "request marked as sent was missing from storage");
@@ -2784,6 +2793,7 @@ impl QueueStorage {
         }
 
         self.unsent.lock().remove(transaction_id);
+        self.maybe_arrived.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(removed)
@@ -2828,6 +2838,7 @@ impl QueueStorage {
         // content is all of what the event is to say (`keep_extra_content`).
         let given_up = request.error.as_ref().is_some_and(was_given_up);
         let held = request.error.as_ref().is_some_and(is_held_here);
+        let waits_for_a_try = request.error.is_none();
         let mut kind = request.kind;
         let QueuedRequestKind::Event { content, extra_content, .. } = &mut kind else {
             return Ok(None);
@@ -2853,9 +2864,13 @@ impl QueueStorage {
         // said before. If it may have reached the homeserver earlier, which
         // then keeps what came first, the edit follows it as well.
         let may_have_left = held && !self.unsent.lock().contains(transaction_id);
+        // One that waits for its next try, though the last may have arrived, is
+        // as if it were being sent.
+        let arrives = waits_for_a_try && self.maybe_arrived.lock().contains(transaction_id);
 
         if edit_waits
             || may_have_left
+            || arrives
             || guard.being_sent.as_ref().map(|info| info.transaction_id.as_ref())
                 == Some(transaction_id)
         {

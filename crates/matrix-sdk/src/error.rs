@@ -343,6 +343,15 @@ impl HttpError {
         }
     }
 
+    /// Changed for Dirac: whether the request surely had no effect: it never
+    /// reached the homeserver, or Matrix's own answer refused it.
+    pub(crate) fn had_no_effect(&self) -> bool {
+        self.is_not_connected()
+            || self.as_client_api_error().is_some_and(|error| {
+                error.status_code.is_client_error() && error.error_kind().is_some()
+            })
+    }
+
     /// Changed for Dirac: whether no connection could be made: nothing of the
     /// request reached the homeserver. A browser does not tell.
     pub(crate) fn is_not_connected(&self) -> bool {
