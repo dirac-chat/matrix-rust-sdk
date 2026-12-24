@@ -877,9 +877,13 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
     ///
     /// The first part of the tuple is the new gap (previous-batch token) that
     /// has been inserted, if any.
+    ///
+    /// Changed for Dirac: `goes_on_from` is the event of the timeline that the
+    /// one synced before it, in this run, ended with.
     #[must_use = "Propagate `VectorDiff` updates via `RoomEventCacheUpdate`"]
     pub async fn handle_sync(
         &mut self,
+        goes_on_from: Option<&EventId>,
         mut timeline: Timeline,
         read_receipt_event: &MaybeReceiptEventContent,
     ) -> Result<(Option<NewGap>, Vec<VectorDiff<Event>>), EventCacheError> {
@@ -955,23 +959,49 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // Changed for Dirac: a limited timeline that starts with an event
         // already loaded from a sync or a pagination joins the loaded events
         // there: everything after it is in the timeline, so there is no gap
-        // before it. This is the first answer of a sync started again, which
-        // repeats the newest events. An own event may have been loaded from the
-        // send queue instead, ahead of events still unknown, so it proves
-        // nothing.
+        // before it. This is an answer that repeats the newest events: the
+        // first of a sync started again, or of a list or a subscription that
+        // asks for more events than before. An own event may have been loaded
+        // from the send queue instead, ahead of events still unknown: it
+        // proves nothing by itself, only where one from a sync or a pagination
+        // that is in the timeline too follows it with no gap in between, since
+        // what a sync skipped before that one left a gap there.
         // The gaps after that event close too: an answer before this one
         // (the room list's, with a timeline of one event) may have left one
         // that this timeline covers.
-        let joined_at = events
-            .first()
-            .filter(|first| first.sender().is_some_and(|sender| sender != self.state.own_user_id))
-            .and_then(|first| first.event_id())
-            .and_then(|first| {
-                in_memory_duplicated_event_ids
-                    .iter()
-                    .find(|(event_id, _)| event_id.as_str() == first.as_str())
-                    .map(|(_, position)| *position)
-            });
+        let loaded_at = |event: &Event| {
+            let event_id = event.event_id()?;
+            in_memory_duplicated_event_ids
+                .iter()
+                .find(|(known, _)| known.as_str() == event_id.as_str())
+                .map(|(_, position)| *position)
+        };
+        // Of the own events, only the one the sync goes on from is known to
+        // have come from it.
+        let came_from_sync = |event: &Event| {
+            event.sender().is_some_and(|sender| sender != self.state.own_user_id)
+                || event.event_id().is_some_and(|event_id| {
+                    goes_on_from == Some(event_id)
+                        && self
+                            .state
+                            .room_linked_chunk
+                            .find_event(event_id)
+                            .is_some_and(|(_, held)| !held.waiting_on_remote_echo)
+                })
+        };
+        let joined_at = events.first().and_then(loaded_at).filter(|first| {
+            events
+                .iter()
+                .filter(|event| came_from_sync(event))
+                .filter_map(loaded_at)
+                .any(|synced| self.state.room_linked_chunk.follows_without_gap(*first, synced))
+        });
+        let goes_on_from_held = events.iter().any(|event| {
+            goes_on_from.is_some()
+                && event.event_id() == goes_on_from
+                && loaded_at(event).is_some()
+                && came_from_sync(event)
+        });
         if let Some(position) = joined_at.filter(|_| timeline.limited) {
             prev_batch_token = None;
             self.state.room_linked_chunk.remove_gaps_after(position);
@@ -1044,15 +1074,16 @@ impl<'a> StateLockWriteGuard<'a, RoomEventCacheState> {
         // whose newest event held is in this timeline: the gap is then only
         // in front of events there were already. (A homeserver answers so to
         // a subscription that asks for more events than the list did.) An own
-        // event proves nothing, as above.
-        let skipped_events = !self
-            .state
-            .room_linked_chunk
-            .revents()
-            .map(|(_, event)| event)
-            .find(|event| event.sender().is_some_and(|sender| sender != self.state.own_user_id))
-            .and_then(|held| held.event_id())
-            .is_some_and(|held| events.iter().any(|event| event.event_id() == Some(held)));
+        // event proves nothing, as above, but the one the sync goes on from.
+        let skipped_events = !goes_on_from_held
+            && !self
+                .state
+                .room_linked_chunk
+                .revents()
+                .map(|(_, event)| event)
+                .find(|event| event.sender().is_some_and(|sender| sender != self.state.own_user_id))
+                .and_then(|held| held.event_id())
+                .is_some_and(|held| events.iter().any(|event| event.event_id() == Some(held)));
         if let Some(token) = &prev_batch_token
             && self.state.enabled_thread_support
             && !had_nothing

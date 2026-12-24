@@ -31,15 +31,21 @@
 //!
 //! # Basic principle
 //!
-//! `RoomListService` works with 1 Sliding Sync List:
+//! `RoomListService` works with 2 Sliding Sync Lists:
 //!
-//! * `all_rooms` (referred by the constant [`ALL_ROOMS_LIST_NAME`]) is the only
+//! * `all_rooms` (referred by the constant [`ALL_ROOMS_LIST_NAME`]) is the main
 //!   list. Its goal is to load all the user' rooms. It starts with a
 //!   [`SlidingSyncMode::Selective`] sync-mode with a small range (i.e. a small
 //!   set of rooms) to load the first rooms quickly, and then updates to a
 //!   [`SlidingSyncMode::Growing`] sync-mode to load the remaining rooms “in the
 //!   background”: it will sync the existing rooms and will fetch new rooms, by
 //!   a certain batch size.
+//! * Added for Dirac: `newest_rooms` (referred by the constant
+//!   [`NEWEST_ROOMS_LIST_NAME`]) asks for more events of the few rooms with the
+//!   newest messages. The main list asks for one event of each room, so that of
+//!   several messages that come between two answers it brings the last only. A
+//!   room they come in is one of the newest then, and this list brings the
+//!   others, in the same answer.
 //!
 //! This behavior has proven to be empirically satisfying to provide a fast and
 //! fluid user experience for a Matrix client.
@@ -140,6 +146,9 @@ pub(crate) const DEFAULT_CONNECTION_ID: &str = "room-list";
 
 /// The default timeline limit for the room list service.
 pub(crate) const DEFAULT_LIST_TIMELINE_LIMIT: u32 = 1;
+
+/// Added for Dirac: the timeline limit of the [`NEWEST_ROOMS_LIST_NAME`] list.
+const NEWEST_ROOMS_TIMELINE_LIMIT: u32 = 10;
 
 /// The default `timeline_limit` value when used with room subscriptions.
 const DEFAULT_ROOM_SUBSCRIPTION_TIMELINE_LIMIT: u32 = 20;
@@ -299,6 +308,15 @@ impl RoomListService {
             )
             .await
             .map_err(Error::SlidingSync)?
+            .add_list(
+                SlidingSyncList::builder(NEWEST_ROOMS_LIST_NAME)
+                    .sync_mode(SlidingSyncMode::new_selective().range(NEWEST_ROOMS_RANGE))
+                    .timeline_limit(NEWEST_ROOMS_TIMELINE_LIMIT.max(timeline_limit))
+                    // Of each room as the main list asks for it: the homeserver
+                    // answers for a room once, with what both want of it. How
+                    // long it may wait is for the main list to say.
+                    .required_state(default_required_state().collect()),
+            )
             .build()
             .await
             .map(Arc::new)
@@ -743,7 +761,7 @@ mod tests {
     use matrix_sdk_test::{TestError, async_test};
     use ruma::{api::client::sync::sync_events::msc4186, assign, uint};
 
-    use super::{ALL_ROOMS_LIST_NAME, Error, RoomListService, State};
+    use super::{ALL_ROOMS_LIST_NAME, Error, NEWEST_ROOMS_LIST_NAME, RoomListService, State};
 
     #[async_test]
     async fn test_all_rooms_are_declared() -> Result<(), TestError> {
@@ -760,6 +778,20 @@ mod tests {
                     list.sync_mode(),
                     SlidingSyncMode::Selective { range } if range == Some(0..=19)
                 )))
+                .await,
+            Some(true)
+        );
+
+        // The second one asks for more events of a few rooms.
+        assert_eq!(
+            sliding_sync
+                .on_list(NEWEST_ROOMS_LIST_NAME, |list| ready(
+                    list.timeline_limit() == 10
+                        && matches!(
+                            list.sync_mode(),
+                            SlidingSyncMode::Selective { range } if range == Some(0..=9)
+                        )
+                ))
                 .await,
             Some(true)
         );

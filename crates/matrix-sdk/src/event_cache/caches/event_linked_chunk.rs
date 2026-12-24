@@ -612,6 +612,18 @@ impl EventLinkedChunk {
         }
     }
 
+    /// Added for Dirac: whether the event at `later` is the one at `earlier`,
+    /// or is loaded after it with no gap in between.
+    pub fn follows_without_gap(&self, earlier: Position, later: Position) -> bool {
+        if earlier.chunk_identifier() == later.chunk_identifier() {
+            return earlier.index() <= later.index();
+        }
+        self.chunks()
+            .skip_while(|chunk| chunk.identifier() != earlier.chunk_identifier())
+            .take_while(|chunk| !chunk.is_gap())
+            .any(|chunk| chunk.identifier() == later.chunk_identifier())
+    }
+
     pub fn remove_gaps_after(&mut self, position: Position) {
         let gaps: Vec<ChunkIdentifier> = self
             .chunks()

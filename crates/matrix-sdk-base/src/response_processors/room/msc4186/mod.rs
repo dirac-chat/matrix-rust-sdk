@@ -263,8 +263,23 @@ pub async fn update_any_room(
         .map(|event| event.get_field::<OwnedEventId>("event_id").ok().flatten())
         .collect();
     let last_synced = room.last_synced_among(&timeline_ids);
+    // For the memberships, only an event of this run will do.
     let skipped_events = room_response.limited && last_synced.is_none();
     let new_from = last_synced.map_or(0, |last| last + 1);
+    // Added for Dirac: also after a restart, for the timeline alone.
+    let goes_on = last_synced.is_some() || room.stored_among(&timeline_ids).is_some();
+    let goes_on_from = last_synced.and_then(|at| timeline_ids[at].clone());
+    // Added for Dirac: a list or a subscription that asks for more events of a
+    // room than before gets known ones again. Synapse sorts such a timeline by
+    // the room's history and not by when the events came, so that a membership
+    // that is new here may be too far back to be in it. It then sends the count
+    // of the members, which an answer that is not a room's first on a
+    // connection has only when a membership changed. The other homeservers
+    // always send the count, but no such answer, or call it a first one.
+    let membership_may_be_missing = room_response.limited
+        && goes_on
+        && room_response.initial != Some(true)
+        && room_response.joined_count.is_some();
 
     // Added for Dirac: who left by the timeline alone is stored as gone. Not
     // where events were skipped, or where nothing tells the new events from old
@@ -336,8 +351,17 @@ pub async fn update_any_room(
     if skipped_events || leave_missing || leave_not_taken {
         room.note_members_gap();
         room_info.mark_members_missing();
+    } else if membership_may_be_missing {
+        // The list is loaded again before a room key goes out.
+        room_info.mark_members_missing();
+    }
+    if let Some(newest) = timeline_ids.into_iter().flatten().next_back() {
+        room_info.last_synced_event = Some(newest);
     }
 
+    if membership_untold(&room, room_response).await? {
+        room_info.mark_members_missing();
+    }
     properties(context, room_id, room_response, &mut room_info, is_new_room, skipped_events);
 
     let timeline = timeline::build(
@@ -382,20 +406,19 @@ pub async fn update_any_room(
             // a room subsection in the response, yet we may have receipts for
             // that room.
             let ephemeral = Vec::new();
+            let mut update = JoinedRoomUpdate::new(
+                timeline,
+                state,
+                room_account_data.cloned().unwrap_or_default(),
+                ephemeral,
+                notification_count,
+                ambiguity_changes,
+                avatar_changes,
+            );
+            update.goes_on = goes_on;
+            update.goes_on_from = goes_on_from;
 
-            Ok(Some((
-                room_info,
-                RoomUpdateKind::Joined(JoinedRoomUpdate::new(
-                    timeline,
-                    state,
-                    room_account_data.cloned().unwrap_or_default(),
-                    ephemeral,
-                    notification_count,
-                    ambiguity_changes,
-                    avatar_changes,
-                )),
-                None,
-            )))
+            Ok(Some((room_info, RoomUpdateKind::Joined(update), None)))
         }
 
         (RoomState::Left, None) | (RoomState::Banned, None) => Ok(Some((
@@ -698,16 +721,16 @@ fn properties(
         JsOption::Undefined => {}
     }
 
-    // Changed for Dirac: a change of the member counts, or a membership in
-    // the timeline whose state did not come with it, says the stored members
-    // fell behind: they are loaded again before a room key goes out.
+    // Changed for Dirac: a change of the member counts says the stored members
+    // fell behind: they are loaded again before a room key goes out. So does a
+    // membership in the timeline, see `membership_untold`.
     let counts_changed = room_response
         .joined_count
         .is_some_and(|count| u64::from(count) != room_info.joined_members_count())
         || room_response
             .invited_count
             .is_some_and(|count| u64::from(count) != room_info.invited_members_count());
-    if counts_changed || memberships_only_in_timeline(room_response, 0).next().is_some() {
+    if counts_changed {
         room_info.mark_members_missing();
     }
 
@@ -783,8 +806,8 @@ fn leaves_only_in_timeline(
     own_user: &UserId,
 ) -> (Vec<RawStateEventWithKeys<AnySyncStateEvent>>, bool) {
     let mut left: BTreeSet<String> = memberships_only_in_timeline(room_response, from)
-        .filter(|(_, membership)| is_departure(membership.as_deref()))
-        .map(|(user, _)| user)
+        .filter(|told| is_departure(told.membership.as_deref()))
+        .map(|told| told.user)
         .collect();
     if left.is_empty() {
         return (Vec::new(), false);
@@ -819,15 +842,72 @@ fn leaves_only_in_timeline(
     (last.into_values().collect(), !left.is_empty())
 }
 
+/// Added for Dirac: whether the response's timeline tells of a membership that
+/// neither its required state nor the store has: the stored members are then
+/// behind.
+///
+/// Homeservers send a room whole again, to a connection made anew for one, and
+/// its timeline then has memberships known long ago. They are told by the
+/// store, not by their place before the last event synced: Synapse sorts such a
+/// timeline by the room's history and not by when the events came, so that a
+/// leave that is new here may stand before that event, and before a join of the
+/// same user that it undoes. So a user's stored event has to be the last of
+/// theirs in the timeline, and every departure in it has to be a stored event.
+/// An answer without the count of the members has less to go by: no membership
+/// counts as told then.
+async fn membership_untold(room: &Room, room_response: &http::response::Room) -> Result<bool> {
+    let mut last = BTreeMap::new();
+    let mut departures = Vec::new();
+    for told in memberships_only_in_timeline(room_response, 0) {
+        let Ok(user) = OwnedUserId::try_from(told.user) else { return Ok(true) };
+        if is_departure(told.membership.as_deref()) {
+            departures.push((user.clone(), told.event_id.clone()));
+        }
+        last.insert(user, told.event_id);
+    }
+    if last.is_empty() {
+        return Ok(false);
+    }
+    if room_response.joined_count.is_none() {
+        return Ok(true);
+    }
+    let stored = room
+        .store
+        .get_state_events_for_keys_static::<RoomMemberEventContent, _, _>(
+            room.room_id(),
+            last.keys(),
+        )
+        .await?;
+    for member in stored.iter().filter_map(|raw| raw.deserialize().ok()) {
+        let known = member.event_id().map(|event_id| event_id.as_str());
+        if known.is_some() {
+            if last.get(member.user_id()).map(Option::as_deref) == Some(known) {
+                last.remove(member.user_id());
+            }
+            departures.retain(|(user, event_id)| {
+                user != member.user_id() || event_id.as_deref() != known
+            });
+        }
+    }
+    Ok(!last.is_empty() || !departures.is_empty())
+}
+
+/// Added for Dirac: a membership event of a timeline.
+struct ToldMembership {
+    user: String,
+    event_id: Option<String>,
+    membership: Option<String>,
+}
+
 /// Changed for Dirac: the membership events the response's timeline has, from
 /// its event `from` on, that its required state does not have for the same
-/// user, each with the user. State is only taken from the required state, but
-/// for the last leaves (see [`leaves_only_in_timeline`]), so the stored member
-/// is then behind.
+/// user. State is only taken from the required state, but for the last leaves
+/// (see [`leaves_only_in_timeline`]), so the stored member is then behind,
+/// unless it is that very event (see [`membership_untold`]).
 fn memberships_only_in_timeline(
     room_response: &http::response::Room,
     from: usize,
-) -> impl Iterator<Item = (String, Option<String>)> + '_ {
+) -> impl Iterator<Item = ToldMembership> + '_ {
     #[derive(serde::Deserialize)]
     struct Event {
         #[serde(rename = "type")]
@@ -859,5 +939,5 @@ fn memberships_only_in_timeline(
             event.state_key.map(|key| ((key, event.event_id), membership))
         })
         .filter(move |(member, _)| !in_state.contains(member))
-        .map(|((user, _), membership)| (user, membership))
+        .map(|((user, event_id), membership)| ToldMembership { user, event_id, membership })
 }

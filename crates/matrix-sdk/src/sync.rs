@@ -265,6 +265,8 @@ impl Client {
                 ephemeral,
                 ambiguity_changes: _,
                 avatar_changes: _,
+                goes_on: _,
+                goes_on_from: _,
             } = updates;
 
             let room = Some(&room);

@@ -127,6 +127,7 @@ impl RoomInfoV1 {
             recency_stamp: None,
             membership_doubt: None,
             membership_action: None,
+            last_synced_event: None,
         }
     }
 }

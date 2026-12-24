@@ -1296,7 +1296,7 @@ mod tests {
         is_gap(&client, start).await;
         let room = client.get_room(room_id!("!r:e.uk")).unwrap();
         let stored = async |user: &str| {
-            let user = ruma::UserId::parse(format!("@{user}:e.uk")).unwrap();
+            let user = UserId::parse(format!("@{user}:e.uk")).unwrap();
             room.get_member(&user).await.unwrap().unwrap().membership().as_str().to_owned()
         };
 
@@ -1504,6 +1504,215 @@ mod tests {
         room.timeline.push(make_membership_event(alice, MembershipState::Leave));
         process(room).await;
         assert!(!client_room.are_members_synced(), "a membership came in the timeline only");
+    }
+
+    /// Added for Dirac: a room sent whole again, as to a connection made anew,
+    /// has memberships in its timeline that are known. They leave the member
+    /// list as it is, and any other does not, wherever it stands: Synapse sorts
+    /// such a timeline by the room's history, so that a leave that came late is
+    /// before the last event synced.
+    #[async_test]
+    async fn test_a_room_sent_whole_again_keeps_the_members_it_does_not_change() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let (alice, bob, carol) =
+            (user_id!("@alice:e.uk"), user_id!("@bob:e.uk"), user_id!("@carol:e.uk"));
+        fn member<T>(user: &UserId, membership: &str, event_id: &str) -> Raw<T> {
+            Raw::new(&json!({
+                "type": "m.room.member", "state_key": user, "event_id": event_id,
+                "sender": user, "origin_server_ts": 1, "content": { "membership": membership },
+            }))
+            .unwrap()
+            .cast_unchecked()
+        }
+        fn message<T>(event_id: &str) -> Raw<T> {
+            Raw::new(&json!({
+                "type": "m.room.message", "event_id": event_id, "sender": "@alice:e.uk",
+                "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "x" },
+            }))
+            .unwrap()
+            .cast_unchecked()
+        }
+        let whole = |timeline| {
+            let mut room = http::response::Room::new();
+            room.initial = Some(true);
+            room.joined_count = Some(uint!(2));
+            room.timeline = timeline;
+            room
+        };
+        let process = |room: http::response::Room| {
+            let client = &client;
+            async move {
+                client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+            }
+        };
+
+        let mut room = whole(vec![message("$1")]);
+        room.required_state = vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+        process(room).await;
+        let client_room = client.get_room(room_id).expect("No room found");
+        client_room.mark_members_synced();
+
+        // What is stored, an invitation before a join, and a new message.
+        let known = || {
+            vec![
+                member(alice, "join", "$alice"),
+                member(bob, "invite", "$bobs_invite"),
+                member(bob, "join", "$bob"),
+            ]
+        };
+        let mut timeline = known();
+        timeline.extend([message("$1"), message("$2")]);
+        process(whole(timeline)).await;
+        assert!(client_room.are_members_synced(), "nothing of it is new");
+
+        // Bob left and Carol joined, so that the count is the same, and both
+        // stand before the last event synced.
+        let mut timeline = known();
+        timeline.extend([
+            member(bob, "leave", "$bobs_leave"),
+            member(carol, "join", "$carol"),
+            message("$2"),
+        ]);
+        process(whole(timeline)).await;
+        assert!(!client_room.are_members_synced(), "a leave came late");
+
+        // The leave alone, as where the join is not in the timeline.
+        client_room.mark_members_synced();
+        let mut timeline = known();
+        timeline.extend([member(bob, "leave", "$bobs_leave"), message("$2")]);
+        process(whole(timeline)).await;
+        assert!(!client_room.are_members_synced(), "the join before the leave is over");
+
+        // Someone who is not stored.
+        client_room.mark_members_synced();
+        let mut timeline = known();
+        timeline.extend([member(carol, "join", "$carol"), message("$2")]);
+        process(whole(timeline)).await;
+        assert!(!client_room.are_members_synced(), "a join came late");
+
+        // A ban before the join that is stored, whatever the count says.
+        for (what, count) in
+            [("fell", Some(uint!(1))), ("is the same", Some(uint!(2))), ("is not given", None)]
+        {
+            let mut room = whole(vec![message("$2")]);
+            room.required_state =
+                vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+            process(room).await;
+            client_room.mark_members_synced();
+            let mut room = whole(vec![
+                member(bob, "ban", "$bobs_ban"),
+                member(bob, "join", "$bob"),
+                message("$2"),
+            ]);
+            room.joined_count = count;
+            process(room).await;
+            assert!(!client_room.are_members_synced(), "a ban came late, and the count {what}");
+        }
+
+        // Known memberships without a count.
+        let mut room = whole(vec![message("$2")]);
+        room.required_state = vec![member(alice, "join", "$alice"), member(bob, "join", "$bob")];
+        process(room).await;
+        client_room.mark_members_synced();
+        let mut timeline = known();
+        timeline.push(message("$2"));
+        let mut room = whole(timeline);
+        process(room.clone()).await;
+        assert!(client_room.are_members_synced(), "nothing of it is new");
+        room.joined_count = None;
+        process(room).await;
+        assert!(!client_room.are_members_synced(), "nothing says how many there are");
+
+        // A departure that is stored is known.
+        let mut room = whole(vec![message("$2")]);
+        room.joined_count = Some(uint!(1));
+        room.required_state = vec![member(alice, "join", "$alice"), member(bob, "ban", "$ban")];
+        process(room).await;
+        client_room.mark_members_synced();
+        let mut room =
+            whole(vec![member(bob, "join", "$bob"), member(bob, "ban", "$ban"), message("$2")]);
+        room.joined_count = Some(uint!(1));
+        process(room).await;
+        assert!(client_room.are_members_synced(), "the ban is stored");
+    }
+
+    /// Added for Dirac: a timeline that brings known events again goes on from
+    /// them, also after a restart. The member list goes by an event of this run
+    /// only, and with a count of the members in an answer that is not a room's
+    /// first, a membership changed that may not be in the timeline.
+    #[async_test]
+    async fn test_a_timeline_with_known_events_goes_on_after_a_restart() {
+        let client = logged_in_base_client(None).await;
+        let room_id = room_id!("!r:e.uk");
+        let answer = |event_ids: &[&str], count: Option<u32>, initial: Option<bool>| {
+            let mut room = http::response::Room::new();
+            room.limited = true;
+            room.initial = initial;
+            room.joined_count = count.map(Into::into);
+            room.timeline = event_ids
+                .iter()
+                .map(|event_id| {
+                    let event = json!({
+                        "type": "m.room.message", "event_id": event_id, "sender": "@alice:e.uk",
+                        "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "x" },
+                    });
+                    Raw::from_json_string(event.to_string()).unwrap()
+                })
+                .collect();
+            room
+        };
+        // Whether the answer skipped events, for the timeline.
+        let skipped = |room: http::response::Room| {
+            let client = &client;
+            async move {
+                let response = client
+                    .process_sliding_sync(
+                        &response_with_room(room_id, room),
+                        &RequestedRequiredStates::default(),
+                        &client.state_store_lock().lock().await,
+                    )
+                    .await
+                    .expect("Failed to process sync");
+                response.rooms.joined[room_id].skipped_events()
+            }
+        };
+
+        assert!(skipped(answer(&["$1"], Some(2), Some(true))).await, "nothing was known before");
+        let room = client.get_room(room_id).expect("No room found");
+
+        for (event_ids, count, initial, restarted, members, what) in [
+            (["$0", "$1", "$2"], None, None, false, true, "no membership changed"),
+            (["$1", "$2", "$3"], None, None, true, false, "not known after a restart"),
+            (["$2", "$3", "$4"], Some(2), None, false, false, "one changed, and is not told"),
+            (["$3", "$4", "$5"], Some(2), None, true, false, "the same after a restart"),
+            (["$4", "$5", "$6"], Some(2), Some(true), false, true, "counts always sent"),
+            (["$5", "$6", "$7"], Some(2), Some(true), true, false, "nor with counts"),
+        ] {
+            room.mark_members_synced();
+            if restarted {
+                room.forget_synced_events();
+            }
+            assert!(!skipped(answer(&event_ids, count, initial)).await, "{what}");
+            assert_eq!(room.are_members_synced(), members, "{what}");
+        }
+
+        for restarted in [false, true] {
+            room.mark_members_synced();
+            if restarted {
+                room.forget_synced_events();
+            }
+            let far = if restarted { ["$20", "$21"] } else { ["$10", "$11"] };
+            assert!(skipped(answer(&far, None, None)).await, "events were skipped");
+            assert!(!room.are_members_synced(), "events were skipped");
+        }
     }
 
     /// Changed for Dirac: the account's own member event that a sync brings

@@ -161,6 +161,12 @@ pub struct JoinedRoomUpdate {
     pub ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
     /// Collection of avatar changes that room member events trigger.
     pub avatar_changes: Option<BTreeMap<OwnedUserId, Option<OwnedMxcUri>>>,
+    /// Added for Dirac: the timeline has the event the last one saved ended
+    /// with, so that it goes on from there also where it is limited (see
+    /// [`Self::skipped_events`]).
+    pub goes_on: bool,
+    /// Added for Dirac: that event, if this run synced it.
+    pub goes_on_from: Option<OwnedEventId>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -173,11 +179,22 @@ impl fmt::Debug for JoinedRoomUpdate {
             .field("account_data", &DebugListOfRawEventsNoId(&self.account_data))
             .field("ephemeral", &self.ephemeral)
             .field("ambiguity_changes", &self.ambiguity_changes)
+            .field("goes_on", &self.goes_on)
+            .field("goes_on_from", &self.goes_on_from)
             .finish()
     }
 }
 
 impl JoinedRoomUpdate {
+    /// Added for Dirac: whether events came between the last timeline and this
+    /// one that neither has. A limited timeline alone does not say so: a
+    /// homeserver answers with one also where a list or a subscription asks
+    /// for more events of a room than before, and then sends the ones known
+    /// again with the new.
+    pub fn skipped_events(&self) -> bool {
+        self.timeline.limited && !self.goes_on
+    }
+
     pub(crate) fn new(
         timeline: Timeline,
         state: State,
@@ -195,6 +212,8 @@ impl JoinedRoomUpdate {
             ephemeral,
             ambiguity_changes,
             avatar_changes,
+            goes_on: false,
+            goes_on_from: None,
         }
     }
 }

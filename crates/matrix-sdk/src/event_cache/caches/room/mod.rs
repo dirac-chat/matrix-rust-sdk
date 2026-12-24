@@ -408,9 +408,11 @@ impl RoomEventCache {
     /// Handle an update from a joined room.
     ///
     /// Changed for Dirac: returns the token of the gap the sync left, if any.
+    /// `goes_on_from` is that of the update.
     #[instrument(skip_all, fields(room_id = %self.room_id()))]
     pub(super) async fn handle_joined_room_update(
         &self,
+        goes_on_from: Option<OwnedEventId>,
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
         account_data: Vec<Raw<AnyRoomAccountDataEvent>>,
@@ -419,7 +421,13 @@ impl RoomEventCache {
     ) -> Result<Option<String>> {
         let new_gap = self
             .inner
-            .handle_timeline(timeline, read_receipts, ambiguity_changes, avatar_changes)
+            .handle_timeline(
+                goes_on_from,
+                timeline,
+                read_receipts,
+                ambiguity_changes,
+                avatar_changes,
+            )
             .await?;
         self.inner.handle_account_data(account_data);
 
@@ -436,7 +444,13 @@ impl RoomEventCache {
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
     ) -> Result<Option<String>> {
         self.inner
-            .handle_timeline(timeline, MaybeReceiptEventContent::none(), ambiguity_changes, None)
+            .handle_timeline(
+                None,
+                timeline,
+                MaybeReceiptEventContent::none(),
+                ambiguity_changes,
+                None,
+            )
             .await
     }
 
@@ -573,6 +587,7 @@ impl RoomEventCacheInner {
     /// Handle a [`Timeline`], i.e. new events received by a sync for this room.
     async fn handle_timeline(
         &self,
+        goes_on_from: Option<OwnedEventId>,
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
@@ -580,6 +595,7 @@ impl RoomEventCacheInner {
     ) -> Result<Option<String>> {
         self.handle_timeline_inner(
             self.state.write().await?,
+            goes_on_from,
             timeline,
             read_receipts,
             ambiguity_changes,
@@ -605,6 +621,7 @@ impl RoomEventCacheInner {
         {
             self.handle_timeline_inner(
                 state,
+                None,
                 Timeline { limited: false, prev_batch: None, events: vec![event] },
                 MaybeReceiptEventContent::none(),
                 BTreeMap::new(),
@@ -619,6 +636,7 @@ impl RoomEventCacheInner {
     async fn handle_timeline_inner(
         &self,
         mut state: StateLockWriteGuard<'_, RoomEventCacheState>,
+        goes_on_from: Option<OwnedEventId>,
         timeline: Timeline,
         read_receipts: MaybeReceiptEventContent,
         ambiguity_changes: BTreeMap<OwnedEventId, AmbiguityChange>,
@@ -639,7 +657,8 @@ impl RoomEventCacheInner {
         // a held room with a gap after its newest event, which no diff tells.
         let only_skipped = timeline.events.is_empty() && state.is_held();
 
-        let (new_gap, timeline_event_diffs) = state.handle_sync(timeline, &read_receipts).await?;
+        let (new_gap, timeline_event_diffs) =
+            state.handle_sync(goes_on_from.as_deref(), timeline, &read_receipts).await?;
 
         // Now that all events have been added, we can trigger the
         // `pagination_token_notifier`.
@@ -1036,6 +1055,7 @@ mod timed_tests {
 
         room_event_cache
             .handle_joined_room_update(
+                None,
                 timeline,
                 MaybeReceiptEventContent::none(),
                 Default::default(),
@@ -1115,6 +1135,7 @@ mod timed_tests {
 
         room_event_cache
             .handle_joined_room_update(
+                None,
                 timeline,
                 MaybeReceiptEventContent::none(),
                 Default::default(),
@@ -1453,6 +1474,7 @@ mod timed_tests {
 
         room_event_cache
             .handle_joined_room_update(
+                None,
                 timeline,
                 MaybeReceiptEventContent::none(),
                 Default::default(),
@@ -1616,6 +1638,7 @@ mod timed_tests {
     async fn sync_events(room_event_cache: &RoomEventCache, events: Vec<Event>) {
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline { limited: false, prev_batch: None, events },
                 MaybeReceiptEventContent::none(),
                 Default::default(),
@@ -1738,6 +1761,7 @@ mod timed_tests {
         // A gappy sync never returns `$a`.
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline { limited: true, prev_batch: Some("gap".to_owned()), events: vec![ev_y] },
                 MaybeReceiptEventContent::none(),
                 Default::default(),
@@ -1786,6 +1810,7 @@ mod timed_tests {
         let limited = async |events: Vec<Event>| {
             room_event_cache
                 .handle_joined_room_update(
+                    None,
                     Timeline { limited: true, prev_batch: Some("gap".to_owned()), events },
                     MaybeReceiptEventContent::none(),
                     Default::default(),
@@ -1811,6 +1836,78 @@ mod timed_tests {
         // The next one returns `$b`, after one more by someone else.
         limited(vec![theirs("$m"), ours("$a"), theirs("$n"), ours("$b"), theirs("$o")]).await;
         assert_eq!(event_ids(&room_event_cache).await, ["$x", "$m", "$a", "$n", "$b", "$o"]);
+    }
+
+    /// Added for Dirac: a limited timeline that starts with a loaded event
+    /// leaves no gap, also where that is an own one, if one that came from a
+    /// sync follows it there: someone else's, or the one the sync goes on
+    /// from. An own event alone proves nothing: it may have been sent after
+    /// events that are still unknown.
+    #[async_test]
+    async fn test_a_limited_sync_joins_the_events_it_repeats() {
+        let own_user_id = MockClientBuilder::new(None).build().await.user_id().unwrap().to_owned();
+        let event = |id: &str| {
+            let f = EventFactory::new().room(TestRoom::Default);
+            let message = f.text_msg(id).event_id(EventId::parse(id).unwrap());
+            match id.starts_with("$own") {
+                true => message.sender(&own_user_id).into_event(),
+                false => message.sender(User::Alice).into_event(),
+            }
+        };
+
+        // With a gap, whether newer events than the held ones may be missing.
+        for (synced, sent, timeline, goes_on_from, leaves_gap, skipped) in [
+            (vec!["$own1", "$a"], None, vec!["$own1", "$a", "$new"], None, false, false),
+            (vec!["$a", "$own1", "$b"], None, vec!["$own1", "$b", "$new"], None, false, false),
+            (vec!["$b", "$a"], None, vec!["$own0", "$a", "$new"], None, true, false),
+            (vec!["$own1", "$own2"], None, vec!["$own1", "$own2", "$new"], None, true, true),
+            (
+                vec!["$own1", "$own2"],
+                None,
+                vec!["$own1", "$own2", "$new"],
+                Some("$own2"),
+                false,
+                false,
+            ),
+            (vec!["$own1"], None, vec!["$own1", "$new"], Some("$own1"), false, false),
+            (vec!["$own1"], None, vec!["$own0", "$own1", "$new"], Some("$own1"), true, false),
+            (vec!["$a"], Some("$own1"), vec!["$own1", "$new"], None, true, true),
+            (vec!["$a"], Some("$own1"), vec!["$own1", "$new"], Some("$own1"), true, true),
+            (vec!["$a"], None, vec!["$b", "$new"], None, true, true),
+        ] {
+            let client = MockClientBuilder::new(None).build().await;
+            let event_cache = client.event_cache().unwrap();
+            let room_id = TestRoom::Default;
+            client.base_client().get_or_create_room(room_id.into(), RoomState::Joined);
+            let (room_event_cache, _drop_handles) = event_cache.room(room_id.into()).await.unwrap();
+            // The gap stays loaded.
+            let _hold = room_event_cache.hold().await.unwrap();
+            sync_events(&room_event_cache, synced.iter().map(|id| event(id)).collect()).await;
+            if let Some(sent) = sent {
+                room_event_cache.insert_sent_event_from_send_queue(event(sent)).await.unwrap();
+            }
+
+            let told = room_event_cache
+                .handle_joined_room_update(
+                    goes_on_from.map(|id: &str| EventId::parse(id).unwrap()),
+                    Timeline {
+                        limited: true,
+                        prev_batch: Some("gap".to_owned()),
+                        events: timeline.iter().map(|id| event(id)).collect(),
+                    },
+                    MaybeReceiptEventContent::none(),
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                )
+                .await
+                .unwrap();
+            let what =
+                format!("{synced:?}, sent {sent:?}, then {timeline:?} from {goes_on_from:?}");
+            let state = room_event_cache.inner.state.read().await.unwrap();
+            let has_gap = state.room_linked_chunk().rchunks().any(|chunk| chunk.is_gap());
+            assert_eq!((has_gap, told.is_some()), (leaves_gap, skipped), "{what}");
+        }
     }
 
     #[async_test]
@@ -1867,6 +1964,7 @@ mod timed_tests {
         // a prev-batch token.
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline {
                     limited: true,
                     prev_batch: Some("raclette".to_owned()),
@@ -1936,6 +2034,7 @@ mod timed_tests {
         // limited this time.
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline {
                     limited: false,
                     prev_batch: Some("fondue".to_owned()),
@@ -2366,6 +2465,7 @@ mod timed_tests {
         let evid4 = event_id!("$4");
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline {
                     limited: true,
                     prev_batch: Some("fondue".to_owned()),
@@ -3228,6 +3328,7 @@ mod timed_tests {
     ) -> crate::event_cache::Result<()> {
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Timeline {
                     limited: prev_batch.is_some(),
                     prev_batch: prev_batch.map(ToOwned::to_owned),
@@ -3585,6 +3686,7 @@ mod timed_tests {
             client_p1.event_cache().unwrap().room(room_id_0).await.unwrap();
         room_event_cache_0_p1
             .handle_joined_room_update(
+                None,
                 Timeline { limited: false, prev_batch: None, events: vec![event] },
                 MaybeReceiptEventContent::none(),
                 Vec::new(),
@@ -3632,6 +3734,7 @@ mod timed_tests {
 
         room_event_cache
             .handle_joined_room_update(
+                None,
                 Default::default(),
                 MaybeReceiptEventContent::none(),
                 account_data,

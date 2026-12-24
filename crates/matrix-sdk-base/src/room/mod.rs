@@ -240,11 +240,25 @@ impl Room {
         event_ids.iter().rposition(|event_id| event_id.as_ref() == Some(last))
     }
 
+    /// Added for Dirac: as [`Self::last_synced_among`], by the event stored
+    /// with the room, which an earlier run may have synced.
+    pub(crate) fn stored_among(&self, event_ids: &[Option<OwnedEventId>]) -> Option<usize> {
+        let info = self.info.read();
+        let last = info.last_synced_event.as_ref()?;
+        event_ids.iter().rposition(|event_id| event_id.as_ref() == Some(last))
+    }
+
     /// Changed for Dirac: takes in the last event of a sync's timeline, once
     /// all the sync brought is saved. Not before: the homeserver gives a sync
     /// that could not be saved again, and what it skipped is still missing.
     pub(crate) fn note_synced_to(&self, event_id: OwnedEventId) {
         *self.last_synced_event.lock().unwrap() = Some(event_id);
+    }
+
+    /// Tests: as after a restart, which knows what is stored only.
+    #[cfg(test)]
+    pub(crate) fn forget_synced_events(&self) {
+        *self.last_synced_event.lock().unwrap() = None;
     }
 
     /// Changed for Dirac: takes in how many joins the newest count of members
