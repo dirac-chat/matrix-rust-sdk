@@ -16,7 +16,6 @@
 use std::{
     collections::HashMap,
     iter::once,
-    mem,
     ops::{ControlFlow, Deref},
 };
 
@@ -103,7 +102,48 @@ impl Builder {
         // two categories: either an event has been added or updated, or the
         // room has been emptied (via `EventCache::clear_all_rooms` for
         // example).
-        //
+        let (new_value, need_more_events, room_has_been_emptied) = Self::find_remote(
+            room_event_cache,
+            current_event,
+            own_user_id,
+            power_levels,
+            max_stored_chunks,
+        )
+        .await;
+
+        // When the room has been emptied, we must erase any previous value.
+        (new_value.or(room_has_been_emptied.then(LatestEventValue::default)), need_more_events)
+    }
+
+    /// Changed for Dirac: as [`Builder::new_remote`], after updates were
+    /// missed. Maybe none of them was of this room: that it holds no event says
+    /// nothing about the current value, which stays.
+    pub async fn new_remote_after_missed_updates(
+        room_event_cache: &RoomEventCache,
+        current_event: LatestEventValue,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+    ) -> Option<LatestEventValue> {
+        let (new_value, _, _) = Self::find_remote(
+            room_event_cache,
+            current_event,
+            own_user_id,
+            power_levels,
+            MAX_STORED_CHUNKS_TO_SCAN,
+        )
+        .await;
+        new_value
+    }
+
+    /// Changed for Dirac: the search of [`Builder::new_remote`]. The last part
+    /// of the answer is whether the room holds no event at all.
+    async fn find_remote(
+        room_event_cache: &RoomEventCache,
+        current_event: LatestEventValue,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+        max_stored_chunks: usize,
+    ) -> (Option<LatestEventValue>, NeedMoreEvents, bool) {
         // We consider the room has been emptied by default. If we are able to
         // scan at least one in-memory event, we consider the room has not been
         // emptied.
@@ -177,7 +217,7 @@ impl Builder {
 
         let need_more_events = match outcome {
             Ok(RFindMapOutcome::Found(event)) => {
-                return (Some(LatestEventValue::Remote(event)), NeedMoreEvents::No);
+                return (Some(LatestEventValue::Remote(event)), NeedMoreEvents::No, false);
             }
             Ok(RFindMapOutcome::ReachedGap) => NeedMoreEvents::Yes,
             Ok(RFindMapOutcome::ReachedStart | RFindMapOutcome::ReachedLimit) => NeedMoreEvents::No,
@@ -187,12 +227,11 @@ impl Builder {
             }
         };
 
-        // When the room has been emptied, we must erase any previous value.
-        if room_has_been_emptied {
-            current_value_must_be_erased = true;
-        }
-
-        (current_value_must_be_erased.then(LatestEventValue::default), need_more_events)
+        (
+            current_value_must_be_erased.then(LatestEventValue::default),
+            need_more_events,
+            room_has_been_emptied,
+        )
     }
 
     pub async fn new_remote_for_invite(room: &Room) -> LatestEventValue {
@@ -496,13 +535,23 @@ impl Builder {
         power_levels: Option<&RoomPowerLevels>,
     ) -> Option<LatestEventValue> {
         let previewed = previewed_event_ids(&current_event);
-        let before =
-            mem::replace(buffer_of_values_for_local_events, BufferOfValuesForLocalEvents::new());
+        let had_local_events = !buffer_of_values_for_local_events.is_empty();
+        *buffer_of_values_for_local_events = BufferOfValuesForLocalEvents::new();
 
-        for LocalEcho { transaction_id, content } in local_echoes {
-            let LocalEchoContent::Event { serialized_event, send_error, .. } = content else {
-                continue;
-            };
+        // The queue gives the files after all the others: in the order they were
+        // queued in.
+        let mut local_events: Vec<_> = local_echoes
+            .iter()
+            .filter_map(|LocalEcho { transaction_id, content }| match content {
+                LocalEchoContent::Event { serialized_event, send_handle, send_error } => {
+                    Some((send_handle.created_at, transaction_id, serialized_event, send_error))
+                }
+                _ => None,
+            })
+            .collect();
+        local_events.sort_by_key(|(created_at, ..)| *created_at);
+
+        for (created_at, transaction_id, serialized_event, send_error) in local_events {
             let content = match serialized_event.deserialize() {
                 Ok(content) => content,
                 Err(error) => {
@@ -514,12 +563,8 @@ impl Builder {
                 continue;
             }
 
-            let local_value = LocalLatestEventValue {
-                timestamp: before
-                    .timestamp(transaction_id)
-                    .unwrap_or_else(MilliSecondsSinceUnixEpoch::now),
-                content: serialized_event.clone(),
-            };
+            let local_value =
+                LocalLatestEventValue { timestamp: created_at, content: serialized_event.clone() };
             // One that cannot be sent holds up those after it.
             let held_up = send_error.is_some()
                 || matches!(
@@ -536,19 +581,21 @@ impl Builder {
             );
         }
 
-        // The last one was sent or cancelled. As when it is cancelled: if there
-        // is no candidate in the Event Cache, the existing value must go.
-        let is_gone = !before.is_empty() && buffer_of_values_for_local_events.is_empty();
+        if let Some((_, value)) = buffer_of_values_for_local_events.last() {
+            return Some(value.clone());
+        }
 
-        Self::new_local_or_remote(
-            buffer_of_values_for_local_events,
+        // If the last local event was sent or cancelled, and there is no
+        // candidate in the Event Cache, the existing value must go, as when it
+        // is cancelled.
+        Self::new_remote_after_missed_updates(
             room_event_cache,
             current_event,
             own_user_id,
             power_levels,
         )
         .await
-        .or(is_gone.then_some(LatestEventValue::None))
+        .or(had_local_events.then_some(LatestEventValue::None))
     }
 
     /// Get the last [`LatestEventValue`] from the local latest event values if
@@ -663,18 +710,6 @@ impl BufferOfValuesForLocalEvents {
         }
 
         self.buffer.push((transaction_id, value));
-    }
-
-    /// Changed for Dirac: when the event matching `transaction_id` was seen
-    /// first.
-    fn timestamp(&self, transaction_id: &TransactionId) -> Option<MilliSecondsSinceUnixEpoch> {
-        match &self.buffer.get(self.position(transaction_id)?)?.1 {
-            LatestEventValue::LocalIsSending(LocalLatestEventValue { timestamp, .. })
-            | LatestEventValue::LocalCannotBeSent(LocalLatestEventValue { timestamp, .. }) => {
-                Some(*timestamp)
-            }
-            _ => None,
-        }
     }
 
     /// Replace the content of the [`LatestEventValue`] at position `position`.

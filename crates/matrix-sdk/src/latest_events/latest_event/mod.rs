@@ -139,6 +139,34 @@ impl LatestEvent {
         need_more_events
     }
 
+    /// Changed for Dirac: as [`Self::update_with_event_cache`], after updates of
+    /// the event cache were missed, maybe none of them of this room.
+    pub async fn update_after_missed_updates(
+        &mut self,
+        room_event_cache: &RoomEventCache,
+        own_user_id: &UserId,
+        power_levels: Option<&RoomPowerLevels>,
+    ) {
+        if self.buffer_of_values_for_local_events.is_empty().not() {
+            return;
+        }
+
+        let current_event = self.current_value.get().await;
+        let new_value = Builder::new_remote_after_missed_updates(
+            room_event_cache,
+            current_event,
+            own_user_id,
+            power_levels,
+        )
+        .await;
+
+        trace!(value = ?new_value, "Computed a remote `LatestEventValue` after missed updates");
+
+        if let Some(new_value) = new_value {
+            self.update(new_value).await;
+        }
+    }
+
     /// Update the inner latest event value, based on the send queue
     /// (specifically with the [`RoomSendQueueUpdate`]).
     pub async fn update_with_send_queue(
@@ -917,6 +945,51 @@ mod tests_latest_event {
             }
         );
         assert!(!latest_event.may_follow_local_events().await);
+    }
+
+    /// The send queue gives the files after everything else: the value is that
+    /// of what was queued last, and has its time.
+    #[async_test]
+    async fn test_local_events_are_taken_up_in_the_order_they_were_queued() {
+        let room_id = owned_room_id!("!r0");
+        let user_id = user_id!("@mnt_io:matrix.org");
+
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_joined_room(&client, &room_id).await;
+        let weak_room = WeakRoom::new(client.downgrade(), room_id.clone());
+
+        let event_cache = client.event_cache().unwrap();
+        let (room_event_cache, _drop_handles) = event_cache.room(&room_id).await.unwrap();
+        let room_send_queue = client.send_queue().for_room(room);
+
+        let echo = |transaction_id: &str, time: u32, error: Option<QueueWedgeError>| {
+            let transaction_id = OwnedTransactionId::from(transaction_id);
+            let mut content = new_local_echo_content(&room_send_queue, &transaction_id, "A");
+            if let LocalEchoContent::Event { send_handle, send_error, .. } = &mut content {
+                send_handle.created_at = MilliSecondsSinceUnixEpoch(time.into());
+                *send_error = error;
+            }
+            LocalEcho { transaction_id, content }
+        };
+        let time = |value: LocalLatestEventValue| u64::from(value.timestamp.get());
+        let mut latest_event = With::inner(LatestEvent::new(&weak_room, None));
+
+        let echoes = [echo("text", 2, None), echo("file", 1, None)];
+        latest_event.update_with_local_echoes(&echoes, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalIsSending(value) => assert_eq!(time(value), 2)
+        );
+
+        // A file that cannot be sent holds up the text queued after it.
+        let error = Some(QueueWedgeError::CrossVerificationRequired);
+        let echoes = [echo("text", 2, None), echo("file", 1, error)];
+        latest_event.update_with_local_echoes(&echoes, &room_event_cache, user_id, None).await;
+        assert_matches!(
+            latest_event.current_value.get().await,
+            LatestEventValue::LocalCannotBeSent(value) => assert_eq!(time(value), 2)
+        );
     }
 
     #[async_test]
