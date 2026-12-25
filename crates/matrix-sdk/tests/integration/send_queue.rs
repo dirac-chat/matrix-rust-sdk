@@ -1336,10 +1336,11 @@ async fn test_cancellation() {
     // by the initial array of values.
     let (mut local_echoes, _) = q.subscribe().await.unwrap();
 
-    // At this point, local echoes = txn1, txn4, txn5.
-    assert_eq!(local_echoes.len(), 3);
+    // Changed for Dirac: at this point, local echoes = txn4, txn5. The first one
+    // was taken back, and is not shown while its redaction waits.
+    assert_eq!(local_echoes.len(), 2);
 
-    let local_echo4 = local_echoes.remove(1);
+    let local_echo4 = local_echoes.remove(0);
     assert_eq!(local_echo4.transaction_id, txn4, "local echoes: {local_echoes:?}");
 
     let LocalEchoContent::Event { send_handle: handle4, .. } = local_echo4.content else {
@@ -8115,6 +8116,47 @@ async fn test_an_event_taken_back_that_a_sync_brings_during_the_try_is_redacted(
         assert_eq!(redaction.body_json::<serde_json::Value>().unwrap()["reason"], "oops");
         assert!(queue.subscribe().await.unwrap().0.is_empty(), "{how:?}");
     }
+}
+
+/// Added for Dirac: a message taken back while it is being sent, and a reaction
+/// to it, are not among what the queue shows: neither in this run nor at the
+/// next start, before the queue has looked at them.
+#[async_test]
+async fn test_what_was_taken_back_while_it_was_sent_is_not_shown_again() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    // Longer than the test takes.
+    mock.mock_room_send()
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(600)))
+        .mount()
+        .await;
+
+    let text = |body: &str| RoomMessageEventContent::text_plain(body).into();
+    let queue = room.send_queue();
+    let handle = queue.send(text("taken back")).await.unwrap();
+    let kept = queue.send(text("kept")).await.unwrap().transaction_id().to_owned();
+    handle.react("👍".to_owned()).await.unwrap().expect("reaction was queued");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(events_sent(&mock).await.len(), 1, "it is being sent");
+    assert_eq!(queue.subscribe().await.unwrap().0.len(), 3);
+    assert!(handle.abort().await.unwrap());
+
+    let shown = async |client: &Client| -> Vec<OwnedTransactionId> {
+        let queue = client.get_room(room_id).unwrap().send_queue();
+        let (echoes, _) = queue.subscribe().await.unwrap();
+        echoes.into_iter().map(|echo| echo.transaction_id).collect()
+    };
+    assert_eq!(shown(&client).await, std::slice::from_ref(&kept));
+
+    // What the first app holds is lost, but for its stores.
+    let next = client_on(&mock, &store, &media_store).await;
+    next.send_queue().set_enabled(false).await;
+    assert_eq!(shown(&next).await, [kept]);
 }
 
 /// Added for Dirac: an event whose answer was lost, and that a sync brought, is

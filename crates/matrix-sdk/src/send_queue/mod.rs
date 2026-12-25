@@ -3683,7 +3683,22 @@ impl QueueStorage {
             })
             .collect();
 
-        let dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
+        let mut dependent_requests = store.load_dependent_queued_requests(&self.room_id).await?;
+
+        // Changed for Dirac: what the user took back is not shown again while
+        // its redaction waits, nor is a reaction to it.
+        let taken_back: HashSet<OwnedTransactionId> = dependent_requests
+            .iter()
+            .filter(|dependent| {
+                matches!(dependent.kind, DependentQueuedRequestKind::RedactEventWithReason { .. })
+            })
+            .map(|dependent| dependent.parent_transaction_id.clone())
+            .collect();
+        queued_requests.retain(|queued| !taken_back.contains(&queued.transaction_id));
+        dependent_requests.retain(|dependent| {
+            !taken_back.contains(&*dependent.own_transaction_id)
+                && !taken_back.contains(&dependent.parent_transaction_id)
+        });
 
         // Changed for Dirac: an event with an edit waiting for it to be sent
         // shows the edit, the newest one, as it did before the client stopped.
