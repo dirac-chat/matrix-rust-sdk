@@ -18,9 +18,8 @@
 //! This module provides [`EventFocusedCache`], a cache for an event-focused
 //! timeline (e.g., for permalinks). It handles:
 //! - Initialization from a focused event via `/context`.
-//! - Changed for Dirac: an event this device already has is shown at once,
-//!   with the loaded events next to it; what `/context` answers is merged
-//!   into it.
+//! - Changed for Dirac: an event this device already has is shown at once, with
+//!   the loaded events next to it; what `/context` answers is merged into it.
 //! - Thread detection (if the focused event is in a thread).
 //! - Forward and backward pagination.
 //! - In-memory storage, as these linked chunks are meant to be short-lived.
@@ -206,8 +205,18 @@ impl EventFocusedCacheState {
     fn take_in_context(&mut self, result: StartFromResult, tokens: PaginationTokens) {
         let thread_mode = self.thread_mode;
 
+        // Changed for Dirac: what this device had was in a thread. It stays
+        // one when the answer has the event deleted, and so without its
+        // relation: the room's messages do not belong among the thread's.
+        let held_root = match &self.pagination_mode {
+            EventFocusedPaginationMode::Thread { thread_root } if !self.answered => {
+                Some(thread_root.clone())
+            }
+            _ => None,
+        };
+
         // Detect if the focused event is part of a thread.
-        let thread_root = match thread_mode {
+        let thread_root = held_root.or_else(|| match thread_mode {
             EventFocusThreadMode::ForceThread => {
                 // Try to extract a thread root from the focused event, first.
                 let focused_event = result
@@ -239,7 +248,7 @@ impl EventFocusedCacheState {
                     .find(|event| event.event_id() == Some(&self.focused_event_id))
                     .and_then(|event| extract_thread_root(event.raw()))
             }
-        };
+        });
 
         if let Some(root_id) = thread_root {
             trace!(thread_root = %root_id, "focused event is part of a thread, setting up thread pagination");
@@ -253,13 +262,15 @@ impl EventFocusedCacheState {
             self.pagination_mode =
                 EventFocusedPaginationMode::Thread { thread_root: root_id.clone() };
 
-            // Filter events to only include those in the thread.
+            // Filter events to only include those in the thread. Changed for
+            // Dirac: also those shown already, which may be deleted by now.
             let thread_events = result
                 .events
                 .into_iter()
                 .filter(|event| {
                     extract_thread_root(event.raw()).as_ref() == Some(&root_id)
                         || event.event_id() == Some(&root_id)
+                        || event.event_id().is_some_and(|id| self.chunk.find_event(id).is_some())
                 })
                 .collect();
 
@@ -385,14 +396,21 @@ impl EventFocusedCacheState {
     }
 
     /// Changed for Dirac: a page without the events held already: what this
-    /// device had may reach further than what `/context` answered.
-    fn without_held(&self, events: Vec<Event>) -> Vec<Event> {
-        events
-            .into_iter()
-            .filter(|event| {
-                event.event_id().is_none_or(|event_id| self.chunk.find_event(event_id).is_none())
-            })
-            .collect()
+    /// device had may reach further than what `/context` answered. One the
+    /// page has as deleted is deleted here too.
+    fn without_held(&mut self, events: Vec<Event>) -> Vec<Event> {
+        let mut new = Vec::with_capacity(events.len());
+        for event in events {
+            match event.event_id().and_then(|event_id| self.chunk.find_event(event_id)) {
+                None => new.push(event),
+                Some((position, held)) => {
+                    if cached_event_is_deleted(&event) && !cached_event_is_deleted(&held) {
+                        self.chunk.replace_event_at(position, event).expect("known event");
+                    }
+                }
+            }
+        }
+        new
     }
 
     /// Return the first chunk as a gap, if it's one.

@@ -16,7 +16,10 @@ use matrix_sdk::{
 use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
 use ruma::{
     EventId, RoomId, UserId, event_id,
-    events::room::message::RoomMessageEventContentWithoutRelation, room_id, user_id,
+    events::room::message::{
+        RedactedRoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+    },
+    room_id, user_id,
 };
 use tokio::{sync::broadcast::Receiver, time::timeout};
 
@@ -316,4 +319,103 @@ async fn test_an_event_this_device_does_not_have_waits_for_the_homeserver() {
         .await;
     let focused = open(&client, event_id!("$a")).await;
     assert_eq!(ids(&focused.events().await.unwrap()), ["$a"]);
+}
+
+fn is_deleted(events: &[Event], id: &EventId) -> bool {
+    let event = events.iter().find(|event| event.event_id() == Some(id)).unwrap();
+    event.raw().deserialize().unwrap().is_redacted()
+}
+
+/// What this device had reaches further than the answer, and a page has one of
+/// those events deleted, which this device was never told.
+#[async_test]
+async fn test_a_deletion_a_page_brings_reaches_a_held_event() {
+    let (server, client, f) = room().await;
+    let deleted = |id| f.redacted(alice(), RedactedRoomMessageEventContent::new()).event_id(id);
+    server
+        .mock_room_event_context()
+        .room(room_id())
+        .ok(RoomContextResponseTemplate::new(
+            f.text_msg("c").event_id(event_id!("$c")).into_event(),
+        )
+        .start("before")
+        .end("after"))
+        .mock_once()
+        .mount()
+        .await;
+    for (token, event) in [("before", event_id!("$b")), ("after", event_id!("$d"))] {
+        server
+            .mock_room_messages()
+            .match_from(token)
+            .ok(RoomMessagesResponseTemplate::default()
+                .events(vec![deleted(event).into_raw_timeline()]))
+            .mock_once()
+            .mount()
+            .await;
+    }
+    let focused = open(&client, event_id!("$c")).await;
+    let (events, mut updates) = focused.subscribe().await.unwrap();
+    assert!(!is_deleted(&events, event_id!("$b")) && !is_deleted(&events, event_id!("$d")));
+    // The first of each is the answer.
+    for _ in 0..2 {
+        focused.paginate_backwards(20).await.unwrap();
+        focused.paginate_forwards(20).await.unwrap();
+    }
+
+    let mut shown = imbl::Vector::from(events);
+    while !updates.is_empty() {
+        take_next(&mut shown, &mut updates).await;
+    }
+    let shown: Vec<_> = shown.into_iter().collect();
+    assert_eq!(ids(&shown), ["$b", "$c", "$d"]);
+    for id in [event_id!("$b"), event_id!("$d")] {
+        assert!(is_deleted(&shown, id), "{id}");
+    }
+    assert!(!is_deleted(&shown, event_id!("$c")));
+}
+
+/// A reply in a thread, deleted while this device was not told: the answer has
+/// it without its place in the thread. What shows stays that thread.
+#[async_test]
+async fn test_a_deleted_reply_of_a_thread_leaves_the_timeline_a_thread() {
+    let (server, client, f) = room().await;
+    let (root, reply) = (event_id!("$b"), event_id!("$reply"));
+    server
+        .sync_room(
+            &client,
+            JoinedRoomBuilder::new(room_id())
+                .add_timeline_event(f.text_msg("a reply").in_thread(root, root).event_id(reply)),
+        )
+        .await;
+    server
+        .mock_room_event_context()
+        .room(room_id())
+        .with_delay(DELAY)
+        .ok(RoomContextResponseTemplate::new(
+            f.redacted(alice(), RedactedRoomMessageEventContent::new())
+                .event_id(reply)
+                .into_event(),
+        )
+        .events_before(vec![f.text_msg("d").sender(bob()).event_id(event_id!("$d")).into_event()])
+        .events_after(vec![
+            f.text_msg("more").in_thread(root, reply).event_id(event_id!("$more")).into_event(),
+            f.text_msg("e").event_id(event_id!("$e")).into_event(),
+        ])
+        .start("before")
+        .end("after"))
+        .mock_once()
+        .mount()
+        .await;
+
+    let focused = open(&client, reply).await;
+    let (events, mut updates) = focused.subscribe().await.unwrap();
+    assert!(!is_deleted(&events, reply));
+    assert_eq!(focused.thread_root().await.unwrap().as_deref(), Some(root));
+
+    let mut shown = imbl::Vector::from(events);
+    take_next(&mut shown, &mut updates).await;
+    let shown: Vec<_> = shown.into_iter().collect();
+    assert_eq!(ids(&shown), ["$b", "$reply", "$more"]);
+    assert!(is_deleted(&shown, reply));
+    assert_eq!(focused.thread_root().await.unwrap().as_deref(), Some(root));
 }
