@@ -2799,7 +2799,13 @@ impl QueueStorage {
                     Some(_) => true,
                 }
         });
-        Ok(given_up && store.remove_send_queue_request(&self.room_id, transaction_id).await?)
+        let removed =
+            given_up && store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        if removed {
+            self.unsent.lock().remove(transaction_id);
+            self.tried.lock().remove(transaction_id);
+        }
+        Ok(removed)
     }
 
     /// The transaction ids of the requests that were wedged because the
@@ -5260,6 +5266,30 @@ mod tests {
         SessionChange,
         test_utils::{client::MockClientBuilder, mocks::MatrixMockServer},
     };
+
+    /// Dirac: nothing is kept in memory of a message that is given up, whether
+    /// it was tried or never left.
+    #[async_test]
+    async fn test_nothing_is_kept_of_a_message_given_up() {
+        let mock = MatrixMockServer::new().await;
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id!("!a:b.c")).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        mock.mock_room_send().error500().mount().await;
+        let queue = room.send_queue();
+        let text = |body: &str| RoomMessageEventContent::text_plain(body).into();
+        let tried = queue.send(text("tried")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let never_left = queue.send(text("never left")).await.unwrap();
+        let kept = &queue.inner.queue;
+        assert!(kept.tried.lock().contains_key(tried.transaction_id()));
+        assert!(kept.unsent.lock().contains(never_left.transaction_id()));
+
+        assert!(tried.abort_if_wedged_or_queued().await.unwrap());
+        assert!(never_left.abort_if_wedged_or_queued().await.unwrap());
+        assert!(kept.tried.lock().is_empty());
+        assert!(kept.unsent.lock().is_empty());
+    }
 
     /// Dirac: a redaction depending on an event being sent is listed, and
     /// names the event once the event was sent.
