@@ -1771,7 +1771,10 @@ impl_state_store!({
             .with_query(&range)
             .await?
             .filter_map(Result::ok)
-            .filter_map(|f| self.deserialize_value(&f).ok())
+            .filter_map(|f| self.deserialize_value::<(OwnedUserId, Receipt)>(&f).ok())
+            // Changed for Dirac: the keys of the receipts in a thread begin as
+            // those without a thread on the thread's root do.
+            .filter(|(_, receipt)| receipt.thread.as_str() == receipt_thread.as_str())
             .collect::<Vec<_>>())
     }
 

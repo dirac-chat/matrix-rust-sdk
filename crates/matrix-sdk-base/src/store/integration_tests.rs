@@ -97,6 +97,9 @@ pub trait StateStoreIntegrationTests {
     async fn test_power_level_saving(&self) -> TestResult;
     /// Test user receipts saving.
     async fn test_receipts_saving(&self) -> TestResult;
+    /// Test that the receipts in a thread are not taken for receipts on its
+    /// root.
+    async fn test_receipts_in_a_thread_are_not_on_its_root(&self) -> TestResult;
     /// Test custom storage.
     async fn test_custom_storage(&self) -> TestResult;
     /// Test that every global account data event is read back at once.
@@ -870,6 +873,35 @@ impl StateStoreIntegrationTests for DynStateStore {
         assert!(
             self.get_state_event(room_id, StateEventType::RoomPowerLevels, "").await?.is_some()
         );
+
+        Ok(())
+    }
+
+    async fn test_receipts_in_a_thread_are_not_on_its_root(&self) -> TestResult {
+        let room_id = room_id!("!test_receipts_in_a_thread:localhost");
+        let before = event_id!("$before:localhost");
+        let root = event_id!("$root:localhost");
+        let reply = event_id!("$reply:localhost");
+
+        let mut changes = StateChanges::default();
+        changes.add_receipts(
+            room_id,
+            serde_json::from_value(json!({
+                before: { "m.read": { user_id(): { "ts": 1 } } },
+                reply: { "m.read": { user_id(): { "ts": 2, "thread_id": root } } },
+            }))?,
+        );
+        self.save_changes(&changes).await?;
+
+        let on = async |thread: ReceiptThread, event_id| {
+            self.get_event_room_receipt_events(room_id, ReceiptType::Read, &thread, event_id)
+                .await
+                .map(|receipts| receipts.into_iter().map(|(user, _)| user).collect::<Vec<_>>())
+        };
+        assert_eq!(on(ReceiptThread::Unthreaded, root).await?, Vec::<OwnedUserId>::new());
+        assert_eq!(on(ReceiptThread::Main, root).await?, Vec::<OwnedUserId>::new());
+        assert_eq!(on(ReceiptThread::Unthreaded, before).await?, [user_id()]);
+        assert_eq!(on(ReceiptThread::Thread(root.to_owned()), reply).await?, [user_id()]);
 
         Ok(())
     }
@@ -3277,6 +3309,12 @@ macro_rules! statestore_integration_tests {
             async fn test_power_level_saving() -> TestResult {
                 let store = get_store().await?.into_state_store();
                 store.test_power_level_saving().await
+            }
+
+            #[async_test]
+            async fn test_receipts_in_a_thread_are_not_on_its_root() -> TestResult {
+                let store = get_store().await?.into_state_store();
+                store.test_receipts_in_a_thread_are_not_on_its_root().await
             }
 
             #[async_test]
