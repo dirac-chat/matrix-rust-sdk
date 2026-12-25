@@ -28,7 +28,7 @@ use super::{
 };
 use crate::{
     config::RequestConfig,
-    error::{HttpError, REQUEST_TIMED_OUT, RetryKind},
+    error::{HttpError, REQUEST_LOST, REQUEST_TIMED_OUT, RetryKind},
 };
 
 impl HttpClient {
@@ -138,12 +138,17 @@ impl HttpClient {
                 // media upload) goes through `XMLHttpRequest` instead. It
                 // follows a redirect the homeserver answers with, within the
                 // same request: the upload goes where the homeserver points.
-                send_with_xhr(request, timeout, send_progress, movement.clone()).await
+                send_with_xhr(request, timeout, Some(send_progress), movement.clone()).await
             } else if config.no_replay {
                 // Changed for Dirac: any other request sent once
                 // (`RequestConfig::no_replay`) goes through a `fetch` that
                 // refuses redirects, so that its body is never sent again.
                 send_without_redirects(request, send_progress).await
+            } else if !config.uncached
+                && recv.as_ref().is_none_or(|progress| progress.subscriber_count() == 0)
+                && fetch_outlives_abort()
+            {
+                send_with_xhr(request, timeout, None, None).await
             } else {
                 let request = if config.uncached {
                     // Changed for Dirac: see `RequestConfig::uncached()`.
@@ -349,6 +354,17 @@ async fn send_without_redirects(
     builder.body(body).map_err(|error| HttpError::Transport(error.to_string()))
 }
 
+/// Changed for Dirac: whether a `fetch` that is given up goes on. In Firefox
+/// (seen in 162) one of a worker does, once it has passed a service worker
+/// that listens for `fetch` and leaves it alone, as the web client's does: the
+/// worker is told that it was aborted, and the connection stays open until the
+/// homeserver answers. Over HTTP/1.1 a few long polls and reads given up then
+/// hold all six connections there are, and nothing else is sent meanwhile. An
+/// aborted `XMLHttpRequest` ends. Only Firefox's engine has `InternalError`.
+fn fetch_outlives_abort() -> bool {
+    js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("InternalError")).unwrap_or(false)
+}
+
 /// Aborts the request if its future is dropped before the request ended,
 /// which is how a send is cancelled.
 struct AbortOnDrop {
@@ -373,11 +389,13 @@ fn js_error(error: JsValue) -> HttpError {
 }
 
 /// Sends the request with an `XMLHttpRequest`, reporting the progress of
-/// sending its body to `send_progress`, and to `movement`.
+/// sending its body to `send_progress`, and to `movement`. Without the first
+/// nothing listens to the sending: a browser asks the homeserver's permission
+/// (a CORS preflight) for any request with such a listener.
 async fn send_with_xhr(
     request: http::Request<Bytes>,
     timeout: Option<Duration>,
-    send_progress: SharedObservable<TransmissionProgress>,
+    send_progress: Option<SharedObservable<TransmissionProgress>>,
     movement: Option<Movement>,
 ) -> Result<http::Response<Bytes>, HttpError> {
     let xhr = XmlHttpRequest::new().map_err(js_error)?;
@@ -397,12 +415,15 @@ async fn send_with_xhr(
         }
     }
 
+    let watched = send_progress.is_some();
     let sent = movement.clone();
     let on_progress = Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
         if let Some(movement) = &movement {
             movement.taken(false);
         }
-        if event.length_computable() {
+        if let Some(send_progress) = &send_progress
+            && event.length_computable()
+        {
             send_progress.set(TransmissionProgress {
                 current: event.loaded() as usize,
                 total: event.total() as usize,
@@ -414,9 +435,11 @@ async fn send_with_xhr(
             movement.taken(true);
         }
     });
-    let upload = xhr.upload().map_err(js_error)?;
-    upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
-    upload.set_onload(Some(on_sent.as_ref().unchecked_ref()));
+    if watched {
+        let upload = xhr.upload().map_err(js_error)?;
+        upload.set_onprogress(Some(on_progress.as_ref().unchecked_ref()));
+        upload.set_onload(Some(on_sent.as_ref().unchecked_ref()));
+    }
 
     // The request ends in exactly one of these events; `load` means a
     // response came back, whatever its status.
@@ -427,7 +450,8 @@ async fn send_with_xhr(
         xhr.set_onabort(Some(&reject));
     });
 
-    xhr.send_with_opt_u8_array(Some(request.body())).map_err(js_error)?;
+    let body = (!request.body().is_empty()).then(|| request.body().as_ref());
+    xhr.send_with_opt_u8_array(body).map_err(js_error)?;
     let outcome = JsFuture::from(ended).await;
     guard.ended = true;
     drop(guard);
@@ -438,7 +462,7 @@ async fn send_with_xhr(
         return Err(HttpError::Transport(match kind.as_deref() {
             Some("timeout") => REQUEST_TIMED_OUT.to_owned(),
             Some("abort") => "the request was aborted".to_owned(),
-            _ => "the request failed at the network level".to_owned(),
+            _ => REQUEST_LOST.to_owned(),
         }));
     }
 

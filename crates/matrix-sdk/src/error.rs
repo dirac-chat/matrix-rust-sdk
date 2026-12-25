@@ -128,6 +128,10 @@ pub enum HttpError {
 /// no answer in time ([`HttpError::is_unanswered`]).
 pub(crate) const REQUEST_TIMED_OUT: &str = "the request timed out";
 
+/// Changed for Dirac: what [`HttpError::Transport`] says of a request a
+/// browser sent whose connection failed before an answer came.
+pub const REQUEST_LOST: &str = "the request failed at the network level";
+
 #[rustfmt::skip] // stop rustfmt breaking the `<code>` in docs across multiple lines
 impl HttpError {
     /// If `self` is

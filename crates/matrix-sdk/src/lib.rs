@@ -96,8 +96,8 @@ pub use client::{
     initial_state_turns_encryption_on,
 };
 pub use error::{
-    BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, RefreshTokenError,
-    Result, RumaApiError,
+    BeaconError, Error, HttpError, HttpResult, NotificationSettingsError, REQUEST_LOST,
+    RefreshTokenError, Result, RumaApiError,
 };
 // Changed for Dirac: why the history of a room was not shared.
 #[cfg(feature = "e2e-encryption")]
