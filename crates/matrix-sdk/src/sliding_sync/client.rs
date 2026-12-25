@@ -332,7 +332,7 @@ impl Client {
                 sent_at,
             )
             .await?;
-        self.send_queue().take_out_deleted(&mut response.rooms).await;
+        let go_on = self.send_queue().take_out_deleted(&mut response.rooms).await;
 
         tracing::debug!("done processing on base_client");
 
@@ -340,6 +340,7 @@ impl Client {
         if let Some(event_cache) = self.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+        drop(go_on);
 
         // Finally, let's call the sync response handler.
         self.call_sync_response_handlers(&response).await?;
@@ -477,7 +478,7 @@ impl SlidingSyncResponseProcessor {
         response.to_device.extend(self.to_device_events);
 
         // Added for Dirac: what the user deleted meanwhile is not shown.
-        self.client.send_queue().take_out_deleted(&mut response.rooms).await;
+        let go_on = self.client.send_queue().take_out_deleted(&mut response.rooms).await;
         if let Some(applying) = self.applying.as_mut() {
             applying.stored(&response.rooms);
         }
@@ -490,6 +491,7 @@ impl SlidingSyncResponseProcessor {
         if let Some(event_cache) = self.client.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+        drop(go_on);
         if let Some(applying) = self.applying.take() {
             applying.commit();
         }

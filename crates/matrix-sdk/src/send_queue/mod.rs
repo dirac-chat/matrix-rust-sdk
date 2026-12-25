@@ -342,14 +342,18 @@ impl SendQueue {
 
     /// Added for Dirac: see [`RoomSendQueue::take_out_deleted`] and
     /// [`RoomSendQueue::note_arrived`]. For a sync's updates, before anything
-    /// else sees them.
-    pub(crate) async fn take_out_deleted(&self, updates: &mut RoomUpdates) {
-        let Some(own_user) = self.client.user_id() else { return };
+    /// else sees them. The queues of what arrived go on once the returned
+    /// value is dropped, for which the event cache has to hold the updates.
+    pub(crate) async fn take_out_deleted(&self, updates: &mut RoomUpdates) -> GoOn {
+        let mut go_on = GoOn(Vec::new());
+        let Some(own_user) = self.client.user_id() else { return go_on };
         let queues: Vec<_> = {
             let rooms = self.data().rooms.read().unwrap();
             for (room_id, update) in &updates.joined {
-                if let Some(queue) = rooms.get(room_id) {
-                    queue.note_arrived(own_user, &update.timeline.events);
+                if let Some(queue) = rooms.get(room_id)
+                    && queue.note_arrived(own_user, &update.timeline.events)
+                {
+                    go_on.0.push(queue.inner.notifier.clone());
                 }
             }
             let deleted = |room: &&RoomSendQueue| !room.inner.queue.deleted.lock().is_empty();
@@ -360,6 +364,7 @@ impl SendQueue {
                 queue.take_out_deleted(own_user, &mut update.timeline.events).await;
             }
         }
+        go_on
     }
 
     /// Enable or disable the send queue for the entire client, i.e. all rooms.
@@ -1007,12 +1012,13 @@ impl RoomSendQueue {
 
     /// Added for Dirac: notes which of the events the homeserver may have it
     /// does have, by a sync's timeline: one that was refused since counts as
-    /// sent, and what waits for it follows.
-    fn note_arrived(&self, own_user: &UserId, events: &[TimelineEvent]) {
+    /// sent, and what waits for it follows once the queue is woken. Returns
+    /// whether there is one.
+    fn note_arrived(&self, own_user: &UserId, events: &[TimelineEvent]) -> bool {
         let mut arrived = false;
         let mut tried = self.inner.queue.tried.lock();
         if tried.is_empty() {
-            return;
+            return false;
         }
         for event in events {
             if let Some(event_id) = event.event_id()
@@ -1023,10 +1029,7 @@ impl RoomSendQueue {
                 arrived = true;
             }
         }
-        drop(tried);
-        if arrived {
-            self.inner.notifier.notify_one();
-        }
+        arrived
     }
 
     /// Added for Dirac: takes the events out of a sync's timeline that the
@@ -2066,6 +2069,19 @@ fn sent_as(own_user: &UserId, event: &TimelineEvent) -> Option<OwnedTransactionI
     }
     let unsigned = event.raw().get_field::<Unsigned>("unsigned").ok()??;
     unsigned.transaction_id.filter(|_| event.sender().as_deref() == Some(own_user))
+}
+
+/// Added for Dirac: wakes the queues whose events a sync brought, once it is
+/// dropped: an edit that follows such an event reads it in the event cache.
+#[must_use = "the queues go on when this is dropped"]
+pub(crate) struct GoOn(Vec<Arc<Notify>>);
+
+impl Drop for GoOn {
+    fn drop(&mut self) {
+        for notifier in &self.0 {
+            notifier.notify_one();
+        }
+    }
 }
 
 /// Added for Dirac: an event deleted here that the homeserver may have.

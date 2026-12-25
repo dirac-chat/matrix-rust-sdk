@@ -184,7 +184,7 @@ impl Client {
         .await?;
 
         // Added for Dirac: what the user deleted meanwhile is not shown.
-        self.send_queue().take_out_deleted(&mut response.rooms).await;
+        let go_on = self.send_queue().take_out_deleted(&mut response.rooms).await;
         if let Some(applying) = applying.as_mut() {
             applying.stored(&response.rooms);
         }
@@ -204,6 +204,7 @@ impl Client {
         if let Some(event_cache) = self.event_cache() {
             Box::pin(event_cache.handle_room_updates(response.rooms.clone())).await?;
         }
+        drop(go_on);
         match applying {
             Some(applying) => applying.commit(),
             None => self.inner.sync_applied.send_modify(|state| state.applied += 1),

@@ -26,6 +26,7 @@ use matrix_sdk::{
     },
 };
 use matrix_sdk_base::{
+    event_cache::store::ControlledMemoryStore,
     media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
     store::{
         ChildTransactionId, DependentQueuedRequest, DependentQueuedRequestKind, DynStateStore,
@@ -7745,6 +7746,72 @@ async fn test_a_message_refused_after_a_restart_is_sent_when_it_came_meanwhile()
     let (echoes, _) = queue.subscribe().await.unwrap();
     assert_eq!(echoes.len(), 1, "the refused edit");
     assert_ne!(echoes[0].transaction_id, txn);
+}
+
+/// Added for Dirac: the edit that follows a refused message a sync brought
+/// reads it in the event cache, not at the homeserver, also when the cache
+/// takes long over another room of that sync.
+#[async_test]
+async fn test_an_edit_waits_until_the_event_cache_has_what_arrived() {
+    let events = ControlledMemoryStore::new();
+    let mock = MatrixMockServer::new().await;
+    let client = mock
+        .client_builder()
+        .on_builder(|builder| {
+            builder.store_config(
+                StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+                    .event_cache_store(events.clone()),
+            )
+        })
+        .build()
+        .await;
+    client.event_cache().unwrap();
+    let (other_id, room_id) = (room_id!("!a:b.c"), room_id!("!b:b.c"));
+    mock.sync_joined_room(&client, other_id).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    let refusal = json!({ "errcode": "M_FORBIDDEN", "error": "Not here" });
+    mock.mock_room_send().error500().mock_once().mount().await;
+    mock.mock_room_send().respond_with_code_and_json(403, refusal).mount().await;
+
+    let text = RoomMessageEventContent::text_plain;
+    let queue = room.send_queue();
+    let handle = queue.send(text("first").into()).await.unwrap();
+    let txn = handle.transaction_id().to_owned();
+    sleep(Duration::from_millis(500)).await;
+    queue.set_enabled(true);
+    sleep(Duration::from_millis(500)).await;
+    assert!(handle.edit(text("second").into()).await.unwrap());
+    // It is refused once more, with the new text.
+    sleep(Duration::from_millis(500)).await;
+    let edits = async || {
+        let texts = texts_sent(&mock).await.0;
+        texts.iter().filter(|text| **text == json!("* second")).count()
+    };
+
+    let own = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let first = || own.text_msg("first").event_id(event_id!("$first"));
+    mock.mock_room_event().ok(first().into_event()).expect(0).mount().await;
+    let other = EventFactory::new().room(other_id).sender(User::Alice);
+    let other = other.text_msg("elsewhere").event_id(event_id!("$other"));
+    let first = first().unsigned_transaction_id(&txn).into_raw_sync();
+    events.block_writes();
+    let sync = async {
+        mock.mock_sync()
+            .ok_and_run(&client, |sync| {
+                sync.add_joined_room(JoinedRoomBuilder::new(other_id).add_timeline_event(other));
+                sync.add_joined_room(JoinedRoomBuilder::new(room_id).add_timeline_event(first));
+            })
+            .await;
+    };
+    let meanwhile = async {
+        sleep(Duration::from_millis(1000)).await;
+        assert_eq!(edits().await, 0);
+        events.unblock_writes();
+    };
+    tokio::join!(sync, meanwhile);
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(edits().await, 1);
 }
 
 /// Added for Dirac: a message of this run that surely never arrived says what
