@@ -198,9 +198,11 @@ use crate::{
 };
 
 mod progress;
+mod taken_back;
 mod upload;
 
 pub use progress::AbstractProgress;
+use taken_back::{Brought, TakenBack};
 
 /// How long to wait before retrying, when loading the next request to send
 /// failed against the state store.
@@ -249,6 +251,39 @@ impl SendQueue {
                 let _ = self.for_room(room);
             }
         }
+    }
+
+    /// Added for Dirac: takes in what the user took back in an earlier run, for
+    /// the first sync to find it. Not for a client that shares the queue but
+    /// has a store of its own ([`Client::notification_client`]).
+    async fn recall_taken_back(&self) {
+        let _ = self.data().recalled_by.set(self.client.downgrade());
+        let taken_back = &self.data().taken_back;
+        taken_back.read(self.client.state_store()).await;
+        for room_id in taken_back.rooms() {
+            // One that is not known yet is, once a sync tells of it.
+            let room = self.client.get_room(&room_id);
+            if room.is_some_and(|room| room.state() != RoomState::Joined) {
+                taken_back.forget_room(&room_id);
+            }
+        }
+        taken_back.save(self.client.state_store()).await;
+    }
+
+    /// Added for Dirac: the queue of a room in which the user took something
+    /// back that may still come.
+    fn with_taken_back(&self, room_id: &RoomId) -> Option<RoomSendQueue> {
+        let data = self.data();
+        if !data.taken_back.has_any(room_id) {
+            return None;
+        }
+        if let Some(queue) = data.rooms.read().unwrap().get(room_id) {
+            return Some(queue.clone());
+        }
+        // Not of this client, which can have another store.
+        let client = data.recalled_by.get()?.get()?;
+        let room = client.get_room(room_id)?;
+        Some(client.send_queue().for_room(room))
     }
 
     /// Watches for the session getting a working access token again and
@@ -333,6 +368,7 @@ impl SendQueue {
             &self.client,
             owned_room_id.clone(),
             data.report_media_upload_progress.clone(),
+            data.taken_back.clone(),
         );
 
         map.insert(owned_room_id, room_q.clone());
@@ -347,7 +383,7 @@ impl SendQueue {
     pub(crate) async fn take_out_deleted(&self, updates: &mut RoomUpdates) -> GoOn {
         let mut go_on = GoOn(Vec::new());
         let Some(own_user) = self.client.user_id() else { return go_on };
-        let queues: Vec<_> = {
+        {
             let rooms = self.data().rooms.read().unwrap();
             for (room_id, update) in &updates.joined {
                 if let Some(queue) = rooms.get(room_id)
@@ -356,15 +392,31 @@ impl SendQueue {
                     go_on.0.push(queue.inner.notifier.clone());
                 }
             }
-            let deleted = |room: &&RoomSendQueue| !room.inner.queue.deleted.lock().is_empty();
-            rooms.values().filter(deleted).cloned().collect()
-        };
-        for queue in queues {
-            if let Some(update) = updates.joined.get_mut(&queue.inner.queue.room_id) {
+        }
+        let taken_back = &self.data().taken_back;
+        for room_id in taken_back.rooms() {
+            let joined = updates.joined.get_mut(&room_id);
+            if joined.is_none() && !updates.left.contains_key(&room_id) {
+                continue;
+            }
+            let Some(queue) = self.with_taken_back(&room_id) else { continue };
+            if let Some(update) = joined {
                 queue.take_out_deleted(own_user, &mut update.timeline.events).await;
+            } else {
+                taken_back.forget_room(&room_id);
+                queue.save_taken_back().await;
             }
         }
         go_on
+    }
+
+    /// Added for Dirac: the same for a page of a room's history, which can hold
+    /// what a sync with a gap did not bring.
+    pub(crate) async fn take_out_of_page(&self, room_id: &RoomId, events: &mut Vec<TimelineEvent>) {
+        let queue = self.with_taken_back(room_id);
+        if let (Some(queue), Some(own_user)) = (queue, self.client.user_id()) {
+            queue.take_out_deleted(own_user, events).await;
+        }
     }
 
     /// Enable or disable the send queue for the entire client, i.e. all rooms.
@@ -380,6 +432,7 @@ impl SendQueue {
         debug!(?enabled, "setting global send queue enablement");
 
         self.data().globally_enabled.store(enabled, Ordering::SeqCst);
+        self.recall_taken_back().await;
 
         // Wake up individual rooms we already know about.
         for room in self.data().rooms.read().unwrap().values() {
@@ -790,6 +843,12 @@ pub(super) struct SendQueueData {
     /// Will media upload progress be reported via send queue updates?
     report_media_upload_progress: Arc<AtomicBool>,
 
+    /// Added for Dirac: what the user took back while it may have arrived.
+    taken_back: Arc<TakenBack>,
+
+    /// Added for Dirac: the client whose store has that list.
+    recalled_by: OnceLock<WeakClient>,
+
     /// Task watching for the session getting a working access token again.
     session_change_task: OnceLock<BackgroundTaskHandle>,
 
@@ -812,6 +871,8 @@ impl SendQueueData {
             error_sender,
             is_dropping: Arc::new(false.into()),
             report_media_upload_progress: Arc::new(false.into()),
+            taken_back: Default::default(),
+            recalled_by: OnceLock::new(),
             session_change_task: OnceLock::new(),
             #[cfg(any(test, feature = "testing"))]
             failing_reads: Default::default(),
@@ -864,10 +925,11 @@ impl RoomSendQueue {
         client: &Client,
         room_id: OwnedRoomId,
         report_media_upload_progress: Arc<AtomicBool>,
+        taken_back: Arc<TakenBack>,
     ) -> Self {
         let (update_sender, _) = broadcast::channel(32);
 
-        let queue = QueueStorage::new(client.downgrade(), room_id.clone());
+        let queue = QueueStorage::new(client.downgrade(), room_id.clone(), taken_back);
         let notifier = Arc::new(Notify::new());
 
         let weak_room = WeakRoom::new(client.downgrade(), room_id);
@@ -1041,31 +1103,45 @@ impl RoomSendQueue {
     /// it again.
     async fn take_out_deleted(&self, own_user: &UserId, events: &mut Vec<TimelineEvent>) {
         let mut kept = Vec::with_capacity(events.len());
+        let mut changed = false;
         for event in events.drain(..) {
             let came_back = sent_as(own_user, &event).zip(event.event_id());
             let Some((transaction_id, event_id)) = came_back else {
                 kept.push(event);
                 continue;
             };
-            // Given again, it is redacted already.
-            let reason = match self.inner.queue.deleted.lock().get_mut(&transaction_id) {
-                None => {
+            let taken_back = &self.inner.queue.taken_back;
+            let room_id = &self.inner.queue.room_id;
+            let reason = match taken_back.brought(room_id, &transaction_id) {
+                Brought::Keep => {
                     kept.push(event);
                     continue;
                 }
-                Some(deleted) if deleted.came_back => continue,
-                Some(deleted) => {
-                    deleted.came_back = true;
-                    deleted.reason.clone()
-                }
+                Brought::Hide => continue,
+                Brought::Redact(reason) => reason,
             };
+            changed = true;
+            if is_redacted(&event) || self.inner.queue.is_redacting(&event_id).await {
+                // By this device before it closed, or by another.
+                continue;
+            }
             if let Err(err) = self.redact(event_id.to_owned(), reason.as_deref()).await {
                 warn!(%transaction_id, "couldn't redact an event deleted before it came back: {err}");
-                self.inner.queue.deleted.lock().remove(&transaction_id);
+                taken_back.forget(room_id, &transaction_id);
                 kept.push(event);
             }
         }
+        if changed {
+            self.save_taken_back().await;
+        }
         *events = kept;
+    }
+
+    /// Added for Dirac: stores what the user took back, if that changed.
+    async fn save_taken_back(&self) {
+        if let Some(room) = self.inner.room.get() {
+            self.inner.queue.taken_back.save(room.client().state_store()).await;
+        }
     }
 
     /// Queues a redaction of another event for sending it to this room.
@@ -1162,6 +1238,11 @@ impl RoomSendQueue {
         trace!("spawned the sending task");
 
         let room_id = room.room_id();
+
+        // Added for Dirac: what was taken back in an earlier run is not sent.
+        if let Some(room) = room.get() {
+            queue.taken_back.read(room.client().state_store()).await;
+        }
 
         loop {
             // A request to shut down should be preferred above everything else.
@@ -2084,6 +2165,16 @@ impl Drop for GoOn {
     }
 }
 
+/// Added for Dirac: whether the homeserver gave the event as redacted.
+fn is_redacted(event: &TimelineEvent) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        redacted_because: Option<serde::de::IgnoredAny>,
+    }
+    let unsigned = event.raw().get_field::<Unsigned>("unsigned").ok().flatten();
+    unsigned.is_some_and(|unsigned| unsigned.redacted_because.is_some())
+}
+
 /// Added for Dirac: what became of a request the user took back.
 enum Deletion {
     /// It is out of the queue.
@@ -2092,14 +2183,6 @@ enum Deletion {
     NotFound,
     /// A sync brought its event already. It is still in the queue.
     Arrived,
-}
-
-/// Added for Dirac: an event deleted here that the homeserver may have.
-struct DeletedUnsure {
-    /// The reason the user gave.
-    reason: Option<String>,
-    /// Whether it came back, and its redaction was queued.
-    came_back: bool,
 }
 
 /// Information about a request being sent right this moment.
@@ -2299,10 +2382,10 @@ struct QueueStorage {
     /// sync brought it.
     tried: Arc<SyncMutex<HashMap<OwnedTransactionId, Option<OwnedEventId>>>>,
 
-    /// Added for Dirac: the events the user deleted in this run while the
-    /// homeserver may have had them already (see
+    /// Added for Dirac: the events the user deleted while the homeserver may
+    /// have had them already, of all rooms (see
     /// [`RoomSendQueue::take_out_deleted`]).
-    deleted: Arc<SyncMutex<HashMap<OwnedTransactionId, DeletedUnsure>>>,
+    taken_back: Arc<TakenBack>,
 
     /// Added for Dirac: whether an edit still waits though its event was sent,
     /// as the event could not be asked for.
@@ -2390,9 +2473,10 @@ impl QueueStorage {
     const HIGH_PRIORITY: usize = 10;
 
     /// Create a new queue for queuing requests to be sent later.
-    fn new(client: WeakClient, room: OwnedRoomId) -> Self {
+    fn new(client: WeakClient, room: OwnedRoomId, taken_back: Arc<TakenBack>) -> Self {
         Self {
             room_id: room,
+            taken_back,
             store: StoreLock { client, being_sent: Default::default() },
             thumbnail_file_sizes: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2401,7 +2485,6 @@ impl QueueStorage {
             aside: Arc::new(SyncMutex::new(Aside { requests: Vec::new(), due: true, passed: 0 })),
             unsent: Default::default(),
             tried: Default::default(),
-            deleted: Default::default(),
             edit_left: Default::default(),
             asked_until: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -2444,7 +2527,7 @@ impl QueueStorage {
             )
             .await?;
         self.unsent.lock().insert(transaction_id.clone());
-        self.deleted.lock().remove(&transaction_id);
+        self.taken_back.forget(&self.room_id, &transaction_id);
 
         Ok(transaction_id)
     }
@@ -2902,12 +2985,16 @@ impl QueueStorage {
             event_id.clone().map(|event_id| (txn.clone(), event_id))
         };
         let arrived: HashMap<_, _> = self.tried.lock().iter().filter_map(arrived).collect();
-        if arrived.is_empty() {
+        let any_taken_back = self.taken_back.has_any(&self.room_id);
+        if arrived.is_empty() && !any_taken_back {
             return Ok(());
         }
         let guard = self.store.lock().await;
         let client = guard.client()?;
         let store = client.state_store();
+        if any_taken_back {
+            self.remove_taken_back(store).await?;
+        }
         let dependents = store.load_dependent_queued_requests(&self.room_id).await?;
         for request in store.load_send_queue_requests(&self.room_id).await? {
             let transaction_id = request.transaction_id.clone();
@@ -2937,6 +3024,68 @@ impl QueueStorage {
         Ok(())
     }
 
+    /// Added for Dirac: removes the events the user took back that are still in
+    /// the queue, as the app closed before they were removed. Those whose
+    /// redaction waits are left to it.
+    async fn remove_taken_back(
+        &self,
+        store: &DynStateStore,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        let mut dependents = None;
+        for request in store.load_send_queue_requests(&self.room_id).await? {
+            let transaction_id = &request.transaction_id;
+            if !self.taken_back.has(&self.room_id, transaction_id) {
+                continue;
+            }
+            if dependents.is_none() {
+                dependents = Some(store.load_dependent_queued_requests(&self.room_id).await?);
+            }
+            let of_it = dependents.iter().flatten();
+            let of_it = of_it.filter(|it| it.parent_transaction_id == *transaction_id);
+            if of_it.clone().any(|it| {
+                matches!(it.kind, DependentQueuedRequestKind::RedactEventWithReason { .. })
+            }) {
+                continue;
+            }
+            for dependent in of_it {
+                store
+                    .remove_dependent_queued_request(&self.room_id, &dependent.own_transaction_id)
+                    .await?;
+            }
+            store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Added for Dirac: whether a redaction of the event is queued.
+    async fn is_redacting(&self, event_id: &EventId) -> bool {
+        let Ok(client) = self.store.lock().await.client() else { return false };
+        let queued = client.state_store().load_send_queue_requests(&self.room_id).await;
+        queued.unwrap_or_default().iter().any(|request| match &request.kind {
+            QueuedRequestKind::Redaction { redacts, .. } => redacts == event_id,
+            _ => false,
+        })
+    }
+
+    /// Added for Dirac: puts an event of the queue on the list of what was
+    /// taken back, unless a sync brought it already: returns whether it did.
+    async fn note_taken_back(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+        reason: Option<String>,
+    ) -> bool {
+        // Noted before `tried` is read, as a sync does it the other way around:
+        // one of the two sees the other.
+        self.taken_back.note(store, &self.room_id, transaction_id, reason).await;
+        let arrived = self.tried.lock().get(transaction_id).is_some_and(Option::is_some);
+        if arrived && self.taken_back.forget_unredacted(&self.room_id, transaction_id) {
+            self.taken_back.save(store).await;
+            return true;
+        }
+        false
+    }
+
     /// Added for Dirac: removes a request the user took back. An event that the
     /// homeserver may have is not sent again only to be redacted: it is once a
     /// sync gives it back (see [`RoomSendQueue::take_out_deleted`]). Not a
@@ -2954,23 +3103,16 @@ impl QueueStorage {
             && store.load_send_queue_requests(&self.room_id).await?.iter().any(|request| {
                 request.transaction_id == *transaction_id && request.as_event().is_some()
             });
-        if comes_back {
-            // Noted before `tried` is read, as a sync does it the other way
-            // around: one of the two sees the other.
-            let deleted = DeletedUnsure { reason, came_back: false };
-            self.deleted.lock().insert(transaction_id.to_owned(), deleted);
-            let arrived = self.tried.lock().get(transaction_id).is_some_and(Option::is_some);
-            let mut deleted = self.deleted.lock();
-            if arrived && deleted.get(transaction_id).is_some_and(|deleted| !deleted.came_back) {
-                deleted.remove(transaction_id);
-                return Ok(Deletion::Arrived);
+        if !comes_back {
+            // It did not leave while it was being sent, after all.
+            if !may_have_left {
+                self.taken_back.forget(&self.room_id, transaction_id);
+                self.taken_back.save(store).await;
             }
+        } else if self.note_taken_back(store, transaction_id, reason).await {
+            return Ok(Deletion::Arrived);
         }
-        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await;
-        if comes_back && !matches!(removed, Ok(true)) {
-            self.deleted.lock().remove(transaction_id);
-        }
-        let removed = removed?;
+        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
         self.unsent.lock().remove(transaction_id);
         self.tried.lock().remove(transaction_id);
         Ok(if removed { Deletion::Removed } else { Deletion::NotFound })
@@ -3019,6 +3161,16 @@ impl QueueStorage {
                 DependentQueuedRequestKind::RedactEventWithReason { reason },
             )
             .await?;
+        self.ready_if_arrived(store, transaction_id).await
+    }
+
+    /// Added for Dirac: readies what waits for an event of the queue, if a sync
+    /// brought that already.
+    async fn ready_if_arrived(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+    ) -> Result<(), RoomSendQueueStorageError> {
         let arrived = self.tried.lock().get(transaction_id).cloned().flatten();
         let Some(event_id) = arrived else { return Ok(()) };
         for request in store.load_send_queue_requests(&self.room_id).await? {
@@ -3078,7 +3230,18 @@ impl QueueStorage {
 
             // Save the intent to redact the event.
             let client = guard.client()?;
-            self.save_redaction(client.state_store(), transaction_id, reason).await?;
+            let store = client.state_store();
+            self.save_redaction(store, transaction_id, reason.clone()).await?;
+            // Added for Dirac: a sync may bring it before the answer, or the
+            // answer may never come.
+            let is_event = store.load_send_queue_requests(&self.room_id).await?.iter().any(
+                |request| request.transaction_id == transaction_id && request.as_event().is_some(),
+            );
+            if is_event
+                && self.note_taken_back(store, transaction_id, reason).await
+            {
+                self.ready_if_arrived(store, transaction_id).await?;
+            }
 
             return Ok(true);
         }
@@ -3694,7 +3857,10 @@ impl QueueStorage {
             })
             .map(|dependent| dependent.parent_transaction_id.clone())
             .collect();
-        queued_requests.retain(|queued| !taken_back.contains(&queued.transaction_id));
+        queued_requests.retain(|queued| {
+            !taken_back.contains(&queued.transaction_id)
+                && !self.taken_back.has(&self.room_id, &queued.transaction_id)
+        });
         dependent_requests.retain(|dependent| {
             !taken_back.contains(&*dependent.own_transaction_id)
                 && !taken_back.contains(&dependent.parent_transaction_id)
@@ -4107,6 +4273,14 @@ impl QueueStorage {
                             RoomSendQueueStorageError::InvalidParentKey,
                         ));
                     };
+
+                    // Added for Dirac: unless a sync brought it first.
+                    let parent = &dependent_request.parent_transaction_id;
+                    let to_redact = self.taken_back.answered(&self.room_id, parent);
+                    self.taken_back.save(store).await;
+                    if !to_redact {
+                        return Ok(true);
+                    }
 
                     // The parent event has been sent; send a redaction.
                     let room = client

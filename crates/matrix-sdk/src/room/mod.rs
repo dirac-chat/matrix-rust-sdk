@@ -712,7 +712,7 @@ impl Room {
             .await;
 
             let push_ctx = self.push_context().await?;
-            let chunk = join_all(
+            let mut chunk = join_all(
                 http_response
                     .chunk
                     .into_iter()
@@ -720,6 +720,8 @@ impl Room {
             )
             .await;
             targets.extend(targets_of_events(&chunk, &rules));
+            // Changed for Dirac: what the user took back is not shown.
+            self.client.send_queue().take_out_of_page(room_id, &mut chunk).await;
 
             Ok(Messages {
                 start: http_response.start,
