@@ -13,7 +13,7 @@ use matrix_sdk::{
     config::StoreConfig,
     event_cache::RoomEventCacheUpdate,
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
-    room::reply::Reply,
+    room::{MessagesOptions, RelationsOptions, reply::Reply},
     send_queue::{
         AbstractProgress, GIVEN_UP, LocalEcho, LocalEchoContent, RoomSendQueue, RoomSendQueueError,
         RoomSendQueueStorageError, RoomSendQueueUpdate, SendHandle, SendQueueUpdate,
@@ -22,10 +22,14 @@ use matrix_sdk::{
     sync::RoomUpdate,
     test_utils::{
         client::{mock_session_meta, mock_session_tokens_with_refresh},
-        mocks::{MatrixMock, MatrixMockServer, RoomMessagesResponseTemplate},
+        mocks::{
+            MatrixMock, MatrixMockServer, RoomContextResponseTemplate, RoomMessagesResponseTemplate,
+            RoomRelationsResponseTemplate,
+        },
     },
 };
 use matrix_sdk_base::{
+    deserialized_responses::TimelineEvent,
     event_cache::store::ControlledMemoryStore,
     media::store::{IgnoreMediaRetentionPolicy, MediaStore as _, MemoryMediaStore},
     store::{
@@ -45,8 +49,8 @@ use ruma::{
     EventId, MilliSecondsSinceUnixEpoch, MxcUri, OwnedEventId, OwnedTransactionId, TransactionId,
     UserId, event_id,
     events::{
-        AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, Mentions,
-        MessageLikeEventContent as _,
+        AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent,
+        AnyTimelineEvent, Mentions, MessageLikeEventContent as _,
         poll::unstable_start::{
             NewUnstablePollStartEventContent, UnstablePollAnswer, UnstablePollAnswers,
             UnstablePollStartContentBlock, UnstablePollStartEventContent,
@@ -63,7 +67,7 @@ use ruma::{
     },
     mxc_uri, owned_event_id, owned_mxc_uri, owned_user_id, room_id,
     serde::Raw,
-    uint,
+    uint, user_id,
 };
 use serde_json::json;
 use strass::assert_let;
@@ -1336,10 +1340,11 @@ async fn test_cancellation() {
     // by the initial array of values.
     let (mut local_echoes, _) = q.subscribe().await.unwrap();
 
-    // At this point, local echoes = txn1, txn4, txn5.
-    assert_eq!(local_echoes.len(), 3);
+    // Changed for Dirac: at this point, local echoes = txn4, txn5. The first one
+    // was taken back, and is not shown while its redaction waits.
+    assert_eq!(local_echoes.len(), 2);
 
-    let local_echo4 = local_echoes.remove(1);
+    let local_echo4 = local_echoes.remove(0);
     assert_eq!(local_echo4.transaction_id, txn4, "local echoes: {local_echoes:?}");
 
     let LocalEchoContent::Event { send_handle: handle4, .. } = local_echo4.content else {
@@ -8115,6 +8120,429 @@ async fn test_an_event_taken_back_that_a_sync_brings_during_the_try_is_redacted(
         assert_eq!(redaction.body_json::<serde_json::Value>().unwrap()["reason"], "oops");
         assert!(queue.subscribe().await.unwrap().0.is_empty(), "{how:?}");
     }
+}
+
+/// Added for Dirac: when the app closes after the user took an event back that
+/// had arrived, with its answer lost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClosedWhen {
+    /// While it is being sent again.
+    DuringTheTry,
+    /// While it waits for its next try.
+    WhileItWaits,
+    /// Once that it was taken back is stored, before it is out of the queue.
+    BeforeItLeavesTheQueue,
+    /// Once a sync brought it, before its redaction is answered.
+    AfterTheSync,
+    /// Once its try is answered, before its redaction is.
+    AfterTheAnswer,
+}
+
+/// Added for Dirac: whenever the app closes, the next start does not send what
+/// was taken back again, shows it to nobody and redacts it once, whether a sync
+/// or a page of the history brings it: a message, a reaction and an edit.
+#[async_test]
+async fn test_what_was_taken_back_is_redacted_after_a_restart_at_any_moment() {
+    use ClosedWhen::*;
+    let edit = RoomMessageEventContent::text_plain("* new").make_replacement(
+        matrix_sdk::ruma::events::room::message::ReplacementMetadata::new(
+            owned_event_id!("$1"),
+            None,
+        ),
+    );
+    let reaction = Annotation::new(owned_event_id!("$1"), "👍".to_owned());
+    let contents: [AnyMessageLikeEventContent; 3] = [
+        RoomMessageEventContent::text_plain("wrong room").into(),
+        ReactionEventContent::new(reaction).into(),
+        edit.into(),
+    ];
+    let moments =
+        [DuringTheTry, WhileItWaits, BeforeItLeavesTheQueue, AfterTheSync, AfterTheAnswer];
+    for (when, content) in
+        moments.into_iter().flat_map(|when| contents.clone().map(|content| (when, content)))
+    {
+        for by_page in [false, true] {
+            let brought = !matches!(when, AfterTheSync | AfterTheAnswer);
+            if by_page && !brought {
+                continue;
+            }
+            let what = format!("{when:?}, {:?}, by a page: {by_page}", content.event_type());
+            let store = MemoryStore::new().into_state_store();
+            let media_store = Arc::new(MemoryMediaStore::new());
+            let mock = MatrixMockServer::new().await;
+            let room_id = room_id!("!a:b.c");
+            let client = client_on(&mock, &store, &media_store).await;
+            let room = mock.sync_joined_room(&client, room_id).await;
+            mock.mock_room_state_encryption().plain().mount().await;
+            mock.mock_room_send().error500().mock_once().mount().await;
+            // Longer than the test takes: the app that closes hears nothing.
+            let never = || ResponseTemplate::new(500).set_delay(Duration::from_secs(600));
+            let hangs = if when == AfterTheAnswer {
+                mock.mock_room_send().ok(event_id!("$own")).mount_as_scoped().await
+            } else {
+                mock.mock_room_send().respond_with(never()).mount_as_scoped().await
+            };
+            let unanswered = mock.mock_room_redact().respond_with(never()).mount_as_scoped().await;
+
+            let queue = room.send_queue();
+            let raw = Raw::new(&content).unwrap();
+            let event_type = content.event_type().to_string();
+            let sent = queue.send_raw(raw.clone(), event_type.clone()).await.unwrap();
+            let txn = sent.transaction_id().to_owned();
+            let own = client.user_id().unwrap().to_owned();
+            let arrived = || {
+                let event = json!({
+                    "type": event_type, "event_id": "$own", "sender": own, "room_id": room_id,
+                    "origin_server_ts": 1, "content": raw, "unsigned": { "transaction_id": txn },
+                });
+                Raw::new(&event).unwrap()
+            };
+            sleep(Duration::from_millis(300)).await;
+            match when {
+                DuringTheTry => {
+                    queue.set_enabled(true);
+                    sleep(Duration::from_millis(200)).await;
+                    assert!(sent.abort().await.unwrap());
+                }
+                WhileItWaits => assert!(sent.abort().await.unwrap()),
+                BeforeItLeavesTheQueue => {
+                    let at = MilliSecondsSinceUnixEpoch::now();
+                    let list = json!([{ "room": room_id, "txn": txn, "at": at }]);
+                    let list = serde_json::to_vec(&list).unwrap();
+                    store.set_custom_value(b"dirac.taken_back", list).await.unwrap();
+                }
+                AfterTheSync => {
+                    assert!(sent.abort().await.unwrap());
+                    queue.set_enabled(true);
+                    let update = JoinedRoomBuilder::new(room_id)
+                        .add_timeline_event(arrived().cast_unchecked::<AnySyncTimelineEvent>());
+                    mock.sync_room(&client, update).await;
+                }
+                AfterTheAnswer => {
+                    drop(hangs);
+                    let slow = ResponseTemplate::new(200)
+                        .set_body_json(json!({ "event_id": "$own" }))
+                        .set_delay(Duration::from_millis(400));
+                    let _slow = mock.mock_room_send().respond_with(slow).mount_as_scoped().await;
+                    queue.set_enabled(true);
+                    sleep(Duration::from_millis(200)).await;
+                    assert!(sent.abort().await.unwrap());
+                    sleep(Duration::from_millis(400)).await;
+                }
+            }
+            sleep(Duration::from_millis(200)).await;
+            let tries = events_sent(&mock).await.len();
+            let redacting = async || {
+                let requests = mock.server().received_requests().await.unwrap();
+                let of_it = |request: &&Request| request.url.path().contains("/redact/$own/");
+                requests.iter().filter(of_it).count()
+            };
+            assert_eq!(redacting().await, usize::from(!brought), "{what}");
+            drop(unanswered);
+            mock.mock_room_redact().ok(event_id!("$redaction")).mount().await;
+
+            // What the first app holds is lost, but for its stores.
+            let next = client_on(&mock, &store, &media_store).await;
+            next.send_queue().set_enabled(false).await;
+            next.send_queue().set_enabled(true).await;
+            let next_room = next.get_room(room_id).unwrap();
+            let shown = next_room.send_queue().subscribe().await.unwrap().0;
+            assert!(!shown.iter().any(|echo| echo.transaction_id == txn), "{what}");
+            sleep(Duration::from_millis(300)).await;
+            for _ in 0..2 {
+                if by_page {
+                    let page = RoomMessagesResponseTemplate::default()
+                        .events(vec![arrived().cast_unchecked::<AnyTimelineEvent>()]);
+                    mock.mock_room_messages().ok(page).mock_once().mount().await;
+                    let page = next_room.messages(MessagesOptions::backward()).await.unwrap();
+                    assert!(page.chunk.is_empty(), "{what}");
+                } else if brought {
+                    let mut updates = next.subscribe_to_room_updates(room_id);
+                    let update = JoinedRoomBuilder::new(room_id)
+                        .add_timeline_event(arrived().cast_unchecked::<AnySyncTimelineEvent>());
+                    mock.sync_room(&next, update).await;
+                    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+                    assert!(updates.timeline.events.is_empty(), "{what}");
+                }
+                sleep(Duration::from_millis(300)).await;
+            }
+            assert_eq!(redacting().await, 1 + usize::from(!brought), "{what}");
+            assert_eq!(events_sent(&mock).await.len(), tries, "{what}: it is sent again");
+            assert_eq!(store.get_custom_value(b"dirac.taken_back").await.unwrap(), None, "{what}");
+        }
+    }
+}
+
+/// Added for Dirac: what was taken back in a room is forgotten once the user
+/// left the room, here or while the app was closed.
+#[async_test]
+async fn test_what_was_taken_back_is_forgotten_with_its_room() {
+    let mock = MatrixMockServer::new().await;
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let client = client_on(&mock, &store, &media_store).await;
+    let (left, stays) = (room_id!("!left:b.c"), room_id!("!stays:b.c"));
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_send().error500().mount().await;
+    for room_id in [left, stays] {
+        let room = mock.sync_joined_room(&client, room_id).await;
+        let content = RoomMessageEventContent::text_plain("wrong room");
+        let sent = room.send_queue().send(content.into()).await.unwrap();
+        sleep(Duration::from_millis(300)).await;
+        assert!(sent.abort().await.unwrap());
+    }
+    let rooms = async || {
+        let list = store.get_custom_value(b"dirac.taken_back").await.unwrap();
+        let list: Vec<serde_json::Value> =
+            list.map(|list| serde_json::from_slice(&list).unwrap()).unwrap_or_default();
+        list.iter().map(|entry| entry["room"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(rooms().await, [left.as_str(), stays.as_str()]);
+    mock.sync_room(&client, LeftRoomBuilder::new(left)).await;
+    assert_eq!(rooms().await, [stays.as_str()]);
+
+    // Left with nobody looking at the list.
+    let list = json!([{ "room": left, "txn": "a", "at": MilliSecondsSinceUnixEpoch::now() }]);
+    store
+        .set_custom_value(b"dirac.taken_back", serde_json::to_vec(&list).unwrap())
+        .await
+        .unwrap();
+    let next = client_on(&mock, &store, &media_store).await;
+    next.send_queue().set_enabled(false).await;
+    assert!(rooms().await.is_empty());
+}
+
+/// Added for Dirac: what was taken back holds in a room that is not known at the
+/// start, as the cache was cleared: the sync that tells of it brings the event.
+#[async_test]
+async fn test_what_was_taken_back_is_redacted_in_a_room_the_first_sync_tells_of() {
+    let mock = MatrixMockServer::new().await;
+    let store = MemoryStore::new().into_state_store();
+    let room_id = room_id!("!a:b.c");
+    let list = json!([{ "room": room_id, "txn": "a", "at": MilliSecondsSinceUnixEpoch::now() }]);
+    store
+        .set_custom_value(b"dirac.taken_back", serde_json::to_vec(&list).unwrap())
+        .await
+        .unwrap();
+    let client = client_on(&mock, &store, &Arc::new(MemoryMediaStore::new())).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    mock.mock_room_redact().ok(event_id!("$redaction")).mock_once().mount().await;
+    client.send_queue().set_enabled(false).await;
+    assert!(store.get_custom_value(b"dirac.taken_back").await.unwrap().is_some());
+    client.send_queue().set_enabled(true).await;
+
+    let mut updates = client.subscribe_to_room_updates(room_id);
+    let event = json!({
+        "type": "m.room.message", "event_id": "$own", "sender": client.user_id(),
+        "origin_server_ts": 1, "content": { "msgtype": "m.text", "body": "wrong room" },
+        "unsigned": { "transaction_id": "a" },
+    });
+    let event = Raw::new(&event).unwrap().cast_unchecked::<AnySyncTimelineEvent>();
+    mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(event)).await;
+    assert_let!(Ok(RoomUpdate::Joined { updates, .. }) = updates.recv().await);
+    assert!(updates.timeline.events.is_empty());
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.get_custom_value(b"dirac.taken_back").await.unwrap(), None);
+}
+
+/// Added for Dirac: a client that starts with an event on the list of what was
+/// taken back, sent as "a", in the room `!a:b.c`; and the event.
+async fn started_with_one_taken_back(
+    mock: &MatrixMockServer,
+    store: &Arc<DynStateStore>,
+) -> (Client, matrix_sdk::Room, Raw<AnyTimelineEvent>) {
+    let room_id = room_id!("!a:b.c");
+    let list = json!([{ "room": room_id, "txn": "a", "at": MilliSecondsSinceUnixEpoch::now() }]);
+    let list = serde_json::to_vec(&list).unwrap();
+    store.set_custom_value(b"dirac.taken_back", list).await.unwrap();
+    let client = client_on(mock, store, &Arc::new(MemoryMediaStore::new())).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    client.send_queue().set_enabled(false).await;
+    client.send_queue().set_enabled(true).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    let event = json!({
+        "type": "m.room.message", "event_id": "$own", "sender": client.user_id(),
+        "room_id": room_id, "origin_server_ts": 1,
+        "content": { "msgtype": "m.text", "body": "wrong room" },
+        "unsigned": { "transaction_id": "a" },
+    });
+    (client, room, Raw::new(&event).unwrap().cast_unchecked())
+}
+
+/// Added for Dirac: how often the homeserver was asked to redact the event.
+async fn redactions_of(mock: &MatrixMockServer, event_id: &str) -> usize {
+    let requests = mock.server().received_requests().await.unwrap();
+    let path = format!("/redact/{event_id}/");
+    requests.iter().filter(|request| request.url.path().contains(&path)).count()
+}
+
+/// Added for Dirac: a page of the history that nobody waits for any more, while
+/// the queue is busy, still redacts what it brought.
+#[async_test]
+async fn test_what_was_taken_back_is_redacted_by_a_page_nobody_waits_for() {
+    let mock = MatrixMockServer::new().await;
+    let store = MemoryStore::new().into_state_store();
+    let (_client, room, event) = started_with_one_taken_back(&mock, &store).await;
+
+    // The queue holds its lock while it redacts what was just sent.
+    let slow = |event_id: &str, by: u64| {
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "event_id": event_id }))
+            .set_delay(Duration::from_millis(by))
+    };
+    mock.mock_room_send().respond_with(slow("$busy", 300)).mock_once().mount().await;
+    mock.mock_room_redact().respond_with(slow("$redaction", 1000)).mount().await;
+    let content = RoomMessageEventContent::text_plain("busy");
+    let busy = room.send_queue().send(content.into()).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(busy.abort().await.unwrap());
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(redactions_of(&mock, "$busy").await, 1);
+
+    let page = RoomMessagesResponseTemplate::default().events(vec![event]);
+    mock.mock_room_messages().ok(page).mount().await;
+    let page = room.messages(MessagesOptions::backward());
+    timeout(Duration::from_millis(200), page).await.expect_err("the queue is busy");
+    assert_eq!(redactions_of(&mock, "$own").await, 0);
+
+    sleep(Duration::from_millis(2500)).await;
+    assert_eq!(redactions_of(&mock, "$own").await, 1);
+    assert_eq!(store.get_custom_value(b"dirac.taken_back").await.unwrap(), None);
+    assert!(room.messages(MessagesOptions::backward()).await.unwrap().chunk.is_empty());
+}
+
+/// Added for Dirac: what was taken back is found, too, among the events around
+/// another and those that relate to one, a thread's.
+#[async_test]
+async fn test_what_was_taken_back_is_redacted_when_a_thread_or_a_context_brings_it() {
+    for what in ["relations", "before", "after", "center"] {
+        let mock = MatrixMockServer::new().await;
+        let store = MemoryStore::new().into_state_store();
+        let (_client, room, event) = started_with_one_taken_back(&mock, &store).await;
+        mock.mock_room_redact().ok(event_id!("$redaction")).mock_once().mount().await;
+        let own = TimelineEvent::from_plaintext(event.clone().cast_unchecked());
+        let f = EventFactory::new().room(room.room_id()).sender(user_id!("@b:b.c"));
+        let center = f.text_msg("center").event_id(event_id!("$center")).into_event();
+        let context = match what {
+            "before" => RoomContextResponseTemplate::new(center).events_before(vec![own]),
+            "after" => RoomContextResponseTemplate::new(center).events_after(vec![own]),
+            _ => RoomContextResponseTemplate::new(own),
+        };
+        mock.mock_room_event_context().ok(context).mount().await;
+        let related =
+            RoomRelationsResponseTemplate::default().events(vec![event.cast_unchecked()]);
+        mock.mock_room_relations().ok(related).mount().await;
+        for _ in 0..2 {
+            if what == "relations" {
+                let root = owned_event_id!("$center");
+                let related = room.relations(root, RelationsOptions::default()).await.unwrap();
+                assert!(related.chunk.is_empty());
+            } else {
+                let center = if what == "center" { "$own" } else { "$center" };
+                let center = EventId::parse(center).unwrap();
+                let context = room.event_with_context(&center, false, uint!(2), None).await;
+                let context = context.unwrap();
+                assert_eq!(context.event.is_none(), what == "center", "{what}");
+                assert!(context.events_before.is_empty(), "{what}");
+                assert!(context.events_after.is_empty(), "{what}");
+            }
+        }
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(redactions_of(&mock, "$own").await, 1, "{what}");
+        assert_eq!(store.get_custom_value(b"dirac.taken_back").await.unwrap(), None, "{what}");
+    }
+}
+
+/// Added for Dirac: a message taken back while it is being sent is not shown
+/// again when its answer comes, before it is redacted.
+#[async_test]
+async fn test_what_was_taken_back_is_not_shown_once_it_is_answered() {
+    let mock = MatrixMockServer::new().await;
+    let client = mock.client_builder().build().await;
+    let earlier = EventFactory::new().text_msg("earlier").sender(User::Alice);
+    let update = JoinedRoomBuilder::new(room_id!("!a:b.c")).add_timeline_event(earlier);
+    let room = mock.sync_room(&client, update).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    let slow = ResponseTemplate::new(200)
+        .set_body_json(json!({ "event_id": "$own" }))
+        .set_delay(Duration::from_millis(300));
+    mock.mock_room_send().respond_with(slow).mock_once().mount().await;
+    let never = ResponseTemplate::new(500).set_delay(Duration::from_secs(600));
+    mock.mock_room_redact().respond_with(never).mount().await;
+
+    let content = RoomMessageEventContent::text_plain("wrong room");
+    let sent = room.send_queue().send(content.into()).await.unwrap();
+    sleep(Duration::from_millis(100)).await;
+    assert!(sent.abort().await.unwrap());
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(redactions_of(&mock, "$own").await, 1);
+    let (cache, _drop_handles) =
+        client.event_cache().unwrap().room(room.room_id()).await.unwrap();
+    assert_eq!(cache.subscribe().await.unwrap().0.len(), 1);
+}
+
+/// Added for Dirac: a message handed over again under the ID it was taken back
+/// under is sent, also when the app closes right after that.
+#[async_test]
+async fn test_what_is_handed_over_again_is_not_taken_back_any_more() {
+    let mock = MatrixMockServer::new().await;
+    let store = MemoryStore::new().into_state_store();
+    let (client, room, _) = started_with_one_taken_back(&mock, &store).await;
+    client.send_queue().set_enabled(false).await;
+    let content = Raw::new(&RoomMessageEventContent::text_plain("again")).unwrap();
+    room.send_queue()
+        .send_raw(content.cast_unchecked(), "m.room.message".to_owned())
+        .with_transaction_id("a".into())
+        .await
+        .unwrap();
+    assert_eq!(store.get_custom_value(b"dirac.taken_back").await.unwrap(), None);
+
+    let next = client_on(&mock, &store, &Arc::new(MemoryMediaStore::new())).await;
+    mock.mock_room_send().ok(event_id!("$again")).mock_once().mount().await;
+    next.send_queue().set_enabled(true).await;
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(events_sent(&mock).await.len(), 1);
+}
+
+/// Added for Dirac: a message taken back while it is being sent, and a reaction
+/// to it, are not among what the queue shows: neither in this run nor at the
+/// next start, before the queue has looked at them.
+#[async_test]
+async fn test_what_was_taken_back_while_it_was_sent_is_not_shown_again() {
+    let store = MemoryStore::new().into_state_store();
+    let media_store = Arc::new(MemoryMediaStore::new());
+    let mock = MatrixMockServer::new().await;
+    let room_id = room_id!("!a:b.c");
+    let client = client_on(&mock, &store, &media_store).await;
+    let room = mock.sync_joined_room(&client, room_id).await;
+    mock.mock_room_state_encryption().plain().mount().await;
+    // Longer than the test takes.
+    mock.mock_room_send()
+        .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(600)))
+        .mount()
+        .await;
+
+    let text = |body: &str| RoomMessageEventContent::text_plain(body).into();
+    let queue = room.send_queue();
+    let handle = queue.send(text("taken back")).await.unwrap();
+    let kept = queue.send(text("kept")).await.unwrap().transaction_id().to_owned();
+    handle.react("👍".to_owned()).await.unwrap().expect("reaction was queued");
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(events_sent(&mock).await.len(), 1, "it is being sent");
+    assert_eq!(queue.subscribe().await.unwrap().0.len(), 3);
+    assert!(handle.abort().await.unwrap());
+
+    let shown = async |client: &Client| -> Vec<OwnedTransactionId> {
+        let queue = client.get_room(room_id).unwrap().send_queue();
+        let (echoes, _) = queue.subscribe().await.unwrap();
+        echoes.into_iter().map(|echo| echo.transaction_id).collect()
+    };
+    assert_eq!(shown(&client).await, std::slice::from_ref(&kept));
+
+    // What the first app holds is lost, but for its stores.
+    let next = client_on(&mock, &store, &media_store).await;
+    next.send_queue().set_enabled(false).await;
+    assert_eq!(shown(&next).await, [kept]);
 }
 
 /// Added for Dirac: an event whose answer was lost, and that a sync brought, is
