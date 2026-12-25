@@ -132,14 +132,15 @@ impl TakenBack {
     /// Takes an event off the list if it is not redacted yet. Returns whether
     /// it was there.
     pub fn forget_unredacted(&self, room_id: &RoomId, transaction_id: &TransactionId) -> bool {
-        let unredacted = self
-            .rooms
-            .lock()
-            .get(room_id)
-            .and_then(|room| room.get(transaction_id))
-            .is_some_and(|entry| entry.redacted == Redacted::NotYet);
+        let mut rooms = self.rooms.lock();
+        let Some(room) = rooms.get_mut(room_id) else { return false };
+        let entry = room.get(transaction_id);
+        let unredacted = entry.is_some_and(|entry| entry.redacted == Redacted::NotYet);
         if unredacted {
-            self.forget(room_id, transaction_id);
+            room.remove(transaction_id);
+            if room.is_empty() {
+                rooms.remove(room_id);
+            }
         }
         unredacted
     }

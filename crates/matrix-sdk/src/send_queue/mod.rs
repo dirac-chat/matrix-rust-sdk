@@ -164,7 +164,7 @@ use matrix_sdk_base::{
     },
     task_monitor::BackgroundTaskHandle,
 };
-use matrix_sdk_common::{boxed_into_future, locks::Mutex as SyncMutex};
+use matrix_sdk_common::{boxed_into_future, executor::spawn, locks::Mutex as SyncMutex};
 use mime::Mime;
 #[cfg(feature = "unstable-msc4354")]
 use ruma::events::sticky::StickyDurationMs;
@@ -410,12 +410,30 @@ impl SendQueue {
         go_on
     }
 
-    /// Added for Dirac: the same for a page of a room's history, which can hold
-    /// what a sync with a gap did not bring.
-    pub(crate) async fn take_out_of_page(&self, room_id: &RoomId, events: &mut Vec<TimelineEvent>) {
+    /// Added for Dirac: the same for events of a room that were asked for, which
+    /// can be some that a sync with a gap did not bring. It ends also when
+    /// nobody waits for it any more: an event is redacted by whoever finds it
+    /// first, and by nobody else.
+    ///
+    /// Not for [`Room::event`]: the queue asks for an edit's event through it
+    /// while it holds the lock that this waits for.
+    pub(crate) async fn take_out_of_page(
+        &self,
+        room_id: &RoomId,
+        mut events: Vec<TimelineEvent>,
+    ) -> Vec<TimelineEvent> {
         let queue = self.with_taken_back(room_id);
-        if let (Some(queue), Some(own_user)) = (queue, self.client.user_id()) {
-            queue.take_out_deleted(own_user, events).await;
+        let (Some(queue), Some(own_user)) = (queue, self.client.user_id()) else { return events };
+        let own_user = own_user.to_owned();
+        let taken_out = spawn(async move {
+            queue.take_out_deleted(&own_user, &mut events).await;
+            events
+        });
+        match taken_out.await {
+            Ok(events) => events,
+            // The runtime is shutting down.
+            Err(err) if err.is_cancelled() => std::future::pending().await,
+            Err(err) => panic!("taking out what was taken back panicked: {err}"),
         }
     }
 
@@ -1411,6 +1429,9 @@ impl RoomSendQueue {
                 {
                     Ok(()) => match parent_key {
                         SentRequestKey::Event { event_id, event, event_type } => {
+                            // Added for Dirac: what the user took back
+                            // meanwhile is not shown again.
+                            let taken_back = queue.taken_back.has(room_id, &txn_id);
                             send_update(
                                 &global_update_sender,
                                 &update_sender,
@@ -1447,7 +1468,9 @@ impl RoomSendQueue {
                             // Send Queue will continue as if everything
                             // happened successfully. This feature is not
                             // considered “crucial”.
-                            if let Some(event_cache) = room.client().event_cache()
+                            if taken_back {
+                                debug!("Not saving the sent event: it was taken back");
+                            } else if let Some(event_cache) = room.client().event_cache()
                                 && let Ok((room_event_cache, _drop_handles)) =
                                     event_cache.room(room.room_id()).await
                             {
@@ -2513,11 +2536,17 @@ impl QueueStorage {
     ) -> Result<OwnedTransactionId, RoomSendQueueStorageError> {
         let transaction_id = transaction_id.unwrap_or_else(TransactionId::new);
 
-        self.store
-            .lock()
-            .await
-            .client()?
-            .state_store()
+        let guard = self.store.lock().await;
+        let client = guard.client()?;
+        let store = client.state_store();
+        // Added for Dirac: one handed over again is not taken back any more.
+        // Before it is in the queue, which would leave it out at the next start.
+        self.taken_back.read(store).await;
+        if self.taken_back.has(&self.room_id, &transaction_id) {
+            self.taken_back.forget(&self.room_id, &transaction_id);
+            self.taken_back.save(store).await;
+        }
+        store
             .save_send_queue_request(
                 &self.room_id,
                 transaction_id.clone(),
@@ -2527,7 +2556,6 @@ impl QueueStorage {
             )
             .await?;
         self.unsent.lock().insert(transaction_id.clone());
-        self.taken_back.forget(&self.room_id, &transaction_id);
 
         Ok(transaction_id)
     }
@@ -3068,7 +3096,8 @@ impl QueueStorage {
     }
 
     /// Added for Dirac: puts an event of the queue on the list of what was
-    /// taken back, unless a sync brought it already: returns whether it did.
+    /// taken back, unless a sync brought it already: returns whether it did. The
+    /// caller then saves its redaction, and the list after that.
     async fn note_taken_back(
         &self,
         store: &DynStateStore,
@@ -3079,11 +3108,7 @@ impl QueueStorage {
         // one of the two sees the other.
         self.taken_back.note(store, &self.room_id, transaction_id, reason).await;
         let arrived = self.tried.lock().get(transaction_id).is_some_and(Option::is_some);
-        if arrived && self.taken_back.forget_unredacted(&self.room_id, transaction_id) {
-            self.taken_back.save(store).await;
-            return true;
-        }
-        false
+        arrived && self.taken_back.forget_unredacted(&self.room_id, transaction_id)
     }
 
     /// Added for Dirac: removes a request the user took back. An event that the
@@ -3161,16 +3186,6 @@ impl QueueStorage {
                 DependentQueuedRequestKind::RedactEventWithReason { reason },
             )
             .await?;
-        self.ready_if_arrived(store, transaction_id).await
-    }
-
-    /// Added for Dirac: readies what waits for an event of the queue, if a sync
-    /// brought that already.
-    async fn ready_if_arrived(
-        &self,
-        store: &DynStateStore,
-        transaction_id: &TransactionId,
-    ) -> Result<(), RoomSendQueueStorageError> {
         let arrived = self.tried.lock().get(transaction_id).cloned().flatten();
         let Some(event_id) = arrived else { return Ok(()) };
         for request in store.load_send_queue_requests(&self.room_id).await? {
@@ -3231,17 +3246,21 @@ impl QueueStorage {
             // Save the intent to redact the event.
             let client = guard.client()?;
             let store = client.state_store();
-            self.save_redaction(store, transaction_id, reason.clone()).await?;
             // Added for Dirac: a sync may bring it before the answer, or the
-            // answer may never come.
+            // answer may never come. Noted first: should the app close in
+            // between, that alone is enough.
             let is_event = store.load_send_queue_requests(&self.room_id).await?.iter().any(
                 |request| request.transaction_id == transaction_id && request.as_event().is_some(),
             );
-            if is_event
-                && self.note_taken_back(store, transaction_id, reason).await
-            {
-                self.ready_if_arrived(store, transaction_id).await?;
+            if is_event {
+                self.note_taken_back(store, transaction_id, reason.clone()).await;
             }
+            let saved = self.save_redaction(store, transaction_id, reason).await;
+            if saved.is_err() {
+                self.taken_back.forget(&self.room_id, transaction_id);
+            }
+            self.taken_back.save(store).await;
+            saved?;
 
             return Ok(true);
         }
@@ -3255,6 +3274,7 @@ impl QueueStorage {
             // also when that is after a restart.
             Deletion::Arrived => {
                 self.save_redaction(store, transaction_id, reason).await?;
+                self.taken_back.save(store).await;
                 store.remove_send_queue_request(&self.room_id, transaction_id).await?;
                 self.unsent.lock().remove(transaction_id);
                 self.tried.lock().remove(transaction_id);

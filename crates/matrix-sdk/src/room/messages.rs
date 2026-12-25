@@ -438,6 +438,8 @@ impl RelationsOptions {
         .await;
         targets
             .extend(matrix_sdk_base::store::redaction_targets::targets_of_events(&chunk, &rules));
+        // Changed for Dirac: what the user took back is not shown.
+        let chunk = room.client.send_queue().take_out_of_page(room.room_id(), chunk).await;
 
         Ok(Relations {
             chunk,

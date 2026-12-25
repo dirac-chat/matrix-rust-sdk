@@ -712,7 +712,7 @@ impl Room {
             .await;
 
             let push_ctx = self.push_context().await?;
-            let mut chunk = join_all(
+            let chunk = join_all(
                 http_response
                     .chunk
                     .into_iter()
@@ -721,7 +721,7 @@ impl Room {
             .await;
             targets.extend(targets_of_events(&chunk, &rules));
             // Changed for Dirac: what the user took back is not shown.
-            self.client.send_queue().take_out_of_page(room_id, &mut chunk).await;
+            let chunk = self.client.send_queue().take_out_of_page(room_id, chunk).await;
 
             Ok(Messages {
                 start: http_response.start,
@@ -1389,9 +1389,15 @@ impl Room {
             targets.extend(targets_of_events(target_event.as_slice(), &rules));
             targets.extend(targets_of_events(&events_before, &rules));
             targets.extend(targets_of_events(&events_after, &rules));
+            // Changed for Dirac: what the user took back is not shown.
+            let queue = self.client.send_queue();
+            let room_id = self.room_id();
+            let event = queue.take_out_of_page(room_id, target_event.into_iter().collect()).await;
+            let events_before = queue.take_out_of_page(room_id, events_before).await;
+            let events_after = queue.take_out_of_page(room_id, events_after).await;
 
             Ok(EventWithContextResponse {
-                event: target_event,
+                event: event.into_iter().next(),
                 events_before,
                 events_after,
                 state: response.state,
