@@ -8117,6 +8117,71 @@ async fn test_an_event_taken_back_that_a_sync_brings_during_the_try_is_redacted(
     }
 }
 
+/// Added for Dirac: an event whose answer was lost, and that a sync brought, is
+/// taken back while the queue is busy, with another message or with a new try
+/// of it. The app ends before that is answered: it is redacted at the next
+/// start.
+#[async_test]
+async fn test_an_event_taken_back_while_the_queue_is_busy_is_redacted_after_a_restart() {
+    for busy_with_another in [true, false] {
+        let store = MemoryStore::new().into_state_store();
+        let media_store = Arc::new(MemoryMediaStore::new());
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = client_on(&mock, &store, &media_store).await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        mock.mock_room_send().error500().mock_once().mount().await;
+        // Longer than the test takes: the app that ended hears no answer.
+        mock.mock_room_send()
+            .respond_with(ResponseTemplate::new(500).set_delay(Duration::from_secs(600)))
+            .mount()
+            .await;
+        mock.mock_room_redact().ok(event_id!("$redaction")).expect(1).mount().await;
+
+        let queue = room.send_queue();
+        let reaction = Annotation::new(owned_event_id!("$1"), "👍".to_owned());
+        let handle = queue.send(ReactionEventContent::new(reaction).into()).await.unwrap();
+        let txn = handle.transaction_id().to_owned();
+        sleep(Duration::from_millis(500)).await;
+        if busy_with_another {
+            queue.send(RoomMessageEventContent::text_plain("another").into()).await.unwrap();
+        } else {
+            queue.set_enabled(true);
+        }
+        sleep(Duration::from_millis(200)).await;
+        let sent = events_sent(&mock).await;
+        assert_eq!(sent.len(), 2, "it is busy");
+        assert_eq!(sent[1].0 != txn.as_str(), busy_with_another);
+
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let arrived = factory
+            .reaction(event_id!("$1"), "👍")
+            .event_id(event_id!("$own"))
+            .unsigned_transaction_id(&txn);
+        mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(arrived)).await;
+        assert!(handle.abort_with_reason(Some("oops".to_owned())).await.unwrap());
+        sleep(Duration::from_millis(200)).await;
+        let redactions = async || {
+            let requests = mock.server().received_requests().await.unwrap();
+            let is_one = |request: &Request| request.url.path().contains("/redact/");
+            requests.into_iter().filter(is_one).collect::<Vec<_>>()
+        };
+        assert!(redactions().await.is_empty(), "the queue is still busy");
+
+        // What the first app holds is lost, but for its stores.
+        let next = client_on(&mock, &store, &media_store).await;
+        next.send_queue().set_enabled(true).await;
+        sleep(Duration::from_millis(500)).await;
+        let redactions = redactions().await;
+        assert_eq!(redactions.len(), 1, "another: {busy_with_another}");
+        assert!(redactions[0].url.path().contains("/redact/$own/"));
+        assert_eq!(redactions[0].body_json::<serde_json::Value>().unwrap()["reason"], "oops");
+        let (echoes, _) = next.get_room(room_id).unwrap().send_queue().subscribe().await.unwrap();
+        assert!(!echoes.iter().any(|echo| echo.transaction_id == txn), "it is sent again");
+    }
+}
+
 /// Added for Dirac: a message that never arrived is deleted after a failed
 /// try: nothing goes out for it, whatever a sync brings.
 #[async_test]

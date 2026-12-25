@@ -2925,15 +2925,7 @@ impl QueueStorage {
             else {
                 continue;
             };
-            let (event, event_type) = content.raw();
-            let parent_key = SentRequestKey::Event {
-                event_id: event_id.clone(),
-                event: event.clone(),
-                event_type: event_type.to_owned(),
-            };
-            store
-                .mark_dependent_queued_requests_as_ready(&self.room_id, &transaction_id, parent_key)
-                .await?;
+            self.mark_as_arrived(store, &transaction_id, content, event_id.clone()).await?;
             store.remove_send_queue_request(&self.room_id, &transaction_id).await?;
             self.tried.lock().remove(&transaction_id);
             self.thumbnail_file_sizes.lock().remove(&transaction_id);
@@ -3009,6 +3001,56 @@ impl QueueStorage {
         Ok(removed)
     }
 
+    /// Added for Dirac: saves the redaction of an event that is still in the
+    /// queue, with its event ID if a sync brought it already: only this run
+    /// knows that ID.
+    async fn save_redaction(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+        reason: Option<String>,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        store
+            .save_dependent_queued_request(
+                &self.room_id,
+                transaction_id,
+                ChildTransactionId::new(),
+                MilliSecondsSinceUnixEpoch::now(),
+                DependentQueuedRequestKind::RedactEventWithReason { reason },
+            )
+            .await?;
+        let arrived = self.tried.lock().get(transaction_id).cloned().flatten();
+        let Some(event_id) = arrived else { return Ok(()) };
+        for request in store.load_send_queue_requests(&self.room_id).await? {
+            if request.transaction_id == transaction_id
+                && let Some(content) = request.as_event()
+            {
+                self.mark_as_arrived(store, transaction_id, content, event_id.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Added for Dirac: readies what waits for an event that a sync brought.
+    async fn mark_as_arrived(
+        &self,
+        store: &DynStateStore,
+        transaction_id: &TransactionId,
+        content: &SerializableEventContent,
+        event_id: OwnedEventId,
+    ) -> Result<(), RoomSendQueueStorageError> {
+        let (event, event_type) = content.raw();
+        let parent_key = SentRequestKey::Event {
+            event_id,
+            event: event.clone(),
+            event_type: event_type.to_owned(),
+        };
+        store
+            .mark_dependent_queued_requests_as_ready(&self.room_id, transaction_id, parent_key)
+            .await?;
+        Ok(())
+    }
+
     /// Cancel a sending command for an event that has been sent with
     /// [`Self::push`] with the given transaction id.
     ///
@@ -3035,17 +3077,8 @@ impl QueueStorage {
             }
 
             // Save the intent to redact the event.
-            guard
-                .client()?
-                .state_store()
-                .save_dependent_queued_request(
-                    &self.room_id,
-                    transaction_id,
-                    ChildTransactionId::new(),
-                    MilliSecondsSinceUnixEpoch::now(),
-                    DependentQueuedRequestKind::RedactEventWithReason { reason },
-                )
-                .await?;
+            let client = guard.client()?;
+            self.save_redaction(client.state_store(), transaction_id, reason).await?;
 
             return Ok(true);
         }
@@ -3055,17 +3088,14 @@ impl QueueStorage {
         let removed = match self.remove_deleted(store, transaction_id, reason.clone()).await? {
             Deletion::Removed => true,
             Deletion::NotFound => false,
-            // Added for Dirac: redacted by its event ID when the queue goes on.
+            // Added for Dirac: redacted by its event ID when the queue goes on,
+            // also when that is after a restart.
             Deletion::Arrived => {
-                store
-                    .save_dependent_queued_request(
-                        &self.room_id,
-                        transaction_id,
-                        ChildTransactionId::new(),
-                        MilliSecondsSinceUnixEpoch::now(),
-                        DependentQueuedRequestKind::RedactEventWithReason { reason },
-                    )
-                    .await?;
+                self.save_redaction(store, transaction_id, reason).await?;
+                store.remove_send_queue_request(&self.room_id, transaction_id).await?;
+                self.unsent.lock().remove(transaction_id);
+                self.tried.lock().remove(transaction_id);
+                self.thumbnail_file_sizes.lock().remove(transaction_id);
                 return Ok(true);
             }
         };
