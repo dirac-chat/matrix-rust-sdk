@@ -351,6 +351,45 @@ impl<'a> StateLockReadGuard<'a, RoomEventCacheState> {
         find_event(event_id, &self.room_id, &self.room_linked_chunk, &self.store).await
     }
 
+    /// Changed for Dirac: what this device has of the timeline around an
+    /// event: the event, and up to `each_way` loaded events before and after
+    /// it, as far as no gap lies between. Nothing if it does not have the
+    /// event.
+    pub async fn held_around(
+        &self,
+        event_id: &EventId,
+        each_way: usize,
+    ) -> Result<Vec<Event>, EventCacheError> {
+        let position = match self.find_event(event_id).await? {
+            None => return Ok(Vec::new()),
+            Some((EventLocation::Store, event)) => return Ok(vec![event]),
+            Some((EventLocation::Memory(position), _)) => position,
+        };
+
+        let mut events: Vec<&Event> = Vec::new();
+        let mut index = None;
+        for chunk in self.room_linked_chunk.chunks() {
+            match chunk.content() {
+                ChunkContent::Gap(_) if index.is_some() => break,
+                ChunkContent::Gap(_) => events.clear(),
+                ChunkContent::Items(items) => {
+                    if chunk.identifier() == position.chunk_identifier() {
+                        index = Some(events.len() + position.index());
+                    }
+                    events.extend(items);
+                }
+            }
+        }
+
+        let index = index.expect("the chunk of a loaded event");
+        Ok(events
+            .into_iter()
+            .take(index + each_way + 1)
+            .skip(index.saturating_sub(each_way))
+            .cloned()
+            .collect())
+    }
+
     /// See documentation of [`find_event_with_relations`].
     pub async fn find_event_with_relations(
         &self,

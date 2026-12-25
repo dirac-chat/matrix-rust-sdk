@@ -18,6 +18,9 @@
 //! This module provides [`EventFocusedCache`], a cache for an event-focused
 //! timeline (e.g., for permalinks). It handles:
 //! - Initialization from a focused event via `/context`.
+//! - Changed for Dirac: an event this device already has is shown at once,
+//!   with the loaded events next to it; what `/context` answers is merged
+//!   into it.
 //! - Thread detection (if the focused event is in a thread).
 //! - Forward and backward pagination.
 //! - In-memory storage, as these linked chunks are meant to be short-lived.
@@ -49,7 +52,7 @@ use matrix_sdk_base::{
     linked_chunk::OwnedLinkedChunkId,
 };
 use matrix_sdk_common::{
-    BoxFuture, linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root,
+    BoxFuture, executor::spawn, linked_chunk::ChunkIdentifier, serde_helpers::extract_thread_root,
 };
 use ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedUserId, RoomId, UInt, api::Direction,
@@ -60,7 +63,7 @@ use tokio::sync::{
     broadcast::{Receiver, Sender},
     mpsc,
 };
-use tracing::{instrument, trace};
+use tracing::{debug, instrument, trace};
 
 #[cfg(feature = "e2e-encryption")]
 use super::super::{
@@ -82,7 +85,8 @@ use crate::{
     Room,
     event_cache::caches::room::LinkedChunkUpdateSender,
     paginators::{
-        PaginationResult, PaginationTokens, Paginator, StartFromResult, thread::PaginableThread,
+        PaginationResult, PaginationToken, PaginationTokens, Paginator, StartFromResult,
+        thread::PaginableThread,
     },
     room::{IncludeRelations, MessagesOptions, RelationsOptions, WeakRoom},
 };
@@ -137,6 +141,10 @@ pub struct EventFocusedCacheState {
     generation: FocusGeneration,
     loaded_at: usize,
 
+    /// Changed for Dirac: whether `/context` has answered. Until then this
+    /// holds only what this device had, and no gaps: neither end is reached.
+    answered: bool,
+
     /// The thread mode.
     thread_mode: EventFocusThreadMode,
 
@@ -148,6 +156,36 @@ pub struct EventFocusedCacheState {
 }
 
 impl EventFocusedCacheState {
+    fn new(
+        room: WeakRoom,
+        key: &EventFocusedCacheKey,
+        generation: FocusGeneration,
+        loaded_at: usize,
+        linked_chunk_update_sender: LinkedChunkUpdateSender,
+    ) -> Self {
+        Self {
+            room,
+            focused_event_id: key.focused_event_id.clone(),
+            pagination_mode: EventFocusedPaginationMode::Room { hide_thread_events: false },
+            chunk: EventLinkedChunk::new(),
+            generation,
+            loaded_at,
+            answered: false,
+            thread_mode: key.thread_mode,
+            update_sender: Sender::new(32),
+            linked_chunk_update_sender,
+        }
+    }
+
+    /// Changed for Dirac: takes in what this device had around the event,
+    /// before `/context` has answered.
+    fn take_in_held(&mut self, events: Vec<Event>) {
+        let tokens =
+            PaginationTokens { previous: PaginationToken::None, next: PaginationToken::None };
+        let held = StartFromResult { events, has_prev: true, has_next: true };
+        self.take_in_context(held, tokens);
+    }
+
     /// Changed for Dirac: asks `/context` for the focused event, and holds no
     /// lock while it waits for the answer.
     async fn fetch_context(
@@ -163,7 +201,8 @@ impl EventFocusedCacheState {
         Ok((result, paginator.tokens()))
     }
 
-    /// Changed for Dirac: takes in what `/context` answered.
+    /// Changed for Dirac: takes in what `/context` answered. The caller then
+    /// sets [`Self::answered`].
     fn take_in_context(&mut self, result: StartFromResult, tokens: PaginationTokens) {
         let thread_mode = self.thread_mode;
 
@@ -273,12 +312,19 @@ impl EventFocusedCacheState {
         // A refresh may cover only a small part of an already paged
         // timeline. Keep its outer gaps and merge by ID, including senders
         // that are no longer ignored. Never reset a subscriber's rows.
+        //
+        // The first answer after what this device had brings the outer gaps,
+        // and newer copies of the events: with edits this device never saw.
         if self.chunk.events().next().is_some() {
+            let first_answer = !self.answered;
             let mut next = None;
             for event in events.into_iter().rev() {
                 let Some(id) = event.event_id().map(ToOwned::to_owned) else { continue };
                 if let Some((position, previous)) = self.chunk.find_event(&id) {
-                    if !cached_event_is_deleted(&previous) && cached_event_is_deleted(&event) {
+                    if !cached_event_is_deleted(&previous)
+                        && (cached_event_is_deleted(&event)
+                            || first_answer && !(is_utd(&event) && !is_utd(&previous)))
+                    {
                         self.chunk.replace_event_at(position, event).expect("known event");
                     }
                     next = Some(position);
@@ -290,6 +336,14 @@ impl EventFocusedCacheState {
                     });
                     self.chunk.insert_events_at(position, vec![event]).expect("known position");
                     next = self.chunk.find_event(&id).map(|(position, _)| position);
+                }
+            }
+            if first_answer {
+                if let Some(token) = prev_gap_token {
+                    self.chunk.push_gap_front(Gap { token });
+                }
+                if let Some(token) = next_gap_token {
+                    self.chunk.push_gap(Gap { token });
                 }
             }
             return;
@@ -328,6 +382,17 @@ impl EventFocusedCacheState {
         if !diffs.is_empty() {
             let _ = self.update_sender.send(TimelineVectorDiffs { diffs, origin });
         }
+    }
+
+    /// Changed for Dirac: a page without the events held already: what this
+    /// device had may reach further than what `/context` answered.
+    fn without_held(&self, events: Vec<Event>) -> Vec<Event> {
+        events
+            .into_iter()
+            .filter(|event| {
+                event.event_id().is_none_or(|event_id| self.chunk.find_event(event_id).is_none())
+            })
+            .collect()
     }
 
     /// Return the first chunk as a gap, if it's one.
@@ -382,6 +447,8 @@ impl EventFocusedCacheState {
         } else {
             events
         };
+
+        let events = self.without_held(events);
 
         // Replace the gap and insert the new events.
         self.chunk.push_backwards_pagination_events(Some(gap_id), new_gap, &events);
@@ -487,6 +554,8 @@ impl EventFocusedCacheState {
             events
         };
 
+        let events = self.without_held(events);
+
         // Replace the gap and insert new events.
         self.chunk.push_forwards_pagination_events(Some(gap_id), new_gap, &events);
 
@@ -544,6 +613,14 @@ impl EventFocusedCacheState {
 #[derive(Clone, Debug, Default)]
 pub(in crate::event_cache) struct FocusGeneration(Arc<AtomicUsize>);
 
+/// Whether the event is still encrypted.
+fn is_utd(event: &Event) -> bool {
+    matches!(
+        event.kind,
+        matrix_sdk_base::deserialized_responses::TimelineEventKind::UnableToDecrypt { .. }
+    )
+}
+
 struct PageRequest {
     room: Room,
     token: String,
@@ -558,7 +635,7 @@ impl FocusGeneration {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn current(&self) -> usize {
+    pub(super) fn current(&self) -> usize {
         self.0.load(Ordering::Relaxed)
     }
 
@@ -588,10 +665,13 @@ impl FocusLoads {
             .any(|(_, weak)| weak.upgrade().is_some_and(|load| load.peek().is_none()))
     }
 
+    /// `held` is what this device had around the event at `held_at`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn get(
         &self,
         key: EventFocusedCacheKey,
+        held: Vec<Event>,
+        held_at: usize,
         generation: FocusGeneration,
         room: WeakRoom,
         state: StateLock,
@@ -618,10 +698,59 @@ impl FocusLoads {
             if let Some(cache) = &existing {
                 let current = cache.inner.state.read().await?;
                 generation.check(started)?;
+                if !current.answered {
+                    drop(current);
+                    cache.ask();
+                    return Ok(cache.clone());
+                }
                 if current.loaded_at == started {
                     return Ok(cache.clone());
                 }
             }
+
+            // What this device has is shown at once, and `/context` fills in
+            // around it. Known deletions and ignored senders come first, as
+            // for an answer; without the event itself there is nothing to
+            // show before the answer.
+            let mut held = held;
+            if existing.is_none() && held_at == started && !held.is_empty() {
+                let mut caches = published.write().await;
+                let selector =
+                    EventFocusedStateSelector::new(room.room_id().to_owned(), key.clone());
+                let inserted = state
+                    .try_insert_once_with(selector, async |store| {
+                        generation.check(started)?;
+                        reconcile(&store, &room, &mut held).await?;
+                        if !held.iter().any(|event| event.event_id() == Some(&key.focused_event_id))
+                        {
+                            return Err(EventCacheError::FocusInvalidated);
+                        }
+                        let mut current = EventFocusedCacheState::new(
+                            room.clone(),
+                            &key,
+                            generation.clone(),
+                            started,
+                            sender.clone(),
+                        );
+                        current.take_in_held(held);
+                        // The first subscriber receives these in its snapshot.
+                        let _ = current.chunk.updates_as_vector_diffs();
+                        Ok(current)
+                    })
+                    .await;
+                match inserted {
+                    Ok(inner) => {
+                        let cache = EventFocusedCache::new(&room, &key, inner, auto_shrink_sender);
+                        caches.insert(key, cache.clone());
+                        drop(caches);
+                        cache.ask();
+                        return Ok(cache);
+                    }
+                    Err(EventCacheError::FocusInvalidated) => generation.check(started)?,
+                    Err(error) => return Err(error),
+                }
+            }
+
             let (mut context, tokens) = EventFocusedCacheState::fetch_context(
                 room.get().ok_or(EventCacheError::ClientDropped)?,
                 &key.focused_event_id,
@@ -642,39 +771,26 @@ impl FocusLoads {
                 drop(current);
                 return Ok(cache);
             }
-            let room_id = room.room_id().to_owned();
-            let selector = EventFocusedStateSelector::new(room_id.clone(), key.clone());
+            let selector = EventFocusedStateSelector::new(room.room_id().to_owned(), key.clone());
             let inner = state
                 .try_insert_once_with(selector, async |store| {
                     generation.check(started)?;
                     reconcile(&store, &room, &mut context.events).await?;
-                    let mut current = EventFocusedCacheState {
-                        room,
-                        focused_event_id: key.focused_event_id.clone(),
-                        pagination_mode: EventFocusedPaginationMode::Room {
-                            hide_thread_events: false,
-                        },
-                        chunk: EventLinkedChunk::new(),
+                    let mut current = EventFocusedCacheState::new(
+                        room.clone(),
+                        &key,
                         generation,
-                        loaded_at: started,
-                        thread_mode: key.thread_mode,
-                        update_sender: Sender::new(32),
-                        linked_chunk_update_sender: sender,
-                    };
+                        started,
+                        sender,
+                    );
                     current.take_in_context(context, tokens);
+                    current.answered = true;
                     // The first subscriber receives these in its snapshot.
                     let _ = current.chunk.updates_as_vector_diffs();
                     Ok(current)
                 })
                 .await?;
-            let cache = EventFocusedCache {
-                inner: Arc::new(EventFocusedCacheInner {
-                    room_id,
-                    key: key.clone(),
-                    state: inner,
-                    auto_shrink_sender,
-                }),
-            };
+            let cache = EventFocusedCache::new(&room, &key, inner, auto_shrink_sender);
             caches.insert(key, cache.clone());
             Ok(cache)
         });
@@ -728,6 +844,10 @@ struct EventFocusedCacheInner {
     key: EventFocusedCacheKey,
     state: CacheStateLock<EventFocusedStateSelector>,
     auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+
+    /// Held while `/context` is asked for what this device had: whoever waits
+    /// for it finds the answer taken in, and asks nothing again.
+    asking: tokio::sync::Mutex<()>,
 }
 
 /// A cache for an event-focused timeline.
@@ -765,6 +885,74 @@ impl Drop for EventFocusedCache {
 }
 
 impl EventFocusedCache {
+    fn new(
+        room: &WeakRoom,
+        key: &EventFocusedCacheKey,
+        state: CacheStateLock<EventFocusedStateSelector>,
+        auto_shrink_sender: mpsc::Sender<AutoShrinkMessage>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(EventFocusedCacheInner {
+                room_id: room.room_id().to_owned(),
+                key: key.clone(),
+                state,
+                auto_shrink_sender,
+                asking: Default::default(),
+            }),
+        }
+    }
+
+    /// Asks `/context` in the background, for a timeline that shows what this
+    /// device had. If that fails, the next pagination asks again.
+    fn ask(&self) {
+        let cache = self.clone();
+        spawn(async move {
+            if let Err(error) = cache.answer().await {
+                debug!(%error, "could not load the events around a held one");
+            }
+        });
+    }
+
+    /// Waits for what `/context` answers to be in this timeline, asking for
+    /// it unless that is under way. Returns whether it was not in it before.
+    async fn answer(&self) -> Result<bool> {
+        if self.inner.state.read().await?.answered {
+            return Ok(false);
+        }
+        let _asking = self.inner.asking.lock().await;
+        // The room may change meanwhile, the ignored users say: what was
+        // asked before that is asked again.
+        for _ in 0..3 {
+            let (room, generation, started) = {
+                let state = self.inner.state.read().await?;
+                if state.answered {
+                    return Ok(true);
+                }
+                let room = state.room.get().ok_or(EventCacheError::ClientDropped)?;
+                (room, state.generation.clone(), state.generation.current())
+            };
+            let key = &self.inner.key;
+            let (mut context, tokens) = EventFocusedCacheState::fetch_context(
+                room,
+                &key.focused_event_id,
+                key.num_context_events,
+            )
+            .await?;
+
+            let mut state = self.inner.state.write().await?;
+            if generation.check(started).is_err() {
+                continue;
+            }
+            reconcile(&state.store, &state.room, &mut context.events).await?;
+            state.take_in_context(context, tokens);
+            state.answered = true;
+            state.loaded_at = started;
+            state.notify_subscribers(EventsOrigin::Pagination);
+            return Ok(true);
+        }
+        Err(EventCacheError::FocusInvalidated)
+    }
+
     /// Changed for Dirac: whether no external handle to this cache exists
     /// outside the room's `event_focused` map.
     pub(in super::super) fn is_unreferenced(&self) -> bool {
@@ -797,13 +985,15 @@ impl EventFocusedCache {
     /// Check if we've hit the start of the timeline (no more backward
     /// pagination possible).
     pub async fn hit_timeline_start(&self) -> Result<bool> {
-        Ok(self.inner.state.read().await?.first_chunk_as_gap().is_none())
+        let state = self.inner.state.read().await?;
+        Ok(state.answered && state.first_chunk_as_gap().is_none())
     }
 
     /// Check if we've hit the end of the timeline (no more forward pagination
     /// possible).
     pub async fn hit_timeline_end(&self) -> Result<bool> {
-        Ok(self.inner.state.read().await?.last_chunk_as_gap().is_none())
+        let state = self.inner.state.read().await?;
+        Ok(state.answered && state.last_chunk_as_gap().is_none())
     }
 
     /// Changed for Dirac: what a pagination needs to ask the homeserver,
@@ -826,6 +1016,13 @@ impl EventFocusedCache {
     /// pagination depending on the mode.
     #[instrument(skip(self), fields(room_id = %self.room_id()))]
     pub async fn paginate_backwards(&self, num_events: u16) -> Result<PaginationResult> {
+        // Changed for Dirac: the events around a held one are its first page.
+        if self.answer().await? {
+            return Ok(PaginationResult {
+                events: Vec::new(),
+                hit_end_of_timeline: self.hit_timeline_start().await?,
+            });
+        }
         let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
             self.pagination_request(true).await?
         else {
@@ -861,6 +1058,13 @@ impl EventFocusedCache {
     /// pagination depending on the mode.
     #[instrument(skip(self), fields(room_id = %self.room_id()))]
     pub async fn paginate_forwards(&self, num_events: u16) -> Result<PaginationResult> {
+        // Changed for Dirac: the events around a held one are its first page.
+        if self.answer().await? {
+            return Ok(PaginationResult {
+                events: Vec::new(),
+                hit_end_of_timeline: self.hit_timeline_end().await?,
+            });
+        }
         let Some(PageRequest { room, token, mode, generation, started, gap_id }) =
             self.pagination_request(false).await?
         else {

@@ -344,6 +344,16 @@ impl EventLinkedChunk {
         }
     }
 
+    /// Changed for Dirac: add a gap before every loaded event.
+    pub fn push_gap_front(&mut self, gap: Gap) {
+        let first = self.events().next().map(|(position, _)| position);
+        if let Some(position) = first {
+            self.chunks.insert_gap_at(gap, position).expect("the position of a loaded event");
+        } else {
+            self.push_gap(gap);
+        }
+    }
+
     /// Add the previous back-pagination token (if present), followed by the
     /// timeline events themselves.
     pub fn push_live_events(&mut self, new_gap: Option<Gap>, events: &[Event]) {

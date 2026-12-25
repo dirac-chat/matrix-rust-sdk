@@ -45,6 +45,7 @@ use tokio::{spawn, sync::broadcast, task::yield_now, time::sleep};
 mod deleted_media;
 // Changed for Dirac: rooms and threads held while shown.
 mod held;
+mod held_focus;
 mod read_receipts;
 mod stalled;
 mod thread_gaps;

@@ -333,13 +333,29 @@ impl Caches {
             num_context_events,
         };
         let room = self.room.weak_room().clone();
-        let generation = self.room.state().read().await?.focus_generation.clone();
+        let opened = self.event_focused.read().await.contains_key(&key);
+        let (generation, started, held) = {
+            let state = self.room.state().read().await?;
+            let generation = state.focus_generation.clone();
+            let started = generation.current();
+            // What this device has around the event is shown at once.
+            let held = if opened {
+                Vec::new()
+            } else {
+                state
+                    .held_around(&key.focused_event_id, usize::from(num_context_events) / 2)
+                    .await?
+            };
+            (generation, started, held)
+        };
         let state = self.internals.state.clone();
         let sender = self.internals.linked_chunk_update_sender.clone();
         let auto_shrink_sender = self.internals.auto_shrink_sender.clone();
         let published = self.event_focused.clone();
         Ok(self.focused_loads.get(
             key,
+            held,
+            started,
             generation,
             room,
             state,
