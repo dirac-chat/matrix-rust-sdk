@@ -8042,6 +8042,81 @@ async fn test_a_reaction_that_arrived_and_is_called_a_duplicate_stays() {
     }
 }
 
+/// Added for Dirac: how an event is taken back that a sync brings while it is
+/// still in the queue.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TakenBack {
+    /// During the next try, which is answered with a duplicate.
+    ThenCalledADuplicate,
+    /// During the next try, which fails as well.
+    ThenFailedAgain,
+    /// Before the next try, once the sync was there.
+    AfterTheSync,
+}
+
+/// Added for Dirac: an event arrives, its answer is lost, and a sync brings it
+/// before the next try is answered. One the user takes back in between is
+/// redacted, once, and not sent again.
+#[async_test]
+async fn test_an_event_taken_back_that_a_sync_brings_during_the_try_is_redacted() {
+    use TakenBack::{AfterTheSync, ThenCalledADuplicate, ThenFailedAgain};
+    for how in [ThenCalledADuplicate, ThenFailedAgain, AfterTheSync] {
+        let mock = MatrixMockServer::new().await;
+        let room_id = room_id!("!a:b.c");
+        let client = mock.client_builder().build().await;
+        let room = mock.sync_joined_room(&client, room_id).await;
+        mock.mock_room_state_encryption().plain().mount().await;
+        mock.mock_room_send().error500().mock_once().mount().await;
+        let answer = match how {
+            ThenCalledADuplicate => {
+                let error = "Already there";
+                ResponseTemplate::new(400)
+                    .set_body_json(json!({ "errcode": "M_DUPLICATE_ANNOTATION", "error": error }))
+            }
+            _ => ResponseTemplate::new(500),
+        };
+        mock.mock_room_send()
+            .respond_with(answer.set_delay(Duration::from_millis(1000)))
+            .expect(if how == AfterTheSync { 0 } else { 1 })
+            .mount()
+            .await;
+        mock.mock_room_redact().ok(event_id!("$redaction")).expect(1).mount().await;
+
+        let queue = room.send_queue();
+        let reaction = Annotation::new(owned_event_id!("$1"), "👍".to_owned());
+        let handle = queue.send(ReactionEventContent::new(reaction).into()).await.unwrap();
+        let txn = handle.transaction_id().to_owned();
+        sleep(Duration::from_millis(500)).await;
+        let taken_back = async || {
+            assert!(handle.abort_with_reason(Some("oops".to_owned())).await.unwrap(), "{how:?}");
+        };
+        if how != AfterTheSync {
+            queue.set_enabled(true);
+            sleep(Duration::from_millis(200)).await;
+            taken_back().await;
+        }
+        let factory = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let arrived = factory
+            .reaction(event_id!("$1"), "👍")
+            .event_id(event_id!("$own"))
+            .unsigned_transaction_id(&txn);
+        mock.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(arrived)).await;
+        if how == AfterTheSync {
+            taken_back().await;
+        }
+        sleep(Duration::from_millis(1500)).await;
+        queue.set_enabled(true);
+        sleep(Duration::from_millis(500)).await;
+
+        let requests = mock.server().received_requests().await.unwrap();
+        let redaction = requests.iter().find(|request| request.url.path().contains("/redact/"));
+        let redaction = redaction.unwrap_or_else(|| panic!("{how:?}: it is redacted"));
+        assert!(redaction.url.path().contains("/redact/$own/"), "{how:?}");
+        assert_eq!(redaction.body_json::<serde_json::Value>().unwrap()["reason"], "oops");
+        assert!(queue.subscribe().await.unwrap().0.is_empty(), "{how:?}");
+    }
+}
+
 /// Added for Dirac: a message that never arrived is deleted after a failed
 /// try: nothing goes out for it, whatever a sync brings.
 #[async_test]

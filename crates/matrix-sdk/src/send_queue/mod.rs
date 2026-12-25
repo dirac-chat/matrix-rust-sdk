@@ -2084,6 +2084,16 @@ impl Drop for GoOn {
     }
 }
 
+/// Added for Dirac: what became of a request the user took back.
+enum Deletion {
+    /// It is out of the queue.
+    Removed,
+    /// It was not in the queue.
+    NotFound,
+    /// A sync brought its event already. It is still in the queue.
+    Arrived,
+}
+
 /// Added for Dirac: an event deleted here that the homeserver may have.
 struct DeletedUnsure {
     /// The reason the user gave.
@@ -2898,11 +2908,21 @@ impl QueueStorage {
         let guard = self.store.lock().await;
         let client = guard.client()?;
         let store = client.state_store();
+        let dependents = store.load_dependent_queued_requests(&self.room_id).await?;
         for request in store.load_send_queue_requests(&self.room_id).await? {
             let transaction_id = request.transaction_id.clone();
             let Some(event_id) = arrived.get(&transaction_id) else { continue };
-            // One that is still tried is answered with the event.
-            let Some(content) = request.as_event().filter(|_| request.is_wedged()) else {
+            // One that is still tried is answered with the event, unless the
+            // user took it back: its redaction goes by the event's ID.
+            let taken_back = dependents.iter().any(|dependent| {
+                dependent.parent_transaction_id == transaction_id
+                    && matches!(
+                        dependent.kind,
+                        DependentQueuedRequestKind::RedactEventWithReason { .. }
+                    )
+            });
+            let Some(content) = request.as_event().filter(|_| request.is_wedged() || taken_back)
+            else {
                 continue;
             };
             let (event, event_type) = content.raw();
@@ -2929,30 +2949,45 @@ impl QueueStorage {
     /// homeserver may have is not sent again only to be redacted: it is once a
     /// sync gives it back (see [`RoomSendQueue::take_out_deleted`]). Not a
     /// redaction: that one did what it was for.
+    ///
+    /// One that a sync brought already stays, to be redacted by its event ID.
     async fn remove_deleted(
         &self,
         store: &DynStateStore,
         transaction_id: &TransactionId,
         reason: Option<String>,
-    ) -> Result<bool, RoomSendQueueStorageError> {
+    ) -> Result<Deletion, RoomSendQueueStorageError> {
         let may_have_left = !self.unsent.lock().contains(transaction_id);
         let comes_back = may_have_left
             && store.load_send_queue_requests(&self.room_id).await?.iter().any(|request| {
                 request.transaction_id == *transaction_id && request.as_event().is_some()
             });
-        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
-        self.unsent.lock().remove(transaction_id);
-        self.tried.lock().remove(transaction_id);
-        if removed && comes_back {
+        if comes_back {
+            // Noted before `tried` is read, as a sync does it the other way
+            // around: one of the two sees the other.
             let deleted = DeletedUnsure { reason, came_back: false };
             self.deleted.lock().insert(transaction_id.to_owned(), deleted);
+            let arrived = self.tried.lock().get(transaction_id).is_some_and(Option::is_some);
+            let mut deleted = self.deleted.lock();
+            if arrived && deleted.get(transaction_id).is_some_and(|deleted| !deleted.came_back) {
+                deleted.remove(transaction_id);
+                return Ok(Deletion::Arrived);
+            }
         }
-        Ok(removed)
+        let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await;
+        if comes_back && !matches!(removed, Ok(true)) {
+            self.deleted.lock().remove(transaction_id);
+        }
+        let removed = removed?;
+        self.unsent.lock().remove(transaction_id);
+        self.tried.lock().remove(transaction_id);
+        Ok(if removed { Deletion::Removed } else { Deletion::NotFound })
     }
 
     /// Added for Dirac: removes a reaction the homeserver has already. It may
     /// have it from an earlier try, so the one a sync brings stays, unless the
-    /// user took it back while it was being sent.
+    /// user took it back while it was being sent. Then it is not removed if a
+    /// sync brought it meanwhile: [`Self::settle_arrived`] does the rest.
     async fn remove_duplicate(
         &self,
         transaction_id: &TransactionId,
@@ -2964,7 +2999,8 @@ impl QueueStorage {
             if dependent.parent_transaction_id == transaction_id
                 && let DependentQueuedRequestKind::RedactEventWithReason { reason } = dependent.kind
             {
-                return self.remove_deleted(store, transaction_id, reason).await;
+                let deletion = self.remove_deleted(store, transaction_id, reason).await?;
+                return Ok(matches!(deletion, Deletion::Removed));
             }
         }
         let removed = store.remove_send_queue_request(&self.room_id, transaction_id).await?;
@@ -3016,7 +3052,23 @@ impl QueueStorage {
 
         let client = guard.client()?;
         let store = client.state_store();
-        let removed = self.remove_deleted(store, transaction_id, reason).await?;
+        let removed = match self.remove_deleted(store, transaction_id, reason.clone()).await? {
+            Deletion::Removed => true,
+            Deletion::NotFound => false,
+            // Added for Dirac: redacted by its event ID when the queue goes on.
+            Deletion::Arrived => {
+                store
+                    .save_dependent_queued_request(
+                        &self.room_id,
+                        transaction_id,
+                        ChildTransactionId::new(),
+                        MilliSecondsSinceUnixEpoch::now(),
+                        DependentQueuedRequestKind::RedactEventWithReason { reason },
+                    )
+                    .await?;
+                return Ok(true);
+            }
+        };
         // Added for Dirac: an edit that was to follow it has nothing to edit.
         for dependent in store.load_dependent_queued_requests(&self.room_id).await? {
             if dependent.parent_transaction_id == transaction_id
@@ -4036,10 +4088,12 @@ impl QueueStorage {
                     // The parent event is still local (sending must have
                     // failed); redact the local echo.
                     let parent = &dependent_request.parent_transaction_id;
-                    let removed = self.remove_deleted(store, parent, reason).await?;
-
-                    if !removed {
-                        warn!("missing local echo upon dependent redact");
+                    match self.remove_deleted(store, parent, reason).await? {
+                        Deletion::Removed => {}
+                        Deletion::NotFound => warn!("missing local echo upon dependent redact"),
+                        // Added for Dirac: the sync that just brought it wakes
+                        // the queue for it.
+                        Deletion::Arrived => return Ok(false),
                     }
                 }
             }
