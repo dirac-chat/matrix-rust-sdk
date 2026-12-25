@@ -210,14 +210,28 @@ export class Hub {
   release(id) {
     const ticket = this.tickets.get(id);
     if (!ticket) return;
-    clearTimeout(ticket.expiry);
-    clearTimeout(ticket.turn);
-    this.tickets.delete(id);
+    this.forget(ticket);
     this.grant(ticket.origin);
   }
 
+  forget(ticket) {
+    clearTimeout(ticket.expiry);
+    clearTimeout(ticket.turn);
+    this.tickets.delete(ticket.id);
+  }
+
   receive(message) {
-    if (message.type === "release") {
+    if (message.type === "started") {
+      // The slot's worker is a new one: the browser ended the one before, or
+      // it broke, and nobody else gives back what it held.
+      const left = Array.from(this.tickets.values()).filter(
+        (ticket) => ticket.slot === message.slot
+      );
+      left.forEach((ticket) => this.forget(ticket));
+      new Set(left.map(({ origin }) => origin)).forEach((origin) =>
+        this.grant(origin)
+      );
+    } else if (message.type === "release") {
       this.release(message.id);
     } else if (message.type === "keep") {
       const ticket = this.tickets.get(message.id);
@@ -285,6 +299,8 @@ class Account {
         ticket.controller?.abort();
       }
     };
+    // Before it asks for anything.
+    channel.postMessage({ type: "started", slot });
   }
 
   /** The poll in slot `id` ends after `wait` at the latest. */

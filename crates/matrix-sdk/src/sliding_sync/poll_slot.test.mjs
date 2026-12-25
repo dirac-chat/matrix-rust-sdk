@@ -239,6 +239,26 @@ test("an account taken out of view makes way like any in the background", (t) =>
   }
 });
 
+test("a new worker has the slots of the one that ended before it", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { hub, request, grants } = hubOf("front");
+  // The worker held both of its slots, and waited for a third.
+  ["front-1", "front-2", "front-3", "back-1", "back-2", "other-1"].forEach(
+    (id) => request(id)
+  );
+  assert.deepEqual(grants(), ["front-1", "front-2", "back-1", "back-2"]);
+  hub.receive({ type: "started", slot: "front" });
+  assert.equal(grants().length, 4, "nothing for a worker that is gone");
+  request("front-4");
+  request("front-5");
+  assert.deepEqual(grants().slice(4), ["front-4", "front-5"]);
+
+  // The slots of one in the background go to who waits for them.
+  hub.receive({ type: "started", slot: "back" });
+  assert.deepEqual(grants().slice(6), ["other-1"]);
+  hub.close();
+});
+
 test("a slot is kept for as long as its poll may take", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"] });
   // Every channel of a name hears what the others say.
