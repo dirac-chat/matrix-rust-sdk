@@ -1470,18 +1470,17 @@ struct MembersSaid {
     /// Each member's event, as it is now.
     now: Arc<Mutex<Vec<Value>>>,
     /// Whom the list without those who left lacks although they are there.
-    lacking: Arc<Mutex<Option<OwnedUserId>>>,
+    lacking: Arc<Mutex<Vec<OwnedUserId>>>,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl MembersSaid {
     /// Serves the list as a homeserver does, without those who left where it is
-    /// asked to, and each member's event. `alone` false: that is refused.
-    async fn serve(server: &MatrixMockServer, now: Vec<Value>, alone: bool) -> Self {
+    /// asked to, and each member's event with the status `alone`.
+    async fn serve(server: &MatrixMockServer, now: Vec<Value>, alone: u16) -> Self {
         let now = Arc::new(Mutex::new(now));
         let said = Self { now, lacking: Default::default(), asked: Default::default() };
-        let (now, asked, lacking) =
-            (said.now.clone(), said.asked.clone(), said.lacking.clone());
+        let (now, asked, lacking) = (said.now.clone(), said.asked.clone(), said.lacking.clone());
         Mock::given(method("GET"))
             .and(path_regex(r"^/_matrix/client/v3/rooms/.*/members$"))
             .respond_with(move |request: &Request| {
@@ -1489,8 +1488,11 @@ impl MembersSaid {
                 let without = query.contains("not_membership=leave");
                 let mut chunk = now.lock().unwrap().clone();
                 chunk.retain(|member| !without || member["content"]["membership"] != "leave");
-                if let Some(user) = lacking.lock().unwrap().as_ref().filter(|_| without) {
-                    chunk.retain(|member| member["state_key"] != user.as_str());
+                if without {
+                    let lacking = lacking.lock().unwrap();
+                    chunk.retain(|member| {
+                        !lacking.iter().any(|user| member["state_key"] == user.as_str())
+                    });
                 }
                 asked.lock().unwrap().push(format!("list {query}"));
                 ResponseTemplate::new(200).set_body_json(json!({ "chunk": chunk }))
@@ -1507,9 +1509,11 @@ impl MembersSaid {
                 asked.lock().unwrap().push(format!("one {user}"));
                 let now = now.lock().unwrap();
                 match now.iter().find(|member| member["state_key"] == user.as_str()) {
-                    Some(member) if alone => ResponseTemplate::new(200).set_body_json(member),
-                    _ => ResponseTemplate::new(403)
-                        .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "test" })),
+                    Some(member) if alone == 200 => {
+                        ResponseTemplate::new(200).set_body_json(member)
+                    }
+                    _ => ResponseTemplate::new(alone)
+                        .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "test" })),
                 }
             })
             .with_priority(1)
@@ -1556,7 +1560,7 @@ async fn test_a_list_without_those_who_left_keeps_the_key_from_them() {
             membership(room_id, &carl_id, "$c", "join"),
             membership(room_id, gone_id, "$g", "leave"),
         ],
-        true,
+        200,
     )
     .await;
 
@@ -1600,34 +1604,59 @@ async fn test_a_list_without_those_who_left_keeps_the_key_from_them() {
 }
 
 /// Added for Dirac: someone a list does not name although they are in the room
-/// is no reason to take them for gone: the homeserver is asked, and where it
-/// does not say, for the whole list.
+/// is no reason to take them for gone, and a list that lacks them is not whole:
+/// the whole one is asked for. So it is where the homeserver does not say of
+/// them alone, where it names nobody, and where asking about each costs more.
+/// A failure ends the attempt, and the next one asks for the whole list.
 #[async_test]
 async fn test_silence_about_a_member_does_not_take_them_for_gone() {
-    for alone in [true, false] {
+    let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
+    for (alone, lacking) in [
+        (200, vec![bob_id]),
+        (200, vec![alice_id, bob_id]),
+        (403, vec![bob_id]),
+        (404, vec![alice_id, bob_id]),
+        (500, vec![bob_id]),
+    ] {
+        let case = format!("{alone}, {lacking:?}");
         let server = MatrixMockServer::new().await;
         let room_id = room_id!("!hall:localhost");
-        let (alice_id, bob_id) = (user_id!("@alice:localhost"), user_id!("@bob:localhost"));
         let (_alice, _bob, room) = encrypted_room(&server, room_id, &[alice_id, bob_id]).await;
         let here = [
             membership(room_id, alice_id, "$a", "join"),
             membership(room_id, bob_id, "$b", "join"),
         ];
         let said = MembersSaid::serve(&server, here.to_vec(), alone).await;
+        let failed = alone == 500;
         room.mark_members_missing();
         room.sync_members().await.unwrap();
-        assert_eq!(said.asked(), ["list "]);
+        assert_eq!(said.asked(), ["list "], "{case}");
 
-        *said.lacking.lock().unwrap() = Some(bob_id.to_owned());
+        // Carl joined, and this client does not know: a list that lacks Bob may
+        // lack him, too.
+        let carl_id = user_id!("@carl:localhost");
+        said.set(membership(room_id, carl_id, "$c", "join"));
+        *said.lacking.lock().unwrap() =
+            lacking.iter().copied().chain([carl_id]).map(ToOwned::to_owned).collect();
         room.mark_members_missing();
-        room.sync_members().await.unwrap();
-        let mut asked = vec!["list not_membership=leave", "one @bob:localhost"];
-        if !alone {
-            asked.push("list ");
-        }
-        assert_eq!(said.asked(), asked);
+        let loaded = room.sync_members().await;
+        let asked = said.asked();
+        assert_eq!(asked[0], "list not_membership=leave", "{case}");
+        // In a small room the whole list costs less than two single answers.
+        let alone = asked.iter().filter(|asked| asked.starts_with("one ")).count();
+        assert_eq!(alone, usize::from(lacking.len() == 1), "{case}: {asked:?}");
+        let lists = asked.iter().filter(|asked| *asked == "list ").count();
+        assert_eq!((loaded.is_err(), lists), (failed, usize::from(!failed)), "{case}: {asked:?}");
+        assert_eq!(room.are_members_synced(), !failed, "{case}");
         let bob = room.get_member_no_sync(bob_id).await.unwrap().unwrap();
-        assert_eq!(*bob.membership(), MembershipState::Join, "alone: {alone}");
+        assert_eq!(*bob.membership(), MembershipState::Join, "{case}");
+        let carl = room.get_member_no_sync(carl_id).await.unwrap();
+        assert_eq!(carl.is_some(), !failed, "{case}");
+        if failed {
+            room.sync_members().await.unwrap();
+            assert_eq!(said.asked(), ["list "], "the next attempt goes without them alone");
+            assert!(room.get_member_no_sync(carl_id).await.unwrap().is_some());
+        }
     }
 }
 

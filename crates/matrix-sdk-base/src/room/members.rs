@@ -124,6 +124,13 @@ impl Room {
         !self.departed_listed() || self.departed.behind.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Added for Dirac: whether a view of those who left has to have them
+    /// loaded: some may be missing, or the list is behind and the next one
+    /// would leave them out.
+    pub fn departed_to_load(&self) -> bool {
+        self.departed_may_be_missing() || !self.are_members_synced()
+    }
+
     /// Added for Dirac: whether the next member list is to name those who
     /// left, too.
     pub fn wants_departed(&self) -> bool {
@@ -148,6 +155,12 @@ impl Room {
     pub async fn user_ids_not_gone(&self) -> StoreResult<Vec<OwnedUserId>> {
         let here = RoomMemberships::ACTIVE | RoomMemberships::KNOCK | RoomMemberships::BAN;
         self.store.get_user_ids(self.room_id(), here).await
+    }
+
+    /// Added for Dirac: how many have a stored member event, those who left
+    /// included.
+    pub async fn stored_member_count(&self) -> StoreResult<usize> {
+        Ok(self.store.get_user_ids(self.room_id(), RoomMemberships::all()).await?.len())
     }
 
     /// Changed for Dirac: whether the stored members can be gone by for

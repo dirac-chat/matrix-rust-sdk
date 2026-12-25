@@ -229,8 +229,17 @@ pub(crate) mod shared_room_history;
 pub struct MismatchedEventError;
 
 /// Added for Dirac: how many members a list does not name are asked about one
-/// by one, see `Room::ask_members`.
-const UNNAMED_ASKED_ALONE: usize = 10;
+/// by one at most, see `Room::ask_members`.
+const UNNAMED_ASKED_ALONE: usize = 50;
+
+/// Added for Dirac: one, and one more for each so many members stored, whom
+/// the whole list would have. A homeserver spends about as much on that list
+/// as on so many single answers (measured on Synapse; on others the list
+/// costs more of them).
+const STORED_PER_ASKED_ALONE: usize = 80;
+
+/// Added for Dirac: how many of them at the same time.
+const UNNAMED_ASKED_AT_ONCE: usize = 5;
 
 /// Changed for Dirac: how many member list requests of a room may come back
 /// behind in a row before the next one waits (see [`MembersRequestWait`]).
@@ -1497,9 +1506,10 @@ impl Room {
     /// Such a list says of whoever it no longer names only that they are gone.
     /// The members stored as here that it lacks are asked about one by one, and
     /// their events belong to the answer: who left by whose hand, and by what
-    /// name, stays known, and nobody is taken for gone on silence alone. Where
-    /// they are many, or one of them cannot be read, the whole list is asked
-    /// for.
+    /// name, stays known, and nobody is taken for gone on silence alone. If one
+    /// of them has not left, the list lacks someone it had to name, and may
+    /// lack others: the whole list is asked for then, as where that costs the
+    /// homeserver less than the single answers or an event cannot be read.
     async fn ask_members(
         &self,
         until: Instant,
@@ -1524,23 +1534,28 @@ impl Room {
             if unnamed.is_empty() {
                 return Ok((request, response));
             }
-            if unnamed.len() <= UNNAMED_ASKED_ALONE {
+            let whole = self.inner.stored_member_count().await?;
+            if unnamed.len() <= (1 + whole / STORED_PER_ASKED_ALONE).min(UNNAMED_ASKED_ALONE) {
                 debug!(
                     room_id = ?self.room_id(),
                     ?unnamed,
                     "Asking about members the list does not name"
                 );
-                let asked = unnamed.iter().map(|user| self.ask_member(user, until));
-                let events: Option<Vec<_>> =
-                    join_all(asked).await.into_iter().map(Result::ok).collect();
-                let theirs = |(user, event): (&OwnedUserId, &Raw<RoomMemberEvent>)| {
-                    event.deserialize().is_ok_and(|event| {
-                        event.state_key() == user && event.room_id() == self.room_id()
-                    })
-                };
-                if let Some(events) = events
-                    && unnamed.iter().zip(&events).all(theirs)
-                {
+                let mut asked = std::pin::pin!(
+                    futures_stream::iter(unnamed.clone())
+                        .map(|user| self.ask_departure(user, until))
+                        .buffered(UNNAMED_ASKED_AT_ONCE)
+                );
+                let mut events = Vec::with_capacity(unnamed.len());
+                while let Some(event) = asked.next().await {
+                    // A failure ends it as it ends a list: the homeserver may
+                    // want a pause. The next attempt asks for the whole list,
+                    // which does not hang on this one answer.
+                    let event = event.inspect_err(|_| self.inner.want_departed())?;
+                    let Some(event) = event else { break };
+                    events.push(event);
+                }
+                if events.len() == unnamed.len() {
                     response.chunk.extend(events);
                     return Ok((request, response));
                 }
@@ -1551,32 +1566,56 @@ impl Room {
         Ok((request, response))
     }
 
-    /// Added for Dirac: the member event of one user, as the homeserver has it.
-    async fn ask_member(&self, user_id: &UserId, until: Instant) -> Result<Raw<RoomMemberEvent>> {
+    /// Added for Dirac: the member event of `user_id`, as the homeserver has
+    /// it, if it says that they left. `None` too where it does not give it.
+    async fn ask_departure(
+        &self,
+        user_id: OwnedUserId,
+        until: Instant,
+    ) -> Result<Option<Raw<RoomMemberEvent>>> {
         let mut request = get_state_event_for_key::v3::Request::new(
             self.room_id().to_owned(),
             StateEventType::RoomMember,
             user_id.to_string(),
         );
         request.format = get_state_event_for_key::v3::StateEventFormat::Event;
-        let response = self
+        let sent = self
             .client
             .send(request)
-            .with_request_config(RequestConfig::new().disable_retry().waits_until(until))
-            .await?;
-        Ok(response.into_event().cast_unchecked())
+            .with_request_config(Self::members_request_config().waits_until(until))
+            .await;
+        let raw: Raw<RoomMemberEvent> = match sent {
+            Ok(response) => response.into_event().cast_unchecked(),
+            Err(error)
+                if error.as_client_api_error().is_some_and(|error| {
+                    matches!(error.status_code, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)
+                }) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let left = raw.deserialize().is_ok_and(|event| {
+            *event.state_key() == user_id
+                && event.room_id() == self.room_id()
+                && *event.membership() == MembershipState::Leave
+        });
+        Ok(left.then_some(raw))
     }
 
-    /// Added for Dirac: loads the room's member list with those who left, if
-    /// someone may have joined and left unknown to this client.
+    /// Added for Dirac: loads the room's member list with those who left, where
+    /// that is needed for a view of them.
     pub async fn load_departed(&self) -> Result<()> {
+        if !self.are_events_visible() || !self.inner.departed_to_load() {
+            return Ok(());
+        }
+        self.inner.want_departed();
         // One under way may have been asked for without them.
         for _ in 0..2 {
-            if !self.are_events_visible() || !self.inner.departed_may_be_missing() {
+            self.request_members().await?;
+            if !self.inner.wants_departed() {
                 break;
             }
-            self.inner.want_departed();
-            self.request_members().await?;
         }
         Ok(())
     }

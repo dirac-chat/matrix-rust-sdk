@@ -845,6 +845,9 @@ impl RoomInfo {
             // was not in the room, they are asked for again once it is.
             if room_state == RoomState::Joined {
                 self.mark_members_missing();
+                // Added for Dirac: so are those who left. An invitation may
+                // have dropped them from the store.
+                self.departed_listed = false;
             }
         }
         self.room_state = room_state;
