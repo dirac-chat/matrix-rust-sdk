@@ -1803,7 +1803,7 @@ impl Room {
                 }
                 Err(error) => {
                     warn!(room_id = %self.room_id(), %error, "could not ask whether the room is encrypted");
-                    self.note_encryption_question(error.asked_to_wait());
+                    self.note_encryption_question(Some(&error));
                     return Err(Error::EncryptionHeld(crate::EncryptionHold::Checking));
                 }
             }
@@ -2119,17 +2119,29 @@ impl Room {
     }
 
     /// Changed for Dirac: the homeserver was asked whether the room is
-    /// encrypted, and refused, asking to wait for `asked`, if it did.
-    fn note_encryption_question(&self, asked: Option<Duration>) {
-        let mut refused = self.client.locks().encryption_questions_refused.lock().unwrap();
-        match asked {
-            Some(asked) => {
-                refused.insert(self.room_id().to_owned(), Instant::now() + asked);
-            }
-            None => {
-                refused.remove(self.room_id());
-            }
+    /// encrypted, which failed with `error`, or did not.
+    fn note_encryption_question(&self, error: Option<&Error>) {
+        let asked = error.and_then(Error::asked_to_wait);
+        let answer = error.and_then(Error::as_client_api_error);
+        let refused = answer.is_some_and(|answer| {
+            let status = answer.status_code;
+            status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+        });
+        let mut questions = self.client.locks().encryption_questions_refused.lock().unwrap();
+        if refused || asked.is_some() {
+            let until = asked.map(|asked| Instant::now() + asked);
+            questions.insert(self.room_id().to_owned(), until);
+        } else {
+            questions.remove(self.room_id());
         }
+    }
+
+    /// Changed for Dirac: whether the homeserver answered when it was last
+    /// asked whether this room is encrypted, and did not say: nothing is wrong
+    /// with the connection then.
+    pub fn encryption_question_refused(&self) -> bool {
+        let refused = self.client.locks().encryption_questions_refused.lock().unwrap();
+        refused.contains_key(self.room_id())
     }
 
     /// Changed for Dirac: what is left of the wait the homeserver asked for
@@ -2140,7 +2152,8 @@ impl Room {
     /// [`EncryptionHold::Checking`]: crate::EncryptionHold::Checking
     pub fn encryption_question_wait(&self) -> Option<Duration> {
         let refused = self.client.locks().encryption_questions_refused.lock().unwrap();
-        let left = refused.get(self.room_id())?.saturating_duration_since(Instant::now());
+        let until = (*refused.get(self.room_id())?)?;
+        let left = until.saturating_duration_since(Instant::now());
         Some(left).filter(|left| !left.is_zero())
     }
 
@@ -8303,6 +8316,40 @@ mod tests {
         assert_eq!(encryption_reads(&server).await, 1);
         room.encryption_state_for_sending().await.unwrap();
         assert_eq!(room.encryption_question_wait(), None, "answered");
+    }
+
+    // Changed for Dirac: whether the homeserver refused to say whether the room
+    // is encrypted, or was not reached: what the network failed is tried again
+    // sooner.
+    #[async_test]
+    async fn test_a_refused_question_about_encryption_is_told_from_a_lost_one() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let room = server.sync_default_joined_room(&client).await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state/m\.room\.encryption"))
+            .respond_with(ResponseTemplate::new(500).set_body_json(serde_json::json!({
+                "errcode": "M_UNKNOWN", "error": "it failed at this",
+            })))
+            .up_to_n_times(1)
+            .mount(server.server())
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        assert!(!room.encryption_question_refused());
+        room.encryption_state_for_sending().await.unwrap_err();
+        assert!(room.encryption_question_refused());
+        assert_eq!(room.encryption_question_wait(), None, "it named no time");
+        room.encryption_state_for_sending().await.unwrap();
+        assert!(!room.encryption_question_refused());
+        // Its connection is lost.
+        Mock::given(method("GET"))
+            .and(path_regex(r"/state/m\.room\.encryption"))
+            .respond_with_err(|_: &wiremock::Request| std::io::Error::other("cut"))
+            .with_priority(1)
+            .mount(server.server())
+            .await;
+        room.encryption_state_for_sending().await.unwrap_err();
+        assert!(!room.encryption_question_refused());
     }
 
     // Changed for Dirac: each thing sent is decided with its own question;
