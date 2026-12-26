@@ -16,17 +16,24 @@
 #![allow(rustdoc::private_intra_doc_links)]
 #![doc = include_str!("README.md")]
 
-use std::{fmt, pin::pin, time::Duration};
+use std::{
+    fmt,
+    pin::pin,
+    sync::atomic::{AtomicU64, Ordering::SeqCst},
+    time::Duration,
+};
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use matrix_sdk_common::executor::spawn;
 use ruma::{
-    MilliSecondsSinceUnixEpoch, TransactionId, api::client::delayed_events::DelayParameters,
+    MilliSecondsSinceUnixEpoch, TransactionId,
+    api::client::delayed_events::{DelayParameters, update_delayed_event::UpdateAction},
 };
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use tokio::sync::{
     Mutex,
     mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    watch,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -126,6 +133,30 @@ fn ring_of_use(data: &MatrixDriverRequestData) -> Option<Duration> {
     let now = u64::from(MilliSecondsSinceUnixEpoch::now().0);
     let ends = ring.sender_ts.unwrap_or(now).saturating_add(ring.lifetime);
     Some(Duration::from_millis(ends.saturating_sub(now)).min(LONGEST_RING))
+}
+
+/// Changed for Dirac: the types of the event with a device's membership of a
+/// call (MSC4143, which is empty once the device left).
+const CALL_MEMBER_TYPES: [&str; 2] = ["org.matrix.msc3401.call.member", "m.call.member"];
+
+/// Changed for Dirac: whether the widget asks to leave its call with this
+/// message: it empties its membership at once, or has the homeserver send the
+/// leave it scheduled, which is what Element Call tries first.
+fn asks_to_leave(message: &str) -> bool {
+    use request::WidgetAction;
+    match request::decode(message).map(|request| request.action) {
+        Ok(WidgetAction::SendEvent(sent)) => {
+            CALL_MEMBER_TYPES.contains(&sent.event_type.as_str())
+                && sent.state_key.is_some()
+                && sent.delay.is_none()
+                && serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                    sent.content.get(),
+                )
+                .is_ok_and(|content| content.is_empty())
+        }
+        Ok(WidgetAction::UpdateDelayedEvent(update)) => update.action == UpdateAction::Send,
+        _ => false,
+    }
 }
 
 /// An object that handles all interactions of a widget living inside a webview
@@ -279,12 +310,19 @@ impl WidgetDriver {
         // handle that we can drop which will clean up the task and the
         // channels. It's not too bad, since canelling `run()` will drop the
         // sender this task listens which finishes the task.
+
+        // Changed for Dirac: how often the widget asked to leave its call,
+        // counted as it asks, though other requests may be before that one.
+        let (leaves_asked, leaves) = watch::channel(0_u64);
         spawn({
             let incoming_msg_tx = incoming_msg_tx.clone();
             let mut from_widget_rx = self.from_widget_rx;
 
             async move {
                 while let Some(msg) = from_widget_rx.recv().await {
+                    if asks_to_leave(&msg) {
+                        leaves_asked.send_modify(|asked| *asked += 1);
+                    }
                     let _ = incoming_msg_tx.send(IncomingMessage::WidgetMessage(msg));
                 }
             }
@@ -301,9 +339,17 @@ impl WidgetDriver {
 
         let matrix_driver = MatrixDriver::new(room.clone(), self.recipients.clone());
 
+        // Changed for Dirac: of the times the widget asked to leave, those
+        // whose turn has come.
+        let leaves_taken = AtomicU64::new(0);
+
         // Convert the incoming message receiver into a stream of actions.
-        let stream = UnboundedReceiverStream::new(incoming_msg_rx)
-            .flat_map(|message| tokio_stream::iter(widget_machine.process(message)));
+        let stream = UnboundedReceiverStream::new(incoming_msg_rx).flat_map(|message| {
+            if matches!(&message, IncomingMessage::WidgetMessage(raw) if asks_to_leave(raw)) {
+                leaves_taken.fetch_add(1, SeqCst);
+            }
+            tokio_stream::iter(widget_machine.process(message))
+        });
 
         // Let's combine our set of initial actions with the stream of received
         // actions.
@@ -314,8 +360,9 @@ impl WidgetDriver {
         let actions = self.actions;
 
         // Changed for Dirac: the rings on their way, beside the other actions,
-        // which run one after the other. They end with this driver: with the
-        // call.
+        // which run one after the other. They end with this driver, and once
+        // the widget asks to leave the call: it may stay after that, such as
+        // to show what went wrong.
         let mut rings = FuturesUnordered::new();
 
         // Let's now process all actions we receive forever.
@@ -330,6 +377,11 @@ impl WidgetDriver {
             let action = match action {
                 Action::MatrixDriverRequest { request_id, data } => match ring_of_use(&data) {
                     Some(of_use) => {
+                        // A leave asked for since the ring was counts too.
+                        let (mut leaves, before) = (leaves.clone(), leaves_taken.load(SeqCst));
+                        let left = async move {
+                            let _ = leaves.wait_for(|asked| *asked != before).await;
+                        };
                         rings.push(Self::ring(
                             &matrix_driver,
                             &incoming_msg_tx,
@@ -337,6 +389,7 @@ impl WidgetDriver {
                             request_id,
                             data,
                             of_use,
+                            left,
                         ));
                         continue;
                     }
@@ -368,10 +421,11 @@ impl WidgetDriver {
     }
 
     /// Changed for Dirac: sends a ring of the widget until it is out, refused
-    /// for good, or no longer `of_use`, always under one transaction ID, so
-    /// that the room gets it once. The widget sends it a single time and is
-    /// answered like for any request: by the deadline, with an error if the
-    /// ring is not out by then, which it may still be later.
+    /// for good, no longer `of_use`, or the widget `left` the call, always
+    /// under one transaction ID, so that the room gets it once. The widget
+    /// sends it a single time and is answered like for any request: by the
+    /// deadline, with an error if the ring is not out by then, which it may
+    /// still be later.
     async fn ring(
         matrix_driver: &MatrixDriver,
         incoming_msg_tx: &UnboundedSender<IncomingMessage>,
@@ -379,16 +433,24 @@ impl WidgetDriver {
         request_id: uuid::Uuid,
         data: MatrixDriverRequestData,
         of_use: Duration,
+        left: impl Future<Output = ()>,
     ) {
         let answer = |response| {
             let _ = incoming_msg_tx
                 .send(IncomingMessage::MatrixDriverResponse { request_id, response });
         };
         let too_late = || crate::Error::UnknownError(TOO_LATE.into());
-        let mut sending = pin!(matrix_sdk_common::timeout::timeout(
+        let sending = matrix_sdk_common::timeout::timeout(
             Self::send_ring(matrix_driver, actions, data),
             of_use,
-        ));
+        );
+        let mut sending = pin!(async {
+            tokio::select! {
+                biased;
+                () = left => Ok(Err(crate::Error::UnknownError("the call was left".into()))),
+                sent = sending => sent,
+            }
+        });
         match matrix_sdk_common::timeout::timeout(&mut sending, REQUEST_DEADLINE).await {
             Ok(sent) => answer(sent.unwrap_or_else(|_| Err(too_late()))),
             Err(_) => {

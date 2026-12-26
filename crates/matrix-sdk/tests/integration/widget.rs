@@ -3393,6 +3393,7 @@ async fn ringing(
     negotiate_capabilities(
         &driver_handle,
         json!([
+            "org.matrix.msc4157.update_delayed_event",
             format!("org.matrix.msc2762.send.event:{RING}"),
             "org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#key",
         ]),
@@ -3413,10 +3414,30 @@ async fn ringing(
         .await;
     Mock::given(method("PUT"))
         .and(path_regex(r"/state/org\.matrix\.msc3401\.call\.member/key$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$member" })))
+        .respond_with(|request: &wiremock::Request| {
+            let content: JsonValue = request.body_json().unwrap();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "event_id": "$member" }))
+                .set_delay(Duration::from_secs(content["takes"].as_u64().unwrap_or(0)))
+        })
         .mount(mock_server.server())
         .await;
     (mock_server, driver_handle, rings)
+}
+
+/// Changed for Dirac: the widget writes its membership of the call, which
+/// takes the homeserver as many seconds as its `takes` says.
+fn member(driver_handle: &WidgetDriverHandle, content: JsonValue) {
+    send_request(
+        driver_handle,
+        "member",
+        "send_event",
+        json!({
+            "type": "org.matrix.msc3401.call.member",
+            "state_key": "key",
+            "content": content,
+        }),
+    );
 }
 
 fn ring(driver_handle: &WidgetDriverHandle, lifetime: Duration) {
@@ -3468,19 +3489,10 @@ async fn test_a_late_ring_goes_on_and_holds_nothing_up() {
     let (_server, driver_handle, rings) = ringing(answers, None).await;
     let started = std::time::Instant::now();
     ring(&driver_handle, Duration::from_secs(90));
-    send_request(
-        &driver_handle,
-        "member",
-        "send_event",
-        json!({
-            "type": "org.matrix.msc3401.call.member",
-            "state_key": "key",
-            "content": { "device_id": "D" },
-        }),
-    );
-    let member = recv_message(&driver_handle).await;
-    assert_eq!(member["requestId"], "member", "{member:?}");
-    assert_eq!(member["response"]["event_id"], "$member");
+    member(&driver_handle, json!({ "device_id": "D" }));
+    let written = recv_message(&driver_handle).await;
+    assert_eq!(written["requestId"], "member", "{written:?}");
+    assert_eq!(written["response"]["event_id"], "$member");
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 
     let late = recv_message(&driver_handle).await;
@@ -3544,6 +3556,109 @@ async fn test_a_ring_ends_when_it_is_of_no_use() {
         assert_eq!(count(&rings), 1);
     };
     tokio::join!(expired, refused, disallowed);
+}
+
+/// Changed for Dirac: a ring ends once the widget asks to leave the call,
+/// though the widget is still there, and whatever becomes of the leave. The
+/// ring of a later call goes out.
+#[async_test]
+async fn test_a_ring_ends_when_the_widget_leaves_the_call() {
+    let count = |rings: &Arc<std::sync::Mutex<Vec<String>>>| rings.lock().unwrap().len();
+    let wait = |secs| matrix_sdk::sleep::sleep(Duration::from_secs(secs));
+    // The answers to the ring and to the leave, in whichever order they come.
+    let answers = async |driver_handle: &WidgetDriverHandle, of: usize| {
+        for _ in 0..of {
+            let answer = recv_message(driver_handle).await;
+            if answer["requestId"] == "ring" {
+                assert!(answer["response"]["error"].is_object(), "{answer:?}");
+            }
+        }
+        // A try cut short may still arrive.
+        matrix_sdk::sleep::sleep(Duration::from_millis(200)).await;
+    };
+
+    let emptied = async {
+        let (_server, driver_handle, rings) = ringing(vec![down()], None).await;
+        member(&driver_handle, json!({ "device_id": "D" }));
+        ring(&driver_handle, Duration::from_secs(90));
+        recv_message(&driver_handle).await;
+        while count(&rings) == 0 {
+            matrix_sdk::sleep::sleep(Duration::from_millis(20)).await;
+        }
+        member(&driver_handle, json!({}));
+        answers(&driver_handle, 2).await;
+        let sent = count(&rings);
+        // Joining again does not bring it back, and rings anew.
+        member(&driver_handle, json!({ "device_id": "D" }));
+        recv_message(&driver_handle).await;
+        wait(6).await;
+        assert_eq!(count(&rings), sent);
+        ring(&driver_handle, Duration::from_secs(90));
+        while count(&rings) < sent + 2 {
+            matrix_sdk::sleep::sleep(Duration::from_millis(20)).await;
+        }
+        let rings = rings.lock().unwrap();
+        assert_ne!(rings[0], rings[sent], "a ring of its own");
+    };
+    // Element Call first has the homeserver send the leave it scheduled. Here
+    // it fails.
+    let scheduled = async {
+        let (server, driver_handle, rings) = ringing(vec![down()], None).await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/delayed_events/"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "errcode": "M_NOT_FOUND", "error": "No such event",
+            })))
+            .mount(server.server())
+            .await;
+        let update = |action: &str| {
+            send_request(
+                &driver_handle,
+                "update",
+                "org.matrix.msc4157.update_delayed_event",
+                json!({ "action": action, "delay_id": "1234" }),
+            );
+        };
+        ring(&driver_handle, Duration::from_secs(90));
+        // Keeping the scheduled leave from being sent is no leave.
+        update("restart");
+        let answer = recv_message(&driver_handle).await;
+        assert_eq!(answer["requestId"], "update", "{answer:?}");
+        let before = count(&rings);
+        while count(&rings) < before + 2 {
+            matrix_sdk::sleep::sleep(Duration::from_millis(20)).await;
+        }
+        update("send");
+        answers(&driver_handle, 2).await;
+        let sent = count(&rings);
+        wait(6).await;
+        assert_eq!(count(&rings), sent);
+    };
+    // Another request holds the driver up while the widget rings and leaves.
+    let held_up = async {
+        let (_server, driver_handle, rings) = ringing(vec![rang()], None).await;
+        member(&driver_handle, json!({ "device_id": "D", "takes": 2 }));
+        ring(&driver_handle, Duration::from_secs(90));
+        member(&driver_handle, json!({}));
+        answers(&driver_handle, 3).await;
+        wait(1).await;
+        assert_eq!(count(&rings), 0, "left before the ring's turn came");
+    };
+    let held_up_later = async {
+        let (_server, driver_handle, rings) = ringing(vec![down()], None).await;
+        ring(&driver_handle, Duration::from_secs(90));
+        while count(&rings) == 0 {
+            matrix_sdk::sleep::sleep(Duration::from_millis(20)).await;
+        }
+        member(&driver_handle, json!({ "device_id": "D", "takes": 5 }));
+        member(&driver_handle, json!({}));
+        let answer = recv_message(&driver_handle).await;
+        assert_eq!(answer["requestId"], "ring", "not once the leave has its turn: {answer:?}");
+        let sent = count(&rings);
+        answers(&driver_handle, 2).await;
+        assert_eq!(count(&rings), sent);
+    };
+    tokio::join!(emptied, scheduled, held_up, held_up_later);
 }
 
 /// Changed for Dirac: a checked send carrying a deadline that has passed
