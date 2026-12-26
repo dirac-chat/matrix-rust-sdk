@@ -457,6 +457,9 @@ impl Account {
             fallback_creation_timestamp: None,
         };
         account.generate_fallback_key_if_needed();
+        // The same time, which tells it from one made after a sync
+        // ([`Self::never_uploaded_a_fallback_key`]).
+        account.fallback_creation_timestamp = Some(account.static_data.creation_local_time);
         account
     }
 
@@ -601,10 +604,17 @@ impl Account {
         // shown by the existence of a fallback creation timestamp, generate a
         // new one if we don't have one, or if the current fallback key expired.
         // Changed for Dirac: one of the next syncs does if keys are under way.
-        if !under_way
-            && (unused_fallback_keys.is_some() || self.fallback_creation_timestamp.is_some())
-        {
-            self.generate_fallback_key_if_needed();
+        if !under_way {
+            let has_none = self.never_uploaded_a_fallback_key(unused_fallback_keys);
+            if has_none {
+                self.fallback_creation_timestamp = None;
+            }
+            if has_none
+                || unused_fallback_keys.is_some()
+                || self.fallback_creation_timestamp.is_some()
+            {
+                self.generate_fallback_key_if_needed();
+            }
         }
     }
 
@@ -662,6 +672,38 @@ impl Account {
                 ?removed_fallback_key,
                 "The fallback key either expired or we didn't have one: generated a new fallback key.",
             );
+        }
+    }
+
+    /// Changed for Dirac: whether an account of a build before this one most
+    /// likely has no fallback key at the homeserver, which announces those
+    /// that are not used as `unused`. True at most until one is made, whose time
+    /// is later than any of these.
+    ///
+    /// Either the account made one after its first sync, and marked it as
+    /// published without it having gone up. That is known by when it was made:
+    /// a little after the account, as an answer over the network came first.
+    /// One that goes with the first upload has the account's own time, or one
+    /// a millisecond or so later from the first build that sent it there.
+    ///
+    /// Or the account never made one, as the homeserver says nothing of them
+    /// (Continuwuity). Why it is silent does not matter: a homeserver that does
+    /// not know them leaves the one it gets unread, and one that has nothing to
+    /// tell just now has none of an account that never made one.
+    fn never_uploaded_a_fallback_key(&self, unused: Option<&[OneTimeKeyAlgorithm]>) -> bool {
+        const FIRST_SYNCS: std::ops::Range<u64> = 5..10 * 60 * 1000;
+
+        let since = |time: MilliSecondsSinceUnixEpoch| {
+            u64::from(time.get()).saturating_sub(self.static_data.creation_local_time.get().into())
+        };
+        if since(MilliSecondsSinceUnixEpoch::now()) <= FIRST_SYNCS.end {
+            return false;
+        }
+        match self.fallback_creation_timestamp {
+            Some(made) => {
+                unused.is_some_and(|unused| unused.is_empty()) && FIRST_SYNCS.contains(&since(made))
+            }
+            None => true,
         }
     }
 
@@ -2155,6 +2197,58 @@ mod tests {
         account.mark_keys_as_published();
         account.update_key_counts(&all, Some(&[]), false);
         assert_eq!(account.keys_for_upload().2.len(), 1);
+    }
+
+    /// A device whose first fallback key never went up gets another, once.
+    #[test]
+    fn test_a_lost_first_fallback_key_is_replaced_once() {
+        let all = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, 50u8.into())]);
+        let ago = |minutes: u64| {
+            let now: u64 = MilliSecondsSinceUnixEpoch::now().get().into();
+            MilliSecondsSinceUnixEpoch((now - minutes * 60_000).try_into().unwrap())
+        };
+        // How many are made in some syncs, for an account made, and its fallback
+        // key, so many minutes ago.
+        let made = |account_made, key_made: Option<u64>, unused: Option<&[OneTimeKeyAlgorithm]>| {
+            let mut account = Account::with_device_id(user_id(), device_id());
+            account.mark_as_shared();
+            account.mark_keys_as_published();
+            account.static_data.creation_local_time = ago(account_made);
+            account.fallback_creation_timestamp = key_made.map(ago);
+            let mut made = 0;
+            for _ in 0..3 {
+                account.update_key_counts(&all, unused, false);
+                made += account.keys_for_upload().2.len();
+                account.mark_keys_as_published();
+            }
+            made
+        };
+        let (day, unused) = (60 * 24, &[OneTimeKeyAlgorithm::SignedCurve25519][..]);
+        // Lost, and never replaced again after that, used or not.
+        assert_eq!(made(day, Some(day - 1), Some(&[])), 1);
+        // The homeserver has it, or does not say that it has none.
+        assert_eq!(made(day, Some(day - 1), Some(unused)), 0);
+        assert_eq!(made(day, Some(day - 1), None), 0);
+        // Its key may still be on the way.
+        assert_eq!(made(5, Some(4), Some(&[])), 0);
+        // One of a later week.
+        assert_eq!(made(day * 30, Some(day), Some(&[])), 0);
+        // None was ever made, as the homeserver says nothing of them; or it may
+        // still do so.
+        assert_eq!(made(day, None, None), 1);
+        assert_eq!(made(5, None, None), 0);
+
+        // One that went with the first upload, and was used.
+        let mut account = Account::with_device_id(user_id(), device_id());
+        account.mark_as_shared();
+        account.mark_keys_as_published();
+        let day_ago = ago(60 * 24);
+        account.static_data.creation_local_time = day_ago;
+        account.fallback_creation_timestamp = Some(day_ago);
+        for unused in [Some(&[][..]), None] {
+            account.update_key_counts(&all, unused, false);
+            assert!(account.keys_for_upload().2.is_empty());
+        }
     }
 
     #[test]
