@@ -16,9 +16,10 @@
 //! so that clients refused together do not all come back in the same moment.
 //!
 //! Where only syncs are refused and the rest is served, the homeserver is
-//! overloaded rather than away: the pause of the syncs doubles then
-//! ([`SYNC_PAUSE`]) and goes on growing until one of them is served, however
-//! many others are meanwhile.
+//! overloaded rather than away, and what others are served says nothing of the
+//! syncs: their pause doubles then ([`SYNC_PAUSE`]) until one of them is
+//! served, up to [`SYNC_PAUSE_MAX`] for the first two minutes, so that it is
+//! soon noticed that it is, and one of them asks at a time.
 //!
 //! After the pause one request goes ([`Turn`]), and all others wait for what
 //! comes of it: refused as well, it begins the next pause; served, it opens
@@ -70,8 +71,14 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 const PAUSE_SHARE: u32 = 15;
 
 /// The pause of the syncs after a refusal that named no time while nothing
-/// else is refused, doubled for each further one up to [`LONGEST_PAUSE`].
+/// else is refused, doubled for each further one.
 const SYNC_PAUSE: Duration = Duration::from_secs(2);
+
+/// The longest such pause: with the random time added as long as a sync then
+/// waits by itself; and once they were refused for [`SYNCS_LONG`].
+const SYNC_PAUSE_MAX: Duration = Duration::from_secs(7);
+const SYNC_PAUSE_LONG: Duration = Duration::from_secs(15);
+const SYNCS_LONG: Duration = Duration::from_secs(2 * 60);
 
 /// How long the answer to the one request that finds out whether the
 /// homeserver takes requests again is waited for before the next one goes.
@@ -155,9 +162,10 @@ fn pause(lasted: Duration) -> Duration {
 }
 
 /// The pause of the syncs while only they are refused, after `refused` in a
-/// row.
-fn sync_pause(refused: u32) -> Duration {
-    SYNC_PAUSE.saturating_mul(1 << refused.saturating_sub(1).min(16)).min(LONGEST_PAUSE)
+/// row for `lasted`.
+fn sync_pause(refused: u32, lasted: Duration) -> Duration {
+    let longest = if lasted < SYNCS_LONG { SYNC_PAUSE_MAX } else { SYNC_PAUSE_LONG };
+    SYNC_PAUSE.saturating_mul(1 << refused.saturating_sub(1).min(16)).min(longest)
 }
 
 /// Whether a request to `path` goes as soon as the gate opens, and is never
@@ -244,6 +252,8 @@ struct State {
     refused_at: Option<Instant>,
     /// When the first of them came.
     refused_since: Option<Instant>,
+    /// When it last answered anything but media, whatever it said.
+    answered_at: Option<Instant>,
     /// The request whose turn it is to find out whether the homeserver takes
     /// requests again, and when it began.
     turn: Option<(u64, Instant)>,
@@ -251,8 +261,20 @@ struct State {
     unreadable_at: Option<Instant>,
     /// Whether anything but syncs was refused since `refused_since`.
     others_refused: bool,
-    /// How many syncs were refused, each after its pause, since one was served.
-    syncs_refused: u32,
+    syncs: Syncs,
+}
+
+/// The syncs refused since one was served.
+#[derive(Clone, Copy, Debug, Default)]
+struct Syncs {
+    /// How many, each after its pause.
+    refused: u32,
+    /// When the first of them was, and the last.
+    since: Option<Instant>,
+    last: Option<Instant>,
+    /// When one went to find out whether they still are, while the others are
+    /// served.
+    turn: Option<Instant>,
 }
 
 /// Whether a homeserver refuses requests, as far as is known.
@@ -365,6 +387,12 @@ pub fn refusing(homeserver: &url::Url) -> Option<tokio::sync::watch::Receiver<Re
     Some(gate_for_url(homeserver)?.refusing.subscribe())
 }
 
+/// When the homeserver of `homeserver` (its base URL) last answered anything
+/// but media, whatever it said.
+pub fn answered_at(homeserver: &url::Url) -> Option<Instant> {
+    gate_for_url(homeserver)?.state.lock().unwrap().answered_at
+}
+
 impl HttpClient {
     /// Changed for Dirac: waits as [`Self::admitted`] does, for a request that
     /// goes over this client's own methods afterwards, and waits there for
@@ -380,18 +408,24 @@ impl HttpClient {
     /// is open for it. Gives the time it is sent, for [`Self::answered`].
     pub async fn admitted(&self, method: &str, url: &url::Url) -> Instant {
         if let Some(gate) = gate_for_url(url) {
-            // Its turn ends with [`Self::answered`] or [`Self::unanswered`],
-            // or once that took long.
-            let _ = gate.wait(&self.limits, method, url.path(), None, true).await;
+            // Its turn, known by when it began, ends with [`Self::answered`] or
+            // [`Self::unanswered`], or once that took long.
+            let passed = gate.wait(&self.limits, method, url.path(), None, true).await;
+            let turn = gate.state.lock().unwrap().turn;
+            if let (Ok((_, Some(own))), Some((number, since))) = (passed, turn)
+                && own == number
+            {
+                return since;
+            }
         }
         Instant::now()
     }
 
-    /// Changed for Dirac: a request [`Self::admitted`] to `url` ended with no
-    /// answer, or with one that says nothing of others.
-    pub fn unanswered(&self, url: &url::Url) {
+    /// Changed for Dirac: a request [`Self::admitted`] at `sent` to `url` ended
+    /// with no answer, or with one that says nothing of others.
+    pub fn unanswered(&self, url: &url::Url, sent: Instant) {
         if let Some(gate) = gate_for_url(url)
-            && gate.state.lock().unwrap().turn.take().is_some()
+            && gate.state.lock().unwrap().turn.take_if(|(_, since)| *since == sent).is_some()
         {
             gate.opened.notify_waiters();
         }
@@ -411,6 +445,8 @@ impl HttpClient {
         if let Some(gate) = gate_for_url(url) {
             gate.note(&self.limits, url.path(), sent, status, retry_after, body);
         }
+        // Whatever it said: another finds out, if this settled nothing.
+        self.unanswered(url, sent);
     }
 }
 
@@ -523,10 +559,20 @@ impl Gate {
             return Next::Goes;
         }
         let mut state = self.state.lock().unwrap();
+        let now = Instant::now();
         if state.refused_at.is_none() {
+            if is_sync(path) && state.syncs.refused > 0 {
+                if let Some(since) = state.syncs.turn
+                    && now < since + TURN_LASTS
+                {
+                    return Next::Waits(since + TURN_LASTS);
+                }
+                if goes {
+                    state.syncs.turn = Some(now);
+                }
+            }
             return Next::Goes;
         }
-        let now = Instant::now();
         if let Some((_, since)) = state.turn
             && now < since + TURN_LASTS
         {
@@ -619,6 +665,9 @@ impl Gate {
         retry_after: Option<&[u8]>,
         body: &[u8],
     ) {
+        if !is_media(path) {
+            self.state.lock().unwrap().answered_at = Some(Instant::now());
+        }
         match status {
             429 | 503 => {
                 // To wait for no time at all is no answer to how long.
@@ -656,6 +705,10 @@ impl Gate {
         let since = *state.refused_since.get_or_insert(now);
         state.turn = None;
         state.others_refused |= !is_sync(path);
+        if is_sync(path) {
+            state.syncs.turn = None;
+            state.syncs.last = Some(now);
+        }
         if let Some(asked) = asked {
             let wait = asked.min(LONGEST_ASKED);
             put_off(state.asked.get_or_insert(now), now + with_jitter(wait));
@@ -670,14 +723,17 @@ impl Gate {
             }
             let wait = with_jitter(pause(lasted));
             if is_sync(path) && over(state.until[Class::Sync as usize]) {
-                state.syncs_refused = state.syncs_refused.saturating_add(1);
+                state.syncs.refused = state.syncs.refused.saturating_add(1);
+                state.syncs.since.get_or_insert(now);
             }
-            let only_syncs = (!state.others_refused).then_some(state.syncs_refused);
+            let syncs_lasted = state.syncs.since.map_or(Duration::ZERO, |since| now - since);
+            let only_syncs = (!state.others_refused)
+                .then(|| with_jitter(sync_pause(state.syncs.refused, syncs_lasted)));
             for class in [Class::Prompt, Class::Sync, Class::Question, Class::Rest] {
                 let until = &mut state.until[class as usize];
                 if over(*until) {
                     let wait = match only_syncs {
-                        Some(refused) if class == Class::Sync => with_jitter(sync_pause(refused)),
+                        Some(wait) if class == Class::Sync => wait,
                         _ => wait.min(with_jitter(class.longest())),
                     };
                     *until = Some(now + wait);
@@ -738,8 +794,13 @@ impl Gate {
         if refused_at.is_some_and(|refused_at| sent > refused_at) {
             self.open(is_sync(path));
         } else if is_sync(path) && refused_at.is_none() {
-            // Others opened it before.
-            self.state.lock().unwrap().syncs_refused = 0;
+            // Others opened it before; now the syncs go too.
+            let mut state = self.state.lock().unwrap();
+            if state.syncs.last.is_some_and(|last| sent > last) {
+                *state = State { asked: state.asked, ..Default::default() };
+                drop(state);
+                self.opened.notify_waiters();
+            }
         }
     }
 
@@ -749,7 +810,7 @@ impl Gate {
         let mut state = self.state.lock().unwrap();
         let mut open = State { asked: state.asked, ..Default::default() };
         if !syncs {
-            open.syncs_refused = state.syncs_refused;
+            open.syncs = state.syncs;
             if !state.others_refused {
                 open.until[Class::Sync as usize] = state.until[Class::Sync as usize];
             }
@@ -982,9 +1043,16 @@ mod tests {
         gate.state.lock().unwrap().until = Default::default();
         let client = HttpClient::new(reqwest::Client::new(), Default::default());
         client.may_send("GET", &url).await;
-        client.admitted("GET", &url).await;
+        let sent = client.admitted("GET", &url).await;
         assert!(soon(client.may_send("GET", &url)).await.is_none(), "it is another's");
-        client.unanswered(&url);
+        client.unanswered(&url, Instant::now());
+        assert!(soon(client.may_send("GET", &url)).await.is_none(), "it still is");
+        client.unanswered(&url, sent);
+        assert!(soon(client.may_send("GET", &url)).await.is_some());
+        // An answer that settles nothing ends it as well.
+        let sent = client.admitted("GET", &url).await;
+        client.answered(&url, sent, 500, None, b"");
+        assert!(!gate.refusing.borrow().is_nothing());
         assert!(soon(client.may_send("GET", &url)).await.is_some());
     }
 
@@ -1024,11 +1092,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn syncs_alone_refused_wait_longer_each_time_until_one_is_served() {
+    async fn syncs_alone_refused_wait_by_themselves_until_one_is_served() {
         let gate = Arc::new(Gate::default());
         let limits = Limits::default();
         let refuse = |path| gate.note(&limits, path, Instant::now(), 503, None, b"busy");
-        for seconds_ in [2, 4, 8, 16, 30, 30] {
+        for (n, seconds_) in [2, 4, 7, 7, 7, 15, 15].into_iter().enumerate() {
+            if n == 5 {
+                gate.state.lock().unwrap().syncs.since = Instant::now().checked_sub(SYNCS_LONG);
+            }
             let now = Instant::now();
             refuse(SYNC);
             // Refused together with it.
@@ -1059,6 +1130,35 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1)).await;
         gate.served(Instant::now(), VERSIONS);
         assert!(gate.closed_until(Class::Sync).is_none());
+    }
+
+    #[tokio::test]
+    async fn one_sync_at_a_time_finds_out_while_the_others_are_served() {
+        let gate = Arc::new(Gate::default());
+        let limits = Limits::default();
+        let refuse = || {
+            gate.note(&limits, SYNC, Instant::now(), 503, None, b"busy");
+            std::thread::sleep(Duration::from_millis(1));
+            gate.served(Instant::now(), VERSIONS);
+        };
+        let before = Instant::now();
+        refuse();
+        gate.state.lock().unwrap().until = Default::default();
+        assert!(!waits(&gate, SYNC).await.unwrap().waited);
+        assert!(!waits(&gate, SEND).await.unwrap().waited, "the others go");
+        let mut second = waits(&gate, SYNC);
+        assert!(soon(&mut second).await.is_none(), "it waits for the first");
+        // Refused: for the pause as well.
+        refuse();
+        assert!(gate.closed_until(Class::Sync).is_some());
+        assert!(soon(&mut second).await.is_none());
+        // One sent before that is answered: that says nothing.
+        gate.served(before, SYNC);
+        assert!(soon(&mut second).await.is_none());
+        // Served: at once.
+        gate.served(Instant::now(), SYNC);
+        assert!(soon(second).await.expect("it goes").unwrap().waited);
+        assert!(!waits(&gate, SYNC).await.unwrap().waited);
     }
 
     #[test]

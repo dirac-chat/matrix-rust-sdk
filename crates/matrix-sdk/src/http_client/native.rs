@@ -231,12 +231,14 @@ impl HttpClient {
                 let mut renewals = self.connections.renewals.subscribe();
                 let mut sent;
                 // Kept until the request ended, see `gate::Turn`.
-                let mut _turn = None;
+                let mut _turn: Option<super::gate::Turn> = None;
                 let aside;
                 let response = loop {
                     // Changed for Dirac: nothing goes to a homeserver that
                     // limits the rate until its pause is over (`gate`).
                     if let Some(gate) = &gate {
+                        // Its own turn, if it goes once more.
+                        drop(_turn.take());
                         sends.waiting.send_replace(true);
                         let (method, path) = (request.method().as_str(), request.uri().path());
                         let waited =
@@ -274,11 +276,17 @@ impl HttpClient {
                             None => self.client_for(&request, &config),
                         };
                         // On the heap: there are two, inside whatever sends.
-                        let mut first = Box::pin(send_over(client.clone()));
+                        let mut first = Box::pin(async {
+                            let response = send_over(client.clone()).await;
+                            if response.is_ok() {
+                                self.aside.took(request.uri().path(), sent.elapsed());
+                            }
+                            response
+                        });
                         let others = tokio::select! {
                             biased;
                             response = &mut first => return (response, over),
-                            others = self.sent_again_over(&request, &client, sent, over),
+                            others = self.sent_again_over(&request, &config, &client, sent, over),
                                 if needed => others,
                         };
                         let after = Some(others.number);

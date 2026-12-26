@@ -10,14 +10,16 @@
 //!
 //! While a message is being sent, what it needs ([`needed`]) is not left there
 //! for so long. Once nothing at all was heard from the homeserver for
-//! [`SILENCE`], those requests are sent once more over connections of their
+//! [`SILENCE`], or longer where answers usually take long, those requests are sent once more over connections of their
 //! own, beside the first ones, and what is served first is taken. A refusal of
 //! the second counts only once the first is lost, which may still be served.
 //! What the message needs after that goes over the new connections alone.
 //!
 //! That is done once for a message: a homeserver that is only slow gets each of
 //! its requests under way twice at the most, and takes the second for the first
-//! (it reads, or has the same transaction ID). As soon as something is heard
+//! (it reads, or has the same transaction ID). What it would not, or what costs
+//! it much ([`goes_once`]), goes once more only when the old connection is known
+//! to be dead. As soon as something is heard
 //! without them the new ones are left; and if that is the answer to what was
 //! sent before them, no connection was dead, and for a while a silence is taken
 //! for slowness ([`SLOW_FOR`]).
@@ -41,9 +43,16 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use super::{Clients, HttpClient};
+use crate::config::RequestConfig;
 /// How long nothing may come from the homeserver before what a message needs
 /// goes over new connections.
 const SILENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 3 });
+
+/// Where answers usually take long, over a far or narrow network, it is this
+/// many times that, up to the longest: a second set of requests would only be
+/// in the way of the first.
+const USUAL_TIMES: u32 = 4;
+const SILENCE_AT_MOST: Duration = Duration::from_secs(15);
 
 /// For how long a homeserver that answered after such a silence is taken to be
 /// slow.
@@ -66,16 +75,18 @@ pub(super) fn needed(method: &Method, path: &str) -> bool {
                 || path.ends_with("/state")
                 || path.ends_with("/members")
         }
-        Method::POST => path.ends_with("/keys/query") || is_claim(path),
+        Method::POST => path.ends_with("/keys/query") || path.ends_with("/keys/claim"),
         Method::PUT => ["/send/", "/redact/", "/sendToDevice/"].iter().any(|p| path.contains(p)),
         _ => false,
     }
 }
 
-/// Whether it takes a key of each device it names, another each time it is
-/// sent.
-fn is_claim(path: &str) -> bool {
-    path.ends_with("/keys/claim")
+/// Whether it must not go twice for a mere silence: a claim takes another key of
+/// each device each time, a homeserver may write a redaction twice (Continuwuity
+/// does not look at its transaction ID), and one that is costly is worked on to
+/// its end ([`RequestConfig::costly`]).
+fn goes_once(path: &str, config: &RequestConfig) -> bool {
+    path.ends_with("/keys/claim") || path.contains("/redact/") || config.costly
 }
 
 /// The messages being sent, and the connections of their own.
@@ -98,6 +109,8 @@ struct State {
     /// How many there were.
     made: u64,
     slow_until: Option<Instant>,
+    /// How long an answer took lately.
+    usual: Duration,
 }
 
 /// The connections of their own that what a message needs goes over now.
@@ -129,6 +142,22 @@ impl Aside {
         }
     }
 
+    /// How long nothing may come before that is a silence.
+    fn silence(&self) -> Duration {
+        let usual = self.state.lock().unwrap().usual;
+        (usual * USUAL_TIMES).clamp(SILENCE, SILENCE_AT_MOST)
+    }
+
+    /// An answer to a request to `path` took `took`, where it was sent first: not
+    /// the silence before a second one. Nor what is held on purpose, or takes as
+    /// long as a file does.
+    pub(super) fn took(&self, path: &str, took: Duration) {
+        if !path.ends_with("/sync") && !path.contains("/media/") {
+            let mut state = self.state.lock().unwrap();
+            state.usual = (state.usual + took) / 2;
+        }
+    }
+
     /// What was sent at `sent` was answered over the old connections, or over
     /// those that took their place.
     pub(super) fn heard(&self, sent: Instant) {
@@ -154,6 +183,7 @@ impl Aside {
         let mut state = self.state.lock().unwrap();
         state.others = None;
         state.slow_until = None;
+        state.usual = Duration::ZERO;
     }
 
     /// The homeserver is slow, the old connections are not dead.
@@ -208,6 +238,7 @@ impl HttpClient {
     pub(super) async fn sent_again_over(
         &self,
         request: &http::Request<Bytes>,
+        config: &RequestConfig,
         client: &reqwest::Client,
         sent: Instant,
         over: Option<u64>,
@@ -220,7 +251,9 @@ impl HttpClient {
                 let heard = self.aside.state.lock().unwrap().heard;
                 silent = silent.min(heard.map_or(silent, |heard| heard.elapsed()));
             }
-            if let Some(left) = SILENCE.checked_sub(silent).filter(|left| !left.is_zero()) {
+            if let Some(left) =
+                self.aside.silence().checked_sub(silent).filter(|left| !left.is_zero())
+            {
                 matrix_sdk_common::sleep::sleep(left).await;
                 continue;
             }
@@ -236,8 +269,10 @@ impl HttpClient {
                 let _ = began.changed().await;
                 continue;
             };
-            if is_claim(request.uri().path()) && !self.is_dead(request, client, &clients).await {
-                debug!("Not known to be lost, waiting for the claim of keys");
+            if goes_once(request.uri().path(), config)
+                && !self.is_dead(request, client, &clients).await
+            {
+                debug!("Not known to be lost, waiting for it");
                 return std::future::pending().await;
             }
             debug!("Nothing is heard, sending what a message needs over new connections");
@@ -268,13 +303,17 @@ impl HttpClient {
         let url = format!("{scheme}://{authority}{base}/_matrix/client/versions");
         let ask = |client: &reqwest::Client| client.get(&url).timeout(ANSWERS_WITHIN).send();
         let (over_old, over_new) = (ask(old), ask(&clients.inner));
-        let mut over_old = std::pin::pin!(over_old);
+        let (mut over_old, mut over_new) = (std::pin::pin!(over_old), std::pin::pin!(over_new));
         tokio::select! {
             biased;
-            _ = &mut over_old => {}
-            answer = over_new => match answer {
-                Ok(_) if timeout(over_old, LATER).await.is_err() => return true,
-                Ok(_) => {}
+            answer = &mut over_old => if answer.is_err() {
+                return over_new.await.is_ok();
+            },
+            answer = &mut over_new => match answer {
+                Ok(_) => match timeout(over_old, LATER).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(_)) | Err(_) => return true,
+                },
                 Err(_) => return false,
             },
         }
@@ -296,11 +335,13 @@ mod tests {
         super::{DispatchGuard, DispatchTicket, MakeClients, check_endpoint_error},
         *,
     };
-    use crate::config::RequestConfig;
 
     const SEND: &str = "/_matrix/client/v3/rooms/!r:b/send/m.room.message/t";
     const SYNC: &str = "/_matrix/client/unstable/org.matrix.simplified_msc3575/sync";
     const CLAIM: &str = "/_matrix/client/v3/keys/claim";
+
+    const REDACT: &str = "/_matrix/client/v3/rooms/!r:b/redact/$e/t";
+    const MEMBERS: &str = "/_matrix/client/v3/rooms/!r:b/members";
 
     const SERVED: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
     const REFUSED: &str = "HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
@@ -358,14 +399,24 @@ mod tests {
 
         /// Whether a request is answered within `within`, and after how long.
         async fn asks(&self, method: Method, path: &str, within: Duration) -> Option<Duration> {
+            let config = RequestConfig::default().disable_retry();
+            self.asks_with(config, method, path, within).await
+        }
+
+        async fn asks_with(
+            &self,
+            config: RequestConfig,
+            method: Method,
+            path: &str,
+            within: Duration,
+        ) -> Option<Duration> {
             let request = http::Request::builder()
                 .method(method)
                 .uri(format!("http://{}{path}", self.at))
                 .body(Bytes::new())
                 .unwrap();
             let began = Instant::now();
-            let config = Some(RequestConfig::default().disable_retry());
-            let answer = timeout(self.client.send_raw(request, config), within).await;
+            let answer = timeout(self.client.send_raw(request, Some(config)), within).await;
             answer.ok()?.ok().map(|_| began.elapsed())
         }
 
@@ -435,6 +486,23 @@ mod tests {
     }
 
     #[async_test]
+    async fn test_where_answers_take_long_a_silence_is_longer() {
+        let slow = Duration::from_millis(800);
+        let server = Server::start(0, slow).await;
+        for _ in 0..3 {
+            assert!(server.asks(Method::GET, MEMBERS, LONG).await.is_some());
+        }
+        assert!(server.client.aside.silence() > SILENCE * 2);
+        // A long poll says nothing of that.
+        let before = server.client.aside.silence();
+        server.client.aside.took(SYNC, Duration::from_secs(30));
+        assert_eq!(server.client.aside.silence(), before);
+        // Nor does what was known before hold on another network.
+        assert!(server.client.renew_connections(true));
+        assert_eq!(server.client.aside.silence(), SILENCE);
+    }
+
+    #[async_test]
     async fn test_a_refusal_of_the_second_does_not_undo_the_first() {
         let slow = SILENCE + Duration::from_millis(700);
         let server = Server::start(0, slow).await;
@@ -481,17 +549,23 @@ mod tests {
             assert!(server.asks(Method::POST, path, LONG).await.is_some());
             assert_eq!(server.asked(), 1, "{path}");
         }
+        // Nor a redaction, nor what costs the homeserver much.
+        assert!(server.asks(Method::PUT, REDACT, LONG).await.is_some());
+        assert_eq!(server.asked(), 1);
+        let costly = RequestConfig::default().disable_retry().costly();
+        assert!(server.asks_with(costly, Method::GET, MEMBERS, LONG).await.is_some());
+        assert_eq!(server.asked(), 1);
     }
 
     #[test]
     fn a_message_waits_for_these_and_no_others() {
         for (method, path) in [
             (Method::PUT, SEND),
-            (Method::PUT, "/_matrix/client/v3/rooms/!r:b/redact/$e/t"),
+            (Method::PUT, REDACT),
             (Method::PUT, "/_matrix/client/v3/sendToDevice/m.room.encrypted/t"),
             (Method::GET, "/_matrix/client/v3/rooms/!r:b/state/m.room.encryption/"),
             (Method::GET, "/_matrix/client/v3/rooms/!r:b/state"),
-            (Method::GET, "/_matrix/client/v3/rooms/!r:b/members"),
+            (Method::GET, MEMBERS),
             (Method::POST, "/_matrix/client/v3/keys/query"),
             (Method::POST, CLAIM),
         ] {

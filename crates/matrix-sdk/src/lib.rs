@@ -31,8 +31,8 @@ pub use http_client::HttpSettings;
 pub use http_client::gate::forget_homeserver;
 /// Changed for Dirac: see `http_client::gate`.
 pub use http_client::gate::{
-    Refusing, asked_wait, refused_until as homeserver_refused_until,
-    refusing as homeserver_refusing,
+    Refusing, answered_at as homeserver_answered_at, asked_wait,
+    refused_until as homeserver_refused_until, refusing as homeserver_refusing,
 };
 pub use http_client::{HttpClient, Refusals};
 pub use matrix_sdk_base::{
