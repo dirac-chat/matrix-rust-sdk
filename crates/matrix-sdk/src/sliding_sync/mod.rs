@@ -191,13 +191,16 @@ struct Leaving {
     connections: watch::Receiver<Renewals>,
     /// What is known of `renewed`.
     before: SyncRenewed,
+    /// The presence the last request was to carry.
+    presence: ruma::presence::PresenceState,
 }
 
 impl Leaving {
     fn new(client: &Client) -> Self {
         let mut renewed = client.inner.sync_renewed.subscribe();
         let before = *renewed.borrow_and_update();
-        Self { renewed, connections: client.inner.http_client.renewals(), before }
+        let connections = client.inner.http_client.renewals();
+        Self { renewed, connections, before, presence: client.sync_presence() }
     }
 
     /// How often the network changed so far, and whether it is gone since.
@@ -206,10 +209,16 @@ impl Leaving {
         Network { changes: asked, lost }
     }
 
-    /// Tells only of what comes from now on.
-    fn forget(&mut self) {
-        self.before = *self.renewed.borrow_and_update();
+    /// Tells only of what comes from now on. Returns whether there was
+    /// something the next request is not to be late with.
+    fn forget(&mut self, client: &Client) -> bool {
+        let now = *self.renewed.borrow_and_update();
+        let presence = client.sync_presence();
         self.connections.mark_unchanged();
+        let changed = now != self.before || presence != self.presence;
+        self.before = now;
+        self.presence = presence;
+        changed
     }
 
     /// Resolves when the request under way must be sent again over a new
@@ -1288,8 +1297,10 @@ impl SlidingSync {
                 let mut may_tell = true;
                 let mut left: Option<Event> = None;
                 // What came before this is in the request, which is sent
-                // after it.
-                leaving.forget();
+                // after it, and at once if there was something.
+                if leaving.forget(&self.inner.client) {
+                    self.inner.health.end_pause();
+                }
 
                 let update_summary = {
                     let mut iteration = pin!(async {
@@ -1362,6 +1373,11 @@ impl SlidingSync {
                     }
                 };
 
+                // Changed for Dirac: also when a response was handled first.
+                if move_on {
+                    self.inner.health.end_pause();
+                }
+
                 match update_summary {
                     // Asked to stop.
                     None => break,
@@ -1369,7 +1385,6 @@ impl SlidingSync {
                     // Nothing was received: send the request again.
                     Some(None) => {
                         ongoing = false;
-                        self.inner.health.end_pause();
                         if let Some(event) = left {
                             self.inner.health.left(event, leaving.network());
                         }
@@ -2095,9 +2110,19 @@ mod tests {
                 move |request: &Request| {
                     let pos = request.url.query_pairs().find(|(key, _)| key == "pos");
                     let body = String::from_utf8(request.body.clone()).unwrap();
+                    // With an event, for a test that looks into the handling.
                     let answer = |pos: &str| {
-                        ResponseTemplate::new(200)
-                            .set_body_json(json!({ "pos": pos, "lists": {}, "rooms": {} }))
+                        ResponseTemplate::new(200).set_body_json(json!({
+                            "pos": pos,
+                            "lists": {},
+                            "rooms": { "!r0:bar.org": { "initial": true, "timeline": [{
+                                "type": "m.room.message",
+                                "event_id": "$event",
+                                "sender": "@alice:bar.org",
+                                "origin_server_ts": 1,
+                                "content": { "msgtype": "m.text", "body": "hello" },
+                            }] } },
+                        }))
                     };
                     let Some((_, pos)) = pos else { return answer("lagging") };
                     let mut asked = asked.lock().unwrap();
@@ -2152,46 +2177,111 @@ mod tests {
         assert!(*gaps.last().unwrap() < Duration::from_millis(150), "{gaps:?}");
     }
 
-    // Changed for Dirac.
+    // Changed for Dirac: whatever makes the loop send again ends the pause:
+    // while the loop waits, while the answer that began the pause is handled,
+    // and while the caller has it.
     #[async_test]
     async fn test_a_pause_ends_when_something_else_is_asked_for() {
-        let (_server, sliding_sync, asked) = repeating_homeserver(60_000).await;
-        let running = sliding_sync.clone();
-        let syncing = spawn(async move {
-            let stream = running.sync_continuously();
-            let mut stream = pin!(stream);
-            while stream.next().await.is_some() {}
-        });
-        for n in 0..5 {
-            tokio::time::sleep(Duration::from_millis(600)).await;
-            // Right after a request, whose pause has just begun.
-            let before = asked.lock().unwrap().len();
-            while asked.lock().unwrap().len() == before {
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let room_id = ruma::RoomId::parse(format!("!room{n}:bar.org")).unwrap();
-            let opened = std::time::Instant::now();
-            sliding_sync.add_room_subscriptions(&[&room_id], None, true);
-            let wait = async {
-                loop {
-                    let found = asked
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .find(|(_, body)| body.contains(room_id.as_str()))
-                        .map(|(at, _)| *at);
-                    if let Some(at) = found {
-                        break at;
-                    }
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-            };
-            let sent = tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap() - opened;
-            assert!(sent < Duration::from_millis(120), "asked for {sent:?} after it was opened");
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Act {
+            Nothing,
+            OpensRoom(u32),
+            ComesBack,
+            WantsSync,
+            Presence(bool),
         }
-        sliding_sync.stop_sync().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), syncing).await.unwrap().unwrap();
+
+        async fn act(client: &Client, sliding_sync: &SlidingSync, act: Act) {
+            match act {
+                Act::Nothing => {}
+                Act::OpensRoom(n) => {
+                    let room_id = ruma::RoomId::parse(format!("!opened{n}:bar.org")).unwrap();
+                    sliding_sync.add_room_subscriptions(&[&room_id], None, true);
+                }
+                Act::ComesBack => {
+                    client.set_sync_attended(false);
+                    client.set_sync_attended(true);
+                }
+                Act::WantsSync => client.want_sync(),
+                Act::Presence(online) => {
+                    let presence =
+                        if online { PresenceState::Online } else { PresenceState::Unavailable };
+                    client.set_presence(presence, None, false).await.unwrap();
+                }
+            }
+        }
+
+        let (_server, sliding_sync, asked) = repeating_homeserver(60_000).await;
+        let client = sliding_sync.inner.client.clone();
+        // What happens in the handling of the next answer, and when it was
+        // over.
+        let in_handling: Arc<Mutex<Option<Act>>> = Default::default();
+        let handled: Arc<Mutex<Option<std::time::Instant>>> = Default::default();
+        client.add_event_handler({
+            let (in_handling, handled) = (in_handling.clone(), handled.clone());
+            let (client, sliding_sync) = (client.clone(), sliding_sync.clone());
+            move |_: ruma::events::room::message::SyncRoomMessageEvent| {
+                let (in_handling, handled) = (in_handling.clone(), handled.clone());
+                let (client, sliding_sync) = (client.clone(), sliding_sync.clone());
+                async move {
+                    let now = in_handling.lock().unwrap().take();
+                    if let Some(now) = now {
+                        act(&client, &sliding_sync, now).await;
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        *handled.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                }
+            }
+        });
+
+        let stream = sliding_sync.sync_continuously();
+        let mut stream = pin!(stream);
+        for (round, moment) in ["waiting", "handling", "between"].into_iter().enumerate() {
+            for what in [
+                Act::Nothing,
+                Act::OpensRoom(round as u32),
+                Act::ComesBack,
+                Act::WantsSync,
+                Act::Presence(false),
+                Act::Presence(true),
+            ] {
+                while sliding_sync.inner.health.pause().is_none() {
+                    stream.next().await.unwrap().unwrap();
+                }
+                let acted = match moment {
+                    "waiting" => {
+                        let acting = async {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                            act(&client, &sliding_sync, what).await;
+                            std::time::Instant::now()
+                        };
+                        let (acted, answer) = tokio::join!(acting, stream.next());
+                        answer.unwrap().unwrap();
+                        acted
+                    }
+                    "handling" => {
+                        *in_handling.lock().unwrap() = Some(what);
+                        stream.next().await.unwrap().unwrap();
+                        let acted = handled.lock().unwrap().take().unwrap();
+                        stream.next().await.unwrap().unwrap();
+                        acted
+                    }
+                    _ => {
+                        act(&client, &sliding_sync, what).await;
+                        let acted = std::time::Instant::now();
+                        stream.next().await.unwrap().unwrap();
+                        acted
+                    }
+                };
+                let sent = asked.lock().unwrap().iter().find(|(at, _)| *at > acted).unwrap().0;
+                let after = sent - acted;
+                if what == Act::Nothing {
+                    assert!(after > Duration::from_millis(150), "{moment}: paused for {after:?}");
+                } else {
+                    assert!(after < Duration::from_millis(120), "{moment} {what:?}: {after:?}");
+                }
+            }
+        }
     }
 
     // Changed for Dirac: what a response brought is told of also when the
