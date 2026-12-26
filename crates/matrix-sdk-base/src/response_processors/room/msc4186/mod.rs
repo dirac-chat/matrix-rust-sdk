@@ -42,7 +42,7 @@ use super::{
 };
 use crate::{
     MembershipAction, MembershipDoubt, MembershipTicket, Result, Room, RoomHero, RoomInfo,
-    RoomInfoNotableUpdateReasons, RoomState,
+    RoomInfoNotableUpdateReasons, RoomState, SyncEcho,
     deserialized_responses::RawAnySyncOrStrippedState,
     store::{BaseStateStore, StateStore, StateStoreExt as _},
     sync::{
@@ -105,11 +105,12 @@ pub async fn update_any_room(
     // The account's own membership of the room, as this response says it,
     // against this client's last own change of it (or its forget). A response
     // whose request position was sent before the answer to that change may
-    // have been put together before it: if it says otherwise, its membership
-    // is not taken in (the rest of the room's entry is), and the room is
-    // marked as in doubt for the homeserver to be asked. A later response is
-    // news.
+    // have been put together before it, and so may one that comes right after
+    // it: if it says otherwise, its membership is not taken in (the
+    // rest of the room's entry is), and the room is marked as in doubt for
+    // the homeserver to be asked. A later response is news.
     let mut disputed = None;
+    let mut shown = false;
     let mut news = false;
     let mut changed_at = None;
     let mut came_back = false;
@@ -153,7 +154,7 @@ pub async fn update_any_room(
         } else {
             state_store.room(room_id).and_then(|room| room.clone_info().membership_action)
         };
-        match action.filter(|action| action.crossed_by(sent_at, stream)) {
+        match action.filter(|action| action.may_be_missed_by(sent_at, stream)) {
             Some(action) if action.expected != synced => {
                 debug!(
                     ?room_id,
@@ -170,7 +171,11 @@ pub async fn update_any_room(
                 state_store.own_memberships.lock().note_change(room_id);
                 return Ok(None);
             }
-            Some(_) => {}
+            // This stream shows the change: what it sends next is news.
+            Some(action) => {
+                shown = true;
+                news = !action.crossed_by(sent_at, stream);
+            }
             None => news = true,
         }
         let mut own = state_store.own_memberships.lock();
@@ -206,7 +211,14 @@ pub async fn update_any_room(
     if came_back && let (Some(expected), Some(stamp)) = (synced, changed_at) {
         // Back after a forget here: newer than the forget, which is saved
         // until this room is (`OwnMemberships::take_unsaved`).
-        room_info.membership_action = Some(MembershipAction { expected, stamp, echo: None });
+        let echo = stream.map(|stream| SyncEcho { stream, at: stamp });
+        room_info.membership_action = Some(MembershipAction { expected, stamp, echo });
+    }
+    if shown
+        && let (Some(stream), Some(at)) = (stream, changed_at)
+        && let Some(action) = &mut room_info.membership_action
+    {
+        action.echo = Some(SyncEcho { stream, at });
     }
     if let Some(action) = disputed {
         let doubt = room_info.membership_doubt.get_or_insert_with(MembershipDoubt::default);

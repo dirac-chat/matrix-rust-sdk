@@ -34,7 +34,12 @@
 //! is marked as in doubt ([`MembershipDoubt`]), and the homeserver is asked
 //! what the membership is now; its answer ([`ServerMembership`]) is applied
 //! as the truth, whichever way it goes (`BaseClient::settle_own_membership`).
-//! A response sent after the answer is news, and is applied as it comes.
+//! A response sent after the answer is news, and is applied as it comes; but
+//! not at once: Synapse answers a sync by what every one of its writers has
+//! finished, and while another room's events are still being written, a
+//! request sent after the answer to a join is answered as if the join had not
+//! been. So for [`SYNC_LAG`] after the change, a response that contradicts it
+//! is held in doubt as well, unless its stream has shown the change before.
 //!
 //! Every membership the store takes in advances the room's revision; a
 //! question asked before the latest one is out of date
@@ -63,6 +68,12 @@ use crate::RoomState;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct MembershipTicket(pub(crate) u64);
+
+/// How long after this client's own change a sliding sync response may still
+/// be put together before it, though it was asked for after (measured on a
+/// busy Synapse: up to 1.2 s). A contradiction in that time costs one
+/// question to the homeserver.
+pub(crate) const SYNC_LAG: std::time::Duration = std::time::Duration::from_secs(15);
 
 impl MembershipTicket {
     /// Before every other ticket: the time a request was sent at when it is
@@ -128,15 +139,15 @@ pub struct MembershipAction {
     pub expected: RoomState,
     /// When the answer to the change was taken in.
     pub stamp: MembershipTicket,
-    /// The sync brought the change itself before its answer: on that
-    /// stream, a request sent after it came is news. Kept in memory only,
-    /// as the stream ends with the client.
+    /// The sync brought the change itself, before its answer or after: on
+    /// that stream, a request sent after it came is news. Kept in memory
+    /// only, as the stream ends with the client.
     #[serde(skip)]
     pub echo: Option<SyncEcho>,
 }
 
-/// Where the sync brought this client's own membership change before its
-/// answer: the stream, and when the change was taken in.
+/// Where the sync brought this client's own membership change: the stream,
+/// and when the change was taken in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncEcho {
     /// The sliding sync stream (see [`MembershipAction::crossed_by`]).
@@ -149,13 +160,33 @@ impl MembershipAction {
     /// Whether a sliding sync response whose request position was first
     /// sent at `sent_at`, on `stream`, may have been put together before
     /// this change. A response that does not say when is taken as one that
-    /// may. One whose stream had brought the change itself before the
-    /// answer, and that was sent after, may not: the stream was past it.
+    /// may. One whose stream had brought the change itself, and that was sent
+    /// after, may not: the stream was past it.
     pub fn crossed_by(&self, sent_at: Option<MembershipTicket>, stream: Option<u64>) -> bool {
-        sent_at.is_none_or(|sent_at| {
-            sent_at < self.stamp
-                && !self.echo.is_some_and(|echo| Some(echo.stream) == stream && sent_at >= echo.at)
-        })
+        sent_at.is_none_or(|sent_at| sent_at < self.stamp && !self.shown_to(sent_at, stream))
+    }
+
+    /// Whether such a response may be as old as that though it was sent after
+    /// the change, because the homeserver's sync lags behind ([`SYNC_LAG`]).
+    pub(crate) fn may_be_missed_by(
+        &self,
+        sent_at: Option<MembershipTicket>,
+        stream: Option<u64>,
+    ) -> bool {
+        self.crossed_by(sent_at, stream)
+            || (self.is_recent() && !sent_at.is_some_and(|sent_at| self.shown_to(sent_at, stream)))
+    }
+
+    /// Whether `stream` had brought the change itself before `sent_at`.
+    fn shown_to(&self, sent_at: MembershipTicket, stream: Option<u64>) -> bool {
+        self.echo.is_some_and(|echo| Some(echo.stream) == stream && sent_at >= echo.at)
+    }
+
+    /// Whether the change was taken in less than [`SYNC_LAG`] ago. The
+    /// store's clock runs on the time since the epoch.
+    fn is_recent(&self) -> bool {
+        let now = u64::try_from(since_epoch().as_micros()).unwrap_or(u64::MAX);
+        now.saturating_sub(self.stamp.0) < SYNC_LAG.as_micros() as u64
     }
 }
 
@@ -676,6 +707,25 @@ mod tests {
         client.settle_own_membership(&room, ticket, said, || true).await.unwrap()
     }
 
+    /// Makes this client's own changes so far older than the time in which the
+    /// homeserver's sync may lag behind them.
+    async fn lag_passes(client: &BaseClient) {
+        let lag = super::SYNC_LAG.as_micros() as u64;
+        for tombstone in client.state_store.own_memberships.lock().tombstones.values_mut() {
+            tombstone.stamp.0 -= lag;
+        }
+        for room in client.rooms() {
+            room.update_and_save_room_info(|mut info| {
+                if let Some(action) = &mut info.membership_action {
+                    action.stamp.0 -= lag;
+                }
+                (info, RoomInfoNotableUpdateReasons::empty())
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     const DOUBT: Option<MembershipDoubt> = Some(MembershipDoubt { forgotten: false });
     const FORGOTTEN: Option<MembershipDoubt> = Some(MembershipDoubt { forgotten: true });
 
@@ -718,12 +768,71 @@ mod tests {
     }
 
     #[async_test]
-    async fn test_a_kick_after_the_stream_passed_the_join_is_news() {
+    async fn test_a_kick_long_after_the_join_is_news() {
         let client = client().await;
         invited_then_joined(&client).await;
+        lag_passes(&client).await;
 
         process(&client, &own_member("$kick", "leave")).await;
         assert_eq!(state(&client), (RoomState::Left, None));
+    }
+
+    /// A busy Synapse answers a sync asked for after the join was answered as
+    /// if the join had not been.
+    #[async_test]
+    async fn test_a_sync_that_lags_behind_the_join_does_not_undo_it() {
+        let client = client().await;
+        invited_then_joined(&client).await;
+        for _ in 0..2 {
+            let sent = client.own_membership_ticket();
+            let sync = process_on(&client, &invitation("@frank:localhost"), sent, 1).await;
+            assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+            assert!(sync.rooms.invited.is_empty());
+            // The homeserver is asked, and says joined.
+            let ticket = client.own_membership_ticket();
+            assert!(settle(&client, ticket, ServerMembership::Joined(None)).await);
+            assert_eq!(state(&client), (RoomState::Joined, None));
+        }
+
+        // The sync catches up. From then on what the same stream brings is
+        // news at once, on another it is asked about.
+        process_on(&client, &own_member("$join", "join"), client.own_membership_ticket(), 1).await;
+        assert_eq!(state(&client), (RoomState::Joined, None));
+        let sent = client.own_membership_ticket();
+        process_on(&client, &invitation("@frank:localhost"), sent, 2).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        process_on(&client, &own_member("$kick", "leave"), sent, 1).await;
+        assert_eq!(state(&client), (RoomState::Left, None));
+    }
+
+    /// Somebody removes the account right after it joined, before any sync
+    /// showed the join: the homeserver is asked, and its answer counts.
+    #[async_test]
+    async fn test_a_kick_right_after_the_join_shows_once_asked() {
+        let client = client().await;
+        invited_then_joined(&client).await;
+        process(&client, &own_member("$kick", "leave")).await;
+        assert_eq!(state(&client), (RoomState::Joined, DOUBT));
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Left(None)).await);
+        assert_eq!(state(&client), (RoomState::Left, None));
+    }
+
+    /// The same lag behind a leave: the room does not come back for a moment.
+    #[async_test]
+    async fn test_a_sync_that_lags_behind_a_leave_does_not_undo_it() {
+        let client = client().await;
+        process(&client, &own_member("$join", "join")).await;
+        let ticket = client.own_membership_ticket();
+        client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        process(&client, &own_member("$again", "join")).await;
+        assert_eq!(state(&client), (RoomState::Left, DOUBT));
+
+        let ticket = client.own_membership_ticket();
+        assert!(settle(&client, ticket, ServerMembership::Left(None)).await);
+        client.forget_room(hall()).await.unwrap();
+        process(&client, &own_member("$again", "join")).await;
+        assert_eq!(state(&client), (RoomState::Left, FORGOTTEN));
     }
 
     #[async_test]
@@ -779,6 +888,7 @@ mod tests {
         process_on(&client, &invitation("@frank:localhost"), ticket, 1).await;
         assert_eq!(state(&client), (RoomState::Joined, DOUBT));
         // A later one is news.
+        lag_passes(&client).await;
         process(&client, &invitation("@grace:localhost")).await;
         assert_eq!(state(&client), (RoomState::Invited, None));
     }
@@ -858,6 +968,7 @@ mod tests {
         let ticket = client.own_membership_ticket();
         client.room_left_since(hall(), Some(ticket)).await.unwrap();
         assert_eq!(state(&client), (RoomState::Left, None));
+        lag_passes(&client).await;
 
         // A join, while a new invitation comes through the sync.
         let ticket = client.own_membership_ticket();
@@ -974,6 +1085,7 @@ mod tests {
         process(&client, &own_member("$join", "join")).await;
         let ticket = client.own_membership_ticket();
         client.room_left_since(hall(), Some(ticket)).await.unwrap();
+        lag_passes(&client).await;
 
         // A new invitation comes while the forget is on its way: it may be
         // newer than the forget, and stays until the homeserver is asked.
@@ -1085,6 +1197,8 @@ mod tests {
         let forgotten =
             store.get_custom_value(super::OwnMemberships::TOMBSTONES_KEY).await.unwrap();
 
+        lag_passes(&client).await;
+
         // A new invitation brings the room back. The client stops after the
         // room is saved, before its tombstone goes.
         process(&client, &invitation("@grace:localhost")).await;
@@ -1128,6 +1242,7 @@ mod tests {
         let ticket = client.own_membership_ticket();
         client.room_left_since(hall(), Some(ticket)).await.unwrap();
         client.forget_room(hall()).await.unwrap();
+        lag_passes(&client).await;
 
         process(&client, &invitation("@frank:localhost")).await;
         assert_eq!(state(&client), (RoomState::Invited, None));

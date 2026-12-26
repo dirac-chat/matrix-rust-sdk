@@ -9438,6 +9438,15 @@ mod own_membership_tests {
         // way: the room is kept, and asked about.
         server.server().reset().await;
         process(&client, &invitation(&hall, "@frank:localhost")).await;
+        // Right after the decline, the invitation may be one the sync still
+        // had: the homeserver is asked first.
+        let room = client.get_room(&hall).unwrap();
+        assert_eq!(room.state(), RoomState::Left);
+        assert_eq!(room.membership_doubt(), Some(MembershipDoubt { forgotten: true }));
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(Vec::new());
+        assert!(room.settle_own_membership(ticket, said, || true).await.unwrap());
+        assert_eq!(room.state(), RoomState::Invited);
         answer_later(&server, "leave", json!({}), Duration::ZERO).await;
         let forgetting = answer_later(&server, "forget", json!({}), HELD).await;
         let room = client.get_room(&hall).unwrap();
@@ -9446,8 +9455,12 @@ mod own_membership_tests {
         process(&client, &invitation(&hall, "@grace:localhost")).await;
         decline.await.unwrap().unwrap();
         let room = client.get_room(&hall).expect("the room is kept");
-        assert_eq!(room.state(), RoomState::Invited);
         assert_eq!(room.membership_doubt(), Some(MembershipDoubt { forgotten: true }));
+        let ticket = client.own_membership_ticket();
+        let said = ServerMembership::Invited(Vec::new());
+        assert!(room.settle_own_membership(ticket, said, || true).await.unwrap());
+        assert_eq!(room.state(), RoomState::Invited);
+        assert_eq!(room.membership_doubt(), None);
     }
 
     #[cfg(feature = "e2e-encryption")]
