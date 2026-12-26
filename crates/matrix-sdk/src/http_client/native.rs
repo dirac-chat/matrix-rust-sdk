@@ -230,6 +230,9 @@ impl HttpClient {
                 let gate = super::gate::gate_for(request.uri());
                 let mut renewals = self.connections.renewals.subscribe();
                 let mut sent;
+                // Kept until the request ended, see `gate::Turn`.
+                let mut _turn = None;
+                let aside;
                 let response = loop {
                     // Changed for Dirac: nothing goes to a homeserver that
                     // limits the rate until its pause is over (`gate`).
@@ -239,26 +242,76 @@ impl HttpClient {
                         let waited =
                             gate.pass(&self.limits, method, path, config.waits_until).await;
                         sends.waiting.send_replace(false);
-                        let waited = waited.map_err(HttpError::held_back)?;
+                        let passed = waited.map_err(HttpError::held_back)?;
                         // What the guard admitted was decided before the wait.
-                        if waited && guarded {
+                        if passed.waited && guarded {
                             return Err(HttpError::DispatchRefused);
                         }
+                        _turn = passed.turn;
                     }
                     sent = ruma::time::Instant::now();
                     let Renewals { all, moved } = *renewals.borrow_and_update();
-                    let client = self.client_for(&request, &config);
-                    let sending = send_request_inner(
-                        &client,
-                        &request,
-                        config.timeout,
-                        &retry_count,
-                        observer.clone(),
-                        guard.clone(),
-                        config.ended_when_still.then(|| renewals.clone()),
-                    );
+                    let of_upload = config.ended_when_still.then(|| renewals.clone());
+                    let send_over = async |client: reqwest::Client| {
+                        send_request_inner(
+                            &client,
+                            &request,
+                            config.timeout,
+                            &retry_count,
+                            observer.clone(),
+                            guard.clone(),
+                            of_upload.clone(),
+                        )
+                        .await
+                    };
+                    let sending = async {
+                        let needed = super::aside::needed(request.method(), request.uri().path());
+                        // Changed for Dirac: see `aside`.
+                        let others = self.aside.others().filter(|_| needed);
+                        let over = others.as_ref().map(|others| others.number);
+                        let client = match others {
+                            Some(others) => others.clients.client_for(&request, &config),
+                            None => self.client_for(&request, &config),
+                        };
+                        // On the heap: there are two, inside whatever sends.
+                        let mut first = Box::pin(send_over(client.clone()));
+                        let others = tokio::select! {
+                            biased;
+                            response = &mut first => return (response, over),
+                            others = self.sent_again_over(&request, &client, sent, over),
+                                if needed => others,
+                        };
+                        let after = Some(others.number);
+                        let client = others.clients.client_for(&request, &config);
+                        let mut again = Box::pin(send_over(client));
+                        tokio::select! {
+                            biased;
+                            response = &mut first => match response {
+                                Ok(response) => (Ok(response), over),
+                                Err(error) => match again.await {
+                                    Ok(response) => (Ok(response), after),
+                                    Err(_) => (Err(error), over),
+                                },
+                            },
+                            response = &mut again => match response {
+                                Ok(response) if response.status().is_success() => {
+                                    (Ok(response), after)
+                                }
+                                // A refusal does not undo what the first may
+                                // still do: it holds if that one is lost. Nor
+                                // does what was decided too long ago to go
+                                // once more (`DispatchGuard`).
+                                refused => match (first.await, refused) {
+                                    (Err(_), Ok(refused)) => (Ok(refused), after),
+                                    (response, _) => (response, over),
+                                },
+                            },
+                        }
+                    };
                     tokio::select! {
                         response = sending => {
+                            let (response, over_others) = response;
+                            aside = over_others;
                             break response.inspect_err(|error| self.note_not_sent(error))?;
                         }
                         Ok(_) = renewals.wait_for(|now| {
@@ -275,7 +328,10 @@ impl HttpClient {
                         }
                     }
                 };
-                self.note_answered(gate.as_deref(), request.uri().path(), sent, &response);
+                if response.version() == http::Version::HTTP_2 {
+                    self.aside.one_connection.store(true, Ordering::Relaxed);
+                }
+                self.note_answered(gate.as_deref(), request.uri().path(), sent, &response, aside);
                 check_error(response)
             }
         };

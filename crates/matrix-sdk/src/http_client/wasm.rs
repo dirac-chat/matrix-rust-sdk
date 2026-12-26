@@ -96,6 +96,8 @@ impl HttpClient {
         // Changed for Dirac: nothing goes to a homeserver that limits the
         // rate until its pause is over (`gate`).
         let gate = super::gate::gate_for(request.uri());
+        // Kept until the request ended, see `gate::Turn`.
+        let mut _turn = None;
         let uri = request.uri().clone();
         let path = uri.path().to_owned();
         if let Some(gate) = &gate {
@@ -103,11 +105,12 @@ impl HttpClient {
             let method = request.method().as_str();
             let waited = gate.pass(&self.limits, method, &path, config.waits_until).await;
             sends.waiting.send_replace(false);
-            let waited = waited.map_err(HttpError::held_back)?;
+            let passed = waited.map_err(HttpError::held_back)?;
             // What the guard admitted was decided before the wait.
-            if waited && guard.is_some() {
+            if passed.waited && guard.is_some() {
                 return Err(HttpError::DispatchRefused);
             }
+            _turn = passed.turn;
         }
 
         let before = ruma::time::Instant::now();
@@ -185,8 +188,12 @@ impl HttpClient {
                 // A browser fails any answer the page may not read like a lost
                 // connection: whether anything answers is asked first. Media
                 // often comes from another server, and says nothing of it.
+                // Not again for each request a homeserver refuses.
                 if error.is_lost_connection() && !super::gate::is_media(&path) {
-                    self.ask_if_anything_answers(&uri);
+                    match gate.filter(|gate| gate.refuses_unreadably()) {
+                        Some(gate) => gate.refused(None, &path),
+                        None => self.ask_if_anything_answers(&uri),
+                    }
                 }
                 return Err(error);
             }
@@ -201,7 +208,7 @@ impl HttpClient {
             .record("response_size", response_size.display().si_short().to_string())
             .record("request_duration", tracing::field::debug(request_duration));
 
-        self.note_answered(gate.as_deref(), &path, before, &response);
+        self.note_answered(gate.as_deref(), &path, before, &response, None);
         check_error(response)
     }
 
@@ -216,9 +223,11 @@ impl HttpClient {
             let path = "/_matrix/client/versions";
             let mut asking = Some((begun, lost));
             while let Some((begun, lost)) = asking {
-                if let Some(gate) = super::gate::gate_for(&uri) {
-                    let _ = gate.pass(&client.limits, "GET", path, None).await;
-                }
+                let gate = super::gate::gate_for(&uri);
+                let _turn = match &gate {
+                    Some(gate) => gate.pass(&client.limits, "GET", path, None).await.ok(),
+                    None => None,
+                };
                 // Not once a request was answered meanwhile.
                 if client.probe.stands(begun) {
                     let answers = answers_unreadably(&uri).await;
@@ -226,8 +235,16 @@ impl HttpClient {
                         // Outdated.
                     } else if answers {
                         client.note_heard();
-                    } else if client.unreachable.get().is_none() {
-                        client.unreachable.set(Some(lost));
+                        if let Some(gate) = &gate {
+                            gate.unreadable(uri.path());
+                        }
+                    } else {
+                        if let Some(gate) = &gate {
+                            gate.gone();
+                        }
+                        if client.unreachable.get().is_none() {
+                            client.unreachable.set(Some(lost));
+                        }
                     }
                 }
                 asking = client.probe.end(begun);

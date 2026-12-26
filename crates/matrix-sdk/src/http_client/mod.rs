@@ -48,6 +48,8 @@ use tracing::{Instrument, debug, error, field::debug, trace, warn};
 
 use crate::{HttpResult, config::RequestConfig, error::HttpError};
 
+#[cfg(not(target_family = "wasm"))]
+mod aside;
 pub(crate) mod gate;
 mod movement;
 #[cfg(not(target_family = "wasm"))]
@@ -212,6 +214,9 @@ pub struct HttpClient {
     ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
     /// Changed for Dirac: the homeserver's limits on this account (`gate`).
     limits: Arc<gate::Limits>,
+    /// Changed for Dirac: what goes over connections of its own (`aside`).
+    #[cfg(not(target_family = "wasm"))]
+    aside: Arc<aside::Aside>,
     /// Changed for Dirac: whether it is being asked if anything answers
     /// (`wasm::answers_unreadably`).
     #[cfg(any(test, target_family = "wasm"))]
@@ -240,6 +245,24 @@ pub(crate) struct Clients {
     pub(crate) bodies: Option<reqwest::Client>,
     /// The client for uploads of media, when one was given.
     pub(crate) uploads: Option<reqwest::Client>,
+}
+
+impl Clients {
+    /// The one that sends `request` with `config`: the one for bodies when it
+    /// carries one and that client was given, else the underlying one; for an
+    /// upload its own, when given.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    fn client_for(
+        &self,
+        request: &http::Request<Bytes>,
+        config: &RequestConfig,
+    ) -> reqwest::Client {
+        if request.body().is_empty() {
+            return self.inner.clone();
+        }
+        let uploads = self.uploads.as_ref().filter(|_| config.ended_when_still);
+        uploads.or(self.bodies.as_ref()).unwrap_or(&self.inner).clone()
+    }
 }
 
 /// Changed for Dirac: the clients in use, and when the homeserver was last
@@ -403,6 +426,19 @@ impl Connections {
             renewed: Default::default(),
         }
     }
+
+    /// For how long nothing was heard over them. A clock set back says nothing
+    /// about how long it was.
+    #[cfg(not(target_family = "wasm"))]
+    fn silent_for(&self) -> Duration {
+        self.heard.lock().unwrap().elapsed().unwrap_or_default()
+    }
+
+    /// Clients with no connection open yet, if there are means to make them.
+    #[cfg(not(target_family = "wasm"))]
+    fn made(&self) -> Option<Clients> {
+        self.make.as_ref().and_then(|MakeClients(make)| make())
+    }
 }
 
 /// Changed for Dirac: refusals of requests sent with patience with refusals
@@ -439,6 +475,8 @@ impl HttpClient {
             unreachable: SharedObservable::new(None),
             ending: Default::default(),
             limits: Default::default(),
+            #[cfg(not(target_family = "wasm"))]
+            aside: Default::default(),
             #[cfg(any(test, target_family = "wasm"))]
             probe: Default::default(),
         }
@@ -707,8 +745,8 @@ impl HttpClient {
 
     #[cfg(not(target_family = "wasm"))]
     fn renew(&self, heard: &mut std::time::SystemTime, moved: bool) -> bool {
-        let Some(MakeClients(make)) = &self.connections.make else { return false };
-        let Some(clients) = make() else { return false };
+        let Some(clients) = self.connections.made() else { return false };
+        self.aside.renewed();
         debug!("Leaving the connections to the homeserver for new ones");
         *self.connections.clients.write().unwrap() = clients;
         let now = std::time::SystemTime::now();
@@ -771,15 +809,26 @@ impl HttpClient {
         within_patience(patience, first_sent, Some(wait.max(gated)), None).map(|_| wait)
     }
 
-    /// Changed for Dirac: a request to `path` sent at `sent` was answered.
+    /// Changed for Dirac: a request to `path` sent at `sent` was answered,
+    /// over connections of its own if `aside` (their number): that says nothing
+    /// of the others.
     fn note_answered(
         &self,
         gate: Option<&gate::Gate>,
         path: &str,
         sent: ruma::time::Instant,
         response: &http::Response<Bytes>,
+        aside: Option<u64>,
     ) {
-        self.note_heard();
+        if let Some(_number) = aside {
+            self.unreachable.set_if_not_eq(None);
+            #[cfg(not(target_family = "wasm"))]
+            self.aside.others_heard(_number);
+        } else {
+            self.note_heard();
+            #[cfg(not(target_family = "wasm"))]
+            self.aside.heard(sent);
+        }
         if let Some(gate) = gate {
             let retry_after =
                 response.headers().get(http::header::RETRY_AFTER).map(|value| value.as_bytes());
@@ -797,14 +846,7 @@ impl HttpClient {
         request: &http::Request<Bytes>,
         config: &RequestConfig,
     ) -> reqwest::Client {
-        if request.body().is_empty() {
-            return self.raw();
-        }
-        let uploads = config
-            .ended_when_still
-            .then(|| self.connections.clients.read().unwrap().uploads.clone())
-            .flatten();
-        uploads.unwrap_or_else(|| self.raw_for_bodies())
+        self.connections.clients.read().unwrap().client_for(request, config)
     }
 
     fn get_request_id(&self) -> String {
@@ -1181,6 +1223,11 @@ async fn response_to_http_response(
     let content_length = response.content_length().unwrap_or(0);
 
     let mut http_builder = http::Response::builder().status(status);
+    // Changed for Dirac: see `aside`.
+    #[cfg(not(target_family = "wasm"))]
+    {
+        http_builder = http_builder.version(response.version());
+    }
     let headers = http_builder.headers_mut().expect("Can't get the response builder headers");
 
     for (k, v) in response.headers_mut().drain() {
@@ -1851,7 +1898,7 @@ mod tests {
         assert!(held.asked_to_wait().is_some_and(|wait| wait <= Duration::from_secs(3)));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(arrivals.try_recv().is_err(), "nothing was sent");
-        client.admitted("GET", &format!("{base}/sync").parse().unwrap()).await;
+        client.may_send("GET", &format!("{base}/sync").parse().unwrap()).await;
         assert!(started.elapsed() > Duration::from_secs(1));
         client.send_raw(get(format!("{base}/sync")), at_once()).await.unwrap();
     }
