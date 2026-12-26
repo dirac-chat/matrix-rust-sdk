@@ -943,6 +943,26 @@ fn listed(
     response
 }
 
+/// The homeserver's whole state of a room whose creation by `creator` is still
+/// under way: the creation and the join, and nothing of what comes later.
+#[cfg(feature = "e2e-encryption")]
+async fn mock_state_of_a_creation_under_way(server: &MatrixMockServer, creator: &ruma::UserId) {
+    let event = |kind: &str, key: &str, content: serde_json::Value| {
+        json!({
+            "type": kind, "state_key": key, "sender": creator, "content": content,
+            "event_id": format!("${kind}"), "origin_server_ts": 1,
+        })
+    };
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(r"^/_matrix/client/v3/rooms/[^/]+/state$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            event("m.room.create", "", json!({ "room_version": "11" })),
+            event("m.room.member", creator.as_str(), json!({ "membership": "join" })),
+        ])))
+        .mount(server.server())
+        .await;
+}
+
 // Changed for Dirac: the homeserver lists a room this account is creating
 // encrypted before the creation has answered, without its encryption event,
 // and says its encryption event is not found. A send into it waits (its
@@ -1005,6 +1025,7 @@ async fn test_a_send_into_a_room_being_created_encrypted_never_goes_in_plaintext
         .plain()
         .mount_as_scoped()
         .await;
+    mock_state_of_a_creation_under_way(&server, alice).await;
     let in_clear = record_sends(&server, MessageLikeEventType::RoomMessage, "$plain").await;
     let sending = {
         let room = room.clone();
@@ -1063,6 +1084,7 @@ async fn test_a_young_room_of_the_account_waits_and_a_foreign_one_does_not() {
     let room = client.get_room(room_id).unwrap();
     let foreign = client.get_room(foreign_id).unwrap();
     server.mock_room_state_encryption().expect_any_access_token().plain().mount().await;
+    mock_state_of_a_creation_under_way(&server, alice).await;
     let in_clear = record_sends(&server, MessageLikeEventType::RoomMessage, "$plain").await;
 
     let started = std::time::Instant::now();
