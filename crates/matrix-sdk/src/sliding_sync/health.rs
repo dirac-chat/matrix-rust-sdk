@@ -130,6 +130,19 @@ const CUT_AFTER: Duration = Duration::from_secs(4);
 /// The shortest long poll asked for on a connection that cuts them.
 const SHORTEST_POLL: Duration = Duration::from_secs(5);
 
+/// How soon the answer to a long poll comes that the homeserver did not hold.
+const AT_ONCE: Duration = Duration::from_secs(1);
+
+/// How long the loop that brings the rooms pauses once
+/// [`REPEATS_BEFORE_PAUSE`] answers in a row came at once without a new
+/// position. While Synapse still writes events of one room, it answers a sync
+/// for an account invited to another where something newer happened at once,
+/// with the same position and the same invitation, over and over.
+const REPEAT_PAUSE: Duration = Duration::from_millis(250);
+
+/// See [`REPEAT_PAUSE`]. A single one is no rarity.
+const REPEATS_BEFORE_PAUSE: u32 = 2;
+
 /// What a sync loop does.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SyncPhase {
@@ -349,6 +362,10 @@ struct Inner {
     cuts: u32,
     /// When the request under way was sent, and the poll it asked for.
     sent: Option<Sent>,
+    /// How many answers in a row came at once without a new position, and
+    /// until when the loop pauses for that ([`REPEAT_PAUSE`]).
+    repeats: u32,
+    pause: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -358,9 +375,18 @@ struct Sent {
     /// Without a position: its answer says nothing about how fast others
     /// come.
     first: bool,
+    /// Whether the homeserver is to hold the answer until there is news.
+    held: bool,
 }
 
 impl Inner {
+    /// Something other than an answer without a new position came: there is
+    /// nothing to pause for.
+    fn no_repeats(&mut self) {
+        self.repeats = 0;
+        self.pause = None;
+    }
+
     /// What is left of the hold after `event`.
     fn hold_after(&mut self, event: Event) {
         let first = |hold: &Hold| hold.0[Kept::PastNetworkChange as usize];
@@ -477,6 +503,8 @@ impl Health {
             longest_poll: None,
             cuts: 0,
             sent: None,
+            repeats: 0,
+            pause: None,
         });
         Self { inner, rooms_refused, brings_rooms }
     }
@@ -510,6 +538,7 @@ impl Health {
         {
             inner.give_up(sent, now);
         }
+        inner.no_repeats();
         inner.prove = true;
     }
 
@@ -659,9 +688,47 @@ impl Health {
             inner.health.phase = SyncPhase::Waiting;
             inner.health.since = Some(now);
         }
-        inner.sent = Some(Sent { at: now, poll, first });
+        inner.sent = Some(Sent { at: now, poll, first, held: !poll.is_zero() });
         inner.health.acts_by = Some(now + wait);
         wait
+    }
+
+    /// The request under way asks for an answer at once after all.
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
+    pub(super) fn not_held(&self) {
+        if let Some(sent) = &mut self.inner.lock().unwrap().sent {
+            sent.held = false;
+        }
+    }
+
+    /// Whether the answer that came, told of before [`Self::answered`], has a
+    /// new position (`moved`): another without one that came at once may make
+    /// the loop pause ([`REPEAT_PAUSE`]).
+    pub(super) fn position(&self, moved: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        let now = Instant::now();
+        let repeated = !moved
+            && self.brings_rooms
+            && inner.continuous
+            && inner.sent.is_some_and(|sent| {
+                sent.held && !sent.first && now.saturating_duration_since(sent.at) < AT_ONCE
+            });
+        if !repeated {
+            inner.no_repeats();
+            return;
+        }
+        inner.repeats = inner.repeats.saturating_add(1);
+        inner.pause = (inner.repeats >= REPEATS_BEFORE_PAUSE).then_some(now + REPEAT_PAUSE);
+    }
+
+    /// How long the loop still pauses before its next request.
+    pub(super) fn pause(&self) -> Option<Duration> {
+        self.inner.lock().unwrap().pause?.checked_duration_since(Instant::now())
+    }
+
+    /// The loop is to send its next request now, for something else.
+    pub(super) fn end_pause(&self) {
+        self.inner.lock().unwrap().pause = None;
     }
 
     /// The homeserver answered; the answer is handled now.
@@ -670,7 +737,7 @@ impl Health {
         let mut inner = self.inner.lock().unwrap();
         let now = Instant::now();
         let went_on = inner.sent.is_some_and(|sent| !sent.first);
-        if let Some(Sent { at, poll, first }) = inner.sent.take() {
+        if let Some(Sent { at, poll, first, .. }) = inner.sent.take() {
             let took = now.saturating_duration_since(at);
             // The slowest of late, forgotten bit by bit.
             inner.latency = inner.latency.mul_f32(0.7);
@@ -735,6 +802,7 @@ impl Health {
         inner.health.failure = Some(SyncFailure::Status(status));
         inner.health.refused = Some(now);
         inner.prove = true;
+        inner.no_repeats();
         let sent = inner.sent.take();
         inner.note_cut(sent, now);
         // As after any other failure: nothing is known to be wrong yet.
@@ -776,6 +844,7 @@ impl Health {
         };
         inner.health.failure = Some(failure);
         inner.prove = true;
+        inner.no_repeats();
         let sent = inner.sent.take();
         inner.hold = Hold::default();
         if inner.may_go_on(sent, failure, now) {
@@ -827,7 +896,8 @@ mod tests {
 
     use super::{
         ANSWER_MARGIN, AfterFailure, Event, FIRST_ANSWER_DUE, FIRST_ANSWER_WAIT, Health, Hold,
-        KNOWN_MARGIN_MAX, Kept, Network, PROOF_MARGIN, SHORTEST_POLL, Sent, SyncFailure, SyncPhase,
+        KNOWN_MARGIN_MAX, Kept, Network, PROOF_MARGIN, REPEAT_PAUSE, SHORTEST_POLL, Sent,
+        SyncFailure, SyncPhase,
     };
 
     const POLL: Duration = Duration::from_secs(30);
@@ -863,6 +933,96 @@ mod tests {
         health.stopped();
         health.started(true, Network { changes, lost: false });
         left(health.hold())
+    }
+
+    /// Whether the loop pauses after an answer that took `took` to a request
+    /// with that `poll`, `first` without a position.
+    fn pauses(health: &Health, poll: Duration, first: bool, took: u64, moved: bool) -> bool {
+        health.sent(poll, ANSWER_MARGIN, first);
+        health.inner.lock().unwrap().sent.as_mut().unwrap().at -= Duration::from_millis(took);
+        health.position(moved);
+        health.answered();
+        health.handled();
+        health.pause().is_some()
+    }
+
+    #[test]
+    fn answers_repeated_at_once_make_the_loop_that_brings_the_rooms_pause() {
+        let health = alone();
+        health.started(true, Network::default());
+        let repeat = || pauses(&health, POLL, false, 20, false);
+        // One is no rarity; from the second on each is followed by a pause.
+        assert_eq!([repeat(), repeat(), repeat()], [false, true, true]);
+        assert!(health.pause().unwrap() <= REPEAT_PAUSE);
+        // It is no wait after a failure.
+        assert!(health.hold().left().is_none());
+        assert!(!health.holding());
+        // Sent for something else, the next goes out at once; repeated again,
+        // it is followed by a pause again.
+        health.end_pause();
+        assert_eq!(health.pause(), None);
+        assert!(repeat());
+
+        // An answer with news, one held until its time was over or for a
+        // while, one asked for at once: none is followed by a pause, and the
+        // next repeated one is a first one.
+        for (poll, first, took, moved) in [
+            (POLL, false, 20, true),
+            (POLL, false, 30_000, false),
+            (POLL, false, 1_500, false),
+            (Duration::ZERO, false, 20, false),
+            (POLL, true, 20, false),
+        ] {
+            assert!(!pauses(&health, poll, first, took, moved), "{poll:?} {first} {took} {moved}");
+            assert_eq!([repeat(), repeat()], [false, true], "{poll:?} {first} {took} {moved}");
+        }
+        // However many come of those asked for at once: after a start, or
+        // when the app comes back.
+        for _ in 0..5 {
+            assert!(!pauses(&health, Duration::ZERO, false, 20, false));
+        }
+        // A browser sends some so that were planned as long polls.
+        for _ in 0..5 {
+            health.sent(POLL, ANSWER_MARGIN, false);
+            health.not_held();
+            health.position(false);
+            health.answered();
+            assert_eq!(health.pause(), None);
+        }
+
+        // After a refusal or a failure the wait is that of the refusal, or of
+        // the failure.
+        for refused in [true, false] {
+            assert_eq!([repeat(), repeat()], [false, true]);
+            health.sent(POLL, ANSWER_MARGIN, false);
+            if refused {
+                health.refused(503, None);
+            } else {
+                health.failed(SyncFailure::Status(502), true);
+            }
+            assert_eq!(health.pause(), None);
+            assert_eq!(left(health.hold()), 500);
+            assert!(!repeat());
+            assert!(!pauses(&health, POLL, false, 20, true));
+        }
+        // A loop that starts again does not go on with it.
+        assert_eq!([repeat(), repeat()], [false, true]);
+        assert_eq!(restarted(&health, 0), 0);
+        assert_eq!(health.pause(), None);
+    }
+
+    #[test]
+    fn only_the_loop_that_brings_the_rooms_pauses() {
+        let other = Health::new(Arc::default(), false);
+        other.started(true, Network::default());
+        // A loop run for a few answers.
+        let short = alone();
+        short.started(false, Network::default());
+        for health in [other, short] {
+            for _ in 0..5 {
+                assert!(!pauses(&health, POLL, false, 20, false));
+            }
+        }
     }
 
     #[test]
@@ -1131,7 +1291,8 @@ mod tests {
         for _ in 0..2 {
             health.sent(POLL, ANSWER_MARGIN, false);
             let ago = Instant::now() - Duration::from_secs(20);
-            health.inner.lock().unwrap().sent = Some(Sent { at: ago, poll: POLL, first: false });
+            health.inner.lock().unwrap().sent =
+                Some(Sent { at: ago, poll: POLL, first: false, held: true });
             assert!(matches!(
                 health.failed(SyncFailure::Status(504), true),
                 AfterFailure::Again(_)

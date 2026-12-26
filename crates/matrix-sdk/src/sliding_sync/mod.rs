@@ -164,8 +164,12 @@ fn worth_sending_again(error: &crate::Error) -> bool {
 
 /// Changed for Dirac: waits until the sync loop may send its next request
 /// ([`Health::hold`]). Another sync of this client that is answered meanwhile
-/// shows that a refused one may be too: the syncs come back together.
+/// shows that a refused one may be too: the syncs come back together. Never
+/// both this and a pause ([`Health::pause`]): that one is for answers.
 async fn hold_over(client: &Client, health: &Health) {
+    if let Some(left) = health.pause() {
+        sleep(left).await;
+    }
     while let Some(left) = health.hold().left() {
         if health.hold().ends_with_an_answer() {
             select! {
@@ -234,10 +238,11 @@ impl Leaving {
             }
             // A browser's page asks by itself for long polls to be left.
             let polls = cfg!(not(target_family = "wasm")) && health.long_polling();
-            if now.attended != before.attended && (health.holding() || polls) {
+            let waits = health.holding() || health.pause().is_some();
+            if now.attended != before.attended && (waits || polls) {
                 return Event::Attended;
             }
-            if now.wanted != before.wanted && health.holding() {
+            if now.wanted != before.wanted && waits {
                 return Event::Attended;
             }
             if (new_connections || now.silent != before.silent) && !health.proving() {
@@ -929,6 +934,7 @@ impl SlidingSync {
 
         // Prepare the request.
         let requested_required_states = RequestedRequiredStates::from(&request);
+        let asked_at = request.pos.clone();
         #[cfg(feature = "e2e-encryption")]
         let asked = crate::client::absence::Asked::new(&request);
         #[cfg(not(target_family = "wasm"))]
@@ -1020,6 +1026,7 @@ impl SlidingSync {
         let this = self.clone();
         let driver = driver.clone();
         if driver.is_loop() {
+            self.inner.health.position(asked_at.as_ref() != Some(&response.pos));
             self.inner.health.answered();
         }
 
@@ -1171,7 +1178,10 @@ impl SlidingSync {
         sync_url.set_path("/sync");
         let timeout = request.timeout.unwrap_or_default().as_secs_f64() * 1000.0;
         match poll_slot::browser_poll_plan(&origin, timeout, ongoing).as_str() {
-            "immediate" => request.timeout = Some(Duration::ZERO),
+            "immediate" => {
+                request.timeout = Some(Duration::ZERO);
+                self.inner.health.not_held();
+            }
             "limited" => loop {
                 // The slot is taken, for as long as the poll may take, once
                 // the homeserver takes requests: the wait for that is none of
@@ -1359,6 +1369,7 @@ impl SlidingSync {
                     // Nothing was received: send the request again.
                     Some(None) => {
                         ongoing = false;
+                        self.inner.health.end_pause();
                         if let Some(event) = left {
                             self.inner.health.left(event, leaving.network());
                         }
@@ -2065,6 +2076,122 @@ mod tests {
         sliding_sync.stop_sync().unwrap();
 
         Ok(())
+    }
+
+    /// Changed for Dirac: a homeserver that answers the room list's sync at
+    /// once, with the position it was asked with, as Synapse does for an
+    /// invitation while it still writes elsewhere; from `news` on, in
+    /// milliseconds since the first such request, with a new position, and
+    /// then it holds what it is asked. When each request came, and what for.
+    async fn repeating_homeserver(
+        news: u64,
+    ) -> (MockServer, SlidingSync, Arc<Mutex<Vec<(std::time::Instant, String)>>>) {
+        let server = MockServer::start().await;
+        let client = logged_in_client(Some(server.uri())).await;
+        let asked: Arc<Mutex<Vec<(std::time::Instant, String)>>> = Default::default();
+        Mock::given(SlidingSyncMatcher)
+            .respond_with({
+                let asked = asked.clone();
+                move |request: &Request| {
+                    let pos = request.url.query_pairs().find(|(key, _)| key == "pos");
+                    let body = String::from_utf8(request.body.clone()).unwrap();
+                    let answer = |pos: &str| {
+                        ResponseTemplate::new(200)
+                            .set_body_json(json!({ "pos": pos, "lists": {}, "rooms": {} }))
+                    };
+                    let Some((_, pos)) = pos else { return answer("lagging") };
+                    let mut asked = asked.lock().unwrap();
+                    asked.push((std::time::Instant::now(), body));
+                    if pos != "lagging" {
+                        return answer(&pos).set_delay(Duration::from_secs(30));
+                    }
+                    let lags = asked[0].0.elapsed() < Duration::from_millis(news);
+                    answer(if lags { "lagging" } else { "news" })
+                }
+            })
+            .mount(&server)
+            .await;
+        let sliding_sync = client
+            .sliding_sync("test")
+            .unwrap()
+            .add_list(
+                SlidingSyncList::builder("list")
+                    .sync_mode(SlidingSyncMode::new_selective().range(0..=10)),
+            )
+            .build()
+            .await
+            .unwrap();
+        (server, sliding_sync, asked)
+    }
+
+    // Changed for Dirac.
+    #[async_test]
+    async fn test_answers_repeated_at_once_are_not_asked_for_without_a_pause() {
+        let (_server, sliding_sync, asked) = repeating_homeserver(1_000).await;
+        let stream = sliding_sync.sync_continuously();
+        let mut stream = pin!(stream);
+        let mut answered = Vec::new();
+        while let Ok(update) =
+            tokio::time::timeout(Duration::from_millis(1_500), stream.next()).await
+        {
+            update.unwrap().unwrap();
+            answered.push(std::time::Instant::now());
+        }
+
+        // Two at once, one after each pause until the news, and the long poll
+        // after it. Without the pause it was hundreds.
+        let asked = asked.lock().unwrap();
+        assert!((4..=7).contains(&asked.len()), "{} requests in a second", asked.len());
+        let gaps: Vec<_> = asked.windows(2).map(|two| two[1].0 - two[0].0).collect();
+        assert!(gaps[0] < Duration::from_millis(150), "{gaps:?}");
+        assert!(gaps[1] >= Duration::from_millis(240), "{gaps:?}");
+        // The news came at most a pause late, and what follows it is asked for
+        // at once.
+        let news = *answered.last().unwrap() - asked[0].0;
+        assert!(news < Duration::from_millis(1_400), "{news:?}");
+        assert!(*gaps.last().unwrap() < Duration::from_millis(150), "{gaps:?}");
+    }
+
+    // Changed for Dirac.
+    #[async_test]
+    async fn test_a_pause_ends_when_something_else_is_asked_for() {
+        let (_server, sliding_sync, asked) = repeating_homeserver(60_000).await;
+        let running = sliding_sync.clone();
+        let syncing = spawn(async move {
+            let stream = running.sync_continuously();
+            let mut stream = pin!(stream);
+            while stream.next().await.is_some() {}
+        });
+        for n in 0..5 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            // Right after a request, whose pause has just begun.
+            let before = asked.lock().unwrap().len();
+            while asked.lock().unwrap().len() == before {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let room_id = ruma::RoomId::parse(format!("!room{n}:bar.org")).unwrap();
+            let opened = std::time::Instant::now();
+            sliding_sync.add_room_subscriptions(&[&room_id], None, true);
+            let wait = async {
+                loop {
+                    let found = asked
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|(_, body)| body.contains(room_id.as_str()))
+                        .map(|(at, _)| *at);
+                    if let Some(at) = found {
+                        break at;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            let sent = tokio::time::timeout(Duration::from_secs(5), wait).await.unwrap() - opened;
+            assert!(sent < Duration::from_millis(120), "asked for {sent:?} after it was opened");
+        }
+        sliding_sync.stop_sync().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), syncing).await.unwrap().unwrap();
     }
 
     // Changed for Dirac: what a response brought is told of also when the
