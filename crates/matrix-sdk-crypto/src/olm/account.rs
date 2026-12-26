@@ -435,12 +435,15 @@ impl Account {
         // away, rather than waiting for the key counts to be echoed back to us
         // from the server.
         //
-        // It would be nice to do this for the fallback key as well but we can't
-        // assume that the server supports fallback keys. Maybe one of these
-        // days we will be able to do so.
+        // Changed for Dirac: the fallback key goes with them, not only after
+        // the first sync, so that the homeserver always has a key to give:
+        // also when several devices claim one at the same moment, or when
+        // there is no one-time key left. Every homeserver with the sliding
+        // sync we need takes fallback keys, and one that does not know them
+        // leaves the field unread.
         account.generate_one_time_keys(account.max_number_of_one_time_keys());
 
-        Self {
+        let mut account = Self {
             static_data: StaticAccountData {
                 user_id: user_id.into(),
                 device_id: device_id.into(),
@@ -452,7 +455,9 @@ impl Account {
             shared: false,
             uploaded_signed_key_count: 0,
             fallback_creation_timestamp: None,
-        }
+        };
+        account.generate_fallback_key_if_needed();
+        account
     }
 
     /// Create a fresh new account, this will generate the identity key-pair.
@@ -568,6 +573,13 @@ impl Account {
             one_time_key_counts.get(&OneTimeKeyAlgorithm::SignedCurve25519).copied()
         };
 
+        // Changed for Dirac: whether keys may be on their way already. The
+        // answer to that upload marks all there are as published
+        // (`receive_keys_upload_response`), also one made meanwhile, which
+        // then never goes up.
+        let under_way =
+            !self.shared() || !self.one_time_keys().is_empty() || !self.fallback_key().is_empty();
+
         if let Some(count) = count.map(Into::into) {
             let old_count = self.uploaded_key_count();
 
@@ -588,7 +600,10 @@ impl Account {
         // If the server supports fallback keys or if it did so in the past,
         // shown by the existence of a fallback creation timestamp, generate a
         // new one if we don't have one, or if the current fallback key expired.
-        if unused_fallback_keys.is_some() || self.fallback_creation_timestamp.is_some() {
+        // Changed for Dirac: one of the next syncs does if keys are under way.
+        if !under_way
+            && (unused_fallback_keys.is_some() || self.fallback_creation_timestamp.is_some())
+        {
             self.generate_fallback_key_if_needed();
         }
     }
@@ -2039,17 +2054,28 @@ mod tests {
     fn test_fallback_key_creation() -> Result<()> {
         let mut account = Account::with_device_id(user_id(), device_id());
 
-        let (_, _, fallback_keys) = account.keys_for_upload();
-
-        // We don't create fallback keys since we don't know if the server
-        // supports them, we need to receive a sync response to decide if we're
-        // going to create them or not.
-        assert!(
-            fallback_keys.is_empty(),
-            "We should not upload fallback keys until we know if the server supports them."
-        );
+        // The first upload has it, with the one-time keys, and a sync answered
+        // meanwhile makes no other.
+        let sent: Vec<_> = account.keys_for_upload().2.into_keys().collect();
+        account.update_key_counts(&BTreeMap::new(), Some(&[]), false);
+        assert_eq!(account.keys_for_upload().2.into_keys().collect::<Vec<_>>(), sent);
+        let (device_keys, one_time_keys, fallback_keys) = account.keys_for_upload();
+        assert!(device_keys.is_some() && !one_time_keys.is_empty());
+        assert_eq!(fallback_keys.len(), 1);
 
         let one_time_keys = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, 50u8.into())]);
+
+        // Nothing more is to be uploaded after it, whether it is used or not.
+        account.mark_as_shared();
+        account.mark_keys_as_published();
+        for unused in [&[][..], &[OneTimeKeyAlgorithm::SignedCurve25519]] {
+            account.update_key_counts(&one_time_keys, Some(unused), false);
+            let (_, one_time_keys, fallback_keys) = account.keys_for_upload();
+            assert!(one_time_keys.is_empty() && fallback_keys.is_empty());
+        }
+
+        // An account from before that, which never made one.
+        account.fallback_creation_timestamp = None;
 
         // A `None` here means that the server doesn't support fallback keys, no
         // fallback key gets uploaded.
@@ -2099,6 +2125,36 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// The answer to an upload marks every key as published, also one that was
+    /// made since and never went up.
+    #[test]
+    fn test_no_fallback_key_is_made_while_keys_are_under_way() {
+        let all = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, 50u8.into())]);
+        let less = BTreeMap::from([(OneTimeKeyAlgorithm::SignedCurve25519, 49u8.into())]);
+        let mut account = Account::with_device_id(user_id(), device_id());
+
+        // An account that never made one, whose first upload is under way.
+        account.mark_keys_as_published();
+        account.fallback_creation_timestamp = None;
+        account.update_key_counts(&all, Some(&[]), false);
+        assert!(account.keys_for_upload().2.is_empty());
+        account.mark_as_shared();
+        account.mark_keys_as_published();
+        account.update_key_counts(&all, Some(&[]), false);
+        assert_eq!(account.keys_for_upload().2.len(), 1);
+        account.mark_keys_as_published();
+
+        // One whose fallback key is a week old while one-time keys are.
+        account.update_key_counts(&less, Some(&[]), false);
+        assert_eq!(account.keys_for_upload().1.len(), 1);
+        account.fallback_creation_timestamp = Some(MilliSecondsSinceUnixEpoch(0u8.into()));
+        account.update_key_counts(&less, Some(&[]), false);
+        assert!(account.keys_for_upload().2.is_empty());
+        account.mark_keys_as_published();
+        account.update_key_counts(&all, Some(&[]), false);
+        assert_eq!(account.keys_for_upload().2.len(), 1);
     }
 
     #[test]

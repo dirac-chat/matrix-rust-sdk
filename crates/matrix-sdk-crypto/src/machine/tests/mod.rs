@@ -302,6 +302,54 @@ fn test_one_time_key_signing() {
         .expect("One-time key has been signed successfully");
 }
 
+/// The first sync is answered while the first upload is under way: the
+/// homeserver gets the fallback key all the same, once.
+#[async_test]
+async fn test_a_sync_during_the_first_upload_loses_no_fallback_key() {
+    let machine = OlmMachine::new(user_id(), alice_device_id()).await;
+    let settings =
+        DecryptionSettings { sender_device_trust_requirement: TrustRequirement::Untrusted };
+    let sync = async |count: u8, unused: &[OneTimeKeyAlgorithm]| {
+        let changes = EncryptionSyncChanges {
+            to_device_events: Vec::new(),
+            changed_devices: &Default::default(),
+            one_time_keys_counts: &BTreeMap::from([(
+                OneTimeKeyAlgorithm::SignedCurve25519,
+                count.into(),
+            )]),
+            unused_fallback_keys: Some(unused),
+            next_batch_token: None,
+        };
+        machine.receive_sync_changes_msc4186(changes, &settings).await.unwrap();
+    };
+    let upload = async || {
+        let requests = machine.outgoing_requests().await.unwrap();
+        requests.into_iter().find_map(|request| match request.request() {
+            AnyOutgoingRequest::KeysUpload(upload) => {
+                Some((request.request_id().to_owned(), upload.clone()))
+            }
+            _ => None,
+        })
+    };
+
+    let (request_id, first) = upload().await.expect("the first upload");
+    assert!(first.device_keys.is_some());
+    sync(0, &[]).await;
+    let mut answer = keys_upload_response();
+    answer.one_time_key_counts.insert(OneTimeKeyAlgorithm::SignedCurve25519, uint!(50));
+    machine.mark_request_as_sent(&request_id, &answer).await.unwrap();
+
+    let mut uploaded = first.fallback_keys.len();
+    for unused in [&[OneTimeKeyAlgorithm::SignedCurve25519][..], &[]] {
+        sync(50, unused).await;
+        if let Some((request_id, more)) = upload().await {
+            uploaded += more.fallback_keys.len();
+            machine.mark_request_as_sent(&request_id, &answer).await.unwrap();
+        }
+    }
+    assert_eq!(uploaded, 1);
+}
+
 #[async_test]
 async fn test_keys_for_upload() {
     let machine = OlmMachine::new(user_id(), alice_device_id()).await;
@@ -3025,10 +3073,7 @@ async fn test_app_data_keys_are_the_same_on_verified_devices_alone() {
     let (alice, bob) =
         get_machine_pair_with_setup_sessions_test_helper(alice_id(), user_id(), false).await;
     let nobody = OlmMachine::new(alice.user_id(), "NEW_MACHINE".into()).await;
-    assert_eq!(
-        nobody.app_data_key(EVENT, 1).await.unwrap().unwrap_err(),
-        NoAppDataKey::NoIdentity
-    );
+    assert_eq!(nobody.app_data_key(EVENT, 1).await.unwrap().unwrap_err(), NoAppDataKey::NoIdentity);
 
     setup_cross_signing_for_machine_test_helper(&alice, &bob).await;
     sign_own_device(&alice).await;
@@ -3039,8 +3084,7 @@ async fn test_app_data_keys_are_the_same_on_verified_devices_alone() {
     let public = own.self_signing_key().get_first_key().unwrap().to_base64();
     assert_eq!(key.identity(), public);
     assert!(!format!("{key:?}").contains(&format!("{:?}", key.secret())), "{key:?}");
-    for (machine, event, version) in [(&alice, EVENT, 2), (&alice, "other", 1), (&bob, EVENT, 1)]
-    {
+    for (machine, event, version) in [(&alice, EVENT, 2), (&alice, "other", 1), (&bob, EVENT, 1)] {
         let other = machine.app_data_key(event, version).await.unwrap().unwrap();
         assert_ne!(other.secret(), key.secret());
     }
