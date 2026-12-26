@@ -182,7 +182,7 @@ async fn hold_over(client: &Client, health: &Health) {
     }
     // Waited for here as well, where the time does not count as the
     // homeserver's, and the request is made up after it.
-    client.http_client().admitted("POST", &sync_url(client)).await;
+    client.http_client().may_send("POST", &sync_url(client)).await;
 }
 
 /// Changed for Dirac: tells a sync loop when to leave its connection.
@@ -1195,7 +1195,7 @@ impl SlidingSync {
                 // The slot is taken, for as long as the poll may take, once
                 // the homeserver takes requests: the wait for that is none of
                 // the poll's.
-                client.http_client().admitted("POST", &sync_url).await;
+                client.http_client().may_send("POST", &sync_url).await;
                 self.inner.health.queued();
                 let slot = poll_slot::PollSlot::acquire(&origin).await.ok_or_else(|| {
                     crate::HttpError::Transport("the browser poll scheduler stopped".to_owned())

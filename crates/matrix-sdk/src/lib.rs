@@ -30,7 +30,10 @@ pub use http_client::HttpSettings;
 #[cfg(any(test, feature = "testing"))]
 pub use http_client::gate::forget_homeserver;
 /// Changed for Dirac: see `http_client::gate`.
-pub use http_client::gate::{asked_wait, refused_until as homeserver_refused_until};
+pub use http_client::gate::{
+    Refusing, answered_at as homeserver_answered_at, asked_wait,
+    refused_until as homeserver_refused_until, refusing as homeserver_refusing,
+};
 pub use http_client::{HttpClient, Refusals};
 pub use matrix_sdk_base::{
     CallIntentConsensus, ComposerDraft, ComposerDraftType, DraftAttachment, DraftAttachmentContent,

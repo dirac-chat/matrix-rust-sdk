@@ -1778,6 +1778,11 @@ impl RoomSendQueue {
         progress: Option<SharedObservable<TransmissionProgress>>,
         dispatched: Arc<AtomicBool>,
     ) -> Result<(Option<SentRequestKey>, Option<EncryptionInfo>), crate::Error> {
+        // Changed for Dirac: see `http_client::aside`. A file goes over
+        // connections of its own already.
+        #[cfg(not(target_family = "wasm"))]
+        let _waits = (!matches!(request.kind, QueuedRequestKind::MediaUpload { .. }))
+            .then(|| room.client.http_client().message_waits());
         match request.kind {
             QueuedRequestKind::Event {
                 content,
