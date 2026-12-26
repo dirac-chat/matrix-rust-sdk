@@ -149,8 +149,9 @@ impl Aside {
     }
 
     /// An answer to a request to `path` took `took`, where it was sent first: not
-    /// the silence before a second one. Nor what is held on purpose, or takes as
-    /// long as a file does.
+    /// the silence before a second one. Nor what is held on purpose, takes as
+    /// long as a file does, or costs the homeserver much
+    /// (`RequestConfig::costly`).
     pub(super) fn took(&self, path: &str, took: Duration) {
         if !path.ends_with("/sync") && !path.contains("/media/") {
             let mut state = self.state.lock().unwrap();
@@ -244,6 +245,8 @@ impl HttpClient {
         over: Option<u64>,
     ) -> Others {
         let mut began = self.aside.began.subscribe();
+        // Only where what it went over is dead.
+        let once = goes_once(request.uri().path(), config);
         loop {
             began.borrow_and_update();
             let mut silent = self.connections.silent_for().min(sent.elapsed());
@@ -257,6 +260,10 @@ impl HttpClient {
                 matrix_sdk_common::sleep::sleep(left).await;
                 continue;
             }
+            // Where that cannot be told, it is no reason for new ones.
+            if once && !self.aside.one_connection.load(Ordering::Relaxed) {
+                return std::future::pending().await;
+            }
             // Those of another request of the message, or new ones.
             let others = self.aside.others().filter(|others| Some(others.number) != over);
             let clients = match others {
@@ -269,9 +276,7 @@ impl HttpClient {
                 let _ = began.changed().await;
                 continue;
             };
-            if goes_once(request.uri().path(), config)
-                && !self.is_dead(request, client, &clients).await
-            {
+            if once && !self.is_dead(request, client, &clients).await {
                 debug!("Not known to be lost, waiting for it");
                 return std::future::pending().await;
             }
@@ -282,18 +287,15 @@ impl HttpClient {
 
     /// Whether the connection `request` went over is dead, as far as can be
     /// found out: it leaves a question unanswered that is answered over
-    /// `clients`. For what the homeserver would not take twice for once.
+    /// `clients`. For what the homeserver would not take twice for once. Only
+    /// with [`Aside::one_connection`]: otherwise the question would go over
+    /// another old connection, or a new one, and say nothing of this one.
     async fn is_dead(
         &self,
         request: &http::Request<Bytes>,
         old: &reqwest::Client,
         clients: &Clients,
     ) -> bool {
-        // Otherwise the question would go over another old connection, or a
-        // new one, and say nothing of this one.
-        if !self.aside.one_connection.load(Ordering::Relaxed) {
-            return false;
-        }
         let uri = request.uri();
         let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
             return false;
@@ -543,18 +545,27 @@ mod tests {
         assert!(server.asks(Method::PUT, SEND, LONG).await.is_some());
         assert_eq!(server.asked(), 1);
         let _message = server.client.message_waits();
+        // As if nothing was known yet of how long its answers take.
+        let anew = || server.client.aside.state.lock().unwrap().usual = Duration::ZERO;
         // Nor a sync while one does, nor what would take keys twice, where it
         // cannot be told that the first is lost.
         for path in [SYNC, CLAIM] {
+            anew();
             assert!(server.asks(Method::POST, path, LONG).await.is_some());
             assert_eq!(server.asked(), 1, "{path}");
         }
         // Nor a redaction, nor what costs the homeserver much.
+        anew();
         assert!(server.asks(Method::PUT, REDACT, LONG).await.is_some());
         assert_eq!(server.asked(), 1);
+        anew();
         let costly = RequestConfig::default().disable_retry().costly();
         assert!(server.asks_with(costly, Method::GET, MEMBERS, LONG).await.is_some());
         assert_eq!(server.asked(), 1);
+        assert_eq!(server.client.aside.silence(), SILENCE, "that takes long anywhere");
+        // None of those took the message's one time.
+        assert!(server.asks(Method::PUT, SEND, LONG).await.is_some());
+        assert_eq!(server.asked(), 2);
     }
 
     #[test]

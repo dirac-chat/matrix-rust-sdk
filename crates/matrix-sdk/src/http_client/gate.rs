@@ -272,9 +272,9 @@ struct Syncs {
     /// When the first of them was, and the last.
     since: Option<Instant>,
     last: Option<Instant>,
-    /// When one went to find out whether they still are, while the others are
-    /// served.
-    turn: Option<Instant>,
+    /// The one that went to find out whether they still are, while the others
+    /// are served, and when, as [`State::turn`].
+    turn: Option<(u64, Instant)>,
 }
 
 /// Whether a homeserver refuses requests, as far as is known.
@@ -297,6 +297,19 @@ impl Refusing {
 }
 
 impl State {
+    /// Ends the turn `ends` tells by its number and when it began. Whether
+    /// there was one.
+    fn end_turn(&mut self, ends: impl Fn(u64, Instant) -> bool) -> bool {
+        let ended = [&mut self.turn, &mut self.syncs.turn]
+            .map(|turn| turn.take_if(|(number, since)| ends(*number, *since)).is_some());
+        ended.contains(&true)
+    }
+
+    /// What is left once the gate opened, of what says nothing of a refusal.
+    fn opened(&self) -> Self {
+        Self { asked: self.asked, answered_at: self.answered_at, ..Default::default() }
+    }
+
     fn refusing(&self) -> Refusing {
         match self.refused_at {
             None => Refusing::Nothing,
@@ -330,8 +343,7 @@ pub(super) struct Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         let mut state = self.gate.state.lock().unwrap();
-        if state.turn.is_some_and(|(number, _)| number == self.number) {
-            state.turn = None;
+        if state.end_turn(|number, _| number == self.number) {
             drop(state);
             self.gate.opened.notify_waiters();
         }
@@ -411,9 +423,10 @@ impl HttpClient {
             // Its turn, known by when it began, ends with [`Self::answered`] or
             // [`Self::unanswered`], or once that took long.
             let passed = gate.wait(&self.limits, method, url.path(), None, true).await;
-            let turn = gate.state.lock().unwrap().turn;
-            if let (Ok((_, Some(own))), Some((number, since))) = (passed, turn)
-                && own == number
+            let state = gate.state.lock().unwrap();
+            if let Ok((_, Some(own))) = passed
+                && let Some((_, since)) =
+                    [state.turn, state.syncs.turn].into_iter().flatten().find(|turn| turn.0 == own)
             {
                 return since;
             }
@@ -425,7 +438,7 @@ impl HttpClient {
     /// with no answer, or with one that says nothing of others.
     pub fn unanswered(&self, url: &url::Url, sent: Instant) {
         if let Some(gate) = gate_for_url(url)
-            && gate.state.lock().unwrap().turn.take_if(|(_, since)| *since == sent).is_some()
+            && gate.state.lock().unwrap().end_turn(|_, since| since == sent)
         {
             gate.opened.notify_waiters();
         }
@@ -562,13 +575,15 @@ impl Gate {
         let now = Instant::now();
         if state.refused_at.is_none() {
             if is_sync(path) && state.syncs.refused > 0 {
-                if let Some(since) = state.syncs.turn
+                if let Some((_, since)) = state.syncs.turn
                     && now < since + TURN_LASTS
                 {
                     return Next::Waits(since + TURN_LASTS);
                 }
                 if goes {
-                    state.syncs.turn = Some(now);
+                    let number = self.turns.fetch_add(1, Ordering::Relaxed);
+                    state.syncs.turn = Some((number, now));
+                    return Next::Finds(number);
                 }
             }
             return Next::Goes;
@@ -797,7 +812,7 @@ impl Gate {
             // Others opened it before; now the syncs go too.
             let mut state = self.state.lock().unwrap();
             if state.syncs.last.is_some_and(|last| sent > last) {
-                *state = State { asked: state.asked, ..Default::default() };
+                *state = state.opened();
                 drop(state);
                 self.opened.notify_waiters();
             }
@@ -808,7 +823,7 @@ impl Gate {
     /// others were refused with them.
     fn open(&self, syncs: bool) {
         let mut state = self.state.lock().unwrap();
-        let mut open = State { asked: state.asked, ..Default::default() };
+        let mut open = state.opened();
         if !syncs {
             open.syncs = state.syncs;
             if !state.others_refused {
@@ -1144,7 +1159,8 @@ mod tests {
         let before = Instant::now();
         refuse();
         gate.state.lock().unwrap().until = Default::default();
-        assert!(!waits(&gate, SYNC).await.unwrap().waited);
+        let first = waits(&gate, SYNC).await.unwrap();
+        assert!(!first.waited);
         assert!(!waits(&gate, SEND).await.unwrap().waited, "the others go");
         let mut second = waits(&gate, SYNC);
         assert!(soon(&mut second).await.is_none(), "it waits for the first");
@@ -1155,9 +1171,19 @@ mod tests {
         // One sent before that is answered: that says nothing.
         gate.served(before, SYNC);
         assert!(soon(&mut second).await.is_none());
+        // One given up, or answered with what settles nothing, keeps no other.
+        gate.state.lock().unwrap().until = Default::default();
+        gate.opened.notify_waiters();
+        let second = soon(second).await.expect("its turn").unwrap();
+        let mut third = waits(&gate, SYNC);
+        assert!(soon(&mut third).await.is_none());
+        drop(second);
+        let _third = soon(third).await.expect("its turn").unwrap();
         // Served: at once.
+        let mut fourth = waits(&gate, SYNC);
+        assert!(soon(&mut fourth).await.is_none());
         gate.served(Instant::now(), SYNC);
-        assert!(soon(second).await.expect("it goes").unwrap().waited);
+        assert!(soon(fourth).await.expect("it goes").unwrap().waited);
         assert!(!waits(&gate, SYNC).await.unwrap().waited);
     }
 

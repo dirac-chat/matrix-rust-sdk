@@ -278,7 +278,7 @@ impl HttpClient {
                         // On the heap: there are two, inside whatever sends.
                         let mut first = Box::pin(async {
                             let response = send_over(client.clone()).await;
-                            if response.is_ok() {
+                            if response.is_ok() && !config.costly {
                                 self.aside.took(request.uri().path(), sent.elapsed());
                             }
                             response
