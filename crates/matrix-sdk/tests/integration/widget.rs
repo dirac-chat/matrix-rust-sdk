@@ -3379,6 +3379,173 @@ async fn test_a_request_is_answered_by_its_deadline() {
     assert!(took < Duration::from_millis(9_800), "answered after {took:?}");
 }
 
+const RING: &str = "org.matrix.msc4075.rtc.notification";
+
+/// Changed for Dirac: a driver whose widget may ring and write its
+/// membership, and the transaction IDs of the rings the homeserver was sent,
+/// which it answers with each of `answers` in turn, then with the last.
+async fn ringing(
+    answers: Vec<ResponseTemplate>,
+    actions: Option<ActionCheck>,
+) -> (MatrixMockServer, WidgetDriverHandle, Arc<std::sync::Mutex<Vec<String>>>) {
+    let (_, mock_server, driver_handle) =
+        run_test_driver_with_actions(false, false, &[], actions).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            format!("org.matrix.msc2762.send.event:{RING}"),
+            "org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#key",
+        ]),
+    )
+    .await;
+    let rings: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/send/org\.matrix\.msc4075\.rtc\.notification/"))
+        .respond_with({
+            let rings = rings.clone();
+            move |request: &wiremock::Request| {
+                let mut rings = rings.lock().unwrap();
+                rings.push(request.url.path().rsplit('/').next().unwrap().to_owned());
+                answers[(rings.len() - 1).min(answers.len() - 1)].clone()
+            }
+        })
+        .mount(mock_server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/state/org\.matrix\.msc3401\.call\.member/key$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$member" })))
+        .mount(mock_server.server())
+        .await;
+    (mock_server, driver_handle, rings)
+}
+
+fn ring(driver_handle: &WidgetDriverHandle, lifetime: Duration) {
+    let now = u64::from(ruma::MilliSecondsSinceUnixEpoch::now().0);
+    send_request(
+        driver_handle,
+        "ring",
+        "send_event",
+        json!({
+            "type": RING,
+            "content": {
+                "notification_type": "ring",
+                "sender_ts": now,
+                "lifetime": lifetime.as_millis() as u64,
+            },
+        }),
+    );
+}
+
+fn rang() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({ "event_id": "$ring" }))
+}
+
+fn down() -> ResponseTemplate {
+    ResponseTemplate::new(502).set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Down" }))
+}
+
+/// Changed for Dirac: a ring the homeserver fails to take is sent again under
+/// its own transaction ID until it is out, and then no more.
+#[async_test]
+async fn test_a_ring_is_sent_until_it_is_out() {
+    let (_server, driver_handle, rings) = ringing(vec![down(), down(), rang()], None).await;
+    ring(&driver_handle, Duration::from_secs(90));
+    let answer = recv_message(&driver_handle).await;
+    assert_eq!(answer["response"]["event_id"], "$ring", "{answer:?}");
+    matrix_sdk::sleep::sleep(Duration::from_secs(3)).await;
+    let rings = rings.lock().unwrap();
+    assert_eq!(rings.len(), 3);
+    assert!(rings.iter().all(|txn_id| txn_id == &rings[0]), "{rings:?}");
+}
+
+/// Changed for Dirac: a ring that is not out by the widget's deadline is
+/// answered with an error and goes on; what the widget asks for meanwhile does
+/// not wait for it.
+#[async_test]
+async fn test_a_late_ring_goes_on_and_holds_nothing_up() {
+    let mut answers = vec![rang().set_delay(Duration::from_secs(30))];
+    answers.push(rang());
+    let (_server, driver_handle, rings) = ringing(answers, None).await;
+    let started = std::time::Instant::now();
+    ring(&driver_handle, Duration::from_secs(90));
+    send_request(
+        &driver_handle,
+        "member",
+        "send_event",
+        json!({
+            "type": "org.matrix.msc3401.call.member",
+            "state_key": "key",
+            "content": { "device_id": "D" },
+        }),
+    );
+    let member = recv_message(&driver_handle).await;
+    assert_eq!(member["requestId"], "member", "{member:?}");
+    assert_eq!(member["response"]["event_id"], "$member");
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+
+    let late = recv_message(&driver_handle).await;
+    assert_eq!(late["requestId"], "ring");
+    assert!(
+        late["response"]["error"]["message"].as_str().is_some_and(|m| m.contains("took too long")),
+        "{late:?}"
+    );
+    assert!(started.elapsed() < Duration::from_millis(9_800), "{:?}", started.elapsed());
+    // The try that got no answer ends after 15 s, and the next one gets one.
+    while rings.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < Duration::from_secs(25), "the ring was given up");
+        matrix_sdk::sleep::sleep(Duration::from_millis(100)).await;
+    }
+    let rings = rings.lock().unwrap();
+    assert_eq!(rings[0], rings[1]);
+}
+
+/// Changed for Dirac: a ring is not sent once its lifetime is over, once the
+/// homeserver refused it, once the host no longer allows it, or once the
+/// driver is gone.
+#[async_test]
+async fn test_a_ring_ends_when_it_is_of_no_use() {
+    let count = |rings: &Arc<std::sync::Mutex<Vec<String>>>| rings.lock().unwrap().len();
+    let wait = |secs| matrix_sdk::sleep::sleep(Duration::from_secs(secs));
+    let forbidden = ResponseTemplate::new(403)
+        .set_body_json(json!({ "errcode": "M_FORBIDDEN", "error": "You may not" }));
+
+    let expired = async {
+        let (_server, driver_handle, rings) = ringing(vec![down()], None).await;
+        ring(&driver_handle, Duration::from_secs(2));
+        let answer = recv_message(&driver_handle).await;
+        assert!(answer["response"]["error"].is_object(), "{answer:?}");
+        let sent = count(&rings);
+        assert!(sent >= 2, "tried again while it was of use");
+        wait(6).await;
+        assert_eq!(count(&rings), sent);
+        ring(&driver_handle, Duration::ZERO);
+        recv_message(&driver_handle).await;
+        assert_eq!(count(&rings), sent, "over before it began");
+    };
+    let refused = async {
+        let (_server, driver_handle, rings) = ringing(vec![forbidden], None).await;
+        ring(&driver_handle, Duration::from_secs(90));
+        let answer = recv_message(&driver_handle).await;
+        assert!(answer["response"]["error"].is_object(), "{answer:?}");
+        wait(3).await;
+        assert_eq!(count(&rings), 1);
+    };
+    let disallowed = async {
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let check: ActionCheck = Arc::new(move |_| {
+            let first = asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            Box::pin(async move { if first { Ok(()) } else { Err("the call is over".to_owned()) } })
+        });
+        let (_server, driver_handle, rings) = ringing(vec![down()], Some(check)).await;
+        ring(&driver_handle, Duration::from_secs(90));
+        let answer = recv_message(&driver_handle).await;
+        assert!(answer["response"]["error"].is_object(), "{answer:?}");
+        wait(3).await;
+        assert_eq!(count(&rings), 1);
+    };
+    tokio::join!(expired, refused, disallowed);
+}
+
 /// Changed for Dirac: a checked send carrying a deadline that has passed
 /// sends nothing: every device is left out, and named as such.
 #[async_test]

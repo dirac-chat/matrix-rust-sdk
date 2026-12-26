@@ -61,7 +61,7 @@ use super::{
     StateKeySelector,
     machine::{
         RtcLivekitDelegateDelayedLeaveRequest, RtcLivekitDelegateDelayedLeaveResponse,
-        RtcLivekitGetTokenRequest, RtcLivekitGetTokenResponse, SendEventResponse,
+        RtcLivekitGetTokenRequest, RtcLivekitGetTokenResponse, SendEventRequest, SendEventResponse,
     },
 };
 use crate::{
@@ -532,6 +532,36 @@ impl MatrixDriver {
                 }
             }
         }
+    }
+
+    /// Changed for Dirac: one try to send a call's ring, under `txn_id` like
+    /// every other of it, which waits for the homeserver for at most `answer`
+    /// and leaves any further try to the caller.
+    pub(crate) async fn send_ring(
+        &self,
+        ring: &SendEventRequest,
+        txn_id: &TransactionId,
+        answer: std::time::Duration,
+    ) -> Result<SendEventResponse> {
+        let config = self.room.client.request_config().disable_retry().timeout(answer);
+        let request = self
+            .room
+            .send_raw(&ring.event_type, ring.content.clone())
+            .with_transaction_id(txn_id)
+            .with_request_config(config)
+            .held_briefly();
+        #[cfg(feature = "unstable-msc4354")]
+        let request = match ring.sticky_duration_ms {
+            Some(duration) => request.with_sticky_duration(Duration::from_millis(duration)),
+            None => request,
+        };
+        Ok(SendEventResponse::from_event_id(request.await?.response.event_id))
+    }
+
+    /// Changed for Dirac: how long the homeserver asked to wait when it
+    /// refused to take an event for now, if it did.
+    pub(crate) fn asked_to_wait(&self, error: &Error) -> Option<std::time::Duration> {
+        self.room.asked_to_wait(error)
     }
 
     /// If the room the widget is in is encrypted, or the widget asked for it,

@@ -18,9 +18,11 @@
 
 use std::{fmt, pin::pin, time::Duration};
 
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use matrix_sdk_common::executor::spawn;
-use ruma::api::client::delayed_events::DelayParameters;
+use ruma::{
+    MilliSecondsSinceUnixEpoch, TransactionId, api::client::delayed_events::DelayParameters,
+};
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use tokio::sync::{
     Mutex,
@@ -28,6 +30,7 @@ use tokio::sync::{
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::{CancellationToken, DropGuard};
+use tracing::{debug, info, warn};
 
 use self::{
     machine::{
@@ -90,6 +93,40 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(9);
 /// Changed for Dirac: the answer to a request that ran past its deadline.
 pub(crate) const TOO_LATE: &str =
     "the request took too long and was given up; it may still have been applied";
+
+/// Changed for Dirac: the types of the event that rings a room's members for a
+/// call (MSC4075).
+const RING_TYPES: [&str; 2] = ["org.matrix.msc4075.rtc.notification", "m.rtc.notification"];
+/// Changed for Dirac: the longest a ring is of use, whatever lifetime it names.
+const LONGEST_RING: Duration = Duration::from_secs(120);
+/// Changed for Dirac: how long one try to send a ring waits for the
+/// homeserver, and the pauses between two.
+const RING_TRY: Duration = Duration::from_secs(15);
+const RING_PAUSE: Duration = Duration::from_millis(500);
+const RING_LONGEST_PAUSE: Duration = Duration::from_secs(5);
+
+/// Changed for Dirac: how much longer a request of the widget is of use, if it
+/// is a ring that says so: until its `lifetime` after its `sender_ts` is over.
+fn ring_of_use(data: &MatrixDriverRequestData) -> Option<Duration> {
+    #[derive(serde::Deserialize)]
+    struct Ring {
+        lifetime: u64,
+        sender_ts: Option<u64>,
+    }
+    let MatrixDriverRequestData::SendEvent(request) = data else {
+        return None;
+    };
+    if !RING_TYPES.contains(&request.event_type.as_str())
+        || request.state_key.is_some()
+        || request.delay.is_some()
+    {
+        return None;
+    }
+    let ring: Ring = serde_json::from_str(request.content.get()).ok()?;
+    let now = u64::from(MilliSecondsSinceUnixEpoch::now().0);
+    let ends = ring.sender_ts.unwrap_or(now).saturating_add(ring.lifetime);
+    Some(Duration::from_millis(ends.saturating_sub(now)).min(LONGEST_RING))
+}
 
 /// An object that handles all interactions of a widget living inside a webview
 /// or iframe with the Matrix world.
@@ -276,9 +313,38 @@ impl WidgetDriver {
         let mut event_forwarding_guard = self.event_forwarding_guard;
         let actions = self.actions;
 
+        // Changed for Dirac: the rings on their way, beside the other actions,
+        // which run one after the other. They end with this driver: with the
+        // call.
+        let mut rings = FuturesUnordered::new();
+
         // Let's now process all actions we receive forever.
-        while let Some(action) = combined.next().await {
-            Self::process_action(
+        loop {
+            let action = tokio::select! {
+                action = combined.next() => match action {
+                    Some(action) => action,
+                    None => break,
+                },
+                Some(()) = rings.next(), if !rings.is_empty() => continue,
+            };
+            let action = match action {
+                Action::MatrixDriverRequest { request_id, data } => match ring_of_use(&data) {
+                    Some(of_use) => {
+                        rings.push(Self::ring(
+                            &matrix_driver,
+                            &incoming_msg_tx,
+                            actions.as_ref(),
+                            request_id,
+                            data,
+                            of_use,
+                        ));
+                        continue;
+                    }
+                    None => Action::MatrixDriverRequest { request_id, data },
+                },
+                action => action,
+            };
+            let mut acting = pin!(Self::process_action(
                 &to_widget_tx,
                 &mut event_forwarding_guard,
                 &matrix_driver,
@@ -286,11 +352,88 @@ impl WidgetDriver {
                 &capabilities_provider,
                 actions.as_ref(),
                 action,
-            )
-            .await?;
+            ));
+            loop {
+                tokio::select! {
+                    done = &mut acting => {
+                        done?;
+                        break;
+                    }
+                    Some(()) = rings.next(), if !rings.is_empty() => {}
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Changed for Dirac: sends a ring of the widget until it is out, refused
+    /// for good, or no longer `of_use`, always under one transaction ID, so
+    /// that the room gets it once. The widget sends it a single time and is
+    /// answered like for any request: by the deadline, with an error if the
+    /// ring is not out by then, which it may still be later.
+    async fn ring(
+        matrix_driver: &MatrixDriver,
+        incoming_msg_tx: &UnboundedSender<IncomingMessage>,
+        actions: Option<&ActionCheck>,
+        request_id: uuid::Uuid,
+        data: MatrixDriverRequestData,
+        of_use: Duration,
+    ) {
+        let answer = |response| {
+            let _ = incoming_msg_tx
+                .send(IncomingMessage::MatrixDriverResponse { request_id, response });
+        };
+        let too_late = || crate::Error::UnknownError(TOO_LATE.into());
+        let mut sending = pin!(matrix_sdk_common::timeout::timeout(
+            Self::send_ring(matrix_driver, actions, data),
+            of_use,
+        ));
+        match matrix_sdk_common::timeout::timeout(&mut sending, REQUEST_DEADLINE).await {
+            Ok(sent) => answer(sent.unwrap_or_else(|_| Err(too_late()))),
+            Err(_) => {
+                answer(Err(too_late()));
+                match sending.await {
+                    Ok(Ok(_)) => info!("A call's ring went out late"),
+                    Ok(Err(error)) => warn!(%error, "A call's ring was not sent"),
+                    Err(_) => warn!("A call's ring was not sent while it was of use"),
+                }
+            }
+        }
+    }
+
+    /// Changed for Dirac: tries to send a ring until the homeserver has it or
+    /// refuses it, each time after the host decided on it anew.
+    async fn send_ring(
+        matrix_driver: &MatrixDriver,
+        actions: Option<&ActionCheck>,
+        data: MatrixDriverRequestData,
+    ) -> Result<MatrixDriverResponse> {
+        let queued = machine::decode::queued(&data);
+        let MatrixDriverRequestData::SendEvent(request) = data else {
+            return Err(crate::Error::UnknownError("not a ring".into()));
+        };
+        let txn_id = TransactionId::new();
+        let mut pause = RING_PAUSE;
+        loop {
+            if let (Some(check), Some(queued)) = (actions, &queued)
+                && let Err(reason) = check(queued.clone()).await
+            {
+                return Err(crate::Error::UnknownError(reason.into()));
+            }
+            let sent = matrix_driver.send_ring(&request, &txn_id, RING_TRY).await;
+            let error = match sent {
+                Ok(response) => return Ok(MatrixDriverResponse::EventSent(response)),
+                Err(error) => error,
+            };
+            if error.is_refusal() {
+                return Err(error);
+            }
+            let wait = matrix_driver.asked_to_wait(&error).unwrap_or_default().max(pause);
+            debug!(%error, ?wait, "A call's ring did not go out, trying again");
+            matrix_sdk_common::sleep::sleep(wait).await;
+            pause = (pause * 2).min(RING_LONGEST_PAUSE);
+        }
     }
 
     /// Changed for Dirac: runs a request of the widget for the driver,
