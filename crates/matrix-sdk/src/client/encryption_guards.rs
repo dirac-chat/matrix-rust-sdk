@@ -163,6 +163,9 @@ pub(crate) struct EncryptionGuards {
     /// By room created by this account a moment ago, when its settle time
     /// ends on this run's clock.
     deadlines: BTreeMap<OwnedRoomId, Instant>,
+    /// By room this client created a moment ago, in this run, what is known
+    /// of its creation; until the room is settled.
+    creations: BTreeMap<OwnedRoomId, Creation>,
     /// By room, the lock its writes of its encryption take, one at a time.
     writes: BTreeMap<OwnedRoomId, std::sync::Arc<tokio::sync::Mutex<()>>>,
     /// By room, how many plaintext requests were admitted by their dispatch
@@ -176,6 +179,17 @@ pub(crate) struct EncryptionGuards {
     /// The older list of rooms could not be read or taken over in whole:
     /// every room is held until it is, since it may name any of them.
     pub(crate) legacy_list_pending: bool,
+}
+
+/// Changed for Dirac: what this client knows of a creation of its own.
+#[derive(Clone, Debug)]
+pub(crate) struct Creation {
+    /// When the homeserver answered it.
+    pub at: Instant,
+    /// The name it gave the room, if as such and not in the initial state.
+    pub name: Option<String>,
+    /// The topic, likewise.
+    pub topic: Option<String>,
 }
 
 impl EncryptionGuards {
@@ -756,6 +770,13 @@ impl Client {
         // well before the creation answers.
         let now = wall_clock_ms();
         let first = self.get_room(room_id).and_then(|room| room.first_seen_ms()).unwrap_or(now);
+        self.with_encryption_guards(|guards| {
+            guards.creations.entry(room_id.to_owned()).or_insert_with(|| Creation {
+                at: Instant::now(),
+                name: None,
+                topic: None,
+            });
+        });
         self.change_protection(room_id, |protection| {
             let earliest = first.min(now);
             protection.seen_at =
@@ -764,6 +785,26 @@ impl Client {
         let _store = self.locks().encryption_guards_store.lock().await;
         self.load_protection(room_id).await?;
         self.store_protection(room_id).await
+    }
+
+    /// Changed for Dirac: says what name and topic the creation of the room
+    /// gave it, after [`Client::room_created_here`]. Only those of the
+    /// request's own fields, and only if its initial state has none: the
+    /// homeserver writes them after the initial state, so that a state which
+    /// has them has all of it.
+    pub fn room_created_with(&self, room_id: &RoomId, name: Option<String>, topic: Option<String>) {
+        self.with_encryption_guards(|guards| {
+            if let Some(creation) = guards.creations.get_mut(room_id) {
+                creation.name = name.filter(|name| !name.is_empty());
+                creation.topic = topic.filter(|topic| !topic.is_empty());
+            }
+        });
+    }
+
+    /// Changed for Dirac: what is known of the room's creation by this
+    /// client, a moment ago.
+    pub(crate) fn creation(&self, room_id: &RoomId) -> Option<Creation> {
+        self.with_encryption_guards(|guards| guards.creations.get(room_id).cloned()).flatten()
     }
 
     /// Changed for Dirac: when the settle time of a room this account created
@@ -792,7 +833,10 @@ impl Client {
     /// Changed for Dirac: the settle time of the room is over, for good.
     pub(crate) async fn room_settled(&self, room_id: &RoomId) {
         self.change_protection(room_id, |protection| protection.settled = true);
-        self.with_encryption_guards(|guards| guards.deadlines.remove(room_id));
+        self.with_encryption_guards(|guards| {
+            guards.deadlines.remove(room_id);
+            guards.creations.remove(room_id);
+        });
         let _store = self.locks().encryption_guards_store.lock().await;
         if let Err(error) = self.load_protection(room_id).await {
             warn!(%room_id, %error, "could not store that the room's settle time is over");

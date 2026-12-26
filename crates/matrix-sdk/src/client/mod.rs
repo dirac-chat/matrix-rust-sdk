@@ -2818,6 +2818,19 @@ impl Client {
     pub async fn create_room(&self, request: create_room::v3::Request) -> Result<Room> {
         let invite = request.invite.clone();
         let is_direct_room = request.is_direct;
+        // Changed for Dirac: what the homeserver writes after the initial
+        // state (see `Client::room_created_with`).
+        let given = |field: &Option<String>, kind: &str| {
+            field.clone().filter(|_| {
+                !request.initial_state.iter().any(|event| {
+                    event
+                        .get_field::<String>("type")
+                        .map_or(true, |found| found.as_deref() == Some(kind))
+                })
+            })
+        };
+        let name = given(&request.name, "m.room.name");
+        let topic = given(&request.topic, "m.room.topic");
 
         // Remember the `m.room.encryption` content from the initial state, if
         // the room should be encrypted.
@@ -2851,6 +2864,7 @@ impl Client {
         if let Err(error) = self.room_created_here(&response.room_id).await {
             warn!(%error, "could not store when the new room was created");
         }
+        self.room_created_with(&response.room_id, name, topic);
 
         let base_room = self.base_client().get_or_create_room(&response.room_id, RoomState::Joined);
 
