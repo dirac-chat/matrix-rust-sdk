@@ -274,6 +274,21 @@ pub struct OlmMachineInner {
     identity_manager: IdentityManager,
     /// A state machine that handles creating room key backups.
     backup_machine: BackupMachine,
+    /// Changed for Dirac: see [`OlmMachine::one_time_key_count_left_out()`].
+    key_count_question: StdRwLock<KeyCountQuestion>,
+}
+
+/// Changed for Dirac: whether the homeserver is asked how many one-time keys it
+/// has, see [`OlmMachine::one_time_key_count_left_out()`].
+#[derive(Default)]
+struct KeyCountQuestion {
+    /// Whether this machine ever had to ask.
+    needed: bool,
+    /// How many times more it may, as a question can be lost: none once an
+    /// upload was answered.
+    left: u8,
+    /// The uploads without keys that asked.
+    questions: Vec<OwnedTransactionId>,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -411,6 +426,7 @@ impl OlmMachine {
             key_request_machine,
             identity_manager,
             backup_machine,
+            key_count_question: Default::default(),
         });
 
         Self { inner }
@@ -734,6 +750,18 @@ impl OlmMachine {
             }) {
                 requests.push(r);
             }
+
+            // Changed for Dirac: the answer to any upload has the count.
+            let mut question = self.inner.key_count_question.write();
+            if question.left > 0 && requests.is_empty() {
+                let request_id = TransactionId::new();
+                question.left -= 1;
+                question.questions.push(request_id.clone());
+                requests.push(OutgoingRequest {
+                    request_id,
+                    request: Arc::new(UploadKeysRequest::new().into()),
+                });
+            }
         }
 
         for request in self
@@ -758,6 +786,28 @@ impl OlmMachine {
         }
 
         Ok(requests)
+    }
+
+    /// Changed for Dirac: the first answer of a sliding sync connection had no
+    /// count of our one-time keys, which can't mean that it is the same as
+    /// before.
+    ///
+    /// Some homeservers leave it out when none are left. To be sure, an upload
+    /// without keys asks for the count: once in the life of this machine, or up
+    /// to three times where no upload is answered. And only if the homeserver
+    /// had some when we last heard of them: those of a new device may still be
+    /// on their way.
+    pub async fn one_time_key_count_left_out(&self) -> StoreResult<()> {
+        let known = self.inner.store.cache().await?.account().await?.uploaded_key_count();
+        if known == 0 {
+            return Ok(());
+        }
+        let mut question = self.inner.key_count_question.write();
+        if !question.needed {
+            question.needed = true;
+            question.left = 3;
+        }
+        Ok(())
     }
 
     /// Changed for Dirac: the requests that verifications have queued, and
@@ -923,7 +973,17 @@ impl OlmMachine {
     ) -> OlmResult<()> {
         match response.into() {
             AnyIncomingResponse::KeysUpload(response) => {
-                Box::pin(self.receive_keys_upload_response(response)).await?;
+                // Changed for Dirac: see `OlmMachine::one_time_key_count_left_out()`.
+                let asked = {
+                    let mut question = self.inner.key_count_question.write();
+                    question.left = 0;
+                    question.questions.iter().any(|id| id == request_id)
+                };
+                if asked {
+                    Box::pin(self.receive_one_time_key_count(response)).await?;
+                } else {
+                    Box::pin(self.receive_keys_upload_response(response)).await?;
+                }
             }
             AnyIncomingResponse::KeysQuery(response) => {
                 Box::pin(self.receive_keys_query_response(request_id, response)).await?;
@@ -1552,6 +1612,18 @@ impl OlmMachine {
             .with_transaction(async |tr| {
                 let account = tr.account().await?;
                 account.receive_keys_upload_response(response)?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Changed for Dirac: receive the answer to an upload without keys, see
+    /// [`OlmMachine::one_time_key_count_left_out()`].
+    async fn receive_one_time_key_count(&self, response: &UploadKeysResponse) -> OlmResult<()> {
+        self.inner
+            .store
+            .with_transaction(async |tr| {
+                tr.account().await?.receive_one_time_key_count(response);
                 Ok(())
             })
             .await

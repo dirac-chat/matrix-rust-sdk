@@ -1377,13 +1377,32 @@ impl Account {
         }
         self.mark_as_shared();
 
+        // Changed for Dirac: see the method.
+        let is_missing_count_zero = self.is_missing_count_zero_in_an_answer();
+
         debug!("Marking one-time keys as published");
         // First mark the current keys as published, as updating the key counts
         // might generate some new keys if we're still below the limit.
         self.mark_keys_as_published();
-        self.update_key_counts(&response.one_time_key_counts, None, false);
+        self.update_key_counts(&response.one_time_key_counts, None, is_missing_count_zero);
 
         Ok(())
+    }
+
+    /// Changed for Dirac: receive the answer to an upload that had no keys.
+    /// Nothing is marked as published by it: what there is to upload was made
+    /// since, or is on its way with another request.
+    pub(crate) fn receive_one_time_key_count(&mut self, response: &upload_keys::v3::Response) {
+        let is_missing_count_zero = self.is_missing_count_zero_in_an_answer();
+        self.update_key_counts(&response.one_time_key_counts, None, is_missing_count_zero);
+    }
+
+    /// Changed for Dirac: a homeserver may leave out the count where there is
+    /// none left. That is only what it means after an upload without one-time
+    /// keys, and where we know of some that were there: so one that never tells
+    /// a count is not sent keys again and again.
+    fn is_missing_count_zero_in_an_answer(&self) -> bool {
+        self.one_time_keys().is_empty() && self.uploaded_key_count() > 0
     }
 
     /// Try to decrypt an olm message, creating a new session if necessary.

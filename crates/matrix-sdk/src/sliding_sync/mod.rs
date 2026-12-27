@@ -47,7 +47,10 @@ use matrix_sdk_base::{MembershipTicket, RequestedRequiredStates};
 use matrix_sdk_common::executor::JoinHandleExt as _;
 use matrix_sdk_common::{executor::spawn, sleep::sleep, timer};
 #[cfg(feature = "e2e-encryption")]
-use ruma::api::error::{ErrorBody, StandardErrorBody};
+use ruma::{
+    OneTimeKeyAlgorithm,
+    api::error::{ErrorBody, StandardErrorBody},
+};
 use ruma::{
     OwnedRoomId, RoomId,
     api::{client::sync::sync_events::msc4186 as http, error::ErrorKind},
@@ -638,7 +641,16 @@ impl SlidingSync {
                 if self.is_e2ee_enabled() {
                     response_processor
                         .handle_encryption(&sliding_sync_response.extensions, &state_store_guard)
-                        .await?
+                        .await?;
+
+                    // Changed for Dirac: see the method.
+                    let counts = &sliding_sync_response.extensions.e2ee.device_one_time_keys_count;
+                    if position.pos.is_none()
+                        && !counts.contains_key(&OneTimeKeyAlgorithm::SignedCurve25519)
+                        && let Some(machine) = self.inner.client.olm_machine().await.as_ref()
+                    {
+                        machine.one_time_key_count_left_out().await?;
+                    }
                 }
 
                 // Only handle the room's subsection of the response, if this
@@ -3388,6 +3400,57 @@ mod tests {
         // A single iteration: the second upload must not wait for the next one.
         sliding_sync.sync_once().await?;
         server.verify().await;
+
+        Ok(())
+    }
+
+    /// A count of one-time keys left out of a connection's first answer is
+    /// asked for with an upload; in a later answer it means no change.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_key_count_left_out_is_asked_for_at_the_start_only() -> Result<()> {
+        // The one-time keys in each upload over three syncs.
+        let uploads = async |first_sync: serde_json::Value| -> Result<Vec<usize>> {
+            let server = MockServer::start().await;
+            let sync = |answer: serde_json::Value| {
+                Mock::given(SlidingSyncMatcher)
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            };
+            sync(first_sync).up_to_n_times(1).mount(&server).await;
+            sync(json!({ "pos": "1" })).mount(&server).await;
+            let upload = |counts: serde_json::Value| {
+                let answer = json!({ "one_time_key_counts": counts });
+                Mock::given(method("POST"))
+                    .and(wiremock::matchers::path_regex("/keys/upload$"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            };
+            let all = json!({ "signed_curve25519": 50 });
+            upload(all.clone()).up_to_n_times(1).mount(&server).await;
+            upload(json!({})).up_to_n_times(1).mount(&server).await;
+            upload(all).mount(&server).await;
+
+            let client = logged_in_client(Some(server.uri())).await;
+            let sliding_sync = client
+                .sliding_sync("e2ee")?
+                .with_e2ee_extension(assign!(http::request::E2EE::default(), { enabled: true}))
+                .build()
+                .await?;
+            for _ in 0..3 {
+                sliding_sync.sync_once().await?;
+            }
+            let requests = server.received_requests().await.unwrap();
+            let uploads = requests.iter().filter(|r| r.url.path().ends_with("/keys/upload"));
+            let keys = uploads.map(|request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                body["one_time_keys"].as_object().map_or(0, |keys| keys.len())
+            });
+            Ok(keys.collect())
+        };
+
+        assert_eq!(uploads(json!({ "pos": "0" })).await?, [50, 0, 50]);
+        let counts = json!({ "device_one_time_keys_count": { "signed_curve25519": 50 } });
+        let told = json!({ "pos": "0", "extensions": { "e2ee": counts } });
+        assert_eq!(uploads(told).await?, [50]);
 
         Ok(())
     }

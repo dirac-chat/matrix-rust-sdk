@@ -96,7 +96,7 @@ use crate::{
             room::encrypted::{EncryptedToDeviceEvent, ToDeviceEncryptedEventContent},
             room_key_withheld::{MegolmV1AesSha2WithheldContent, RoomKeyWithheldContent},
         },
-        requests::{AnyOutgoingRequest, ToDeviceRequest},
+        requests::{AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest},
     },
     utilities::json_convert,
     verification::tests::bob_id,
@@ -348,6 +348,92 @@ async fn test_a_sync_during_the_first_upload_loses_no_fallback_key() {
         }
     }
     assert_eq!(uploaded, 1);
+}
+
+/// A homeserver that leaves out the count where no one-time keys are left gets
+/// new ones; it is asked once, and one that never tells a count gets no more.
+#[async_test]
+async fn test_a_count_left_out_is_asked_for_once() {
+    let store = Arc::new(MemoryStore::new());
+    let machine = async || {
+        OlmMachineBuilder::new(user_id(), alice_device_id())
+            .with_crypto_store(store.clone())
+            .build()
+            .await
+            .unwrap()
+    };
+    // The one-time keys that the machine uploads, each upload answered with the
+    // next of `counts`, until nothing more is to be uploaded.
+    let uploads = async |machine: &OlmMachine, counts: &[Option<u8>]| {
+        let (mut uploads, mut counts) = (Vec::new(), counts.iter());
+        loop {
+            let requests = machine.outgoing_requests().await.unwrap();
+            let Some((id, keys)) = requests.iter().find_map(|request| match request.request() {
+                AnyOutgoingRequest::KeysUpload(upload) => {
+                    Some((request.request_id(), upload.one_time_keys.len()))
+                }
+                _ => None,
+            }) else {
+                assert_eq!(counts.next(), None);
+                return uploads;
+            };
+            uploads.push(keys);
+            let mut answer = keys_upload_response();
+            answer.one_time_key_counts.clear();
+            if let Some(count) = counts.next().expect("an upload too many") {
+                let algorithm = OneTimeKeyAlgorithm::SignedCurve25519;
+                answer.one_time_key_counts.insert(algorithm, (*count).into());
+            }
+            machine.mark_request_as_sent(id, &answer).await.unwrap();
+        }
+    };
+
+    let is_upload =
+        |request: &OutgoingRequest| matches!(request.request(), AnyOutgoingRequest::KeysUpload(_));
+
+    let first = machine().await;
+    // Its first keys are not there yet.
+    first.one_time_key_count_left_out().await.unwrap();
+    assert_eq!(uploads(&first, &[Some(50)]).await, [50]);
+    // It has some after all.
+    first.one_time_key_count_left_out().await.unwrap();
+    assert_eq!(uploads(&first, &[Some(50)]).await, [0]);
+    first.one_time_key_count_left_out().await.unwrap();
+    assert!(uploads(&first, &[]).await.is_empty());
+
+    // None are left, and then it says how many there are.
+    let next = machine().await;
+    next.one_time_key_count_left_out().await.unwrap();
+    assert_eq!(uploads(&next, &[None, Some(50)]).await, [0, 50]);
+
+    // Two questions are under way: the answer to the second loses none of the
+    // keys that were made on the first.
+    let next = machine().await;
+    next.one_time_key_count_left_out().await.unwrap();
+    let mut answer = keys_upload_response();
+    answer.one_time_key_counts.clear();
+    let one = next.outgoing_requests().await.unwrap();
+    let two = next.outgoing_requests().await.unwrap();
+    for requests in [one, two] {
+        let question = requests.iter().find(|request| is_upload(request)).expect("a question");
+        next.mark_request_as_sent(question.request_id(), &answer).await.unwrap();
+    }
+    assert_eq!(uploads(&next, &[Some(50)]).await, [50]);
+
+    // Nothing is answered: three questions, and no more.
+    let next = machine().await;
+    next.one_time_key_count_left_out().await.unwrap();
+    for asked in [true, true, true, false, false] {
+        assert_eq!(next.outgoing_requests().await.unwrap().iter().any(is_upload), asked);
+    }
+
+    // It stops to tell any count: keys are made once, also after more starts.
+    let next = machine().await;
+    next.one_time_key_count_left_out().await.unwrap();
+    assert_eq!(uploads(&next, &[None, None]).await, [0, 50]);
+    let next = machine().await;
+    next.one_time_key_count_left_out().await.unwrap();
+    assert!(uploads(&next, &[]).await.is_empty());
 }
 
 #[async_test]
