@@ -15,7 +15,10 @@
 
 //! HTTP client and helpers for making OAuth 2.0 requests.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use matrix_sdk_base::BoxFuture;
 use oauth2::{
@@ -77,6 +80,28 @@ impl<'c> AsyncHttpClient<'c> for OAuthHttpClient {
             let response = client.call(request).await?;
 
             Ok(response)
+        })
+    }
+}
+
+/// Changed for Dirac: an HTTP client that says whether a request of it is out,
+/// for whoever stops waiting: an answer on its way may hold a session.
+pub(super) struct WatchedHttpClient<'a> {
+    pub(super) inner: &'a OAuthHttpClient,
+    pub(super) out: &'a AtomicBool,
+}
+
+impl<'c> AsyncHttpClient<'c> for WatchedHttpClient<'_> {
+    type Error = HttpClientError<reqwest::Error>;
+
+    type Future = BoxFuture<'c, Result<HttpResponse, Self::Error>>;
+
+    fn call(&'c self, request: HttpRequest) -> Self::Future {
+        Box::pin(async move {
+            self.out.store(true, Ordering::SeqCst);
+            let response = self.inner.call(request).await;
+            self.out.store(false, Ordering::SeqCst);
+            response
         })
     }
 }

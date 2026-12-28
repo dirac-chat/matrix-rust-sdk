@@ -14,8 +14,12 @@
 // limitations under the License.
 
 use std::{
-    future::IntoFuture,
-    sync::{Arc, OnceLock},
+    future::{Future, IntoFuture, poll_fn},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
     time::Duration,
 };
 
@@ -299,12 +303,22 @@ async fn obtain_session_inner<Q>(
     // Changed for Dirac: while listening to the other device, which says when
     // its user cancelled there. Nobody would approve this login any more.
     let waited = {
+        let out = AtomicBool::new(false);
         let tokens =
-            std::pin::pin!(wait_for_tokens(&oauth, &server_metadata, &auth_grant_response));
+            std::pin::pin!(wait_for_tokens(&oauth, &server_metadata, &auth_grant_response, &out));
         let message = std::pin::pin!(channel.receive_json());
         match select(tokens, message).await {
             Either::Left((waited, _)) => Ok(waited),
-            Either::Right((message, _)) => Err(message),
+            Either::Right((message, mut tokens)) => {
+                // A question that is out is answered first: it may bring the
+                // tokens of a session, which only who has them can end.
+                poll_fn(|context| match tokens.as_mut().poll(context) {
+                    Poll::Pending if out.load(Ordering::SeqCst) => Poll::Pending,
+                    _ => Poll::Ready(()),
+                })
+                .await;
+                Err(message)
+            }
         }
     };
     let waited = match waited {
@@ -504,8 +518,9 @@ async fn wait_for_tokens(
     oauth: &OAuth,
     server_metadata: &AuthorizationServerMetadata,
     auth_response: &StandardDeviceAuthorizationResponse,
+    out: &AtomicBool,
 ) -> Result<(), DeviceAuthorizationOAuthError> {
-    oauth.exchange_device_code(server_metadata, auth_response).await?;
+    oauth.exchange_device_code(server_metadata, auth_response, out).await?;
     Ok(())
 }
 
@@ -2682,6 +2697,39 @@ mod test {
             QrAuthMessage::LoginFailure { reason, .. } = alice.receive_json().await.unwrap()
         );
         assert_eq!(reason, LoginFailureReason::UserCancelled);
+    }
+
+    /// Changed for Dirac: cancelled while the server's answer with the tokens
+    /// is on its way, the session it made is ended.
+    #[async_test]
+    async fn test_qr_session_cancelled_as_the_tokens_come() {
+        let server = MatrixMockServer::new().await;
+        let rendezvous_server =
+            MockedRendezvousServer::new(&server, "abcdEFG12345", Duration::MAX, false).await;
+        server
+            .oauth()
+            .mock_token()
+            .with_delay(Duration::from_millis(500))
+            .ok()
+            .expect(1)
+            .mount()
+            .await;
+        server.oauth().mock_revocation().ok().expect(2).named("revocation").mount().await;
+        let cancel = CancellationToken::new();
+        let (login, mut alice, bob) =
+            other_device(&server, &rendezvous_server, &cancel, Ok(())).await;
+        proceed_to_approval(&mut alice).await;
+        let asked = async || {
+            let requests = server.server().received_requests().await.unwrap();
+            requests.iter().any(|request| request.url.path() == "/oauth2/token")
+        };
+        while !asked().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        cancel.cancel();
+        assert_matches!(login.await.unwrap(), Err(QRCodeLoginError::Cancelled));
+        assert!(bob.session_meta().is_none());
     }
 
     /// Changed for Dirac: this device hears that the other one's user

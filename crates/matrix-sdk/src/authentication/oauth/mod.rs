@@ -1409,19 +1409,23 @@ impl OAuth {
     /// This polls the token endpoint until the user approves or denies the
     /// authorization request, or until the device code expires. On success,
     /// the session tokens are set on the client.
+    ///
+    /// Changed for Dirac: `out` says whether a request is on its way.
     async fn exchange_device_code(
         &self,
         server_metadata: &AuthorizationServerMetadata,
         device_authorization_response: &oauth2::StandardDeviceAuthorizationResponse,
+        out: &std::sync::atomic::AtomicBool,
     ) -> Result<(), DeviceAuthorizationOAuthError> {
         let client_id = self.client_id().ok_or(OAuthError::NotRegistered)?.clone();
 
         let token_uri = TokenUrl::from_url(server_metadata.token_endpoint.clone());
+        let http_client = http_client::WatchedHttpClient { inner: self.http_client(), out };
 
         let response = OAuthClient::new(client_id)
             .set_token_uri(token_uri)
             .exchange_device_access_token(device_authorization_response)
-            .request_async(self.http_client(), matrix_sdk_common::sleep::sleep, None)
+            .request_async(&http_client, matrix_sdk_common::sleep::sleep, None)
             .await?;
 
         self.client.auth_ctx().set_session_tokens(SessionTokens {

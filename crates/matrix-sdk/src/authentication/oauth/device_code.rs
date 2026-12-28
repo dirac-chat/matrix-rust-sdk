@@ -162,7 +162,7 @@ impl DeviceCodeLogin {
         let Self { oauth, server_metadata, device_id, response, .. } = self;
 
         trace!("Waiting for the OAuth 2.0 authorization server to give us the access token.");
-        oauth.exchange_device_code(&server_metadata, &response).await?;
+        oauth.exchange_device_code(&server_metadata, &response, &Default::default()).await?;
 
         trace!("Loading the session.");
         oauth.load_session(device_id).await?;
