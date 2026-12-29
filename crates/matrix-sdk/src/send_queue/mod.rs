@@ -1399,11 +1399,13 @@ impl RoomSendQueue {
                 };
 
             // A sync can bring it before its answer comes.
-            let tried_before =
-                queued_request.as_event().is_some() && queue.tried.lock().contains_key(&txn_id);
-            if queued_request.as_event().is_some() && !tried_before {
-                queue.tried.lock().insert(txn_id.clone(), None);
-            }
+            let tried_before = queued_request.as_event().is_some() && {
+                // Under one lock: what arrived may be noted at any moment.
+                let mut tried = queue.tried.lock();
+                let known = tried.contains_key(&txn_id);
+                tried.entry(txn_id.clone()).or_insert(None);
+                known
+            };
 
             let dispatched = Arc::new(AtomicBool::new(false));
             let handled = Self::handle_request(

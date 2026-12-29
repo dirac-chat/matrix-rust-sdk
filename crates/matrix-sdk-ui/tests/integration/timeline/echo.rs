@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
@@ -471,17 +471,13 @@ async fn test_an_edit_and_a_reaction_from_before_the_answer_stay_with_the_messag
     }
 }
 
-/// Added for Dirac: the client closed before the answer came, and the
-/// homeserver, which has the message, refuses it when it is sent again: it
-/// stands there once, as sent, and nothing is left in the queue.
-#[async_test]
-async fn test_a_message_that_arrived_before_a_restart_is_sent_though_refused() {
+/// Added for Dirac: a message that a sync brought and whose answer was lost, as
+/// the client finds it when it starts again. Its queue does not go on yet.
+async fn restarted_unanswered(server: &MatrixMockServer, store: &Path) -> (Client, Timeline) {
     let room_id = room_id!("!a98sd12bjh:example.org");
-    let dir = tempfile::tempdir().unwrap();
-    let server = MatrixMockServer::new().await;
     let start = async || {
         let builder = server.client_builder();
-        builder.on_builder(|builder| builder.sqlite_store(dir.path(), None)).build().await
+        builder.on_builder(|builder| builder.sqlite_store(store, None)).build().await
     };
     let client = start().await;
     let room = server.sync_joined_room(&client, room_id).await;
@@ -498,22 +494,54 @@ async fn test_a_message_that_arrived_before_a_restart_is_sent_though_refused() {
     drop((lost, room, client));
     sleep(Duration::from_millis(300)).await;
 
+    let client = start().await;
+    client.send_queue().set_enabled(false).await;
+    let timeline = client.get_room(room_id).unwrap().timeline().await.unwrap();
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(our_messages(&timeline).await, [("mine".to_owned(), vec![], true)]);
+    (client, timeline)
+}
+
+/// Added for Dirac: the homeserver has the message and refuses it when it is
+/// sent again: it stands there once, as sent, and nothing is left in the queue.
+#[async_test]
+async fn test_a_message_that_arrived_before_a_restart_is_sent_though_refused() {
+    let server = MatrixMockServer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, timeline) = restarted_unanswered(&server, dir.path()).await;
     let refusal = json!({ "errcode": "M_FORBIDDEN", "error": "Not here" });
     server
         .mock_room_send()
         .respond_with(ResponseTemplate::new(403).set_body_json(refusal))
         .mount()
         .await;
-    let client = start().await;
-    let room = client.get_room(room_id).unwrap();
-    let timeline = room.timeline().await.unwrap();
-    let once = vec![("mine".to_owned(), vec![], true)];
-    sleep(Duration::from_millis(300)).await;
-    assert_eq!(our_messages(&timeline).await, once);
 
     client.send_queue().set_enabled(true).await;
-    room.send_queue().set_enabled(true);
     sleep(Duration::from_millis(1500)).await;
-    assert_eq!(our_messages(&timeline).await, once);
-    assert!(room.send_queue().subscribe().await.unwrap().0.is_empty());
+    assert_eq!(our_messages(&timeline).await, [("mine".to_owned(), vec![], true)]);
+    assert!(timeline.room().send_queue().subscribe().await.unwrap().0.is_empty());
+}
+
+/// Added for Dirac: the same message taken back before it is sent again: the
+/// homeserver's is deleted, once, and it is not sent a second time.
+#[async_test]
+async fn test_a_message_that_arrived_before_a_restart_can_be_taken_back() {
+    let server = MatrixMockServer::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (client, timeline) = restarted_unanswered(&server, dir.path()).await;
+    server.mock_room_send().ok(event_id!("$mine")).expect(0).named("again").mount().await;
+    server.mock_room_redact().ok(event_id!("$gone")).expect(1).named("redaction").mount().await;
+
+    let (_, handle) = queued(&client).await;
+    assert!(handle.abort().await.unwrap());
+    client.send_queue().set_enabled(true).await;
+    sleep(Duration::from_millis(1500)).await;
+    // As the homeserver tells of its deletion.
+    let gone = EventFactory::new().redaction(event_id!("$mine")).event_id(event_id!("$gone"));
+    let gone = gone.sender(client.user_id().unwrap());
+    let update = JoinedRoomBuilder::new(timeline.room().room_id()).add_timeline_event(gone);
+    server.sync_room(&client, update).await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(our_messages(&timeline).await.is_empty());
+    assert!(timeline.room().send_queue().subscribe().await.unwrap().0.is_empty());
 }
