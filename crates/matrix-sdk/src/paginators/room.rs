@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2024 The Matrix.org Foundation C.I.C.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -24,7 +25,10 @@ use std::{
 
 use eyeball::{SharedObservable, Subscriber};
 use matrix_sdk_base::{SendOutsideWasm, SyncOutsideWasm, deserialized_responses::TimelineEvent};
-use ruma::{EventId, UInt, api::Direction};
+use ruma::{
+    EventId, UInt,
+    api::{Direction, error::ErrorKind},
+};
 
 use crate::{
     Room,
@@ -399,8 +403,11 @@ impl PaginableRoom for Room {
                     // If the error was a 404, then the event wasn't found on
                     // the server; special case this to make it easy to react to
                     // such an error.
+                    // Changed for Dirac: only if the homeserver says so. A
+                    // proxy answers 404 as well while the homeserver restarts.
                     if let Some(error) = err.as_client_api_error()
                         && error.status_code == 404
+                        && matches!(error.error_kind(), Some(ErrorKind::NotFound))
                     {
                         // Event not found
                         return Err(PaginatorError::EventNotFound(event_id.to_owned()));

@@ -22,6 +22,8 @@ use eyeball_im::VectorDiff;
 use futures_util::StreamExt;
 use matrix_sdk::{
     assert_let_timeout,
+    event_cache::EventCacheError,
+    paginators::PaginatorError,
     test_utils::mocks::{
         MatrixMockServer, RoomContextResponseTemplate, RoomMessagesResponseTemplate,
         RoomRelationsResponseTemplate,
@@ -29,13 +31,57 @@ use matrix_sdk::{
 };
 use matrix_sdk_test::{JoinedRoomBuilder, User, async_test, event_factory::EventFactory};
 use matrix_sdk_ui::timeline::{
-    EventSendState, TimelineBuilder, TimelineEventFocusThreadMode, TimelineFocus,
+    self, EventSendState, TimelineBuilder, TimelineEventFocusThreadMode, TimelineFocus,
     TimelineReadReceiptTracking, VirtualTimelineItem,
 };
 use ruma::{event_id, events::room::message::RoomMessageEventContent, room_id};
+use serde_json::json;
 use strass::assert_let;
 use stream_assert::assert_pending;
 use tokio::time::sleep;
+use wiremock::ResponseTemplate;
+
+/// Only the homeserver can say that it does not have an event: a proxy answers
+/// 404 as well while the homeserver restarts.
+#[async_test]
+async fn test_missing_event_is_told_from_missing_homeserver() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().build().await;
+    server.mock_room_state_encryption().plain().mount().await;
+    let room = server.sync_joined_room(&client, room_id).await;
+
+    let by_homeserver = ResponseTemplate::new(404)
+        .set_body_json(json!({ "errcode": "M_NOT_FOUND", "error": "Event not found." }));
+    let page = ResponseTemplate::new(404).set_body_string("<html>404 Not Found</html>");
+    for (answer, missing) in
+        [(by_homeserver, true), (page, false), (ResponseTemplate::new(404), false)]
+    {
+        let _asked = server
+            .mock_room_event_context()
+            .room(room_id)
+            .respond_with(answer)
+            .mock_once()
+            .mount_as_scoped()
+            .await;
+        let error = TimelineBuilder::new(&room)
+            .with_focus(TimelineFocus::Event {
+                target: event_id!("$gone").to_owned(),
+                num_context_events: 20,
+                thread_mode: TimelineEventFocusThreadMode::Automatic {
+                    hide_threaded_events: false,
+                },
+            })
+            .build()
+            .await
+            .unwrap_err();
+        assert_let!(
+            timeline::Error::EventCacheError(EventCacheError::InitialPaginationError(error)) =
+                error
+        );
+        assert_eq!(matches!(error, PaginatorError::EventNotFound(_)), missing, "{error}");
+    }
+}
 
 #[async_test]
 async fn test_new_focused() {
