@@ -18,17 +18,29 @@ use std::{sync::Arc, time::Duration};
 use assert_matches::assert_matches;
 use eyeball_im::VectorDiff;
 use futures_util::StreamExt;
-use matrix_sdk::{assert_let_timeout, executor::spawn, test_utils::mocks::MatrixMockServer};
-use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
-use matrix_sdk_ui::timeline::{EventSendState, RoomExt};
-use ruma::{
-    event_id,
-    events::room::message::{MessageType, RoomMessageEventContent},
-    room_id, user_id,
+use matrix_sdk::{
+    Client, assert_let_timeout,
+    attachment::AttachmentConfig,
+    executor::spawn,
+    send_queue::{LocalEchoContent, SendHandle},
+    test_utils::mocks::MatrixMockServer,
 };
+use matrix_sdk_test::{JoinedRoomBuilder, async_test, event_factory::EventFactory};
+use matrix_sdk_ui::timeline::{EventSendState, RoomExt, Timeline, TimelineFocus};
+use ruma::{
+    EventId, OwnedTransactionId, event_id,
+    events::{
+        AnyMessageLikeEventContent,
+        relation::Thread,
+        room::message::{FileMessageEventContent, MessageType, Relation, RoomMessageEventContent},
+    },
+    mxc_uri, room_id, user_id,
+};
+use serde_json::json;
 use strass::assert_let;
 use stream_assert::{assert_next_matches, assert_pending};
-use tokio::task::yield_now;
+use tokio::{task::yield_now, time::sleep};
+use wiremock::ResponseTemplate;
 
 #[async_test]
 async fn test_echo() {
@@ -310,4 +322,198 @@ async fn test_cancel_failed() {
 
     // Observable local echo being removed
     assert_matches!(timeline_stream.next().await, Some(VectorDiff::Remove { index: 0 }));
+}
+
+/// Added for Dirac: our messages in a timeline: their text, reactions, and
+/// whether they stand as sent.
+async fn our_messages(timeline: &Timeline) -> Vec<(String, Vec<String>, bool)> {
+    let items = timeline.items().await;
+    let ours = items.iter().filter_map(|item| item.as_event()).filter(|event| event.is_own());
+    ours.filter_map(|event| {
+        let text = event.content().as_message()?.body().to_owned();
+        let reactions = event.reactions().iter().map(|(key, _)| key.clone()).collect();
+        Some((text, reactions, event.event_id().is_some() && !event.is_local_echo()))
+    })
+    .collect()
+}
+
+/// Added for Dirac: the only thing in the room's queue.
+async fn queued(client: &Client) -> (OwnedTransactionId, SendHandle) {
+    let room = client.get_room(room_id!("!a98sd12bjh:example.org")).unwrap();
+    let (mut echoes, _) = room.send_queue().subscribe().await.unwrap();
+    assert_eq!(echoes.len(), 1);
+    let echo = echoes.remove(0);
+    assert_let!(LocalEchoContent::Event { send_handle, .. } = echo.content);
+    (echo.transaction_id, send_handle)
+}
+
+/// Added for Dirac: the answer to a send, after a second.
+fn late_answer(event_id: &EventId) -> ResponseTemplate {
+    let answer = ResponseTemplate::new(200).set_body_json(json!({ "event_id": event_id }));
+    answer.set_delay(Duration::from_secs(1))
+}
+
+/// Added for Dirac: a timeline that is built after a sync brought our message
+/// and before its sending is answered shows it once: in the room, in its
+/// thread, and with a file.
+#[async_test]
+async fn test_a_timeline_built_before_the_answer_shows_our_message_once() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let root = event_id!("$root");
+    for (in_thread, file) in [(false, false), (true, false), (false, true)] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let f = EventFactory::new().room(room_id);
+        let first = f.text_msg("root").sender(user_id!("@ada:example.org")).event_id(root);
+        let room = server
+            .sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(first))
+            .await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server.mock_authenticated_media_config().ok_default().mount().await;
+        server.mock_upload().ok(mxc_uri!("mxc://example.org/file")).mount().await;
+        server.mock_room_send().respond_with(late_answer(event_id!("$mine"))).mount().await;
+        server.mock_room_relations().ok(Default::default()).mount().await;
+
+        let mut content = RoomMessageEventContent::text_plain("mine");
+        if in_thread {
+            content.relates_to =
+                Some(Relation::Thread(Thread::plain(root.to_owned(), root.to_owned())));
+        }
+        if file {
+            let queue = room.send_queue();
+            let config = AttachmentConfig::new();
+            queue
+                .send_attachment("mine", mime::TEXT_PLAIN, b"mine".to_vec(), config)
+                .await
+                .unwrap();
+        } else {
+            room.send_queue().send(content.clone().into()).await.unwrap();
+        }
+        let (txn_id, _) = queued(&client).await;
+        sleep(Duration::from_millis(300)).await;
+
+        if file {
+            let source = mxc_uri!("mxc://example.org/file").to_owned();
+            let file = FileMessageEventContent::plain("mine".to_owned(), source);
+            content = RoomMessageEventContent::new(MessageType::File(file));
+        }
+        let ours = f.event(content).sender(client.user_id().unwrap()).event_id(event_id!("$mine"));
+        let ours = ours.unsigned_transaction_id(&txn_id);
+        let update = JoinedRoomBuilder::new(room_id).add_timeline_event(ours);
+        server.sync_room(&client, update).await;
+
+        let focus = if in_thread {
+            TimelineFocus::Thread { thread_id: root.to_owned() }
+        } else {
+            TimelineFocus::Live { hide_threaded_events: true }
+        };
+        let timeline = room.timeline_builder().with_focus(focus).build().await.unwrap();
+        let what = format!("in a thread: {in_thread}, a file: {file}");
+        let once = vec![("mine".to_owned(), vec![], true)];
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(room.send_queue().subscribe().await.unwrap().0.len(), 1, "{what}: unanswered");
+        assert_eq!(our_messages(&timeline).await, once, "{what}");
+
+        sleep(Duration::from_millis(1200)).await;
+        assert!(room.send_queue().subscribe().await.unwrap().0.is_empty(), "{what}");
+        assert_eq!(our_messages(&timeline).await, once, "{what}: answered");
+    }
+}
+
+/// Added for Dirac: what was done to a message while its answer was out is seen
+/// on the homeserver's own event as well, and goes out after the answer.
+#[async_test]
+async fn test_an_edit_and_a_reaction_from_before_the_answer_stay_with_the_message() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    for built_late in [true, false] {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let f = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+        let room = server.sync_joined_room(&client, room_id).await;
+        server.mock_room_state_encryption().plain().mount().await;
+        server.mock_room_send().respond_with(late_answer(event_id!("$mine"))).mount().await;
+        let early = if built_late { None } else { Some(room.timeline().await.unwrap()) };
+
+        room.send_queue().send(RoomMessageEventContent::text_plain("mine").into()).await.unwrap();
+        let (txn_id, handle) = queued(&client).await;
+        sleep(Duration::from_millis(200)).await;
+        if built_late {
+            let edited = RoomMessageEventContent::text_plain("edited");
+            assert!(handle.edit(AnyMessageLikeEventContent::RoomMessage(edited)).await.unwrap());
+        }
+        handle.react("+1".to_owned()).await.unwrap().unwrap();
+
+        let ours = || {
+            let ours = f.text_msg("mine").event_id(event_id!("$mine"));
+            ours.unsigned_transaction_id(&txn_id)
+        };
+        server.mock_room_event().ok(ours().into_event()).mount().await;
+        server.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(ours())).await;
+        let timeline = match early {
+            Some(timeline) => timeline,
+            None => room.timeline().await.unwrap(),
+        };
+        sleep(Duration::from_millis(200)).await;
+        let text = if built_late { "edited" } else { "mine" };
+        let once = vec![(text.to_owned(), vec!["+1".to_owned()], true)];
+        assert_eq!(our_messages(&timeline).await, once, "built late: {built_late}");
+
+        sleep(Duration::from_millis(3500)).await;
+        assert_eq!(our_messages(&timeline).await, once, "built late: {built_late}: answered");
+        assert!(room.send_queue().subscribe().await.unwrap().0.is_empty());
+        let requests = server.server().received_requests().await.unwrap();
+        let sent = |what: &str| {
+            let sent = requests.iter().filter(|request| request.url.path().contains("/send/"));
+            sent.filter(|request| String::from_utf8_lossy(&request.body).contains(what)).count()
+        };
+        assert_eq!(sent("m.annotation"), 1, "built late: {built_late}");
+        assert_eq!(sent("m.replace"), usize::from(built_late));
+    }
+}
+
+/// Added for Dirac: the client closed before the answer came, and the
+/// homeserver, which has the message, refuses it when it is sent again: it
+/// stands there once, as sent, and nothing is left in the queue.
+#[async_test]
+async fn test_a_message_that_arrived_before_a_restart_is_sent_though_refused() {
+    let room_id = room_id!("!a98sd12bjh:example.org");
+    let dir = tempfile::tempdir().unwrap();
+    let server = MatrixMockServer::new().await;
+    let start = async || {
+        let builder = server.client_builder();
+        builder.on_builder(|builder| builder.sqlite_store(dir.path(), None)).build().await
+    };
+    let client = start().await;
+    let room = server.sync_joined_room(&client, room_id).await;
+    server.mock_room_state_encryption().plain().mount().await;
+    let lost =
+        server.mock_room_send().respond_with(ResponseTemplate::new(500)).mount_as_scoped().await;
+    room.send_queue().send(RoomMessageEventContent::text_plain("mine").into()).await.unwrap();
+    let (txn_id, _) = queued(&client).await;
+    sleep(Duration::from_millis(500)).await;
+    let f = EventFactory::new().room(room_id).sender(client.user_id().unwrap());
+    let ours = f.text_msg("mine").event_id(event_id!("$mine")).unsigned_transaction_id(&txn_id);
+    server.sync_room(&client, JoinedRoomBuilder::new(room_id).add_timeline_event(ours)).await;
+    sleep(Duration::from_millis(300)).await;
+    drop((lost, room, client));
+    sleep(Duration::from_millis(300)).await;
+
+    let refusal = json!({ "errcode": "M_FORBIDDEN", "error": "Not here" });
+    server
+        .mock_room_send()
+        .respond_with(ResponseTemplate::new(403).set_body_json(refusal))
+        .mount()
+        .await;
+    let client = start().await;
+    let room = client.get_room(room_id).unwrap();
+    let timeline = room.timeline().await.unwrap();
+    let once = vec![("mine".to_owned(), vec![], true)];
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(our_messages(&timeline).await, once);
+
+    client.send_queue().set_enabled(true).await;
+    room.send_queue().set_enabled(true);
+    sleep(Duration::from_millis(1500)).await;
+    assert_eq!(our_messages(&timeline).await, once);
+    assert!(room.send_queue().subscribe().await.unwrap().0.is_empty());
 }

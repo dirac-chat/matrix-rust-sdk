@@ -23,19 +23,25 @@ use matrix_sdk::{
 };
 use ruma::{
     MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedTransactionId, OwnedUserId,
-    events::{AnyMessageLikeEventContent, MessageLikeEventContent, receipt::ReceiptEventContent},
+    events::{
+        AnyMessageLikeEventContent, MessageLikeEventContent,
+        receipt::ReceiptEventContent,
+        room::message::{MessageType, RoomMessageEventContent},
+    },
     room_version_rules::RoomVersionRules,
 };
-use tracing::{instrument, trace};
+use tracing::{debug, instrument, trace};
 
 use super::{
     super::{
-        MsgLikeContent, MsgLikeKind, OtherMessageLike, Profile, TimelineItemContent,
+        EventTimelineItem, MsgLikeContent, MsgLikeKind, OtherMessageLike, Profile,
+        TimelineEventItemId, TimelineItem, TimelineItemContent,
+        algorithms::rfind_event_by_item_id,
         date_dividers::DateDividerAdjuster,
         event_handler::{
             Flow, HandleAggregationKind, TimelineAction, TimelineEventContext, TimelineEventHandler,
         },
-        event_item::RemoteEventOrigin,
+        event_item::{RemoteEventOrigin, RemoteEventTimelineItem},
         traits::RoomDataProvider,
     },
     ActiveCallInfo, DateDividerMode, TimelineMetadata, TimelineSettings, TimelineStateTransaction,
@@ -156,6 +162,12 @@ impl<P: RoomDataProvider> TimelineState<P> {
     }
 
     /// Adds a local echo (for an event) to the timeline.
+    ///
+    /// Changed for Dirac: not if the homeserver's own is there already, by the
+    /// transaction ID that it gives back to the device that sent the event: a
+    /// timeline can be built, or get to the local echo, after a sync brought
+    /// the event and before its sending was answered. Its event ID is returned
+    /// then.
     #[allow(clippy::too_many_arguments)]
     #[instrument(skip_all)]
     pub(super) async fn handle_local_event(
@@ -167,8 +179,23 @@ impl<P: RoomDataProvider> TimelineState<P> {
         send_handle: Option<SendHandle>,
         content: AnyMessageLikeEventContent,
         reaction_shortcode: Option<String>,
-    ) {
+    ) -> Option<OwnedEventId> {
         let mut txn = self.transaction();
+
+        let sent_id = TimelineEventItemId::TransactionId(txn_id.clone());
+        if let Some((idx, item)) = rfind_event_by_item_id(&txn.items, &sent_id)
+            && let Some(remote) = item.as_remote()
+            && remote.is_own
+        {
+            let event_id = remote.event_id.clone();
+            debug!(%txn_id, %event_id, "the homeserver's event is there, no local echo needed");
+            if let Some(edited) = waiting_edit(&item, remote, content) {
+                let edited = TimelineItem::new(edited, item.internal_id.to_owned());
+                txn.items.replace(idx, edited);
+                txn.commit();
+            }
+            return Some(event_id);
+        }
 
         let mut date_divider_adjuster = DateDividerAdjuster::new(date_divider_mode);
 
@@ -242,6 +269,7 @@ impl<P: RoomDataProvider> TimelineState<P> {
         txn.adjust_date_dividers(date_divider_adjuster);
 
         txn.commit();
+        None
     }
 
     #[cfg(test)]
@@ -299,4 +327,35 @@ impl<P: RoomDataProvider> TimelineState<P> {
     pub(super) fn transaction(&mut self) -> TimelineStateTransaction<'_, P> {
         TimelineStateTransaction::new(&mut self.items, &mut self.meta, &self.focus)
     }
+}
+
+/// Added for Dirac: our event as the homeserver has it, with the edit that waits
+/// in the send queue until its sending is answered. The queue's `content` for
+/// the event has that edit; without one it says what the homeserver's says.
+fn waiting_edit(
+    item: &EventTimelineItem,
+    remote: &RemoteEventTimelineItem,
+    content: AnyMessageLikeEventContent,
+) -> Option<EventTimelineItem> {
+    let AnyMessageLikeEventContent::RoomMessage(queued) = content else { return None };
+    item.content().as_message()?;
+    let sent = remote.original_json.as_ref()?;
+    let sent = sent.get_field::<RoomMessageEventContent>("content").ok()??;
+
+    let json = |msgtype: &MessageType| serde_json::to_value(msgtype).ok();
+    let (sent, edited) = (json(&sent.msgtype)?, json(&queued.msgtype)?);
+    // A file that is known by the name it had before its upload is not an edit.
+    let same_files =
+        ["url", "file", "itemtypes"].iter().all(|key| sent.get(key) == edited.get(key));
+    if sent == edited || !same_files {
+        return None;
+    }
+
+    Some(item.with_content(TimelineItemContent::message(
+        queued.msgtype,
+        queued.mentions,
+        item.content().thread_root(),
+        item.content().in_reply_to(),
+        item.content().thread_summary(),
+    )))
 }

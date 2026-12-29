@@ -964,6 +964,15 @@ impl<'a, P: RoomDataProvider> TimelineStateTransaction<'a, P> {
             }
         };
 
+        // Changed for Dirac: what was added to our event while it was being
+        // sent (a reaction) is known by its transaction ID. It goes on under
+        // the event ID, also when the event comes before the answer to it.
+        if let Some(txn_id) = &txn_id
+            && sender == self.meta.own_user_id
+        {
+            self.meta.aggregations.mark_target_as_sent(txn_id.clone(), event_id.clone());
+        }
+
         // Remember the event. See [`ObservableItems::all_remote_events`].
         let related_to = related_event_id(&raw);
         // Removing a message is not reading the room.

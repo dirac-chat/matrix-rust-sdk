@@ -1061,17 +1061,27 @@ impl<P: RoomDataProvider> TimelineController<P> {
         let date_divider_mode = self.settings.date_divider_mode.clone();
 
         let mut state = self.state.write().await;
-        state
+        let arrived = state
             .handle_local_event(
                 sender,
                 profile,
                 date_divider_mode,
                 txn_id,
-                send_handle,
+                send_handle.clone(),
                 content,
                 reaction_shortcode,
             )
             .await;
+        drop(state);
+
+        // Changed for Dirac: no local echo stands for it, so the queue settles
+        // it by itself, whatever it is answered with.
+        if let Some(event_id) = arrived
+            && let Some(send_handle) = send_handle
+            && let Err(err) = send_handle.note_arrived(&event_id).await
+        {
+            warn!("couldn't tell the send queue that an event arrived: {err}");
+        }
     }
 
     /// Update the send state of a local event represented by a transaction ID.
@@ -1113,6 +1123,12 @@ impl<P: RoomDataProvider> TimelineController<P> {
                 let mut adjuster =
                     DateDividerAdjuster::new(self.settings.date_divider_mode.clone());
                 adjuster.run(&mut txn.items, &mut txn.meta);
+            }
+
+            // Changed for Dirac: what waited for the event goes on under its
+            // ID.
+            if let Some(event_id) = new_event_id {
+                txn.meta.aggregations.mark_target_as_sent(txn_id.to_owned(), event_id.to_owned());
             }
 
             // A poll end is also an aggregation on its poll: the remote echo's
@@ -1691,6 +1707,11 @@ impl<P: RoomDataProvider> TimelineController<P> {
         let mut tr = state.transaction();
 
         let target = TimelineEventItemId::TransactionId(applies_to);
+        // Changed for Dirac: the event may be there from the homeserver
+        // already, which knows it by its ID.
+        let target = rfind_event_by_item_id(&tr.items, &target)
+            .and_then(|(_, item)| item.as_remote().map(|remote| remote.event_id.clone()))
+            .map_or(target, TimelineEventItemId::EventId);
 
         let reaction_txn_id = send_handle.transaction_id().to_owned();
         let aggregation = Aggregation::new_local(

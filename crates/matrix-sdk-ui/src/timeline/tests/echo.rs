@@ -438,3 +438,39 @@ async fn test_clear_does_not_break_mapping_between_timeline_items_and_remote_eve
             .is_some_and(|event_id| event_id.as_str() == "$2")
     }));
 }
+
+/// Added for Dirac: the send queue's own copy of a sent event gets to the
+/// timeline before the local echo does, which waited for the timeline.
+#[async_test]
+async fn test_a_local_echo_that_comes_after_its_event_is_not_added() {
+    let content = || RoomMessageEventContent::text_plain("echo").into();
+    // Somebody else's event has no say in it, whatever it carries, nor has one
+    // of ours with another transaction ID, or with none.
+    for (sender, given, copies) in [
+        (User::Alice, Some("txn"), 1),
+        (User::Bob, Some("txn"), 2),
+        (User::Alice, Some("other"), 2),
+        (User::Alice, None, 2),
+    ] {
+        let timeline = TestTimeline::new().await;
+        let event_id = event_id!("$echo");
+        let mut event = timeline.factory.text_msg("echo").sender(sender).event_id(event_id);
+        if let Some(given) = given {
+            event = event.unsigned_transaction_id(given.into());
+        }
+        timeline.handle_live_event(event).await;
+        timeline.controller.handle_local_event("txn".into(), content(), None, None).await;
+
+        let count = async || {
+            let items = timeline.controller.items().await;
+            items.iter().filter(|item| item.as_event().is_some()).count()
+        };
+        assert_eq!(count().await, copies, "{sender:?} {given:?}");
+
+        if matches!(sender, User::Alice) {
+            let sent = EventSendState::Sent { event_id: event_id.to_owned() };
+            timeline.controller.update_event_send_state("txn".into(), sent).await;
+            assert_eq!(count().await, 1, "{given:?}: once it is sent");
+        }
+    }
+}
