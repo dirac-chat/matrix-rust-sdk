@@ -1437,7 +1437,7 @@ impl RoomSendQueue {
                                 &update_sender,
                                 room_id,
                                 RoomSendQueueUpdate::SentEvent {
-                                    transaction_id: txn_id,
+                                    transaction_id: txn_id.clone(),
                                     event_id: event_id.clone(),
                                 },
                             );
@@ -1476,6 +1476,7 @@ impl RoomSendQueue {
                             {
                                 let event = build_timeline_event(
                                     &event_id,
+                                    &txn_id,
                                     MilliSecondsSinceUnixEpoch::now().get(),
                                     room.client().user_id().expect("Client must be logged-in"),
                                     &event_type,
@@ -3002,6 +3003,7 @@ impl QueueStorage {
             warn!(txn_id = %transaction_id, "request marked as sent was missing from storage");
         }
 
+        self.tried.lock().remove(transaction_id);
         self.thumbnail_file_sizes.lock().remove(transaction_id);
 
         Ok(())
@@ -4993,6 +4995,33 @@ impl SendHandle {
         }
     }
 
+    /// Added for Dirac: tells the queue that the homeserver has the event, for
+    /// whoever sees it among the room's events. The queue knows it by itself
+    /// only of what a sync brings while it runs: not of an event that came
+    /// before the client started again, with its answer lost. If the
+    /// homeserver refuses it from now on it counts as sent all the same, and
+    /// what waits for it follows.
+    ///
+    /// Does nothing for what is no longer queued.
+    pub async fn note_arrived(&self, event_id: &EventId) -> Result<(), RoomSendQueueStorageError> {
+        let queue = &self.room.inner.queue;
+        {
+            // What was sent leaves the store under this lock.
+            let guard = queue.store.lock().await;
+            let client = guard.client()?;
+            let requests = client.state_store().load_send_queue_requests(&queue.room_id).await?;
+            let queued = requests.iter().any(|request| {
+                request.transaction_id == self.transaction_id && request.as_event().is_some()
+            });
+            if !queued {
+                return Ok(());
+            }
+            queue.tried.lock().insert(self.transaction_id.clone(), Some(event_id.to_owned()));
+        }
+        self.room.inner.notifier.notify_one();
+        Ok(())
+    }
+
     /// Aborts the sending of the event, if it wasn't sent yet.
     ///
     /// Returns true if the sending could be aborted, false if not (i.e. the
@@ -5509,8 +5538,12 @@ fn canonicalize_dependent_requests(
     by_txn.into_values().flat_map(|entries| entries.into_iter().cloned()).collect()
 }
 
+/// Changed for Dirac: with the transaction ID it was sent with, as the
+/// homeserver gives it back to this device, so that a timeline which has not
+/// heard yet that the event was sent tells it from another one.
 fn build_timeline_event(
     event_id: &EventId,
+    transaction_id: &TransactionId,
     now: UInt,
     sender: &UserId,
     event_type: &str,
@@ -5521,7 +5554,8 @@ fn build_timeline_event(
         "origin_server_ts": now,
         "sender": sender,
         "type": event_type,
-        "content": content
+        "content": content,
+        "unsigned": { "transaction_id": transaction_id },
     })
 }
 
@@ -6001,6 +6035,7 @@ mod tests {
 
         let event = build_timeline_event(
             event_id!("$123"),
+            "txn".into(),
             now,
             User::Bob.into(),
             "m.room.message",
@@ -6013,6 +6048,7 @@ mod tests {
         assert_eq!(event["type"], "m.room.message");
         assert_eq!(event["content"]["msgtype"], "m.text");
         assert_eq!(event["content"]["body"], "some text");
+        assert_eq!(event["unsigned"]["transaction_id"], "txn");
     }
 
     #[test]
