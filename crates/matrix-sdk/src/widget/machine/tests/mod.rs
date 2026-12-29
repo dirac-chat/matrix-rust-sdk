@@ -30,6 +30,7 @@ mod send_event;
 mod state;
 #[cfg(feature = "unstable-msc4354")]
 mod sticky_events;
+mod to_device;
 
 const WIDGET_ID: &str = "test-widget";
 

@@ -3702,3 +3702,89 @@ async fn test_a_checked_send_past_its_deadline_sends_nothing() {
     drop(guard);
     assert!(!queue.lock().unwrap().is_empty(), "the send in time went out");
 }
+
+/// Changed for Dirac: a widget sends a to-device message, which the homeserver
+/// answers with `answer`, and right after it writes its membership once for
+/// each of `slow`, which take as many seconds. What the widget is answered to
+/// the message, after how long, and how often the message went out.
+async fn to_device_before_slow_requests(
+    answer: ResponseTemplate,
+    slow: &[u64],
+) -> (JsonObject, Duration, usize) {
+    let (_, mock_server, driver_handle) = run_test_driver(false, false, &[]).await;
+    negotiate_capabilities(
+        &driver_handle,
+        json!([
+            "org.matrix.msc3819.send.to_device:my.custom.to_device_type",
+            "org.matrix.msc2762.send.state_event:org.matrix.msc3401.call.member#key",
+        ]),
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/sendToDevice/my\.custom\.to_device_type/"))
+        .respond_with(answer)
+        .mount(mock_server.server())
+        .await;
+    Mock::given(method("PUT"))
+        .and(path_regex(r"/state/org\.matrix\.msc3401\.call\.member/key$"))
+        .respond_with(|request: &wiremock::Request| {
+            let content: JsonValue = request.body_json().unwrap();
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "event_id": "$member" }))
+                .set_delay(Duration::from_secs(content["takes"].as_u64().unwrap()))
+        })
+        .mount(mock_server.server())
+        .await;
+
+    let started = std::time::Instant::now();
+    send_request(
+        &driver_handle,
+        "message",
+        "send_to_device",
+        json!({
+            "type": "my.custom.to_device_type",
+            "encrypted": false,
+            "messages": { "@bob:example.org": { "BOBDEVICE": { "index": 0 } } },
+        }),
+    );
+    for takes in slow {
+        member(&driver_handle, json!({ "device_id": "D", "takes": takes }));
+    }
+    let answer = loop {
+        let answer = recv_message(&driver_handle).await;
+        if answer["requestId"] == "message" {
+            break answer;
+        }
+    };
+    let took = started.elapsed();
+    let sent = mock_server.server().received_requests().await.unwrap();
+    let sent = sent.iter().filter(|request| request.url.path().contains("/sendToDevice/")).count();
+    (answer, took, sent)
+}
+
+/// Changed for Dirac: whoever sends a to-device message hears what became of
+/// it, also where the answer lay behind slower requests for longer than the
+/// ten seconds an answer is waited for otherwise: only then can it be sent
+/// again.
+#[async_test]
+async fn test_a_late_answer_to_a_to_device_message_is_passed_on() {
+    let ok = || ResponseTemplate::new(200).set_body_json(json!({}));
+
+    let failed = async {
+        let slow = ok().set_delay(Duration::from_secs(30));
+        let (answer, took, sent) = to_device_before_slow_requests(slow, &[4]).await;
+        assert!(answer["response"]["error"].is_object(), "{answer:?}");
+        // What to send again.
+        assert!(answer["data"]["messages"]["@bob:example.org"]["BOBDEVICE"].is_object());
+        assert!(took > Duration::from_secs(10), "answered after {took:?}");
+        assert_eq!(sent, 1);
+    };
+    let went = async {
+        let (answer, took, sent) = to_device_before_slow_requests(ok(), &[6, 6]).await;
+        assert!(answer["response"].is_object(), "{answer:?}");
+        assert!(answer["response"]["error"].is_null(), "{answer:?}");
+        assert!(took > Duration::from_secs(10), "answered after {took:?}");
+        assert_eq!(sent, 1);
+    };
+    tokio::join!(failed, went);
+}

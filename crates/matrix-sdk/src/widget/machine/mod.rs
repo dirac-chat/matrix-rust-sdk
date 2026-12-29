@@ -629,7 +629,14 @@ impl WidgetMachine {
             ));
         }
 
-        let (request, action) = self.send_matrix_driver_request(request)?;
+        // Changed for Dirac: answered, where too many requests wait for the
+        // driver, so that it is sent again.
+        let Some((request, action)) = self.send_matrix_driver_request(request) else {
+            return Some(Self::send_from_widget_error_string_response(
+                raw_request,
+                "Too many requests are waiting".to_owned(),
+            ));
+        };
         request.add_response_handler(|result, _| {
             vec![Self::send_from_widget_response(
                 raw_request,

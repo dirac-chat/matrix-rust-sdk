@@ -409,6 +409,11 @@ impl From<SendToDeviceRequest> for MatrixDriverRequestData {
 
 impl MatrixDriverRequest for SendToDeviceRequest {
     type Response = SendToDeviceEventResponse;
+
+    // Only the answer says whom the message did not reach, for it to be sent
+    // again. The driver always gives one, but it can lie behind slower
+    // requests for longer than the limit.
+    const EXPIRES: bool = false;
 }
 
 /// Ask the client to send a UpdateDelayedEventRequest with the given `delay_id`
