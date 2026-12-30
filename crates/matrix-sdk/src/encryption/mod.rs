@@ -1527,6 +1527,22 @@ impl Client {
         self.send_verification_request_with(request, None).await
     }
 
+    /// Changed for Dirac: sends the request for a verification that was just
+    /// made. One that could not be sent is over: nobody else knows of it, and
+    /// it would stand in the way of a request of the other side.
+    pub(crate) async fn send_new_verification_request(
+        &self,
+        inner: matrix_sdk_base::crypto::VerificationRequest,
+        request: OutgoingVerificationRequest,
+    ) -> Result<VerificationRequest> {
+        if let Err(error) = self.send_verification_request(request).await {
+            let _ = inner.cancel();
+            return Err(error);
+        }
+
+        Ok(VerificationRequest { inner, client: self.clone() })
+    }
+
     /// Changed for Dirac: [`Self::send_verification_request`], sent once: a
     /// failure is the caller's to send it again after.
     pub(crate) async fn send_verification_request_once(

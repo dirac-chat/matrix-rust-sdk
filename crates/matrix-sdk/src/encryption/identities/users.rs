@@ -268,9 +268,7 @@ impl UserIdentity {
                     identity.request_verification().await.map_err(crate::Error::from)?
                 };
 
-                self.client.send_verification_request(request).await?;
-
-                Ok(VerificationRequest { inner: verification, client: self.client.clone() })
+                Ok(self.client.send_new_verification_request(verification, request).await?)
             }
             CryptoUserIdentity::Other(i) => {
                 let content = i.verification_request_content(methods.clone());

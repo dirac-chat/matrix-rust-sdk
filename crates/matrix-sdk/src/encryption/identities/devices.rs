@@ -144,9 +144,7 @@ impl Device {
     /// [`request_verification_with_methods()`]: #method.request_verification_with_methods
     pub async fn request_verification(&self) -> Result<VerificationRequest> {
         let (verification, request) = self.inner.request_verification();
-        self.client.send_verification_request(request).await?;
-
-        Ok(VerificationRequest { inner: verification, client: self.client.clone() })
+        self.client.send_new_verification_request(verification, request).await
     }
 
     /// Request an interactive verification with this `Device`.
@@ -198,9 +196,7 @@ impl Device {
         assert!(!methods.is_empty(), "The list of verification methods can't be non-empty");
 
         let (verification, request) = self.inner.request_verification_with_methods(methods);
-        self.client.send_verification_request(request).await?;
-
-        Ok(VerificationRequest { inner: verification, client: self.client.clone() })
+        self.client.send_new_verification_request(verification, request).await
     }
 
     /// Start an interactive verification with this [`Device`]

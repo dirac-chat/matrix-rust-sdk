@@ -793,10 +793,12 @@ impl VerificationRequest {
     ///
     /// The specification has no rule for requests that cross. This is the one
     /// it has for two starts: the smaller user ID counts, or the smaller
-    /// device ID between devices of one user. Every device that sees both
-    /// requests comes to the same answer by it, in whichever order they came,
-    /// so the one that counts is cancelled by nobody. It only goes on: the
-    /// side that was asked still accepts it, or not.
+    /// device ID between devices of one user. Every device that finds them
+    /// crossed comes to the same answer by it, in whichever order they came.
+    /// Where one does not find them crossed, because clocks differ or a third
+    /// request came between, its cancels end both, as without this rule. The
+    /// request that counts only goes on: the side that was asked still accepts
+    /// it, or not.
     pub(crate) fn counts_over(&self, other: &Self) -> Option<bool> {
         if !self.is_unanswered() || !other.is_unanswered() {
             return None;
