@@ -112,6 +112,16 @@
 //! request ended meanwhile. Cancellations are sent whatever the request's
 //! state.
 //!
+//! # Requests that cross
+//!
+//! One verification goes on with a user at a time: a request that comes while
+//! another one does ends both. Two that nobody answered yet, sent within
+//! moments of each other, are the exception: both sides asked before either
+//! heard of the other's request. One counts and goes on, and only the other
+//! is cancelled, see `VerificationRequest::counts_over()`. The side whose
+//! request does not count is asked by the other one, and accepts it or not.
+//! With a client that has no such rule, and cancels both, both end.
+//!
 //! # Windows left open
 //!
 //! - **Crossed answers.** Two devices of ours can each accept, and begin a
@@ -145,7 +155,7 @@
 //!   over as another device's; such a request runs until it times out or
 //!   the user who asked ends it.
 
-use std::{ops::Add, sync::Arc, time::Duration};
+use std::{cmp::Ordering, ops::Add, sync::Arc, time::Duration};
 
 use as_variant::as_variant;
 use eyeball::{ObservableWriteGuard, SharedObservable, WeakObservable};
@@ -196,6 +206,11 @@ const SUPPORTED_METHODS: &[VerificationMethod] = &[
 ];
 
 const VERIFICATION_TIMEOUT: Duration = Duration::from_secs(60 * 10);
+
+/// Changed for Dirac: how far apart two requests may have been sent that
+/// count as crossed, see [`VerificationRequest::counts_over()`]: long enough
+/// for a slow sync, and for clocks that differ a little.
+const CROSSED: Duration = Duration::from_secs(30);
 
 /// An Enum describing the state the verification request is in.
 #[derive(Debug, Clone)]
@@ -769,6 +784,46 @@ impl VerificationRequest {
     /// can be told apart from a newer one this way.
     pub fn sent_at(&self) -> Option<MilliSecondsSinceUnixEpoch> {
         self.sent_at
+    }
+
+    /// Changed for Dirac: which of two requests with the same user counts,
+    /// if they crossed: nobody answered either, and they were sent within
+    /// [`CROSSED`] of each other, as when both sides ask at the same moment.
+    /// `None` if they did not cross, or cannot be told apart.
+    ///
+    /// The specification has no rule for requests that cross. This is the one
+    /// it has for two starts: the smaller user ID counts, or the smaller
+    /// device ID between devices of one user. Every device that sees both
+    /// requests comes to the same answer by it, in whichever order they came,
+    /// so the one that counts is cancelled by nobody. It only goes on: the
+    /// side that was asked still accepts it, or not.
+    pub(crate) fn counts_over(&self, other: &Self) -> Option<bool> {
+        if !self.is_unanswered() || !other.is_unanswered() {
+            return None;
+        }
+        let (ours, theirs) = (self.sent_at?.get(), other.sent_at?.get());
+        if u64::from(ours).abs_diff(theirs.into()) > CROSSED.as_millis() as u64 {
+            return None;
+        }
+        match self.asked_by()?.cmp(&other.asked_by()?) {
+            Ordering::Less => Some(true),
+            Ordering::Greater => Some(false),
+            Ordering::Equal => None,
+        }
+    }
+
+    /// Changed for Dirac: whether the side that was asked has yet to answer.
+    fn is_unanswered(&self) -> bool {
+        matches!(*self.inner.read(), InnerRequest::Created(_) | InnerRequest::Requested(_))
+    }
+
+    /// Changed for Dirac: the user and the device that sent the request.
+    fn asked_by(&self) -> Option<(OwnedUserId, OwnedDeviceId)> {
+        if self.we_started {
+            Some((self.account.user_id.clone(), self.account.device_id.clone()))
+        } else {
+            Some((self.other_user_id.clone(), self.other_device_id()?))
+        }
     }
 
     /// Accept the verification request signaling that our client supports the

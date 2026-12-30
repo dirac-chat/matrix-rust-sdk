@@ -623,7 +623,8 @@ impl VerificationMachine {
     /// Add a new `VerificationRequest` object to the cache. If there are any
     /// existing requests with this user (and different flow_id), both the
     /// existing and new request will be cancelled.
-    // Changed for Dirac: whether the request was new.
+    // Changed for Dirac: whether the request was new. Of two that crossed,
+    // only one is cancelled, see `VerificationRequest::counts_over()`.
     fn insert_request(&self, request: VerificationRequest) -> bool {
         if let Some(r) = self.get_request(request.other_user(), request.flow_id().as_str()) {
             debug!(flow_id = r.flow_id().as_str(), "Ignoring known verification request",);
@@ -645,6 +646,20 @@ impl VerificationMachine {
                 && !old_verification.is_done()
                 && !old_verification.is_passive()
             {
+                // Changed for Dirac: two that crossed leave one going on.
+                if let Some(counts) = old_verification.counts_over(&request) {
+                    let other = if counts { &request } else { &*old_verification };
+                    info!(
+                        user_id = ?request.other_user(),
+                        flow_id = other.flow_id().as_str(),
+                        "Two verification requests crossed. Cancelling the one that does not count."
+                    );
+                    if let Some(r) = other.cancel() {
+                        self.verifications.add_request(r.into())
+                    }
+                    continue;
+                }
+
                 warn!(
                     user_id = ?request.other_user(),
                     old_flow_id = old_verification.flow_id().as_str(),
@@ -1226,7 +1241,7 @@ mod tests {
     use assert_matches::assert_matches;
     use matrix_sdk_test::{async_test, event_factory::EventFactory};
     use ruma::{
-        EventId, MilliSecondsSinceUnixEpoch, TransactionId, UserId, device_id, event_id,
+        DeviceId, EventId, MilliSecondsSinceUnixEpoch, TransactionId, UserId, device_id, event_id,
         events::{
             AnyMessageLikeEvent, AnyToDeviceEventContent,
             key::verification::done::{
@@ -1266,15 +1281,17 @@ mod tests {
     async fn verification_machine() -> (VerificationMachine, VerificationStore) {
         let (_account, store, _bob, bob_store) = setup_stores().await;
 
-        let machine = VerificationMachine {
+        (machine_over(store), bob_store)
+    }
+
+    fn machine_over(store: VerificationStore) -> VerificationMachine {
+        VerificationMachine {
             store,
             verifications: VerificationCache::new(),
             requests: Default::default(),
             awaiting_keys: Default::default(),
             incoming: tokio::sync::broadcast::Sender::new(super::INCOMING_CAPACITY),
-        };
-
-        (machine, bob_store)
+        }
     }
 
     async fn setup_verification_machine() -> (VerificationMachine, Sas) {
@@ -2316,6 +2333,190 @@ mod tests {
             .into_raw::<AnyMessageLikeEvent>()
             .deserialize()
             .unwrap()
+    }
+
+    /// Changed for Dirac: a request in a room, from one user's device to
+    /// another user, sent `ago` ago.
+    fn asks_in_room(
+        (user_id, device_id): (&UserId, &DeviceId),
+        to: &UserId,
+        event_id: &EventId,
+        ago: Duration,
+    ) -> AnyMessageLikeEvent {
+        let content = RoomMessageEventContent::new(MessageType::VerificationRequest(
+            VerificationRequest::request(user_id, device_id, to, None),
+        ));
+        EventFactory::new()
+            .room(room_id!("!test:localhost"))
+            .sender(user_id)
+            .event(content)
+            .event_id(event_id)
+            .server_ts(before(ago))
+            .into_raw::<AnyMessageLikeEvent>()
+            .deserialize()
+            .unwrap()
+    }
+
+    /// Changed for Dirac: a request that a device of Alice's sent to her other
+    /// devices `ago` ago.
+    fn asks_own_devices(device: &str, flow_id: &str, ago: Duration) -> ToDeviceEvents {
+        serde_json::from_value(serde_json::json!({
+            "type": "m.key.verification.request",
+            "sender": alice_id(),
+            "content": {
+                "from_device": device,
+                "methods": ["m.sas.v1"],
+                "timestamp": before(ago),
+                "transaction_id": flow_id,
+            },
+        }))
+        .unwrap()
+    }
+
+    fn before(ago: Duration) -> MilliSecondsSinceUnixEpoch {
+        let now: u64 = MilliSecondsSinceUnixEpoch::now().get().into();
+        MilliSecondsSinceUnixEpoch((now - ago.as_millis() as u64).try_into().unwrap())
+    }
+
+    /// Changed for Dirac: Alice's machine, which knows two other devices of
+    /// hers, one with a smaller ID than this one and one with a larger ID.
+    async fn machine_between_two_devices() -> VerificationMachine {
+        let (machine, _) = verification_machine().await;
+        let new = ["AAAA", "ZZZZ"]
+            .map(|id| DeviceData::from_account(&Account::with_device_id(alice_id(), id.into())));
+        let changes = Changes {
+            devices: DeviceChanges { new: new.to_vec(), ..Default::default() },
+            ..Default::default()
+        };
+        machine.store.inner.save_changes(changes).await.unwrap();
+        machine
+    }
+
+    /// Changed for Dirac: the flows whose cancel the machine sends.
+    fn cancels_of(machine: &VerificationMachine) -> Vec<String> {
+        sent_by(machine)
+            .iter()
+            .map(|content| match CancelContent::try_from(content).expect("only cancels go out") {
+                CancelContent::ToDevice(c) => c.transaction_id.to_string(),
+                CancelContent::Room(c) => c.relates_to.event_id.to_string(),
+            })
+            .collect()
+    }
+
+    /// Changed for Dirac: this device and another one of the account ask each
+    /// other before either heard of the other's request. The request of the
+    /// smaller device ID goes on, unanswered as it was, and only the other
+    /// one is cancelled, whichever this device knew first.
+    #[async_test]
+    async fn test_of_two_requests_of_own_devices_that_cross_one_goes_on() {
+        for (other, ours_counts) in [("AAAA", false), ("ZZZZ", true)] {
+            for ours_first in [true, false] {
+                let machine = machine_between_two_devices().await;
+                let theirs = asks_own_devices(other, "THEIRS", Duration::from_secs(3));
+                if !ours_first {
+                    machine.receive_any_event(&theirs).await.unwrap();
+                }
+                let (ours, _) =
+                    machine.request_to_device_verification(alice_id(), vec![other.into()], None);
+                if ours_first {
+                    machine.receive_any_event(&theirs).await.unwrap();
+                }
+                let theirs = machine.get_request(alice_id(), "THEIRS").unwrap();
+                let (goes_on, given_up) =
+                    if ours_counts { (&ours, &theirs) } else { (&theirs, &ours) };
+                assert!(!goes_on.is_cancelled(), "{other}, {ours_first}");
+                assert!(!goes_on.is_ready(), "nobody accepted it yet");
+                assert!(given_up.is_cancelled(), "{other}, {ours_first}");
+                assert_eq!(cancels_of(&machine), [given_up.flow_id().as_str()]);
+            }
+        }
+    }
+
+    /// Changed for Dirac: a third device of the account is asked by two that
+    /// asked all at the same moment. It comes to the same answer as they do,
+    /// and cancels the request that does not count alone, in either order.
+    #[async_test]
+    async fn test_a_third_device_leaves_the_same_request() {
+        for smaller_first in [true, false] {
+            let machine = machine_between_two_devices().await;
+            let mut asks = [("AAAA", "SMALLER"), ("ZZZZ", "LARGER")];
+            if !smaller_first {
+                asks.reverse();
+            }
+            for (device, flow_id) in asks {
+                let event = asks_own_devices(device, flow_id, Duration::from_secs(1));
+                machine.receive_any_event(&event).await.unwrap();
+            }
+            assert!(!machine.get_request(alice_id(), "SMALLER").unwrap().is_cancelled());
+            assert!(machine.get_request(alice_id(), "LARGER").unwrap().is_cancelled());
+            assert_eq!(cancels_of(&machine), ["LARGER"]);
+        }
+    }
+
+    /// Changed for Dirac: Alice and Bob ask each other in their room at the
+    /// same moment. Alice's request counts, by her user ID, for her and for
+    /// Bob, though his device has the smaller ID.
+    #[async_test]
+    async fn test_of_two_requests_in_a_room_that_cross_one_goes_on() {
+        assert!(bob_device_id() < alice_device_id());
+        let (machine, bob_store) = verification_machine().await;
+        let alice = (alice_id(), alice_device_id(), event_id!("$alices"), machine);
+        let bob = (bob_id(), bob_device_id(), event_id!("$bobs"), machine_over(bob_store));
+        for ((user_id, _, own, machine), (other, device, theirs, _)) in
+            [(&alice, &bob), (&bob, &alice)]
+        {
+            let request = VerificationRequest::new(
+                machine.verifications.clone(),
+                machine.store.clone(),
+                FlowId::InRoom(room_id!("!test:localhost").to_owned(), (*own).to_owned()),
+                other,
+                vec![],
+                None,
+            );
+            machine.insert_own_request(request);
+            let event = asks_in_room((other, device), user_id, theirs, Duration::from_secs(3));
+            machine.receive_any_event(&event).await.unwrap();
+
+            assert!(!machine.get_request(other, "$alices").unwrap().is_cancelled(), "{user_id}");
+            assert!(machine.get_request(other, "$bobs").unwrap().is_cancelled(), "{user_id}");
+            assert_eq!(cancels_of(machine), ["$bobs"], "{user_id}");
+        }
+    }
+
+    /// Changed for Dirac: requests that did not cross are both cancelled, as
+    /// before: one sent long before the other, one that was accepted already,
+    /// and two of the same device.
+    #[async_test]
+    async fn test_requests_that_did_not_cross_are_both_cancelled() {
+        // Sent a minute apart.
+        let machine = machine_between_two_devices().await;
+        let theirs = asks_own_devices("ZZZZ", "THEIRS", Duration::from_secs(60));
+        machine.receive_any_event(&theirs).await.unwrap();
+        let (ours, _) =
+            machine.request_to_device_verification(alice_id(), vec!["ZZZZ".into()], None);
+        assert!(ours.is_cancelled());
+        assert!(machine.get_request(alice_id(), "THEIRS").unwrap().is_cancelled());
+
+        // Accepted here before the other one came.
+        let machine = machine_between_two_devices().await;
+        let first = asks_own_devices("AAAA", "FIRST", Duration::from_secs(2));
+        machine.receive_any_event(&first).await.unwrap();
+        let first = machine.get_request(alice_id(), "FIRST").unwrap();
+        assert!(first.accept().is_some());
+        let second = asks_own_devices("ZZZZ", "SECOND", Duration::from_secs(1));
+        machine.receive_any_event(&second).await.unwrap();
+        assert!(first.is_cancelled());
+        assert!(machine.get_request(alice_id(), "SECOND").unwrap().is_cancelled());
+
+        // Twice from one device.
+        let machine = machine_between_two_devices().await;
+        for flow_id in ["FIRST", "SECOND"] {
+            let event = asks_own_devices("AAAA", flow_id, Duration::from_secs(1));
+            machine.receive_any_event(&event).await.unwrap();
+        }
+        for flow_id in ["FIRST", "SECOND"] {
+            assert!(machine.get_request(alice_id(), flow_id).unwrap().is_cancelled());
+        }
     }
 
     /// Changed for Dirac: a room event of a verification of the request with
