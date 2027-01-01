@@ -528,10 +528,11 @@ impl HttpClient {
 
     /// Changed for Dirac: waits while the session is over
     /// ([`Self::set_session_over`]): for what is asked once, and would be
-    /// refused for good.
-    pub async fn until_session_valid(&self) {
-        // Never fails: `self` has the sender.
-        let _ = self.session_over.subscribe().wait_for(|over| !over).await;
+    /// refused for good. Says whether it is valid: not if the client goes
+    /// first, which the wait does not hold.
+    pub fn until_session_valid(&self) -> impl Future<Output = bool> + use<> {
+        let mut over = self.session_over.subscribe();
+        async move { over.wait_for(|over| !over).await.is_ok() }
     }
 
     /// Changed for Dirac: what a request is answered that does not go out as
@@ -1547,13 +1548,37 @@ mod tests {
         let _guard = server.mock_who_am_i().ok().expect(2).mount_as_scoped().await;
         let asking = RequestConfig::new().although_over();
         client.send(whoami()).with_request_config(asking).await.unwrap();
-        let http = client.http_client().clone();
-        let mut waiting = tokio_test::task::spawn(async move { http.until_session_valid().await });
+        let mut waiting = tokio_test::task::spawn(client.http_client().until_session_valid());
         tokio_test::assert_pending!(waiting.poll());
         client.http_client().set_session_over(false);
-        tokio_test::assert_ready!(waiting.poll());
+        assert!(tokio_test::assert_ready!(waiting.poll()));
         client.send(whoami()).await.unwrap();
         assert!(changes.try_recv().is_err());
+    }
+
+    /// The setup of encryption waits for a session that is over, and does not
+    /// keep the client meanwhile.
+    #[cfg(feature = "e2e-encryption")]
+    #[async_test]
+    async fn test_a_client_whose_session_is_over_can_be_let_go() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().unlogged().build().await;
+        client.http_client().set_session_over(true);
+        set_client_session(&client).await;
+        let set_up = client.encryption();
+        let waits = spawn(async move { set_up.wait_for_e2ee_initialization_tasks().await });
+        matrix_sdk_common::sleep::sleep(Duration::from_millis(200)).await;
+        assert!(!waits.is_finished(), "it did not wait");
+        waits.abort();
+        let weak = client.downgrade();
+        drop(client);
+        for _ in 0..100 {
+            if weak.strong_count() == 0 {
+                return;
+            }
+            matrix_sdk_common::sleep::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{} still hold the client", weak.strong_count());
     }
 
     #[test]

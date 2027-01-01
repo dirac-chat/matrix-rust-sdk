@@ -4209,7 +4209,20 @@ impl Encryption {
                 this.update_verification_state().await;
 
                 // Changed for Dirac: what follows asks the homeserver, once.
-                this.client.http_client().until_session_valid().await;
+                // While the session is over, which may last, this does not
+                // keep the client.
+                let this = if this.client.http_client().is_session_over() {
+                    let client = this.client.downgrade();
+                    let valid = this.client.http_client().until_session_valid();
+                    drop(this);
+                    if !valid.await {
+                        return;
+                    }
+                    let Some(client) = client.get() else { return };
+                    client.encryption()
+                } else {
+                    this
+                };
 
                 // Changed for Dirac: an identity reset the app stopped in the
                 // middle of is settled before anything relies on the identity.
