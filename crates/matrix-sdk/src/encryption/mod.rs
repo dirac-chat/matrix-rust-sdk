@@ -4208,6 +4208,9 @@ impl Encryption {
                 // the result of network requests
                 this.update_verification_state().await;
 
+                // Changed for Dirac: what follows asks the homeserver, once.
+                this.client.http_client().until_session_valid().await;
+
                 // Changed for Dirac: an identity reset the app stopped in the
                 // middle of is settled before anything relies on the identity.
                 this.settle_pending_reset().await;

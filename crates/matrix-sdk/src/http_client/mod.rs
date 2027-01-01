@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg(any(test, target_family = "wasm"))]
+use std::sync::atomic::AtomicBool;
 use std::{
     any::type_name,
     borrow::Cow,
@@ -21,7 +23,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -211,7 +213,7 @@ pub struct HttpClient {
     /// answered, once they are to end ([`Self::end_requests`]).
     ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
     /// Changed for Dirac: see [`Self::set_session_over`].
-    session_over: Arc<AtomicBool>,
+    session_over: Arc<watch::Sender<bool>>,
     /// Changed for Dirac: the homeserver's limits on this account (`gate`).
     limits: Arc<gate::Limits>,
     /// Changed for Dirac: what goes over connections of its own (`aside`).
@@ -514,14 +516,22 @@ impl HttpClient {
     ///
     /// [`SessionChange::UnknownToken`]: crate::SessionChange::UnknownToken
     pub fn set_session_over(&self, over: bool) {
-        self.session_over.store(over, Ordering::SeqCst);
+        self.session_over.send_if_modified(|was| std::mem::replace(was, over) != over);
     }
 
     /// Changed for Dirac: whether the session is over
     /// ([`Self::set_session_over`]). A caller that sends requests of its own
     /// with the session's token is to send none then.
     pub fn is_session_over(&self) -> bool {
-        self.session_over.load(Ordering::SeqCst)
+        *self.session_over.borrow()
+    }
+
+    /// Changed for Dirac: waits while the session is over
+    /// ([`Self::set_session_over`]): for what is asked once, and would be
+    /// refused for good.
+    pub async fn until_session_valid(&self) {
+        // Never fails: `self` has the sender.
+        let _ = self.session_over.subscribe().wait_for(|over| !over).await;
     }
 
     /// Changed for Dirac: what a request is answered that does not go out as
@@ -1537,7 +1547,11 @@ mod tests {
         let _guard = server.mock_who_am_i().ok().expect(2).mount_as_scoped().await;
         let asking = RequestConfig::new().although_over();
         client.send(whoami()).with_request_config(asking).await.unwrap();
+        let http = client.http_client().clone();
+        let mut waiting = tokio_test::task::spawn(async move { http.until_session_valid().await });
+        tokio_test::assert_pending!(waiting.poll());
         client.http_client().set_session_over(false);
+        tokio_test::assert_ready!(waiting.poll());
         client.send(whoami()).await.unwrap();
         assert!(changes.try_recv().is_err());
     }
