@@ -258,6 +258,10 @@ where
         let Self { client, request, config, observer, replay, guard } = self;
 
         Box::pin(async move {
+            // Changed for Dirac: see `HttpClient::set_session_over`.
+            if let Some(refused) = client.inner.http_client.refused_as_over(config.as_ref()) {
+                return Err(refused);
+            }
             let res = Box::pin(client.send_inner(
                 request.clone(),
                 config,

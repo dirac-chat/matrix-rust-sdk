@@ -67,6 +67,8 @@ pub struct RequestConfig {
     pub(crate) waits_until: Option<Instant>,
     /// Changed for Dirac: see [`RequestConfig::ended_when_still()`].
     pub(crate) ended_when_still: bool,
+    /// Changed for Dirac: see [`RequestConfig::although_over()`].
+    pub(crate) although_over: bool,
 }
 
 #[cfg(not(tarpaulin_include))]
@@ -88,6 +90,7 @@ impl Debug for RequestConfig {
             again_when_silent,
             waits_until,
             ended_when_still,
+            although_over,
         } = self;
 
         let waits = waits_until.map(|until| until.saturating_duration_since(Instant::now()));
@@ -132,6 +135,10 @@ impl Debug for RequestConfig {
             res.field("ended_when_still", &true);
         }
 
+        if *although_over {
+            res.field("although_over", &true);
+        }
+
         res.finish()
     }
 }
@@ -154,6 +161,7 @@ impl Default for RequestConfig {
             again_when_silent: false,
             waits_until: None,
             ended_when_still: false,
+            although_over: false,
         }
     }
 }
@@ -274,6 +282,17 @@ impl RequestConfig {
     #[must_use]
     pub(crate) fn ended_when_still(mut self) -> Self {
         self.ended_when_still = true;
+        self
+    }
+
+    /// Changed for Dirac: send the request also while the session is over
+    /// ([`HttpClient::set_session_over`]): for one that asks whether it is,
+    /// or that the user asked for.
+    ///
+    /// [`HttpClient::set_session_over`]: crate::HttpClient::set_session_over
+    #[must_use]
+    pub fn although_over(mut self) -> Self {
+        self.although_over = true;
         self
     }
 

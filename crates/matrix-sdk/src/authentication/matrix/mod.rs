@@ -793,7 +793,10 @@ impl MatrixAuth {
     /// Log out the current user.
     pub async fn logout(&self) -> HttpResult<logout::v3::Response> {
         let request = logout::v3::Request::new();
-        self.client.send(request).await
+        // Changed for Dirac: the homeserver may have been wrong that the
+        // session is over.
+        let config = self.client.request_config().although_over();
+        self.client.send(request).with_request_config(config).await
     }
 
     /// Get the whole native Matrix authentication session info of this client.

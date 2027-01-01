@@ -13,8 +13,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[cfg(any(test, target_family = "wasm"))]
-use std::sync::atomic::AtomicBool;
 use std::{
     any::type_name,
     borrow::Cow,
@@ -23,7 +21,7 @@ use std::{
     pin::pin,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -212,6 +210,8 @@ pub struct HttpClient {
     /// Changed for Dirac: until when requests under way may still be
     /// answered, once they are to end ([`Self::end_requests`]).
     ending: Arc<tokio::sync::watch::Sender<Option<ruma::time::Instant>>>,
+    /// Changed for Dirac: see [`Self::set_session_over`].
+    session_over: Arc<AtomicBool>,
     /// Changed for Dirac: the homeserver's limits on this account (`gate`).
     limits: Arc<gate::Limits>,
     /// Changed for Dirac: what goes over connections of its own (`aside`).
@@ -462,6 +462,10 @@ impl Refusals {
     }
 }
 
+/// Changed for Dirac: what a request that was not sent is told
+/// ([`HttpClient::set_session_over`]).
+const SESSION_OVER: &str = "not sent: the homeserver ended this session";
+
 impl HttpClient {
     pub(crate) fn new(inner: reqwest::Client, request_config: RequestConfig) -> Self {
         HttpClient {
@@ -474,6 +478,7 @@ impl HttpClient {
             refusals: SharedObservable::new(None),
             unreachable: SharedObservable::new(None),
             ending: Default::default(),
+            session_over: Default::default(),
             limits: Default::default(),
             #[cfg(not(target_family = "wasm"))]
             aside: Default::default(),
@@ -498,6 +503,40 @@ impl HttpClient {
     /// Changed for Dirac: takes back [`Self::end_requests`].
     pub fn resume_requests(&self) {
         self.ending.send_replace(None);
+    }
+
+    /// Changed for Dirac: says whether the homeserver ended the client's
+    /// session. While it did, no request goes out: each fails at once, as the
+    /// homeserver refused the last one, and without another
+    /// [`SessionChange::UnknownToken`]. But for those sent
+    /// [`although_over`](RequestConfig::although_over), and renewals of the
+    /// session's tokens. Goes for every clone of the client.
+    ///
+    /// [`SessionChange::UnknownToken`]: crate::SessionChange::UnknownToken
+    pub fn set_session_over(&self, over: bool) {
+        self.session_over.store(over, Ordering::SeqCst);
+    }
+
+    /// Changed for Dirac: whether the session is over
+    /// ([`Self::set_session_over`]). A caller that sends requests of its own
+    /// with the session's token is to send none then.
+    pub fn is_session_over(&self) -> bool {
+        self.session_over.load(Ordering::SeqCst)
+    }
+
+    /// Changed for Dirac: what a request is answered that does not go out as
+    /// the session is over ([`Self::set_session_over`]).
+    pub(crate) fn refused_as_over(&self, config: Option<&RequestConfig>) -> Option<HttpError> {
+        let although_over = config.unwrap_or(&self.request_config).although_over;
+        if although_over || !self.is_session_over() {
+            return None;
+        }
+        let body = serde_json::json!({ "errcode": "M_UNKNOWN_TOKEN", "error": SESSION_OVER });
+        let answer = http::Response::builder()
+            .status(http::StatusCode::UNAUTHORIZED)
+            .body(Bytes::from(body.to_string()))
+            .expect("a valid response");
+        check_endpoint_error::<ruma::api::error::Error>(answer).err()
     }
 
     /// Changed for Dirac: whether requests are to end
@@ -1481,6 +1520,27 @@ mod tests {
             mocks::MatrixMockServer, set_client_session, test_client_builder_with_server,
         },
     };
+
+    #[async_test]
+    async fn test_while_the_session_is_over_only_what_may_goes_out() {
+        let server = MatrixMockServer::new().await;
+        let client = server.client_builder().build().await;
+        let mut changes = client.subscribe_to_session_changes();
+        let whoami = ruma::api::client::account::whoami::v3::Request::new;
+        client.http_client().set_session_over(true);
+        {
+            let _guard = server.mock_who_am_i().ok().never().mount_as_scoped().await;
+            let refused = client.send(whoami()).await.unwrap_err();
+            assert_eq!(refused.as_client_api_error().unwrap().status_code, 401);
+            assert!(changes.is_empty(), "told that the session ended");
+        }
+        let _guard = server.mock_who_am_i().ok().expect(2).mount_as_scoped().await;
+        let asking = RequestConfig::new().although_over();
+        client.send(whoami()).with_request_config(asking).await.unwrap();
+        client.http_client().set_session_over(false);
+        client.send(whoami()).await.unwrap();
+        assert!(changes.try_recv().is_err());
+    }
 
     #[test]
     fn a_request_with_a_body_goes_over_the_client_for_bodies() {
