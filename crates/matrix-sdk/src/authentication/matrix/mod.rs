@@ -48,7 +48,7 @@ use crate::{
     authentication::AuthData,
     client::SessionChange,
     config::RequestConfig,
-    error::{HttpError, HttpResult},
+    error::{HttpError, HttpResult, RetryKind},
     executor::spawn,
     utils::UrlOrQuery,
 };
@@ -627,7 +627,15 @@ impl MatrixAuth {
                 &self.client,
                 &config,
                 || self.client.send_inner(request.clone(), Some(once), Default::default(), None),
-                HttpError::retry_kind,
+                |error: &HttpError| {
+                    let kind = error.retry_kind();
+                    if !matches!(kind, RetryKind::Permanent) {
+                        // A homeserver in trouble: what it refused before, or
+                        // refuses after this, may be that.
+                        self.client.auth_ctx().refused_refresh.no_more();
+                    }
+                    kind
+                },
                 || HttpError::Transport("token renewal is closed".to_owned()),
             )
             .await
@@ -660,6 +668,7 @@ impl MatrixAuth {
 
         match res {
             Ok(res) => {
+                self.client.auth_ctx().refused_refresh.no_more();
                 session_tokens.access_token = res.access_token;
                 if let Some(refresh_token) = res.refresh_token {
                     session_tokens.refresh_token = Some(refresh_token);
@@ -711,9 +720,9 @@ impl MatrixAuth {
                 // Still under the lock: the requests waiting on this refresh
                 // share the one answer, and no other refresh can change the
                 // access token meanwhile.
-                if error.is_forbidden()
-                    && let Some(rejection) = confirm_unknown_access_token(&self.client).await
-                {
+                if !error.is_forbidden() {
+                    self.client.auth_ctx().refused_refresh.no_more();
+                } else if let Some(rejection) = confirm_unknown_access_token(&self.client).await {
                     error!(
                         "Token refresh: the refresh token was refused \
                          and the access token is unknown: {error}"
@@ -794,7 +803,12 @@ impl MatrixAuth {
     pub async fn logout(&self) -> HttpResult<logout::v3::Response> {
         let request = logout::v3::Request::new();
         // Changed for Dirac: the homeserver may have been wrong that the
-        // session is over.
+        // session is over. One whose refresh it refused is refreshed once
+        // more: the access token may have expired since, and the requests
+        // share that refusal without asking again.
+        if self.client.auth_ctx().refresh_is_refused().await {
+            let _ = self.retry_rejected_refresh().await;
+        }
         let config = self.client.request_config().although_over();
         self.client.send(request).with_request_config(config).await
     }
@@ -1079,7 +1093,24 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// session still has that token: then that answer is returned. Any other
 /// answer, or none in time, keeps the session. The question is asked once,
 /// without the retries other requests get.
+///
+/// Synapse refuses a refresh token that way whose session has reached its end
+/// (`session_lifetime`, `refresh_token_lifetime`), and then calls the access
+/// token expired: with [`Client::set_refused_refresh_patience`] that ends the
+/// session too, once it has lasted.
 async fn confirm_unknown_access_token(client: &Client) -> Option<HttpError> {
+    let answer = unknown_access_token(client).await;
+    let refused = &client.auth_ctx().refused_refresh;
+    let (error, expired) = answer.or_else(|| {
+        refused.no_more();
+        None
+    })?;
+    (!expired || refused.again()).then_some(error)
+}
+
+/// The homeserver's answer that it doesn't know the access token, and whether
+/// it says that it expired.
+async fn unknown_access_token(client: &Client) -> Option<(HttpError, bool)> {
     let asked_about = client.access_token()?;
     let config = RequestConfig::new().disable_retry().timeout(PROBE_TIMEOUT);
     // Not through `Client::send()`, which would try to refresh again.
@@ -1095,7 +1126,10 @@ async fn confirm_unknown_access_token(client: &Client) -> Option<HttpError> {
         return None;
     }
     match error.client_api_error_kind()? {
-        ErrorKind::UnknownToken(data) if !data.soft_logout => Some(error),
+        ErrorKind::UnknownToken(data) => {
+            let expired = data.soft_logout;
+            Some((error, expired))
+        }
         _ => None,
     }
 }
