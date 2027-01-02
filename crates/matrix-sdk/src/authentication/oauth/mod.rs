@@ -1198,7 +1198,7 @@ impl OAuth {
 
     /// Changed for Dirac: takes up a login that another client of the same
     /// homeserver began, to finish it with [`Self::finish_login()`] or
-    /// [`Self::finish_login_into_session()`].
+    /// [`Self::finish_login_into_tokens()`].
     ///
     /// Nothing is taken up if the authorization server cannot be found out.
     ///
@@ -1222,41 +1222,29 @@ impl OAuth {
         Ok(())
     }
 
-    /// Changed for Dirac: as [`Self::finish_login()`], up to the session, which
-    /// another client may take up. This client has its tokens after that, but
+    /// Changed for Dirac: as [`Self::finish_login()`], up to the tokens, before
+    /// the homeserver is asked whose they are: the application can store them
+    /// first, so that nothing that goes wrong from then on leaves a session
+    /// behind that nobody can end. This client has the tokens after that, but
     /// no session.
     ///
-    /// A login that fails here leaves no session on the homeserver.
-    pub async fn finish_login_into_session(
+    /// Comes back with the device the login was for, and its tokens.
+    pub async fn finish_login_into_tokens(
         &self,
         url_or_query: UrlOrQuery,
-    ) -> Result<OAuthSession> {
+    ) -> Result<(OwnedDeviceId, SessionTokens), OAuthError> {
         let response = AuthorizationResponse::parse_url_or_query(&url_or_query)
-            .map_err(|error| OAuthError::from(OAuthAuthorizationCodeError::from(error)))?;
+            .map_err(OAuthAuthorizationCodeError::from)?;
         let auth_code = match response {
             AuthorizationResponse::Success(code) => code,
             AuthorizationResponse::Error(error) => {
                 self.abort_login(&error.state).await;
-                return Err(OAuthError::from(OAuthAuthorizationCodeError::from(error.error)).into());
+                return Err(OAuthAuthorizationCodeError::from(error.error).into());
             }
         };
         let device_id = self.finish_authorization(auth_code).await?;
-        let user_id = match self.client.whoami().await {
-            Ok(answer) => answer.user_id,
-            Err(error) => {
-                if let Err(error) = self.logout().await {
-                    warn!("The session of a login that failed could not be ended: {error}");
-                }
-                return Err(error.into());
-            }
-        };
-        let (Some(client_id), Some(tokens)) =
-            (self.client_id().cloned(), self.client.session_tokens())
-        else {
-            unreachable!("a login that got its tokens has them, and a client ID");
-        };
-        let meta = SessionMeta { user_id, device_id };
-        Ok(OAuthSession { client_id, user: UserSession { meta, tokens } })
+        let tokens = self.client.session_tokens().ok_or(OAuthError::NotAuthenticated)?;
+        Ok((device_id, tokens))
     }
 
     /// Load the session after login.

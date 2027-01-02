@@ -1153,22 +1153,23 @@ async fn test_login_finished_by_another_client() -> anyhow::Result<()> {
 
     // Another state does not use it up.
     let error = oauth
-        .finish_login_into_session(UrlOrQuery::Query("code=42&state=imposter".to_owned()))
+        .finish_login_into_tokens(UrlOrQuery::Query("code=42&state=imposter".to_owned()))
         .await
         .unwrap_err();
-    assert_matches!(error, Error::OAuth(error) => {
-        assert_matches!(
-            *error,
-            OAuthError::AuthorizationCode(OAuthAuthorizationCodeError::InvalidState)
-        );
-    });
+    assert_matches!(
+        error,
+        OAuthError::AuthorizationCode(OAuthAuthorizationCodeError::InvalidState)
+    );
 
     let answer = format!("code=42&state={}", authorization_data.state.secret());
-    let session = oauth.finish_login_into_session(UrlOrQuery::Query(answer.clone())).await?;
-    assert_eq!(session.user.tokens.access_token, "AT1");
-    assert_eq!(session.user.tokens.refresh_token.as_deref(), Some("RT1"));
-    assert_eq!(session.user.meta.device_id, device_id);
+    let (device, tokens) =
+        oauth.finish_login_into_tokens(UrlOrQuery::Query(answer.clone())).await?;
+    assert_eq!(tokens.access_token, "AT1");
+    assert_eq!(tokens.refresh_token.as_deref(), Some("RT1"));
+    assert_eq!(device, device_id);
     assert!(client.session_meta().is_none());
+    // Whose they are can be asked with them, by this client.
+    client.whoami().await?;
 
     let requests = server.server().received_requests().await.unwrap();
     let exchange = requests.iter().find(|request| request.url.path() == "/oauth2/token").unwrap();
@@ -1176,30 +1177,6 @@ async fn test_login_finished_by_another_client() -> anyhow::Result<()> {
     assert_eq!(sent["code_verifier"], verifier);
 
     // Used once.
-    oauth.finish_login_into_session(UrlOrQuery::Query(answer)).await.unwrap_err();
-    Ok(())
-}
-
-/// Changed for Dirac: a login whose session cannot be told whose it is leaves
-/// none on the homeserver.
-#[async_test]
-async fn test_login_that_fails_after_its_tokens_revokes_them() -> anyhow::Result<()> {
-    let server = MatrixMockServer::new().await;
-    let oauth_server = server.oauth();
-    oauth_server.mock_server_metadata().ok().mount().await;
-    oauth_server.mock_registration().ok().mount().await;
-    oauth_server.mock_token().ok().mock_once().mount().await;
-    // Each token of the pair.
-    oauth_server.mock_revocation().ok().expect(2).named("revocation").mount().await;
-    server.mock_who_am_i().error_unrecognized().mount().await;
-
-    let client = server.client_builder().unlogged().build().await;
-    let oauth = client.oauth();
-    let authorization_data = oauth
-        .login(mock_redirect_uri(), None, Some(mock_client_metadata().into()), None)
-        .build()
-        .await?;
-    let answer = format!("code=42&state={}", authorization_data.state.secret());
-    oauth.finish_login_into_session(UrlOrQuery::Query(answer)).await.unwrap_err();
+    oauth.finish_login_into_tokens(UrlOrQuery::Query(answer)).await.unwrap_err();
     Ok(())
 }
