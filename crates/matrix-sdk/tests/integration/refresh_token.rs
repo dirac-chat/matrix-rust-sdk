@@ -761,20 +761,38 @@ async fn test_refresh_token_forbidden_for_a_while_ends_the_session_of_an_expired
         Known,
         /// A proxy's page in place of the refusal.
         Page,
+        /// The homeserver has no time once, and refuses the same renewal as
+        /// it is sent again.
+        Busy,
     }
     const PATIENCE: Duration = Duration::from_secs(2);
-    for between in [Between::Same, Between::Known, Between::Page] {
+    for between in [Between::Same, Between::Known, Between::Page, Between::Busy] {
         let server = MatrixMockServer::new().await;
-        let (client, mut changes) = refreshing_client(&server).await;
+        // It sends a refresh again, as the client does outside of tests.
+        let client = server
+            .client_builder()
+            .unlogged()
+            .on_builder(|builder| {
+                builder.handle_refresh_tokens().request_config(RequestConfig::new().retry_limit(3))
+            })
+            .build()
+            .await;
+        client.matrix_auth().restore_session(session(), RoomLoadSettings::default()).await.unwrap();
+        let mut changes = client.subscribe_to_session_changes();
         client.set_refused_refresh_patience(PATIENCE);
         mock_devices_with_unknown_token(&server, true).await;
         let now = Arc::new(std::sync::Mutex::new(Between::Same));
+        let busy = Arc::new(AtomicUsize::new(0));
         server
             .mock_refresh(Some(TestAuthToken::RefreshDefault))
             .respond_with({
-                let now = now.clone();
+                let (now, busy) = (now.clone(), busy.clone());
                 move |_: &wiremock::Request| match *now.lock().unwrap() {
                     Between::Page => ResponseTemplate::new(403).set_body_string("<html></html>"),
+                    Between::Busy if busy.fetch_add(1, Ordering::SeqCst) == 0 => {
+                        ResponseTemplate::new(503)
+                            .set_body_json(json!({ "errcode": "M_UNKNOWN", "error": "Busy." }))
+                    }
                     _ => ResponseTemplate::new(403).set_body_json(json!({
                         "errcode": "M_FORBIDDEN",
                         "error": "The supplied refresh token has expired",
@@ -807,7 +825,20 @@ async fn test_refresh_token_forbidden_for_a_while_ends_the_session_of_an_expired
         }
         *now.lock().unwrap() = between;
         client.devices().await.unwrap_err();
+        let refused_at = ruma::time::Instant::now();
         *now.lock().unwrap() = Between::Same;
+        if between == Between::Busy {
+            // The refusal after it counts as the first.
+            assert!(busy.load(Ordering::SeqCst) > 1);
+            sleep(PATIENCE / 2).await;
+            client.devices().await.unwrap_err();
+            assert!(refused_at.elapsed() < PATIENCE, "the test was too slow");
+            assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+            sleep(PATIENCE).await;
+            client.devices().await.unwrap_err();
+            assert_let!(Ok(SessionChange::UnknownToken(_)) = changes.try_recv());
+            continue;
+        }
         sleep(PATIENCE).await;
         client.devices().await.unwrap_err();
         if between == Between::Same {
@@ -824,6 +855,46 @@ async fn test_refresh_token_forbidden_for_a_while_ends_the_session_of_an_expired
         }
         assert_eq!(client.session_tokens(), Some(session().tokens));
     }
+}
+
+/// Changed for Dirac: a logout asks once more for a refresh that was refused
+/// for good, as the homeserver may have been wrong.
+#[async_test]
+async fn test_logout_after_a_refused_refresh_refreshes_once_more() {
+    let server = MatrixMockServer::new().await;
+    let (client, mut changes) = refreshing_client(&server).await;
+    mock_devices_with_unknown_token(&server, false).await;
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with_code_and_json(
+            401,
+            json!({ "errcode": "M_UNKNOWN_TOKEN", "error": "no", "soft_logout": false }),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .expect(1)
+        .mount()
+        .await;
+    server
+        .mock_refresh(Some(TestAuthToken::RefreshDefault))
+        .respond_with_code_and_json(
+            200,
+            json!({ "access_token": "refreshed", "refresh_token": "refreshed-refresh" }),
+        )
+        .expect(1)
+        .mount()
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .and(header("authorization", "Bearer refreshed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(server.server())
+        .await;
+
+    client.devices().await.unwrap_err();
+    assert_let!(Ok(SessionChange::UnknownToken(_)) = changes.try_recv());
+    client.logout().await.unwrap();
 }
 
 #[async_test]

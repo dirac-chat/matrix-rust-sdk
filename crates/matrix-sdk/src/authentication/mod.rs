@@ -266,6 +266,18 @@ impl AuthCtx {
         }
     }
 
+    /// Changed for Dirac: whether the last refresh came to the end of the
+    /// session, where there is a refresh token.
+    pub(crate) async fn refresh_is_refused(&self) -> bool {
+        let refused = self
+            .refresh_token_lock
+            .lock()
+            .await
+            .as_ref()
+            .is_err_and(|error| error.session_rejection().is_some());
+        refused && self.session_tokens().is_some_and(|tokens| tokens.refresh_token.is_some())
+    }
+
     /// The current session tokens.
     pub(crate) fn session_tokens(&self) -> Option<SessionTokens> {
         Some(self.tokens.get()?.lock().inner.clone())

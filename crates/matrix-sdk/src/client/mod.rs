@@ -4929,6 +4929,13 @@ impl Client {
         let _ = self.inner.auth_ctx.refused_refresh.patience.set(patience);
     }
 
+    /// Changed for Dirac: the session was found to be valid without a
+    /// refresh: one refused from now on counts as the first, see
+    /// [`Client::set_refused_refresh_patience`].
+    pub fn forget_refused_refresh(&self) {
+        self.inner.auth_ctx.refused_refresh.no_more();
+    }
+
     /// Changed for Dirac: the failed refresh whose rejection of the session
     /// was published last, as fixed fields only (never the homeserver's
     /// words, which may quote anything), for diagnostics.

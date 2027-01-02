@@ -48,7 +48,7 @@ use crate::{
     authentication::AuthData,
     client::SessionChange,
     config::RequestConfig,
-    error::{HttpError, HttpResult},
+    error::{HttpError, HttpResult, RetryKind},
     executor::spawn,
     utils::UrlOrQuery,
 };
@@ -627,7 +627,15 @@ impl MatrixAuth {
                 &self.client,
                 &config,
                 || self.client.send_inner(request.clone(), Some(once), Default::default(), None),
-                HttpError::retry_kind,
+                |error: &HttpError| {
+                    let kind = error.retry_kind();
+                    if !matches!(kind, RetryKind::Permanent) {
+                        // A homeserver in trouble: what it refused before, or
+                        // refuses after this, may be that.
+                        self.client.auth_ctx().refused_refresh.no_more();
+                    }
+                    kind
+                },
                 || HttpError::Transport("token renewal is closed".to_owned()),
             )
             .await
@@ -795,7 +803,12 @@ impl MatrixAuth {
     pub async fn logout(&self) -> HttpResult<logout::v3::Response> {
         let request = logout::v3::Request::new();
         // Changed for Dirac: the homeserver may have been wrong that the
-        // session is over.
+        // session is over. One whose refresh it refused is refreshed once
+        // more: the access token may have expired since, and the requests
+        // share that refusal without asking again.
+        if self.client.auth_ctx().refresh_is_refused().await {
+            let _ = self.retry_rejected_refresh().await;
+        }
         let config = self.client.request_config().although_over();
         self.client.send(request).with_request_config(config).await
     }
