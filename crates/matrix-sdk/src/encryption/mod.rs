@@ -586,6 +586,18 @@ impl CrossSigningResetHandle {
     /// device since, which replaced this one. One call at a time uploads
     /// keys on a device; another waits for it.
     pub async fn auth(&self, auth: AuthData) -> Result<bool> {
+        self.auth_with(auth, true).await
+    }
+
+    /// Changed for Dirac: as [`Self::auth()`], but an OAuth 2.0 approval is
+    /// asked for once, not until it is there: for when the user says that they
+    /// approved. Not approved yet, it fails with the homeserver's question
+    /// ([`Error::as_uiaa_response()`]), and can be asked again.
+    pub async fn auth_once(&self, auth: AuthData) -> Result<bool> {
+        self.auth_with(auth, false).await
+    }
+
+    async fn auth_with(&self, auth: AuthData, until_approved: bool) -> Result<bool> {
         // Poll to see whether the reset has been authorized twice per second.
         const RETRY_EVERY: Duration = Duration::from_millis(500);
 
@@ -659,7 +671,11 @@ impl CrossSigningResetHandle {
                         // for the next stage: sending the same answer again
                         // would not change it.
                         Some(_)
-                            if matches!(self.auth_type, CrossSigningResetAuthType::OAuth(_)) => {}
+                            if until_approved
+                                && matches!(
+                                    self.auth_type,
+                                    CrossSigningResetAuthType::OAuth(_)
+                                ) => {}
                         Some(_) => return Err(e.into()),
                         // Changed for Dirac: the homeserver may have accepted
                         // the keys without us hearing of it.

@@ -2340,3 +2340,32 @@ async fn test_a_signature_the_homeserver_lost_is_sent_again() {
     );
     assert_eq!(requests_to(&server, SIGNATURES).await, before + 2);
 }
+
+/// Changed for Dirac: `auth_once` asks whether the user approved, and leaves
+/// the reset open if not.
+#[async_test]
+async fn test_reset_oauth_asked_once() {
+    let server = MatrixMockServer::new().await;
+    let client = server.client_builder().logged_in_with_oauth().build().await;
+    server.mock_upload_keys().ok().mount().await;
+    server.mock_upload_cross_signing_signatures().ok().mount().await;
+    // The first upload, and one answer before the approval.
+    server
+        .mock_upload_cross_signing_keys()
+        .uiaa_stable_oauth("oauth_session", None)
+        .up_to_n_times(2)
+        .expect(2)
+        .mount()
+        .await;
+    server.mock_upload_cross_signing_keys().ok().expect(1).mount().await;
+
+    let handle = client.encryption().reset_cross_signing().await.unwrap().unwrap();
+    assert_let!(CrossSigningResetAuthType::OAuth(oauth_info) = handle.auth_type());
+
+    let error = handle.auth_once(oauth_info.as_auth_data()).await.unwrap_err();
+    assert!(error.as_uiaa_response().is_some(), "{error}");
+    assert!(!client.encryption().cross_signing_status().await.unwrap().is_complete());
+
+    assert!(handle.auth_once(oauth_info.as_auth_data()).await.unwrap());
+    assert!(client.encryption().cross_signing_status().await.unwrap().is_complete());
+}
