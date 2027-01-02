@@ -1,3 +1,4 @@
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
 // Copyright 2025 Kévin Commaille
 // Copyright 2026 Nordeck IT + Consulting GmbH <info@nordeck.net>
 //
@@ -17,9 +18,9 @@
 
 use as_variant::as_variant;
 use matrix_sdk_base::deserialized_responses::PrivOwnedStr;
-use oauth2::ErrorResponseType;
 pub use oauth2::{
-    ConfigurationError, DeviceCodeErrorResponse, DeviceCodeErrorResponseType, HttpClientError,
+    ConfigurationError, DeviceCodeErrorResponse, DeviceCodeErrorResponseType, ErrorResponseType,
+    HttpClientError,
     RequestTokenError, RevocationErrorResponseType, StandardErrorResponse,
     basic::{
         BasicErrorResponse, BasicErrorResponseType, BasicRequestTokenError,

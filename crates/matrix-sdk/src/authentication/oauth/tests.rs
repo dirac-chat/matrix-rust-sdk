@@ -1,4 +1,5 @@
-use std::time::Duration;
+// Changed for Dirac: see the history of the `dirac` branch of dirac-chat/matrix-rust-sdk.
+use std::{collections::HashMap, time::Duration};
 
 use anyhow::Context as _;
 use assert_matches::assert_matches;
@@ -1121,4 +1122,84 @@ fn test_supports_device_authorization_grant() {
     let mut without_endpoint = metadata;
     without_endpoint.device_authorization_endpoint = None;
     assert!(!supports_device_authorization_grant(&without_endpoint));
+}
+
+/// Changed for Dirac: a login that one client began is finished by another
+/// one of the same homeserver, as after the application ended meanwhile, and
+/// no client but the one that takes the session up has it.
+#[async_test]
+async fn test_login_finished_by_another_client() -> anyhow::Result<()> {
+    let (oauth, server, redirect_uri, registration_data) = mock_environment().await.unwrap();
+    let authorization_data =
+        oauth.login(redirect_uri, None, Some(registration_data), None).build().await?;
+    let pending = oauth.pending_login(&authorization_data.state).await.context("none pending")?;
+    assert!(oauth.pending_login(&CsrfToken::new("other".to_owned())).await.is_none());
+    assert!(!format!("{pending:?}").contains(&pending.pkce_verifier));
+    let verifier = pending.pkce_verifier.clone();
+    let device_id = pending.device_id.clone();
+    let stored = serde_json::to_string(&pending)?;
+    drop(oauth);
+
+    server.verify_and_reset().await;
+    let oauth_server = server.oauth();
+    oauth_server.mock_server_metadata().ok().mount().await;
+    oauth_server.mock_token().ok_with_tokens("AT1", "RT1").mock_once().mount().await;
+    server.mock_who_am_i().expect_access_token("AT1").ok().mock_once().mount().await;
+
+    let client = server.client_builder().unlogged().build().await;
+    let oauth = client.oauth();
+    oauth.resume_login(serde_json::from_str(&stored)?).await?;
+    assert_eq!(oauth.client_id().map(|id| id.as_str()), Some("test_client_id"));
+
+    // Another state does not use it up.
+    let error = oauth
+        .finish_login_into_session(UrlOrQuery::Query("code=42&state=imposter".to_owned()))
+        .await
+        .unwrap_err();
+    assert_matches!(error, Error::OAuth(error) => {
+        assert_matches!(
+            *error,
+            OAuthError::AuthorizationCode(OAuthAuthorizationCodeError::InvalidState)
+        );
+    });
+
+    let answer = format!("code=42&state={}", authorization_data.state.secret());
+    let session = oauth.finish_login_into_session(UrlOrQuery::Query(answer.clone())).await?;
+    assert_eq!(session.user.tokens.access_token, "AT1");
+    assert_eq!(session.user.tokens.refresh_token.as_deref(), Some("RT1"));
+    assert_eq!(session.user.meta.device_id, device_id);
+    assert!(client.session_meta().is_none());
+
+    let requests = server.server().received_requests().await.unwrap();
+    let exchange = requests.iter().find(|request| request.url.path() == "/oauth2/token").unwrap();
+    let sent: HashMap<_, _> = url::form_urlencoded::parse(&exchange.body).collect();
+    assert_eq!(sent["code_verifier"], verifier);
+
+    // Used once.
+    oauth.finish_login_into_session(UrlOrQuery::Query(answer)).await.unwrap_err();
+    Ok(())
+}
+
+/// Changed for Dirac: a login whose session cannot be told whose it is leaves
+/// none on the homeserver.
+#[async_test]
+async fn test_login_that_fails_after_its_tokens_revokes_them() -> anyhow::Result<()> {
+    let server = MatrixMockServer::new().await;
+    let oauth_server = server.oauth();
+    oauth_server.mock_server_metadata().ok().mount().await;
+    oauth_server.mock_registration().ok().mount().await;
+    oauth_server.mock_token().ok().mock_once().mount().await;
+    // Each token of the pair.
+    oauth_server.mock_revocation().ok().expect(2).named("revocation").mount().await;
+    server.mock_who_am_i().error_unrecognized().mount().await;
+
+    let client = server.client_builder().unlogged().build().await;
+    let oauth = client.oauth();
+    let authorization_data = oauth
+        .login(mock_redirect_uri(), None, Some(mock_client_metadata().into()), None)
+        .build()
+        .await?;
+    let answer = format!("code=42&state={}", authorization_data.state.secret());
+    oauth.finish_login_into_session(UrlOrQuery::Query(answer)).await.unwrap_err();
+    Ok(())
 }

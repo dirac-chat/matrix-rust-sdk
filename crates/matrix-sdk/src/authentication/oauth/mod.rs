@@ -1177,6 +1177,88 @@ impl OAuth {
         self.load_session(device_id).await
     }
 
+    /// Changed for Dirac: what a login under way needs to be finished by
+    /// another client, for an application that may end while the user is at the
+    /// authorization server: a web page that goes there itself.
+    ///
+    /// `state` is the one of [`OAuthAuthorizationData`]. `None` if no login of
+    /// this client has it.
+    pub async fn pending_login(&self, state: &CsrfToken) -> Option<PendingLogin> {
+        let data = self.data()?;
+        let pending = data.authorization_data.lock().await;
+        let pending = pending.get(state)?;
+        Some(PendingLogin {
+            client_id: data.client_id.clone(),
+            state: state.clone(),
+            device_id: pending.device_id.clone(),
+            redirect_uri: pending.redirect_uri.clone(),
+            pkce_verifier: pending.pkce_verifier.secret().clone(),
+        })
+    }
+
+    /// Changed for Dirac: takes up a login that another client of the same
+    /// homeserver began, to finish it with [`Self::finish_login()`] or
+    /// [`Self::finish_login_into_session()`].
+    ///
+    /// Nothing is taken up if the authorization server cannot be found out.
+    ///
+    /// # Panic
+    ///
+    /// Panics if authentication data was already set.
+    pub async fn resume_login(&self, pending: PendingLogin) -> Result<(), OAuthDiscoveryError> {
+        let server_metadata = self.server_metadata().await?;
+        let PendingLogin { client_id, state, device_id, redirect_uri, pkce_verifier } = pending;
+        self.restore_registered_client(client_id);
+        let data = self.data().expect("OAuth 2.0 data was just set");
+        data.authorization_data.lock().await.insert(
+            state,
+            AuthorizationValidationData {
+                server_metadata,
+                device_id,
+                redirect_uri,
+                pkce_verifier: PkceCodeVerifier::new(pkce_verifier),
+            },
+        );
+        Ok(())
+    }
+
+    /// Changed for Dirac: as [`Self::finish_login()`], up to the session, which
+    /// another client may take up. This client has its tokens after that, but
+    /// no session.
+    ///
+    /// A login that fails here leaves no session on the homeserver.
+    pub async fn finish_login_into_session(
+        &self,
+        url_or_query: UrlOrQuery,
+    ) -> Result<OAuthSession> {
+        let response = AuthorizationResponse::parse_url_or_query(&url_or_query)
+            .map_err(|error| OAuthError::from(OAuthAuthorizationCodeError::from(error)))?;
+        let auth_code = match response {
+            AuthorizationResponse::Success(code) => code,
+            AuthorizationResponse::Error(error) => {
+                self.abort_login(&error.state).await;
+                return Err(OAuthError::from(OAuthAuthorizationCodeError::from(error.error)).into());
+            }
+        };
+        let device_id = self.finish_authorization(auth_code).await?;
+        let user_id = match self.client.whoami().await {
+            Ok(answer) => answer.user_id,
+            Err(error) => {
+                if let Err(error) = self.logout().await {
+                    warn!("The session of a login that failed could not be ended: {error}");
+                }
+                return Err(error.into());
+            }
+        };
+        let (Some(client_id), Some(tokens)) =
+            (self.client_id().cloned(), self.client.session_tokens())
+        else {
+            unreachable!("a login that got its tokens has them, and a client ID");
+        };
+        let meta = SessionMeta { user_id, device_id };
+        Ok(OAuthSession { client_id, user: UserSession { meta, tokens } })
+    }
+
     /// Load the session after login.
     ///
     /// Returns an error if the request to get the user ID fails, or if the
@@ -2226,6 +2308,27 @@ pub struct UserSession {
     /// The tokens used for authentication.
     #[serde(flatten)]
     pub tokens: SessionTokens,
+}
+
+/// Changed for Dirac: a login with the Authorization Code flow under way, see
+/// [`OAuth::pending_login()`].
+///
+/// It holds the secret that the authorization server takes the code for: keep
+/// it as a session is kept, and no longer than the login may take.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PendingLogin {
+    client_id: ClientId,
+    state: CsrfToken,
+    device_id: OwnedDeviceId,
+    redirect_uri: RedirectUrl,
+    pkce_verifier: String,
+}
+
+#[cfg(not(tarpaulin_include))]
+impl fmt::Debug for PendingLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingLogin").finish_non_exhaustive()
+    }
 }
 
 /// The data necessary to validate a response from the Token endpoint in the
