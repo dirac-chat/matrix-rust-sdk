@@ -4919,6 +4919,16 @@ impl Client {
         self.inner.auth_ctx.refresh_gate.set(gate).map_err(|_| Error::MultipleSessionCallbacks)
     }
 
+    /// Changed for Dirac: ends the session also where the homeserver refuses
+    /// the refresh token with a 403 and `M_FORBIDDEN` and calls the access
+    /// token expired, if it does so again at least this long after the first
+    /// time, and no refresh in between came to anything else. Until this is
+    /// set, such a session is kept however long it lasts. Only the first call
+    /// counts.
+    pub fn set_refused_refresh_patience(&self, patience: Duration) {
+        let _ = self.inner.auth_ctx.refused_refresh.patience.set(patience);
+    }
+
     /// Changed for Dirac: the failed refresh whose rejection of the session
     /// was published last, as fixed fields only (never the homeserver's
     /// words, which may quote anything), for diagnostics.

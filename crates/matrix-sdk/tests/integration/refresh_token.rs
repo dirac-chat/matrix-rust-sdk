@@ -749,6 +749,83 @@ async fn test_refresh_token_forbidden_keeps_the_session_of_an_expired_access_tok
     assert_eq!(client.session_tokens(), Some(session().tokens));
 }
 
+/// Changed for Dirac: Synapse's answers about a session that reached its end.
+/// They end it once they are the same again after a while, and only if nothing
+/// else was answered in between.
+#[async_test]
+async fn test_refresh_token_forbidden_for_a_while_ends_the_session_of_an_expired_access_token() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Between {
+        Same,
+        /// The access token is taken.
+        Known,
+        /// A proxy's page in place of the refusal.
+        Page,
+    }
+    const PATIENCE: Duration = Duration::from_secs(2);
+    for between in [Between::Same, Between::Known, Between::Page] {
+        let server = MatrixMockServer::new().await;
+        let (client, mut changes) = refreshing_client(&server).await;
+        client.set_refused_refresh_patience(PATIENCE);
+        mock_devices_with_unknown_token(&server, true).await;
+        let now = Arc::new(std::sync::Mutex::new(Between::Same));
+        server
+            .mock_refresh(Some(TestAuthToken::RefreshDefault))
+            .respond_with({
+                let now = now.clone();
+                move |_: &wiremock::Request| match *now.lock().unwrap() {
+                    Between::Page => ResponseTemplate::new(403).set_body_string("<html></html>"),
+                    _ => ResponseTemplate::new(403).set_body_json(json!({
+                        "errcode": "M_FORBIDDEN",
+                        "error": "The supplied refresh token has expired",
+                    })),
+                }
+            })
+            .mount()
+            .await;
+        server
+            .mock_who_am_i()
+            .respond_with({
+                let now = now.clone();
+                move |_: &wiremock::Request| match *now.lock().unwrap() {
+                    Between::Known => ResponseTemplate::new(200)
+                        .set_body_json(json!({ "user_id": "@joe:example.org" })),
+                    _ => ResponseTemplate::new(401).set_body_json(json!({
+                        "errcode": "M_UNKNOWN_TOKEN",
+                        "error": "Access token has expired",
+                        "soft_logout": true,
+                    })),
+                }
+            })
+            .mount()
+            .await;
+
+        // At once again is too soon.
+        for _ in 0..2 {
+            client.devices().await.unwrap_err();
+            assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+        }
+        *now.lock().unwrap() = between;
+        client.devices().await.unwrap_err();
+        *now.lock().unwrap() = Between::Same;
+        sleep(PATIENCE).await;
+        client.devices().await.unwrap_err();
+        if between == Between::Same {
+            assert_let!(Ok(SessionChange::UnknownToken(data)) = changes.try_recv());
+            assert!(data.soft_logout);
+            let refused = client.published_refresh_rejection().unwrap();
+            assert_eq!(refused.answer.unwrap().status, Some(403));
+        } else {
+            // It counts from here on.
+            assert_eq!(changes.try_recv(), Err(TryRecvError::Empty));
+            sleep(PATIENCE).await;
+            client.devices().await.unwrap_err();
+            assert_let!(Ok(SessionChange::UnknownToken(_)) = changes.try_recv());
+        }
+        assert_eq!(client.session_tokens(), Some(session().tokens));
+    }
+}
+
 #[async_test]
 async fn test_refresh_token_forbidden_keeps_the_session_of_a_known_access_token() {
     let server = MatrixMockServer::new().await;

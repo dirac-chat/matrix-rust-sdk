@@ -15,10 +15,11 @@
 
 //! Types and functions related to authentication in Matrix.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use matrix_sdk_base::{SessionMeta, locks::Mutex};
 use matrix_sdk_common::BoxFuture;
+use ruma::time::Instant;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, broadcast, watch};
 
@@ -175,6 +176,9 @@ pub(crate) struct AuthCtx {
     pub(crate) observed_refresh_rejection:
         std::sync::Mutex<Option<(RefreshTokenError, crate::client::RefreshAnswer)>>,
 
+    /// Changed for Dirac: see `Client::set_refused_refresh_patience`.
+    pub(crate) refused_refresh: RefusedRefresh,
+
     /// Authentication data to keep in memory.
     pub(crate) auth_data: OnceCell<AuthData>,
 
@@ -210,6 +214,31 @@ pub(crate) struct AuthCtx {
     pub(crate) unknown_token_hook: std::sync::Mutex<Option<UnknownTokenHook>>,
 }
 
+/// Changed for Dirac: for how long the homeserver has refused the refresh token
+/// with a 403 and `M_FORBIDDEN` and called the access token expired, each time
+/// it was asked.
+#[derive(Default)]
+pub(crate) struct RefusedRefresh {
+    /// How far apart two such answers are that end the session. Without it
+    /// none do.
+    pub(crate) patience: OnceCell<Duration>,
+    since: std::sync::Mutex<Option<Instant>>,
+}
+
+impl RefusedRefresh {
+    /// It did so now. Whether that ends the session: it did so long enough
+    /// ago as well, and nothing else since.
+    pub(crate) fn again(&self) -> bool {
+        let since = *self.since.lock().unwrap().get_or_insert_with(Instant::now);
+        self.patience.get().is_some_and(|patience| since.elapsed() >= *patience)
+    }
+
+    /// A refresh came to something else.
+    pub(crate) fn no_more(&self) {
+        *self.since.lock().unwrap() = None;
+    }
+}
+
 /// Changed for Dirac: see `Client::set_unknown_token_hook`.
 #[cfg(any(test, feature = "testing"))]
 pub(crate) type UnknownTokenHook =
@@ -224,6 +253,7 @@ impl AuthCtx {
             session_change_sender: broadcast::Sender::new(1),
             published_rejection: Default::default(),
             observed_refresh_rejection: Default::default(),
+            refused_refresh: Default::default(),
             auth_data: OnceCell::default(),
             tokens: OnceCell::default(),
             reload_session_callback: OnceCell::default(),
